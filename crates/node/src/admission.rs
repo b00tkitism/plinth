@@ -157,10 +157,12 @@ pub(crate) struct WriteGate {
 
 impl WriteGate {
     /// A gate with these settings (`target_ms` 0 = off). It starts open.
+    /// `interval_ms` is clamped to at least 1 ms so a zero interval never
+    /// silently disables standing-queue control.
     pub fn new(target_ms: u64, interval_ms: u64) -> Self {
         Self {
             target_ns: target_ms.saturating_mul(1_000_000),
-            interval_ns: interval_ms.saturating_mul(1_000_000),
+            interval_ns: interval_ms.max(1).saturating_mul(1_000_000),
             ends: Mono(0),
             least_ns: None,
             mins: [u64::MAX; BASE_INTERVALS],

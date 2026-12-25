@@ -27,6 +27,12 @@ use std::collections::VecDeque;
 pub const INFLIGHT_PER_STREAM: u64 = 256;
 /// Most entries per `Deliveries` frame.
 pub const FRAME_ENTRIES_MAX: usize = 64;
+/// Most estimated wire bytes of entries per `Deliveries` frame (half of
+/// `PEER_FRAME_MAX` = 4 MiB), leaving ample headroom for `bases`, `skipped`,
+/// `restores`, and cross-DC `Forward` envelopes so no frame ever exceeds
+/// `PEER_FRAME_MAX`. At least one entry is always taken so a single large item
+/// makes progress.
+pub const FRAME_BYTES_MAX: usize = plinth_core::limits::PEER_FRAME_MAX / 2;
 /// Resend unacknowledged entries after this long.
 pub const RESEND_AFTER_MS: u64 = 1_000;
 /// Pause after a `NotHere` before trying the next member.
@@ -325,8 +331,35 @@ fn drop_tail<I>(s: &mut OutStream<I>, tail_bytes: &mut usize) {
     s.tail.clear();
 }
 
-/// Up to `want` entries of `s`'s spill tail from `s.next` on, if the tail
-/// starts there (else it is stale and dropped).
+/// Estimated wire bytes of one `StreamEntry<I>` (seq + key + unblocks + item
+/// framing + item body).
+#[inline]
+fn entry_bytes<I: Item>(e: &StreamEntry<I>) -> usize {
+    e.item.queue_bytes().saturating_add(32)
+}
+
+/// How many leading entries fit within `want` count and `FRAME_BYTES_MAX`
+/// bytes (always at least 1 when `entries` is non-empty and `want > 0`).
+fn fit_frame<'a, I: Item + 'a>(entries: impl IntoIterator<Item = &'a StreamEntry<I>>, want: usize) -> usize {
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    for e in entries {
+        if count >= want {
+            break;
+        }
+        let b = entry_bytes(e);
+        if count > 0 && bytes.saturating_add(b) > FRAME_BYTES_MAX {
+            break;
+        }
+        bytes = bytes.saturating_add(b);
+        count += 1;
+    }
+    count
+}
+
+/// Up to `want` entries (and at most `FRAME_BYTES_MAX` bytes) of `s`'s spill
+/// tail from `s.next` on, if the tail starts there (else it is stale and
+/// dropped).
 fn from_tail<I: Item>(s: &mut OutStream<I>, want: usize, tail_bytes: &mut usize) -> Option<Vec<StreamEntry<I>>> {
     while s.tail.front().is_some_and(|e| e.seq.0 < s.next) {
         if let Some(e) = s.tail.pop_front() {
@@ -339,7 +372,7 @@ fn from_tail<I: Item>(s: &mut OutStream<I>, want: usize, tail_bytes: &mut usize)
         drop_tail(s, tail_bytes);
         return None;
     }
-    let n = want.min(s.tail.len());
+    let n = fit_frame(s.tail.iter(), want);
     let out: Vec<StreamEntry<I>> = s.tail.drain(..n).collect();
     let bytes: usize = out.iter().map(|e| e.item.queue_bytes()).sum();
     s.tail_bytes = s.tail_bytes.saturating_sub(bytes);
@@ -575,7 +608,7 @@ impl<I: Item> Outbox<I> {
                 }
                 continue;
             }
-            let entries = match src.next(key, StreamSeq(s.next), want) {
+            let mut entries = match src.next(key, StreamSeq(s.next), want) {
                 OutboxNext::Read(read) => {
                     // The next entries are on disk: read them first (in order).
                     s.reading = true;
@@ -584,9 +617,14 @@ impl<I: Item> Outbox<I> {
                 }
                 OutboxNext::Entries(entries) => entries,
             };
-            let full = entries.len() >= want;
+            let raw_full = entries.len() >= want;
+            let fit = fit_frame(entries.iter(), want);
+            let trimmed = fit < entries.len();
+            if trimmed {
+                entries.truncate(fit);
+            }
             let Some(entries) = take_frame(s, entries, now) else { continue };
-            if full {
+            if raw_full || trimmed {
                 mark_ready(&mut self.ready, s, key);
             }
             frames.push((key, entries));
@@ -620,8 +658,9 @@ impl<I: Item> Outbox<I> {
         // The whole rest of the record is decoded once; what this frame
         // does not take is kept for the next ones, within the cap.
         let mut entries = bytes.and_then(|b| src.spilled(stream, from, usize::MAX, b)).unwrap_or_default();
-        if entries.len() > want {
-            let rest = entries.split_off(want);
+        let fit = fit_frame(entries.iter(), want);
+        if entries.len() > fit {
+            let rest = entries.split_off(fit);
             let bytes: usize = rest.iter().map(|e| e.item.queue_bytes()).sum();
             drop_tail(s, &mut self.tail_bytes);
             if self.tail_bytes.saturating_add(bytes) <= SPILL_TAIL_BYTES_MAX {

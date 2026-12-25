@@ -87,6 +87,14 @@ impl<T> Slab<T> {
     pub fn values(&self) -> impl Iterator<Item = &T> {
         self.slots.iter().filter_map(|s| s.value.as_ref())
     }
+
+    /// Every `(key, value)` held (O(slots): overload shedding only).
+    pub fn iter(&self) -> impl Iterator<Item = (u64, &T)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.value.as_ref().map(|v| ((u64::from(s.generation) << 32) | (i as u64), v)))
+    }
 }
 
 #[cfg(test)]

@@ -222,6 +222,7 @@ fn run<E: NodeEngine>() -> Result<(), String> {
     let clients = uring::client_conns_max(cfg.tune.client_conns_max, fd_soft);
     let mut exec =
         uring::Executor::new(node, dir, &listen, iowq, recv, cfg.tune.send_coalesce_us, clients).map_err(|e| format!("start: {}", e))?;
+    exec.set_client_buf_max(uring::client_buf_max(cfg.memory_mib));
     exec.run().map_err(|e| format!("io_uring: {}", e))?;
     // The machine only stops on a fatal error (logged by the node).
     Err("engine stopped after a fatal error".into())

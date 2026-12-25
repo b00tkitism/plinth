@@ -369,6 +369,8 @@ fn config_error(config: &EngineConfig) -> Option<String> {
     } else if let Some(name) = GroupTune::of(&config.tune).zero() {
         // Every group would go on with the settings it has.
         Some(format!("{name} = 0 is no usable group setting: it must be above 0"))
+    } else if config.tune.admission_target_ms > 0 && config.tune.admission_interval_ms == 0 {
+        Some("admission_interval_ms = 0 is not usable while admission_target_ms > 0: set admission_interval_ms >= 1 or admission_target_ms = 0".into())
     } else if config.voters == Voters::ONE && !config.sync_on_commit {
         // No other voter has the writes that one power loss would take.
         Some("voters = 1 needs sync_on_commit = true: periodic sync is for groups of 3 voters".into())
@@ -1223,16 +1225,17 @@ impl<E: NodeEngine> Node<E> {
             self.ask_for_clocks(sink);
             self.correct_clock(sink);
             let groups: usize = self.groups.values().map(|g| g.ram_bytes()).sum();
+            let base = groups.saturating_add(self.peers.pending_bytes()).saturating_add(self.subs.ram_bytes());
             let budget = usize::try_from(self.cfg.memory_mib.saturating_mul(1 << 20)).unwrap_or(usize::MAX);
             let caches = E::cache_bytes(&self.cache).saturating_add(self.disk.index.bytes());
-            let used = groups.saturating_add(caches);
+            let used = base.saturating_add(caches);
             // The caches give way first; the level counts what
             // is left. Their caps are lowered to the target and stay there
             // (the read cache used to grow back and be trimmed every
             // second); they rise with the room the groups leave below 80 %
             // once the pressure ends. The index cache takes
             // its share of either.
-            let (room, index_room) = cache::split_cap(cache::cache_room(groups, budget));
+            let (room, index_room) = cache::split_cap(cache::cache_room(base, budget));
             if memory_level(used, budget) != MemoryLevel::Normal {
                 let (read, index) = cache::split_cap(cache_target(used, budget, caches));
                 E::cache_cap_to(&mut self.cache, read);
@@ -1245,7 +1248,7 @@ impl<E: NodeEngine> Node<E> {
                     self.disk.index.cap_to(index_room);
                 }
             }
-            let used = groups.saturating_add(E::cache_bytes(&self.cache)).saturating_add(self.disk.index.bytes());
+            let used = base.saturating_add(E::cache_bytes(&self.cache)).saturating_add(self.disk.index.bytes());
             self.memory = memory_level(used, budget);
             if self.memory != MemoryLevel::Normal {
                 warn!(self.log, "memory pressure"; "used" => used, "budget" => budget, "cache" => E::cache_bytes(&self.cache));
@@ -1447,8 +1450,9 @@ impl<E: NodeEngine> Node<E> {
     /// `Request::FeedInfo`: each group led here with its info, the others
     /// with the leader known here. As every request: nothing before the
     /// helper's first map, nor while fenced. The reply is kept within
-    /// `CLIENT_FRAME_MAX`: groups past the budget are returned in
-    /// `not_leader` naming this node so the relay fetches them next.
+    /// `CLIENT_FRAME_MAX`: healthy led groups past the budget are omitted
+    /// from both `infos` and `not_leader` so the relay re-asks for them
+    /// without resetting them as failed leaders.
     fn feed_info(&self, groups: &[GroupId]) -> E::Reply {
         if !self.routing.known() || self.fenced {
             return error_reply::<E>(CoreError::NotReady);
@@ -1457,13 +1461,14 @@ impl<E: NodeEngine> Node<E> {
         // entry (`GroupId` + `Some(NodeId)`) so the whole frame stays under
         // `CLIENT_FRAME_MAX`.
         let budget = feed::FEED_REPLY_MAX.saturating_sub(groups.len().saturating_mul(17));
+        let cap_restored = (budget.saturating_sub(40) / 56).min(plinth_wire::FEED_INFO_ENTRIES_MAX);
         let mut used = 0usize;
         let (mut infos, mut not_leader) = (Vec::new(), Vec::new());
         for &g in groups {
             match self.groups.get(&g).map_or(Err(None), |grp| grp.feed_info(self.cfg.dc)) {
                 Ok(mut info) => {
-                    if info.restored.len() > plinth_wire::FEED_INFO_ENTRIES_MAX {
-                        let drop = info.restored.len() - plinth_wire::FEED_INFO_ENTRIES_MAX;
+                    if info.restored.len() > cap_restored {
+                        let drop = info.restored.len() - cap_restored;
                         info.restored.drain(..drop);
                     }
                     let base = 40 + info.restored.len().saturating_mul(56);
@@ -1477,7 +1482,10 @@ impl<E: NodeEngine> Node<E> {
                         used += size;
                         infos.push(info);
                     } else {
-                        not_leader.push((g, Some(self.cfg.node)));
+                        // Healthy led group past the frame budget: omit from
+                        // both `infos` and `not_leader` so the relay re-asks
+                        // without wiping cache/tail or entering backoff.
+                        continue;
                     }
                 }
                 Err(hint) => not_leader.push((g, hint)),

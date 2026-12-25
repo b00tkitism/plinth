@@ -28,15 +28,15 @@ use crate::sink::{ClientRef, Sink, Waiter};
 use crate::stats::{GroupStats, RamReport, Refusal};
 use crate::sweep::SegSweep;
 use crate::trim::{trim_point, Awaited, Standbys, TrimTracker};
-use plinth_core::cmd::{CursorCmd, HeldKey, IndexMerge, MoveCmd, ObjectRef, RunFile, RunRef, Slice};
+use plinth_core::cmd::{CursorCmd, HeldKey, IndexMerge, KeyMerge, MoveCmd, ObjectRef, RunFile, RunRef, Slice};
 use plinth_core::cmd::{Batch, CoreCmd, CoreCmdRef, EntryData, LogCmd, StreamEpoch};
 use plinth_core::control::{Admin, FromEngine, GroupStatus, Uploaded};
 use crate::{error_reply, NodeEngine};
-use plinth_core::engine::{CoreError, Engine, Pace, ReplyClass, StreamEntry, TimerId};
+use plinth_core::engine::{CoreError, Engine, Item, Pace, ReplyClass, StreamEntry, TimerId};
 use plinth_core::io::{tag, FileId, Input, IoError, Output};
-use plinth_core::limits::CLIENT_FRAME_MAX;
+use plinth_core::limits::{CLIENT_FRAME_MAX, PEER_FRAME_MAX};
 use crate::PeerFrame;
-use plinth_core::peer::PeerMsg;
+use plinth_core::peer::{MovedUnit, PeerMsg};
 use plinth_core::{DcId, FastMap, FastSet, GroupId, Key, LogIndex, LogTime, MapEpoch, Mono, MoveUnit, NodeId, SourceEpoch, StreamKey, StreamSeq, VShardId};
 use plinth_core::config::{FollowerApply, GroupTune, Tune, Voters};
 use plinth_state::gc::DeadAt;
@@ -64,6 +64,10 @@ pub(crate) const APPLY_SLICE_BYTES: usize = 8 << 20;
 /// Bytes of a log entry beyond its commands' estimate (version byte,
 /// batch header).
 const ENTRY_HEADER_BYTES: usize = 64;
+/// Most encoded bytes one Raft `EntryData::Batch` may take so a single-entry
+/// `PeerMsg::Raft` `MsgAppend` stays strictly below `PEER_FRAME_MAX` (8 MiB)
+/// after peer framing and protobuf headers.
+const RAFT_ENTRY_MAX: usize = PEER_FRAME_MAX - (64 << 10);
 /// Most bytes fetched from the log per apply step (`apply_chunk_bytes`).
 const APPLY_CHUNK_BYTES: usize = 4 << 20;
 /// Time between passes of the engine's optional repairs (`Pace::Pass`):
@@ -118,9 +122,10 @@ const FORGET_STREAMS_AFTER_MS: u64 = 7 * 24 * 3_600 * 1_000;
 /// as the DC has groups, and an engine leads hundreds: each group has a second
 /// of its own (`Cadence::due_at`).
 const FORGET_STREAMS_EVERY_MS: u64 = 3_600_000;
-/// Most bytes of bounced entries one `Ack` carries (a frame of the bulk
-/// link holds far more); the rest goes with the next ack.
-const ACK_BOUNCED_BYTES_MAX: usize = 4 << 20;
+/// Most bytes of bounced entries one `Ack` carries (leaving wide margin under
+/// `BATCH_CLOSE_MAX` and `PEER_FRAME_MAX` for wire framing); the rest goes
+/// with the next ack.
+const ACK_BOUNCED_BYTES_MAX: usize = 2 << 20;
 
 /// How long a due snapshot waits for this leadership's previous one to be
 /// verified in the stores before it is written whole instead. Without the
@@ -2352,7 +2357,17 @@ impl<E: NodeEngine> Leader<E> {
     /// does not wait `batch_close_us` for company. While one is in flight
     /// the batch collects behind it and closes by its timer or its size.
     fn propose(&mut self, cmd: E::Cmd, waiter: Waiter, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        match self.batcher.push(cmd, waiter) {
+        let bytes = E::cmd_bytes(&cmd);
+        self.propose_sized(cmd, bytes, waiter, raw, env, sink);
+    }
+
+    /// As [`Self::propose`], with explicit size estimate `bytes` (closes the open
+    /// non-empty batch first if adding `bytes` would exceed `close_bytes`).
+    fn propose_sized(&mut self, cmd: E::Cmd, bytes: usize, waiter: Waiter, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if self.batcher.would_overflow(bytes) {
+            self.close_batch(Close::Full, raw, env, sink);
+        }
+        match self.batcher.push_sized(cmd, bytes, waiter) {
             Push::Opened if self.pending.is_empty() => {
                 self.close_batch(Close::Idle, raw, env, sink);
                 self.idle_closed_unstepped = true;
@@ -2369,13 +2384,30 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// Add a command nobody waits for to the open batch (`waiter`: what
-    /// follows once it applied). Alone it starts no raft round: it leaves
-    /// with the next command somebody waits for, or after `COMPANY_US`.
-    fn propose_idle(&mut self, cmd: E::Cmd, waiter: Waiter, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        match self.batcher.push_idle(cmd, waiter) {
+    /// follows once it applied), using size estimate `bytes`. Alone it starts
+    /// no raft round: it leaves with the next command somebody waits for, or
+    /// after `COMPANY_US`.
+    fn propose_idle_sized(&mut self, cmd: E::Cmd, bytes: usize, waiter: Waiter, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if self.batcher.would_overflow(bytes) {
+            self.close_batch(Close::Full, raw, env, sink);
+        }
+        match self.batcher.push_idle_sized(cmd, bytes, waiter) {
             Push::Kept => self.close_batch_at(sink.now.plus_us(COMPANY_US), sink),
             Push::Added | Push::Opened => {}
             Push::Full => self.close_batch(Close::Full, raw, env, sink),
+        }
+    }
+
+    /// Propose `Import`/`ImportDelta` admin step(s) and close the open batch
+    /// immediately: `State` holds one staged import slot, so two distinct
+    /// imports must never land in the same Raft `Batch`.
+    fn propose_imports(&mut self, admins: impl IntoIterator<Item = Admin>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        for admin in admins {
+            let Some(cmd) = import_cmd(&admin) else { continue };
+            self.propose(cmd.into(), Waiter::Admin(admin), raw, env, sink);
+        }
+        if !self.batcher.is_empty() {
+            self.close_batch(Close::Other, raw, env, sink);
         }
     }
 
@@ -2425,26 +2457,62 @@ impl<E: NodeEngine> Leader<E> {
             batch.cmds.insert(0, E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Start { term })));
             waiters.insert(0, Waiter::Nobody);
         }
-        self.stats.batches += 1;
-        self.stats.batch_cmds += batch.cmds.len() as u64;
+        self.propose_batch(batch, waiters, epoch.is_some(), estimate, raw, env, sink);
+    }
+
+    /// Encode and propose `batch`, splitting multi-command batches that exceed
+    /// `RAFT_ENTRY_MAX` so no Raft `MsgAppend` can ever exceed `PEER_FRAME_MAX`.
+    #[allow(clippy::too_many_arguments)]
+    fn propose_batch(
+        &mut self,
+        batch: Batch<E::Cmd>,
+        mut waiters: Vec<Waiter>,
+        has_epoch: bool,
+        estimate: usize,
+        raw: &mut Raw,
+        env: &mut Env<'_, E>,
+        sink: &mut Sink<E>,
+    ) {
         let entry = EntryData::Batch(batch);
         // As `to_bytes`, into a buffer of the estimated size.
         let mut data = Vec::with_capacity(estimate.saturating_add(ENTRY_HEADER_BYTES));
         encode_into(&entry, &mut data);
-        let batch = match entry {
-            EntryData::Batch(b) => Some(b),
-            EntryData::Trim { .. } => None,
-        };
         let bytes = data.len();
+        let batch = match entry {
+            EntryData::Batch(b) => b,
+            EntryData::Trim { .. } => return,
+        };
+        if bytes > RAFT_ENTRY_MAX {
+            if batch.cmds.len() > 1 {
+                let mut left = batch;
+                let mid = left.cmds.len() / 2;
+                let right_cmds = left.cmds.split_off(mid);
+                let right_waiters = waiters.split_off(mid);
+                let time = left.time;
+                let half = bytes / 2;
+                self.propose_batch(left, waiters, has_epoch, half, raw, env, sink);
+                self.propose_batch(Batch { time, cmds: right_cmds }, right_waiters, false, half, raw, env, sink);
+                return;
+            }
+            // A single command exceeds `PEER_FRAME_MAX`: refusing it keeps the
+            // group replicating instead of stalling forever on `TooLarge`.
+            warn!(self.log, "refusing oversized raft entry"; "group" => self.group.0, "bytes" => bytes, "max" => RAFT_ENTRY_MAX);
+            for w in waiters {
+                self.finish(w, error_reply::<E>(CoreError::Invalid(format!("entry exceeds peer frame limit ({bytes} > {RAFT_ENTRY_MAX})"))), env.routing, sink);
+            }
+            return;
+        }
+        self.stats.batches += 1;
+        self.stats.batch_cmds += batch.cmds.len() as u64;
         let before = raw.raft.raft_log.last_index();
         match raw.propose(Vec::new(), data) {
             Ok(()) if raw.raft.raft_log.last_index() > before => {
-                if epoch.is_some() {
+                if has_epoch {
                     self.epoch_due = None;
                 }
                 let index = raw.raft.raft_log.last_index();
                 self.unapplied_bytes += bytes;
-                self.pending.push(index, Pending { term: raw.raft.term, waiters, at: sink.now, committed: None, bytes, batch });
+                self.pending.push(index, Pending { term: raw.raft.term, waiters, at: sink.now, committed: None, bytes, batch: Some(batch) });
             }
             _ => {
                 // Dropped by raft (leader transfer, or the uncommitted-size
@@ -2828,12 +2896,14 @@ impl<E: NodeEngine> Leader<E> {
                 let current = self.source_epoch(raw, env, sink);
                 // Bounced entries wait to be sent again.
                 let awaited = !bounced.is_empty() || !moved.is_empty();
+                let est = ack_cmd_bytes(&bounced, &moved);
                 if let Some(cmd) = self.outbox.on_ack(stream, epoch, current, applied, bounced, moved) {
+                    let bytes = E::cmd_bytes(&cmd).max(est);
                     let waiter = Waiter::Recorded(stream);
                     if awaited {
-                        self.propose(cmd, waiter, raw, env, sink);
+                        self.propose_sized(cmd, bytes, waiter, raw, env, sink);
                     } else {
-                        self.propose_idle(cmd, waiter, raw, env, sink);
+                        self.propose_idle_sized(cmd, bytes, waiter, raw, env, sink);
                     }
                 }
                 self.pump(env, sink);
@@ -4651,10 +4721,7 @@ impl<E: NodeEngine> Leader<E> {
                         }
                         Ok(()) => match st.then {
                             AfterStage::Propose(admin) => {
-                                for admin in std::iter::once(admin).chain(st.also) {
-                                    let Some(cmd) = import_cmd(&admin) else { continue };
-                                    self.propose(cmd.into(), Waiter::Admin(admin.clone()), raw, env, sink);
-                                }
+                                self.propose_imports(std::iter::once(admin).chain(st.also), raw, env, sink);
                             }
                             AfterStage::Apply => sink.wake = true,
                         },
@@ -4700,6 +4767,16 @@ impl<E: NodeEngine> Leader<E> {
             sink.admin_done(admin, Err("leader is loading".into()));
             return;
         }
+        // The helper merged runs we listed in `IndexRuns`; apply checks
+        // they are still the key's runs. Handled before `match &admin` so
+        // `admin` moves into `Waiter::Admin` without cloning `keys` twice.
+        if let Admin::IndexMerge { merged, keys, .. } = &admin {
+            let est = index_merge_bytes(merged, keys);
+            let cmd = E::Cmd::from(IndexMerge { merged: merged.clone(), keys: keys.clone() });
+            let bytes = E::cmd_bytes(&cmd).max(est);
+            self.propose_sized(cmd, bytes, Waiter::Admin(admin), raw, env, sink);
+            return;
+        }
         let mv = |cmd: MoveCmd| Some(E::Cmd::from(CoreCmd::Move(cmd)));
         let cmd = match &admin {
             // The map is past the epoch it names: a mover asks a group restored
@@ -4728,9 +4805,6 @@ impl<E: NodeEngine> Leader<E> {
                 }
                 mv(MoveCmd::DropImport { unit: *unit, epoch: *epoch })
             }
-            // The helper merged runs we listed in `IndexRuns`; apply checks
-            // they are still the key's runs.
-            Admin::IndexMerge { merged, keys, .. } => Some(E::Cmd::from(IndexMerge { merged: merged.clone(), keys: keys.clone() })),
             Admin::Export { unit, .. } | Admin::ExportLive { unit, .. } => {
                 if self.writer.export_admin() == Some(&admin) && self.export_also.len() < REPEATS_MAX {
                     // A retry of the running export: same answer when done.
@@ -4763,10 +4837,11 @@ impl<E: NodeEngine> Leader<E> {
             Admin::Import { unit, object, .. } | Admin::ImportDelta { unit, object, .. } => {
                 let same = self.staging.as_ref().filter(|st| st.unit == *unit && st.object == *object);
                 if let Some(applying) = same.map(|st| matches!(st.then, AfterStage::Apply)) {
-                    if let (true, Some(cmd)) = (applying, import_cmd(&admin)) {
+                    if applying {
                         // The log already holds this import; propose the
-                        // repeat behind it (a no-op once applied).
-                        self.propose(cmd.into(), Waiter::Admin(admin.clone()), raw, env, sink);
+                        // repeat behind it (a no-op once applied), closing
+                        // the batch at once so no second import shares it.
+                        self.propose_imports(std::iter::once(admin.clone()), raw, env, sink);
                     } else if let Some(st) = self.staging.as_mut().filter(|st| st.also.len() < REPEATS_MAX) {
                         // A retry of the import being staged.
                         st.also.push(admin.clone());
@@ -5114,6 +5189,30 @@ fn import_cmd(admin: &Admin) -> Option<CoreCmd> {
         }
         _ => None,
     }
+}
+
+/// Wire-size estimate of a `DeliveryAck` command (bounced bodies + moved units).
+fn ack_cmd_bytes<I: Item>(bounced: &[StreamEntry<I>], moved: &[MovedUnit]) -> usize {
+    let items: usize = bounced.iter().map(|e| e.item.queue_bytes().saturating_add(32)).sum();
+    items.saturating_add(moved.len().saturating_mul(24)).saturating_add(64)
+}
+
+/// Wire-size estimate of an `IndexMerge` command.
+fn index_merge_bytes(merged: &ObjectRef, keys: &[KeyMerge]) -> usize {
+    let mut bytes = 32usize.saturating_add(merged.key.len());
+    for k in keys {
+        bytes = bytes.saturating_add(48);
+        for r in &k.replaces {
+            bytes = bytes.saturating_add(match &r.file {
+                RunFile::Warm { .. } => 33,
+                RunFile::Merged(o) => 33usize.saturating_add(o.key.len()),
+                RunFile::Carried(c) => 61usize.saturating_add(c.file.key.len()),
+            });
+        }
+        bytes = bytes.saturating_add(k.freed.len().saturating_mul(32));
+        bytes = bytes.saturating_add(k.carried.len().saturating_mul(12));
+    }
+    bytes
 }
 
 /// The unit a move step is about.

@@ -88,23 +88,46 @@ impl<E: LeaderEngine> Batcher<E> {
         self.bytes
     }
 
+    /// True if the open batch is non-empty and adding a command of `bytes`
+    /// would push it past `close_bytes` (so the caller must close the open
+    /// batch first rather than overflowing past `close_bytes`).
+    #[inline]
+    pub fn would_overflow(&self, bytes: usize) -> bool {
+        !self.cmds.is_empty() && self.bytes.saturating_add(bytes) > self.close_bytes
+    }
+
     /// Add one command somebody waits for.
+    #[cfg(test)]
     #[inline]
     pub fn push(&mut self, cmd: E::Cmd, waiter: Waiter) -> Push {
+        let bytes = E::cmd_bytes(&cmd);
+        self.push_sized(cmd, bytes, waiter)
+    }
+
+    /// Add one command somebody waits for, using precomputed estimate `bytes`.
+    #[inline]
+    pub fn push_sized(&mut self, cmd: E::Cmd, bytes: usize, waiter: Waiter) -> Push {
         let first = !std::mem::replace(&mut self.awaited, true);
-        self.add(cmd, waiter, if first { Push::Opened } else { Push::Added })
+        self.add_sized(cmd, bytes, waiter, if first { Push::Opened } else { Push::Added })
     }
 
     /// Add one command nobody waits for; `waiter` acts once it applied.
+    #[cfg(test)]
     pub fn push_idle(&mut self, cmd: E::Cmd, waiter: Waiter) -> Push {
+        let bytes = E::cmd_bytes(&cmd);
+        self.push_idle_sized(cmd, bytes, waiter)
+    }
+
+    /// Add one command nobody waits for, using precomputed estimate `bytes`.
+    pub fn push_idle_sized(&mut self, cmd: E::Cmd, bytes: usize, waiter: Waiter) -> Push {
         let first = self.cmds.is_empty();
-        self.add(cmd, waiter, if first { Push::Kept } else { Push::Added })
+        self.add_sized(cmd, bytes, waiter, if first { Push::Kept } else { Push::Added })
     }
 
     /// Add one command; `Push::Full` or `did`.
     #[inline]
-    fn add(&mut self, cmd: E::Cmd, waiter: Waiter, did: Push) -> Push {
-        self.bytes += E::cmd_bytes(&cmd);
+    fn add_sized(&mut self, cmd: E::Cmd, bytes: usize, waiter: Waiter, did: Push) -> Push {
+        self.bytes = self.bytes.saturating_add(bytes);
         self.cmds.push(cmd);
         self.waiters.push(waiter);
         if self.bytes >= self.close_bytes || self.cmds.len() >= BATCH_CMDS_MAX {
@@ -311,5 +334,14 @@ mod tests {
         let mut b = Batcher::new(2 * Kv::cmd_bytes(&slice()), LogTime(0));
         assert_eq!(b.push_idle(slice(), Waiter::Nobody), Push::Kept);
         assert_eq!(b.push_idle(slice(), Waiter::Nobody), Push::Full);
+    }
+
+    #[test]
+    fn would_overflow_signals_before_pushing_past_close_bytes() {
+        let mut b = Batcher::new(100, LogTime(0));
+        assert!(!b.would_overflow(150), "an empty batch accepts a single large command");
+        assert_eq!(b.push_sized(slice(), 60, Waiter::Nobody), Push::Opened);
+        assert!(!b.would_overflow(40), "exact fit stays in the same batch");
+        assert!(b.would_overflow(41), "strict overflow closes the open batch first");
     }
 }

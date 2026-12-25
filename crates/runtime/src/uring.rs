@@ -85,6 +85,12 @@ const ACCEPT_RETRY_MS: u64 = 100;
 /// Without a configured cap, client connections may use this share of the
 /// open file limit (`client_conns_max`).
 const CLIENT_FD_SHARE: u64 = 4;
+/// Share of the process memory budget client send and `put_off` buffers may
+/// hold together (`client_buf_max`: one eighth, at least `2 * CLIENT_SEND_MAX`
+/// so a single full client is never closed by the global cap alone).
+const CLIENT_BUF_MEM_DIV: u64 = 8;
+/// Default global byte cap for all client send + `put_off` buffers combined.
+const CLIENT_BUF_MAX_DEFAULT: usize = 2 * CLIENT_SEND_MAX;
 /// Directories remembered as created; the cache is cleared when full.
 const MADE_DIRS_MAX: usize = 65_536;
 /// Outgoing peer links: the kernel closes the connection when sent data
@@ -222,6 +228,14 @@ fn nr_open() -> Option<u64> {
 pub fn client_conns_max(configured: u32, fd_soft: u64) -> usize {
     let n = if configured > 0 { u64::from(configured) } else { fd_soft / CLIENT_FD_SHARE };
     usize::try_from(n.max(1)).unwrap_or(usize::MAX)
+}
+
+/// Global byte cap across all client send queues and `put_off` buffers
+/// combined: one eighth of `memory_mib`, at least `2 * CLIENT_SEND_MAX` so a
+/// single full client is never closed by the global cap alone.
+pub fn client_buf_max(memory_mib: u64) -> usize {
+    let budget = usize::try_from(memory_mib.saturating_mul(1 << 20) / CLIENT_BUF_MEM_DIV).unwrap_or(usize::MAX);
+    budget.max(CLIENT_BUF_MAX_DEFAULT)
 }
 
 /// Descriptors open in this process: Linux gives the number as the size of
@@ -1207,6 +1221,12 @@ pub struct Executor<M: Machine + StatsSource> {
     clients: usize,
     /// ...at most this many: one more is closed at its accept.
     client_conns_max: usize,
+    /// Total queued/in-flight reply (`plain_bytes`) and `put_off` bytes across
+    /// all open client connections...
+    client_buf_bytes: usize,
+    /// ...at most this many globally: past it, the largest slow client(s) are
+    /// closed so many stalled clients cannot OOM the engine.
+    client_buf_max: usize,
     /// Client connections closed at accept since the last report.
     clients_refused: u64,
     /// Open files by `FileId.0` (a closed id never comes back).
@@ -1326,6 +1346,8 @@ impl<M: Machine + StatsSource> Executor<M> {
             conns: Slab::new(),
             clients: 0,
             client_conns_max,
+            client_buf_bytes: 0,
+            client_buf_max: CLIENT_BUF_MAX_DEFAULT,
             clients_refused: 0,
             files: Slab::new(),
             timers: BTreeMap::new(),
@@ -1347,6 +1369,11 @@ impl<M: Machine + StatsSource> Executor<M> {
             due_timers: Vec::new(),
             allocations_seen: allocations().unwrap_or(0),
         })
+    }
+
+    /// Set the global byte cap across all client send and `put_off` buffers.
+    pub fn set_client_buf_max(&mut self, bytes: usize) {
+        self.client_buf_max = bytes.max(CLIENT_BUF_MAX_DEFAULT);
     }
 
     /// Run until the machine exits (returns `Ok`) or the ring fails.
@@ -1407,10 +1434,14 @@ impl<M: Machine + StatsSource> Executor<M> {
             let Input::Received { conn, data } = input else { return Some(input) };
             let Some(c) = self.conns.get_mut(conn.0).filter(|c| c.is_full()) else { return Some(Input::Received { conn, data }) };
             self.received_at.pop_front();
-            c.put_off_bytes += data.len();
+            let len = data.len();
+            c.put_off_bytes += len;
             c.put_off.push_back(data);
+            self.client_buf_bytes = self.client_buf_bytes.saturating_add(len);
             if c.put_off_bytes > SEND_QUEUE_MAX {
                 self.close_conn(conn);
+            } else if self.client_buf_bytes > self.client_buf_max {
+                self.shed_client_buffers();
             }
         }
     }
@@ -1422,7 +1453,8 @@ impl<M: Machine + StatsSource> Executor<M> {
         if c.put_off.is_empty() || c.queue.plain_bytes > CLIENT_PAUSE_BYTES / 2 {
             return;
         }
-        c.put_off_bytes = 0;
+        let put_off = std::mem::take(&mut c.put_off_bytes);
+        self.client_buf_bytes = self.client_buf_bytes.saturating_sub(put_off);
         for data in std::mem::take(&mut c.put_off).into_iter().rev() {
             self.inputs.push_front(Input::Received { conn, data });
             self.received_at.push_front(self.awake_at);
@@ -1520,6 +1552,9 @@ impl<M: Machine + StatsSource> Executor<M> {
         }
         for c in self.conns.values() {
             b.send_queued += c.queue.held();
+            for data in &c.put_off {
+                b.inputs += data.capacity();
+            }
         }
         for i in &self.inputs {
             b.inputs += match i {
@@ -2098,8 +2133,10 @@ impl<M: Machine + StatsSource> Executor<M> {
             // Closed by the machine: its `Closed` is on the way.
             return Ok(());
         }
+        let client = c.client;
+        let len = data.len();
         let was_empty = c.queue.is_empty();
-        match c.queue.push(data, bulk, c.client) {
+        match c.queue.push(data, bulk, client) {
             Pushed::Queued => {}
             Pushed::Dropped => {
                 // Bulk between engines that does not drain: dropped, the
@@ -2116,19 +2153,48 @@ impl<M: Machine + StatsSource> Executor<M> {
         if was_empty {
             c.queued_at = self.handle_at;
         }
-        if c.sending || c.pump {
+        let sending_or_pump = c.sending || c.pump;
+        let unsent = c.queue.unsent();
+        let bufs = c.queue.bufs();
+        if client && !bulk {
+            self.client_buf_bytes = self.client_buf_bytes.saturating_add(len);
+            if self.client_buf_bytes > self.client_buf_max {
+                self.shed_client_buffers();
+                if !self.conns.contains(conn.0) {
+                    return Ok(());
+                }
+            }
+        }
+        if sending_or_pump {
             // Sent after the send in flight, or at the end of this turn.
             return Ok(());
         }
         // Not sending, so every unsent byte is in the queue.
-        if send_at_once(self.send_coalesce_us, c.queue.unsent(), c.queue.bufs()) {
+        if send_at_once(self.send_coalesce_us, unsent, bufs) {
             self.mark_pump(conn);
-        } else if c.due.is_none() {
+        } else if let Some(c) = self.conns.get_mut(conn.0).filter(|c| c.due.is_none()) {
             let due = mono_now().plus_us(self.send_coalesce_us);
             c.due = Some(due);
             self.held.push_back((conn, due));
         }
         Ok(())
+    }
+
+    /// Close the slow client connection(s) holding the most queued reply +
+    /// `put_off` bytes until total client buffer bytes are back within
+    /// `client_buf_max`. Runs only on global overload.
+    fn shed_client_buffers(&mut self) {
+        while self.client_buf_bytes > self.client_buf_max {
+            let victim = self
+                .conns
+                .iter()
+                .filter(|(_, c)| c.client)
+                .map(|(id, c)| (ConnId(id), c.queue.plain_bytes.saturating_add(c.put_off_bytes)))
+                .filter(|&(_, bytes)| bytes > 0)
+                .max_by_key(|&(_, bytes)| bytes);
+            let Some((conn, _)) = victim else { break };
+            self.close_conn(conn);
+        }
     }
 
     /// Start the connection's queued sends before the next wait (unless a
@@ -2248,6 +2314,7 @@ impl<M: Machine + StatsSource> Executor<M> {
         if let Some(c) = self.conns.remove(conn.0) {
             if c.client {
                 self.clients = self.clients.saturating_sub(1);
+                self.client_buf_bytes = self.client_buf_bytes.saturating_sub(c.queue.plain_bytes.saturating_add(c.put_off_bytes));
             }
             if !c.put_off.is_empty() {
                 for data in c.put_off {
@@ -2475,10 +2542,16 @@ impl<M: Machine + StatsSource> Executor<M> {
                         return self.wait_room(conn, fd, batch);
                     }
                     c.queue.sent(batch.len, batch.bulk_len);
+                    let plain_sent = batch.len.saturating_sub(batch.bulk_len);
+                    let client = c.client;
                     c.sending = false;
                     batch.clear();
                     c.spare = Some(batch);
-                    if c.closing && c.queue.is_empty() {
+                    let closing_done = c.closing && c.queue.is_empty();
+                    if client {
+                        self.client_buf_bytes = self.client_buf_bytes.saturating_sub(plain_sent);
+                    }
+                    if closing_done {
                         // The last frame queued before the close went out.
                         self.close_conn(conn);
                         return Ok(());
