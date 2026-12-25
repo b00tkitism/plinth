@@ -1331,10 +1331,13 @@ impl<E: NodeEngine> Node<E> {
             return;
         }
         let groups = &self.groups;
-        let target = |g: GroupId| match groups.get(&g) {
-            Some(_) => Some(g),
-            // A group restored here from `g` serves `g`'s old positions.
-            None => groups.iter().find(|(_, grp)| grp.feeds_for(g)).map(|(id, _)| *id),
+        // A group restored from `g` serves `g`'s old positions. A member of
+        // it that does not lead names its leader, as for its own positions:
+        // told of none, two readers' groups can miss their leaders for ever.
+        let target = |g: GroupId| {
+            let now = self.routing.successor(g);
+            let here = [now, g].into_iter().find(|g| groups.contains_key(g));
+            here.or_else(|| groups.iter().find(|(_, grp)| grp.feeds_for(g)).map(|(id, _)| *id))
         };
         let targets: Vec<Option<GroupId>> = from.iter().map(|f| target(f.pos.group)).collect();
         let Some(begun) = self.feeds.begin(c, from, targets, wait_ms, max_bytes, sink.now) else {

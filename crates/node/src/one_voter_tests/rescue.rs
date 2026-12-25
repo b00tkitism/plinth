@@ -2,6 +2,8 @@
 //! third (`takeover.rs`): what an operator's rescue does on that engine.
 
 use super::*;
+use plinth_core::feed::{FeedFrom, FeedPos};
+use plinth_core::request::CoreRequest;
 use plinth_state::store::UnitStatus;
 
 /// Three engines with group 1 and two more, slices and snapshots as fast as
@@ -197,6 +199,24 @@ fn a_rescued_group_grows_back_to_three() {
     assert!(served, "{:?}", [3, 4].map(|i| members(&c, i)));
     let l = if serves(&c.w, 3, G3) { 3 } else { 4 };
     assert_eq!(history_len(&c.ask(l, 200, history(K))), 7);
+}
+
+/// A reader that goes on from the old group asks any member of the new one:
+/// a member that does not lead names the leader. Told of no leader, it can
+/// only guess again.
+#[test]
+fn a_follower_of_a_rescued_group_names_the_leader_for_the_old_groups_positions() {
+    let mut c = three(false);
+    rescued(&mut c);
+    grow(&mut c);
+    assert!(serves(&c.w, LAST, G3));
+    // Every engine is told what became of the old group.
+    assert_eq!(c.step(3, Admin::DropGroup { group: G1, to: G3 }), Ok(()));
+    let ask = |g: GroupId| Request::Core(CoreRequest::ReadFeed { from: vec![FeedFrom { pos: FeedPos::start(g), checkpoints: vec![] }], wait_ms: 0, max_bytes: 1 << 20 });
+    for (n, g) in [(1, G3), (2, G1)] {
+        let r = c.ask(3, n, ask(g));
+        assert_eq!(r, KvReply::Feed { chunks: vec![], not_leader: vec![(g, Some(nid(LAST as u64 + 1)))], rewound: vec![] }, "asked for {g:?}");
+    }
 }
 
 /// The last copy's log is damaged at its start, so it no longer knows the
