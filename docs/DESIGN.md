@@ -497,7 +497,9 @@ the ones that will not come back an operator drains their engines
 (`drains/<node>`): their groups are due all the same, once the voter was gone
 for `restore_after_ms` (its engine may live, and is fenced only then), and
 they no longer count as gone. When few enough are gone again, the wait for
-those starts over.
+those starts over. A server counts, there or gone, only for a group that owns a
+vshard and has something in S3: one that is gone for good may leave others
+behind for ever, and does not hold up the restores after the next loss.
 
 `restore_after_ms` = 0 switches off only that search, on the planner that has
 it. A restore past its fence (step 3) is finished whatever the value, as nobody

@@ -77,16 +77,16 @@ struct Missing {
     lease: Option<String>,
     /// Since when, by `Detector::looked_ms`.
     since: u64,
+    /// There is nothing in S3 to start the group from (`Detector::nothing_stored`).
+    stored_nothing: bool,
 }
 
 /// Which 1-voter groups lost their voter, and since when.
 #[derive(Debug, Default)]
 pub struct Detector {
     missing: BTreeMap<GroupId, Missing>,
-    /// Those that own no vshard and never stored anything (`nothing_stored`).
-    empty: BTreeSet<GroupId>,
     /// Since when, by `looked_ms`, no more servers are gone than break at once
-    /// (`too_many_gone`).
+    /// ([`Self::too_many_gone`]).
     few_since: Option<u64>,
     /// So many are, and a group waits longer than its time for that.
     held_back: Option<usize>,
@@ -136,17 +136,19 @@ impl Detector {
     pub fn due(&mut self, view: &ClusterView, now_ms: u64, after_ms: u64) -> Vec<(GroupId, NodeId)> {
         let now = self.look(now_ms);
         let lone_missing: BTreeMap<GroupId, NodeId> = lone_voters(view).filter(|(_, v)| !view.helpers.contains_key(v)).collect();
-        let many = too_many_gone(view);
+        self.missing.retain(|g, m| lone_missing.get(g) == Some(&m.voter) && view.leases.get(&m.voter) == m.lease.as_ref());
+        let owners: BTreeSet<GroupId> = view.map.values().map(|(g, _)| *g).collect();
+        let many = self.too_many_gone(view, &owners);
         self.few_since = many.is_none().then(|| self.few_since.unwrap_or(now));
         self.held_back = None;
         self.unfenced.clear();
-        self.missing.retain(|g, m| lone_missing.get(g) == Some(&m.voter) && view.leases.get(&m.voter) == m.lease.as_ref());
-        self.empty.retain(|g| lone_missing.contains_key(g) && !owns_any(view, *g));
         let mut due = Vec::new();
         for (g, v) in lone_missing {
-            let since = self.missing.entry(g).or_insert_with(|| Missing { voter: v, lease: view.leases.get(&v).cloned(), since: now }).since;
+            let new = || Missing { voter: v, lease: view.leases.get(&v).cloned(), since: now, stored_nothing: false };
+            let missing = self.missing.entry(g).or_insert_with(new);
             let fenced_after = view.fenced_after(v);
-            if now - since < fenced_after.unwrap_or(after_ms) || self.empty.contains(&g) {
+            let nothing_to_do = missing.stored_nothing && !owners.contains(&g);
+            if now - missing.since < fenced_after.unwrap_or(after_ms) || nothing_to_do {
                 continue;
             }
             let Some(after) = fenced_after else {
@@ -177,10 +179,28 @@ impl Detector {
         many.into_iter().chain(unfenced).collect()
     }
 
-    /// `group` owns no vshard and has nothing in S3 to start it from: it is not
-    /// due before its voter is back or it gets a vshard.
+    /// `group`, which is due, has nothing in S3 to start it from. Until its voter
+    /// is back it is not due without a vshard, and its server is not waited for.
     pub fn nothing_stored(&mut self, group: GroupId) {
-        self.empty.insert(group);
+        if let Some(m) = self.missing.get_mut(&group) {
+            m.stored_nothing = true;
+        }
+    }
+
+    /// How many of the servers that hold groups of one voter are gone, if those
+    /// are more than break at once. Only servers whose return saves writes
+    /// count, those of a group that owns a vshard and has anything to start
+    /// from: a server that is gone for good may leave others behind for ever. A
+    /// server is a host here, also in a small DC (`planner::servers_of`): its
+    /// engines go together.
+    fn too_many_gone(&self, view: &ClusterView, owners: &BTreeSet<GroupId>) -> Option<usize> {
+        let counts = |g: &GroupId| owners.contains(g) && !self.missing.get(g).is_some_and(|m| m.stored_nothing);
+        let holding: BTreeSet<NodeId> = lone_voters(view).filter(|(g, _)| counts(g)).map(|(_, v)| v).collect();
+        let server = |n: &NodeId| view.peers.get(n).map_or_else(|| format!("node{}", n.0), |a| host_of(a).to_string());
+        let servers = |which: &dyn Fn(&NodeId) -> bool| holding.iter().filter(|n| which(n)).map(server).collect::<BTreeSet<_>>().len();
+        // One an operator empties is not a surprise.
+        let gone = servers(&|n| !view.helpers.contains_key(n) && !view.drained(*n));
+        copies::too_many_gone(gone, servers(&|_| true)).then_some(gone)
     }
 }
 
@@ -190,18 +210,6 @@ fn lone_voters(view: &ClusterView) -> impl Iterator<Item = (GroupId, NodeId)> + 
         [v] => Some((*g, *v)),
         _ => None,
     })
-}
-
-/// How many of the servers that hold groups of one voter are gone, if those are
-/// more than break at once. A server is a host here, also in a small DC
-/// (`planner::servers_of`): its engines go together.
-fn too_many_gone(view: &ClusterView) -> Option<usize> {
-    let holding: BTreeSet<NodeId> = lone_voters(view).map(|(_, v)| v).collect();
-    let server = |n: &NodeId| view.peers.get(n).map_or_else(|| format!("node{}", n.0), |a| host_of(a).to_string());
-    let servers = |which: &dyn Fn(&NodeId) -> bool| holding.iter().filter(|n| which(n)).map(server).collect::<BTreeSet<_>>().len();
-    // One an operator empties is not a surprise.
-    let gone = servers(&|n| !view.helpers.contains_key(n) && !view.drained(*n));
-    copies::too_many_gone(gone, servers(&|_| true)).then_some(gone)
 }
 
 /// Whether the map gives `group` a vshard.
@@ -1581,6 +1589,45 @@ mod tests {
         d.round(100_035).await.unwrap();
         assert_eq!(restored_groups(&d).await, [dc1(5)]);
         assert_eq!(members(&d.mover, dc1(4)).await.unwrap().voters, [NodeId(4)], "a server that came back serves again");
+    }
+
+    /// Server 4 is gone for good, and its group has nothing in S3: that stays
+    /// behind. Server 5 dies weeks later, alone: its group is restored, also by a
+    /// planner that did not see the first death, unless group 4 owns a vshard:
+    /// that planner has yet to find that there is nothing to wait for.
+    #[tokio::test]
+    async fn a_group_that_stored_nothing_does_not_hold_up_the_next_servers() {
+        for (owns, takeover) in [(false, false), (false, true), (true, false)] {
+            let (mut d, tx) = five_servers(1).await;
+            d.mover.cluster.snapshots.remove(&dc1(4));
+            if !owns {
+                tx.send_modify(|v| Arc::make_mut(v).map.retain(|_, (g, _)| *g != dc1(4)));
+            }
+            only_missing(&tx, &[4]);
+            d.round(100_000).await.unwrap();
+            let lines = d.round(100_010).await.unwrap();
+            assert!(lines.iter().any(|l| l.contains("nothing")), "{lines:?}");
+            if takeover {
+                let lock = d.mover.keys.planner_lock().to_string();
+                for (holder, now) in [("9 7", 100_020), ("", 100_030)] {
+                    d.mover.map.put(&lock, holder).await.unwrap();
+                    d.round(now).await.unwrap();
+                }
+            }
+            only_missing(&tx, &[4, 5]);
+            d.round(200_000).await.unwrap();
+            let lines = d.round(200_010).await.unwrap();
+            assert!(restored_groups(&d).await.contains(&dc1(5)), "owns {owns}, takeover {takeover}: {lines:?}");
+            assert!(alarms(&lines).iter().all(|l| !l.contains("gone at once")), "{lines:?}");
+            // Server 4 is back, with writes of its own: it counts again.
+            only_missing(&tx, &[]);
+            d.round(200_020).await.unwrap();
+            only_missing(&tx, &[3, 4]);
+            tx.send_modify(|v| Arc::make_mut(v).map.extend([(VShardId(4), (dc1(4), MapEpoch(2)))]));
+            d.round(200_030).await.unwrap();
+            d.round(200_040).await.unwrap();
+            assert!(!restored_groups(&d).await.contains(&dc1(3)), "two at once");
+        }
     }
 
     /// Etcd is away, or was put back from an older copy: whoever is up cannot say
