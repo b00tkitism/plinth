@@ -1396,10 +1396,11 @@ voted before, so a member that lost its disk must come back as a new one.
 
 The engine keeps every upload pending until it is verified and resends it
 after a helper reconnect. It also resends it on its own timer (10 s, doubling
-up to 2 min, at most 256 a tick), as the helper refuses an upload while its
+up to 2 min), as the helper refuses an upload while its
 queue is full, a failed job ends without an answer and an answer is dropped
 when the link's backlog is full; the helper skips one already queued or
-running for the same store and key. A leader with learners keeps sending an
+running for the same store and key. Either way at most 256 go out a tick: what
+piles up in a long outage of S3 is more than a connection may have unsent. A leader with learners keeps sending an
 upload verified in its DC until another DC verified it too, while its trims
 wait for that copy. Fetches and segment lookups are asked again the same
 way; the helper runs one request at a time. Pending uploads live in

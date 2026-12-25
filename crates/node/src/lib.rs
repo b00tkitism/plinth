@@ -780,9 +780,8 @@ impl<E: NodeEngine> Node<E> {
                 // announce unverified files and ask pending fetches again
                 // (a fenced engine does once its fence ends).
                 if !self.fenced {
-                    for m in self.uploads.resend(sink.now) {
-                        self.send_helper(m, sink);
-                    }
+                    self.uploads.resend(sink.now);
+                    self.retry_helper_asks(sink);
                 }
                 while let Some(m) = self.helper_pending.pop_front() {
                     self.send_helper(m, sink);
@@ -2088,9 +2087,8 @@ impl<E: NodeEngine> Node<E> {
         info!(self.log, "fence ended by a new map");
         self.fenced = false;
         self.dirty.insert_all();
-        for m in self.uploads.resend(sink.now) {
-            self.send_helper(m, sink);
-        }
+        self.uploads.resend(sink.now);
+        self.retry_helper_asks(sink);
     }
 
     /// Whether a group may start here now: the groups on disk are known,
@@ -2204,9 +2202,10 @@ impl<E: NodeEngine> Node<E> {
         self.dirty.insert(to);
     }
 
-    /// Uploads and fetches the helper has not answered in time, sent
-    /// again (`Uploads::due`): refused for a full queue, failed, or with
-    /// the answer dropped, they never wait for a reconnect.
+    /// Uploads and fetches the helper has not answered in time, or has not
+    /// heard of since its link came back, sent again, a batch at a time
+    /// (`Uploads::due`): refused for a full queue, failed, or with the
+    /// answer dropped, they never wait for a reconnect.
     fn retry_helper_asks(&mut self, sink: &mut Sink<E>) {
         let (groups, home) = (&self.groups, self.cfg.dc);
         let wanted = |g: GroupId, object: &Uploaded| groups.get(&g).is_some_and(|g| g.wants_copy_elsewhere(object, home));
@@ -3480,6 +3479,26 @@ mod tests {
         assert!(n.loopback.is_empty());
     }
 
+    /// The messages to the helper sent on `conn`.
+    fn frames(out: &[Output], conn: ConnId) -> Vec<FromEngine> {
+        let mut v = Vec::new();
+        for o in out {
+            if let Output::Send { conn: c, data } = o {
+                if *c != conn {
+                    continue;
+                }
+                let mut fr = plinth_wire::FrameReader::new(1 << 24);
+                fr.push(data);
+                while let Ok(Some(f)) = fr.next_frame() {
+                    if let Ok(m) = from_bytes::<FromEngine>(&f) {
+                        v.push(m);
+                    }
+                }
+            }
+        }
+        v
+    }
+
     #[test]
     fn helper_reconnect_resends_uploads_fetches_and_answers() {
         let mut n = Node::new(config(1), 1);
@@ -3491,29 +3510,11 @@ mod tests {
         s.admin_done(Admin::JoinGroup { group: GroupId(1) }, Ok(()));
         n.flush(&mut s);
         assert_eq!(n.helper_pending.len(), 1, "only the admin answer is queued");
-        let frames = |out: &[Output], conn: ConnId| -> Vec<FromEngine> {
-            let mut v = Vec::new();
-            for o in out {
-                if let Output::Send { conn: c, data } = o {
-                    if *c != conn {
-                        continue;
-                    }
-                    let mut fr = plinth_wire::FrameReader::new(1 << 24);
-                    fr.push(data);
-                    while let Ok(Some(f)) = fr.next_frame() {
-                        if let Ok(m) = from_bytes::<FromEngine>(&f) {
-                            v.push(m);
-                        }
-                    }
-                }
-            }
-            v
-        };
         let out = run(&mut n, Input::Accepted { conn: ConnId(3), listener: Listener::Control });
         let got = frames(&out, ConnId(3));
         assert_eq!(got.len(), 4, "hello, upload, fetch, admin answer: {:?}", got);
         assert!(matches!(got[0], FromEngine::Hello { .. }));
-        assert_eq!(got[1], up);
+        assert!(got[2..].contains(&up) && matches!(got[1], FromEngine::Fetch { request: 1, .. }), "{got:?}");
         assert!(n.helper_pending.is_empty());
         // Verified: not announced again on the next reconnect.
         let mut s = sink();
@@ -3522,6 +3523,45 @@ mod tests {
         let out = run(&mut n, Input::Accepted { conn: ConnId(4), listener: Listener::Control });
         assert_eq!(frames(&out, ConnId(4)).len(), 1, "only hello");
         assert_eq!(n.uploads.len(), 0);
+    }
+
+    /// After a long outage of S3 more files wait than one connection's send
+    /// queue takes: sent at once they would close every new link. They go
+    /// out over the next ticks, after a reconnect as after a fence.
+    #[test]
+    fn a_long_outages_uploads_never_overflow_the_helpers_link() {
+        const FILES: u64 = 250_000;
+        for fenced in [false, true] {
+            let mut n = Node::new(config(1), 1);
+            let mut s = sink();
+            for i in 0..FILES {
+                let path = format!("warm/281474976710657/{i:020}.seg");
+                s.helper.push(FromEngine::Upload { group: GroupId(1), object: Uploaded::Warm { index: LogIndex(i) }, path, sum: Some((1, 1)) });
+            }
+            n.flush(&mut s);
+            n.fenced = fenced;
+            let conn = ConnId(3);
+            let mut out = run(&mut n, Input::Accepted { conn, listener: Listener::Control });
+            let mut told = BTreeSet::new();
+            let mut sent = 0;
+            // 250,000 in 25 s of ticks.
+            for _ in 0..1_000 {
+                let bytes: usize = out.iter().map(|o| if let Output::Send { data, .. } = o { data.len() } else { 0 }).sum();
+                assert!(bytes <= plinth_core::limits::SEND_QUEUE_MAX, "fenced {fenced}: {bytes} bytes in one step");
+                let uploads: Vec<FromEngine> = frames(&out, conn).into_iter().filter(|m| matches!(m, FromEngine::Upload { .. })).collect();
+                sent += uploads.len();
+                told.extend(uploads.into_iter().filter_map(|m| if let FromEngine::Upload { object: Uploaded::Warm { index }, .. } = m { Some(index) } else { None }));
+                let mut s = Sink::new(Mono(1_000_000), 0, 1_000_000);
+                if std::mem::take(&mut n.fenced) {
+                    n.end_fence(&mut s);
+                } else {
+                    n.periodic(&mut s);
+                }
+                n.flush(&mut s);
+                out = std::mem::take(&mut s.out);
+            }
+            assert_eq!((told.len() as u64, sent as u64), (FILES, FILES), "fenced {fenced}: each once");
+        }
     }
 
     #[test]

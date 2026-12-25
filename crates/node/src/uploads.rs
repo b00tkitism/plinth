@@ -3,7 +3,9 @@
 //! queues when the link breaks), a refusal and a change of leader.
 //!
 //! - **Uploads** stay pending until `Verified` in this DC's S3. After the
-//!   helper's `Hello` they are sent again (the helper deduplicates).
+//!   helper's `Hello` they are sent again (the helper deduplicates), a batch
+//!   per tick: after a long outage they are more than one connection's send
+//!   queue takes at once.
 //! - **Retries**: the helper refuses an upload while its queue is full,
 //!   a failed one ends without an answer, and an answer may be dropped
 //!   when the link's backlog is full. So every pending upload and fetch is
@@ -79,12 +81,12 @@ enum Tracked {
     Fetch(u64),
 }
 
-/// When a tracked message is sent again: its slot in `Uploads::due` and
-/// how many times it was sent on its timer since its last fresh send.
+/// When a tracked message is sent again: its slot in `Uploads::due`, and
+/// the number of the wait after that.
 #[derive(Clone, Copy, Debug)]
 struct Timer {
     at: (Mono, u64),
-    attempt: u32,
+    next: u32,
 }
 
 /// The wait before retry number `attempt` (0 for the first).
@@ -254,21 +256,21 @@ impl Uploads {
         Some(asked.group)
     }
 
-    /// Everything to send again after the helper's link (re)connected at
-    /// `now`: unsettled uploads in their original order, then pending
-    /// fetches. Their timers start again from the shortest wait.
-    pub fn resend(&mut self, now: Mono) -> Vec<FromEngine> {
+    /// The helper's link (re)connected at `now`: everything is due again
+    /// (`due`, which bounds what goes at once), and then waits from the
+    /// shortest wait on. First the pending fetches, as readers wait for
+    /// them, then the unsettled uploads in their original order.
+    pub fn resend(&mut self, now: Mono) {
         let mut ups: Vec<(u64, (GroupId, Obj))> = self.sent.iter().map(|(k, s)| (s.order, *k)).collect();
         ups.sort_unstable();
-        let mut out = Vec::with_capacity(ups.len() + self.fetches.len());
-        for (_, (group, obj)) in ups {
-            out.extend(self.rearm(Tracked::Upload(group, obj), now, 0));
+        let fetches: Vec<Tracked> = self.fetches.keys().map(|r| Tracked::Fetch(*r)).collect();
+        for what in fetches.into_iter().chain(ups.into_iter().map(|(_, (group, obj))| Tracked::Upload(group, obj))) {
+            self.untrack(what);
+            let timer = self.timer_at(what, now, 0);
+            if let Some(t) = self.timer_mut(what) {
+                *t = timer;
+            }
         }
-        let requests: Vec<u64> = self.fetches.keys().copied().collect();
-        for request in requests {
-            out.extend(self.rearm(Tracked::Fetch(request), now, 0));
-        }
-        out
     }
 
     /// Uploads and fetches whose timer ran out by `now`, at most
@@ -298,7 +300,7 @@ impl Uploads {
                     continue;
                 }
             }
-            let attempt = self.timer_of(what).map_or(0, |t| t.attempt.saturating_add(1));
+            let attempt = self.timer_of(what).map_or(0, |t| t.next);
             match self.rearm(what, now, attempt) {
                 Some(msg) => out.push(msg),
                 // A timer without its entry: never left behind, but never
@@ -366,12 +368,24 @@ impl Uploads {
         }
     }
 
+    fn timer_mut(&mut self, what: Tracked) -> Option<&mut Timer> {
+        match what {
+            Tracked::Upload(group, obj) => self.sent.get_mut(&(group, obj)).map(|s| &mut s.timer),
+            Tracked::Fetch(request) => self.fetches.get_mut(&request).map(|a| &mut a.timer),
+        }
+    }
+
     /// A timer for `what` after retry number `attempt`'s wait from `now`.
     fn set_timer(&mut self, what: Tracked, now: Mono, attempt: u32) -> Timer {
+        self.timer_at(what, now.plus_ms(backoff_ms(attempt)), attempt.saturating_add(1))
+    }
+
+    /// A timer for `what` at `at`; wait number `next` follows.
+    fn timer_at(&mut self, what: Tracked, at: Mono, next: u32) -> Timer {
         self.timers += 1;
-        let at = (now.plus_ms(backoff_ms(attempt)), self.timers);
+        let at = (at, self.timers);
         self.due.insert(at, what);
-        Timer { at, attempt }
+        Timer { at, next }
     }
 
     /// Clear the timer of `what`, if it has one.
@@ -561,10 +575,12 @@ mod tests {
         u.verified(G, &warm(3), DC, false, T0);
         let f = FromEngine::Fetch { request: 9, group: G, object: snap(1), key: None };
         u.outgoing(f.clone(), T0);
-        assert_eq!(u.resend(T0), vec![up(warm(2)), up(warm(1)), f]);
+        u.resend(T0);
+        assert_eq!(u.due(T0, never, never), vec![f, up(warm(2)), up(warm(1))]);
         assert_eq!(u.fetched(9), Some(G));
         assert_eq!(u.fetched(9), None);
-        assert_eq!(u.resend(T0), vec![up(warm(2)), up(warm(1))]);
+        u.resend(T0);
+        assert_eq!(u.due(T0, never, never), vec![up(warm(2)), up(warm(1))]);
     }
 
     #[test]
@@ -727,7 +743,8 @@ mod tests {
         // Next retry would be 20 s later; a reconnect resends and waits
         // the shortest wait again.
         let again = at_ms(RETRY_MIN_MS + 1_000);
-        assert_eq!(u.resend(again), vec![up(warm(1))]);
+        u.resend(again);
+        assert_eq!(u.due(again, |_, _| false, never), vec![up(warm(1))]);
         assert!(u.due(again.plus_ms(RETRY_MIN_MS - 1), |_, _| false, never).is_empty());
         assert_eq!(u.due(again.plus_ms(RETRY_MIN_MS), |_, _| false, never), vec![up(warm(1))]);
         assert_eq!(u.due.len(), 1);
