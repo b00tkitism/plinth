@@ -12,6 +12,7 @@ const CHECK: Duration = Duration::from_millis(100);
 /// What the servers of one fake etcd share.
 #[derive(Default)]
 struct Store {
+    cluster_id: u64,
     revision: i64,
     /// Every change: (its revision, key, value or deleted).
     log: Vec<(i64, String, Option<String>)>,
@@ -19,12 +20,16 @@ struct Store {
     compacted: i64,
     /// Reads of all keys begun.
     full_reads: usize,
+    /// Watches opened on this store.
+    watches: usize,
     /// Bytes of the largest answer.
     largest: usize,
     /// Written once the next page that is not the last is answered.
     between: Vec<(String, Option<String>)>,
     /// The changes up to then are forgotten with it.
     forget: bool,
+    /// Cluster id switched to once the next non-last page is answered.
+    switch_cluster: Option<u64>,
 }
 
 impl Store {
@@ -49,7 +54,7 @@ impl Store {
     /// `limit` of them, as of a revision. `None` if that is compacted.
     fn range(&mut self, asked: &[u8]) -> Option<Vec<u8>> {
         let mut answer = Vec::new();
-        put_bytes(&mut answer, 1, &header(self.revision));
+        put_bytes(&mut answer, 1, &header(self.cluster_id, self.revision));
         if number(asked, 9) != 0 {
             return Some(answer);
         }
@@ -75,6 +80,9 @@ impl Store {
             if std::mem::take(&mut self.forget) {
                 self.compacted = self.revision;
             }
+            if let Some(id) = self.switch_cluster.take() {
+                self.cluster_id = id;
+            }
         }
         Some(answer)
     }
@@ -89,6 +97,8 @@ enum Mood {
     /// Cut off from the others: it keeps its watches open, hears of no
     /// change and cannot answer a read.
     Alone,
+    /// Drops open watches and refuses new calls at once.
+    Closed,
 }
 
 #[derive(Clone, Default)]
@@ -101,7 +111,7 @@ struct Server {
 
 /// Two servers of one etcd.
 async fn etcd() -> [Server; 2] {
-    let store = Arc::new(Mutex::new(Store { revision: 1, ..Store::default() }));
+    let store = Arc::new(Mutex::new(Store { cluster_id: 1, revision: 1, ..Store::default() }));
     let changed = Arc::new(Notify::new());
     let mut out = [Server::default(), Server::default()];
     for s in &mut out {
@@ -117,9 +127,25 @@ async fn etcd() -> [Server; 2] {
     out
 }
 
+/// One server with its own store and `cluster_id`.
+async fn server(cluster_id: u64) -> Server {
+    let store = Arc::new(Mutex::new(Store { cluster_id, revision: 1, ..Store::default() }));
+    let changed = Arc::new(Notify::new());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let s = Server { store, changed, addr: listener.local_addr().expect("addr").to_string(), ..Server::default() };
+    let served = s.clone();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            tokio::spawn(served.clone().connection(tcp));
+        }
+    });
+    s
+}
+
 impl Server {
     fn set(&self, mood: Mood) {
         *self.mood.lock().expect("lock") = mood;
+        self.changed.notify_waiters();
     }
 
     fn mood(&self) -> Mood {
@@ -151,9 +177,15 @@ impl Server {
             if self.mood() == Mood::Silent {
                 return std::future::pending().await;
             }
+            if self.mood() == Mood::Closed {
+                return;
+            }
             let mut send = respond.send_response(head, false).expect("head sent");
             let from = number(field(&asked, 1).unwrap_or_default(), 3) as i64;
             return self.watch(from, &mut send).await;
+        }
+        if self.mood() == Mood::Closed {
+            return;
         }
         if self.mood() != Mood::Well {
             return std::future::pending().await;
@@ -171,18 +203,28 @@ impl Server {
 
     /// One watch: the changes from revision `next` on.
     async fn watch(self, mut next: i64, send: &mut h2::SendStream<Bytes>) {
-        let compacted = self.store.lock().expect("lock").compacted;
+        let (cluster_id, revision, compacted) = {
+            let mut s = self.store.lock().expect("lock");
+            s.watches += 1;
+            (s.cluster_id, s.revision, s.compacted)
+        };
         let mut created = Vec::new();
+        put_bytes(&mut created, 1, &header(cluster_id, revision));
         put_number(&mut created, 3, 1);
         let _ = send.send_data(framed(&created), false);
         if next <= compacted {
             let mut cancelled = Vec::new();
+            put_bytes(&mut cancelled, 1, &header(cluster_id, revision));
             put_number(&mut cancelled, 4, 1);
             put_number(&mut cancelled, 5, compacted as u64);
             let _ = send.send_data(framed(&cancelled), false);
         }
         loop {
-            let changed = self.changed.notified();
+            let mut changed = Box::pin(self.changed.notified());
+            changed.as_mut().enable();
+            if self.mood() == Mood::Closed {
+                return;
+            }
             let mut events = Vec::new();
             if self.mood() == Mood::Well {
                 let s = self.store.lock().expect("lock");
@@ -192,7 +234,10 @@ impl Server {
                     put_bytes(&mut event, 2, &key_value(key, *rev, value.as_deref()));
                     put_bytes(&mut events, 11, &event);
                 }
-                next = s.revision + 1;
+                if !events.is_empty() {
+                    put_bytes(&mut events, 1, &header(s.cluster_id, s.revision));
+                }
+                next = next.max(s.revision + 1);
             }
             if !events.is_empty() && send.send_data(framed(&events), false).is_err() {
                 return;
@@ -223,8 +268,9 @@ fn put_bytes(out: &mut Vec<u8>, field: u64, v: &[u8]) {
     out.extend_from_slice(v);
 }
 
-fn header(revision: i64) -> Vec<u8> {
+fn header(cluster_id: u64, revision: i64) -> Vec<u8> {
     let mut out = Vec::new();
+    put_number(&mut out, 1, cluster_id);
     put_number(&mut out, 3, revision as u64);
     out
 }
@@ -294,6 +340,18 @@ async fn address(view: &mut watch::Receiver<Arc<ClusterView>>, n: u64, want: Opt
     let is = |v: &Arc<ClusterView>| v.clients.get(&NodeId(n)).map(String::as_str) == want;
     let seen = tokio::time::timeout(Duration::from_secs(10), view.wait_for(is)).await.is_ok();
     assert!(seen, "engine {n} never became {want:?}: {:?}", view.borrow().clients);
+}
+
+/// Wait until at least one watch has been opened on `server`.
+async fn watched(server: &Server) {
+    let seen = tokio::time::timeout(Duration::from_secs(5), async {
+        while server.store.lock().expect("lock").watches == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    assert!(seen, "view never opened a watch");
 }
 
 #[tokio::test]
@@ -437,4 +495,110 @@ async fn a_call_to_a_silent_server_ends() {
     let mut client = connect_etcd(&[a.addr]).await.expect("no call yet");
     let call = tokio::time::timeout(Duration::from_secs(60), client.get("k", None)).await;
     assert!(call.is_ok_and(|r| r.is_err()));
+}
+
+/// A restored etcd gets a new cluster id; even when post-restore writes have
+/// already pushed its revision past the view's old one, the view must drop
+/// pre-restore keys and read the restored store from scratch.
+#[tokio::test]
+async fn a_restored_cluster_whose_revision_caught_up_is_read_again() {
+    let a = server(1).await;
+    a.write("clients/1", Some("kept"));
+    for n in 2..=5 {
+        a.write(&format!("clients/{n}"), Some("phantom"));
+    }
+    let b = server(2).await;
+    b.write("clients/1", Some("kept"));
+    for n in 10..=14 {
+        b.write(&format!("clients/{n}"), Some("post-restore"));
+    }
+    let mut view = view_of(&[a.clone(), b.clone()]);
+    address(&mut view, 5, Some("phantom")).await;
+    a.set(Mood::Silent);
+    address(&mut view, 14, Some("post-restore")).await;
+    tokio::time::sleep(CHECK * 3).await;
+    let v = view.borrow().clone();
+    assert_eq!(v.clients.get(&NodeId(1)).map(String::as_str), Some("kept"));
+    assert_eq!(v.clients.get(&NodeId(2)), None, "phantom pre-restore key must be gone");
+    assert_eq!(v.clients.get(&NodeId(10)).map(String::as_str), Some("post-restore"), "missed post-restore write");
+    assert_eq!(b.full_reads(), 1);
+}
+
+/// On reconnect to a restored store whose cluster id did not change, the view
+/// must check the store's revision before opening the watch so writes that
+/// arrive before the periodic check do not hide the rollback.
+#[tokio::test]
+async fn a_reconnect_checks_revision_before_watching() {
+    let a = server(1).await;
+    a.write("clients/1", Some("kept"));
+    for n in 2..=5 {
+        a.write(&format!("clients/{n}"), Some("phantom"));
+    }
+    let b = server(1).await;
+    b.write("clients/1", Some("kept"));
+    let (tx, mut view) = watch::channel(Arc::new(ClusterView::default()));
+    let endpoints = vec![a.addr.clone(), b.addr.clone()];
+    tokio::spawn(async move { keep(&endpoints, 0, &EtcdKeys::default(), Duration::from_millis(20), Duration::from_secs(2), &tx).await });
+    address(&mut view, 5, Some("phantom")).await;
+    a.set(Mood::Closed);
+    watched(&b).await;
+    for n in 10..=14 {
+        b.write(&format!("clients/{n}"), Some("post-restore"));
+    }
+    address(&mut view, 14, Some("post-restore")).await;
+    let v = view.borrow().clone();
+    assert_eq!(v.clients.get(&NodeId(1)).map(String::as_str), Some("kept"));
+    assert_eq!(v.clients.get(&NodeId(2)), None, "phantom pre-restore key must be gone");
+    assert_eq!(v.clients.get(&NodeId(10)).map(String::as_str), Some("post-restore"), "missed post-restore write");
+    assert_eq!(b.full_reads(), 1);
+}
+
+/// A watch response whose header carries a different cluster id must discard
+/// the cached view and trigger a full re-read instead of applying events from
+/// the other cluster.
+#[tokio::test]
+async fn a_watch_event_from_another_cluster_resets_the_view() {
+    let a = server(1).await;
+    a.write("clients/1", Some("kept"));
+    for n in 2..=5 {
+        a.write(&format!("clients/{n}"), Some("phantom"));
+    }
+    let (tx, mut view) = watch::channel(Arc::new(ClusterView::default()));
+    let endpoints = vec![a.addr.clone()];
+    tokio::spawn(async move { keep(&endpoints, 0, &EtcdKeys::default(), Duration::from_millis(20), Duration::from_secs(2), &tx).await });
+    address(&mut view, 5, Some("phantom")).await;
+    watched(&a).await;
+    {
+        let mut s = a.store.lock().expect("lock");
+        s.cluster_id = 2;
+        s.log.truncate(1);
+        s.revision = 2;
+        for n in 10..=14 {
+            s.write(&format!("clients/{n}"), Some("post-restore"));
+        }
+    }
+    a.changed.notify_waiters();
+    address(&mut view, 14, Some("post-restore")).await;
+    let v = view.borrow().clone();
+    assert_eq!(v.clients.get(&NodeId(1)).map(String::as_str), Some("kept"));
+    assert_eq!(v.clients.get(&NodeId(2)), None, "phantom pre-restore key must be gone");
+    assert_eq!(v.clients.get(&NodeId(10)).map(String::as_str), Some("post-restore"), "missed post-restore write");
+    assert_eq!(a.full_reads(), 2);
+}
+
+/// A paginated read must fail if the cluster changes between pages instead of
+/// stitching pages from two different stores into one snapshot.
+#[tokio::test]
+async fn a_paginated_read_fails_if_the_cluster_changes_between_pages() {
+    let a = server(1).await;
+    a.write("clients/1", Some("old"));
+    many(&a, 5_000);
+    a.write("peers/1", Some("old"));
+    {
+        let mut s = a.store.lock().expect("lock");
+        s.switch_cluster = Some(2);
+    }
+    let client = connect_etcd(std::slice::from_ref(&a.addr)).await.expect("client");
+    let res = read_prefix(&client, "/plinth/", |_, _| {}).await;
+    assert!(res.is_err(), "read_prefix must fail if cluster_id changes between pages");
 }
