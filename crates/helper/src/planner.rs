@@ -5282,4 +5282,42 @@ pub(crate) mod tests {
         assert_eq!(copies_of(&view, &told, &BTreeSet::new(), |_| false, &BTreeMap::new(), 1_000).groups[&dc1(1)].incoming, vec![]);
         assert_eq!(unrecorded(&view, &told)[&dc1(1)].learners, vec![e(4), other]);
     }
+
+    /// A stuck absent read replica is still retried with `CreateGroup` when no
+    /// spare read-only engine can replace it, while a drained replica still
+    /// leaves first and a spare engine still replaces it when available.
+    #[test]
+    fn a_stuck_absent_read_replica_is_retried_when_no_spare_exists() {
+        let ids = |r: &[u64]| r.iter().map(|n| NodeId(*n)).collect::<Vec<_>>();
+        let has = |r: &[u64], want: u8| GroupView { replicas: ids(r), want_replicas: want, ..group(&[1, 2, 3], 1, 0, &[], 4) };
+        // Single read-only engine 11: stuck and absent (answered without the group).
+        let mut s = with_readers(snap(vec![has(&[11], 1)], 3), 1, 1);
+        s.answered.insert(NodeId(11));
+        s.stuck.insert(dc1(1), ids(&[11]).into_iter().collect());
+        assert_eq!(replica_decisions(&replica_changes(&s, &BTreeSet::new(), 1_000)), vec![(1, 11, true)]);
+        // Drained engine is not restarted; it is removed instead.
+        s.drained.insert(NodeId(11));
+        s.closed.insert(NodeId(11));
+        assert_eq!(replica_decisions(&replica_changes(&s, &BTreeSet::new(), 1_000)), vec![(1, 11, false)]);
+        // Two engines (11 drained, 12 stuck and absent), want = 2, no spare:
+        // drained 11 leaves first.
+        let mut s = with_readers(snap(vec![has(&[11, 12], 2)], 3), 2, 2);
+        s.answered.extend([NodeId(11), NodeId(12)]);
+        s.drained.insert(NodeId(11));
+        s.closed.insert(NodeId(11));
+        s.stuck.insert(dc1(1), ids(&[12]).into_iter().collect());
+        assert_eq!(replica_decisions(&replica_changes(&s, &BTreeSet::new(), 1_000)), vec![(1, 11, false)]);
+        // Once a spare engine 12 exists, it replaces stuck 11 instead of retrying 11.
+        let mut s = with_readers(snap(vec![has(&[11], 1)], 3), 2, 2);
+        s.answered.extend([NodeId(11), NodeId(12)]);
+        s.stuck.insert(dc1(1), ids(&[11]).into_iter().collect());
+        assert_eq!(replica_decisions(&replica_changes(&s, &BTreeSet::new(), 1_000)), vec![(1, 12, true)]);
+        // Once replacement 12 is present and catching up (`staying.len() == want`),
+        // stuck absent 11 is not retried.
+        let mut s = with_readers(snap(vec![has(&[11, 12], 1)], 3), 2, 2);
+        s.answered.extend([NodeId(11), NodeId(12)]);
+        s.groups.get_mut(&dc1(1)).unwrap().members.insert(NodeId(12), (LogIndex(0), false));
+        s.stuck.insert(dc1(1), ids(&[11]).into_iter().collect());
+        assert_eq!(replica_decisions(&replica_changes(&s, &BTreeSet::new(), 1_000)), vec![]);
+    }
 }

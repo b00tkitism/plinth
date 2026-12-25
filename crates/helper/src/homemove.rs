@@ -1260,4 +1260,49 @@ mod tests {
         assert_eq!(m2.dst_store.get(&o.key).unwrap(), EXPORT_BYTES);
         assert_eq!(m2.dst.steps()[0], Admin::Import { group: B, unit: U, object: o });
     }
+
+    /// A stalled mover calling `note_left` must never overwrite a newer
+    /// `left/<key>` epoch (which would let a restored group serve a stale copy)
+    /// and must never recreate a `left/<key>` note after its move's intent is
+    /// already gone or replaced by a newer move.
+    #[tokio::test]
+    async fn a_late_note_left_does_not_downgrade_or_recreate_left_key() {
+        // Move 1 (epoch 3 -> 4) already finished (its intent is gone), key
+        // returned to DC 1 at epoch 5 and left again at epoch 6.
+        let m = mover("note-left-downgrade");
+        let newer = LeftKey { key: KEY, dc: DcId(2), epoch: DirEpoch(6) };
+        m.intents.put(&m.keys.left_key(KEY), &left_value(&newer)).await.unwrap();
+        m.note_left(KEY, DirEpoch(4)).await.unwrap();
+        assert_eq!(left_keys(&m.intents, &m.keys).await, Ok(vec![newer]), "must not downgrade newer epoch");
+
+        // Even if Move 1's intent were still present, a higher `left/<key>` epoch stays.
+        crashed(&m, 2, 4).await;
+        m.note_left(KEY, DirEpoch(4)).await.unwrap();
+        assert_eq!(left_keys(&m.intents, &m.keys).await, Ok(vec![newer]), "monotonic epoch guard");
+
+        // Move 1 finished (intent gone) and key returned (`left/<key>` deleted):
+        // stalled Mover A must not recreate `left/<key>`.
+        let m = mover("note-left-recreate");
+        m.note_left(KEY, DirEpoch(4)).await.unwrap();
+        assert_eq!(left_keys(&m.intents, &m.keys).await, Ok(vec![]), "finished move must not recreate left note");
+
+        // Concurrent race between `get` and `cas_if`: another writer installs
+        // epoch 6 right before Mover A's CAS lands.
+        let m = mover("note-left-race");
+        crashed(&m, 2, 4).await;
+        let newer = LeftKey { key: KEY, dc: DcId(2), epoch: DirEpoch(6) };
+        m.intents.race_next_cas(&m.keys.left_key(KEY), &left_value(&newer));
+        m.note_left(KEY, DirEpoch(4)).await.unwrap();
+        assert_eq!(left_keys(&m.intents, &m.keys).await, Ok(vec![newer]), "CAS race must keep newer epoch");
+
+        // Stalled `resolve(&late)` after a newer move's intent replaced it
+        // does not recreate or downgrade `left/<key>`.
+        let m = mover("note-left-resolve");
+        crashed(&m, 2, 4).await;
+        let late = m.keys.parse_intent(&m.keys.move_key(U), "from=1;to=9;epoch=3;fromdc=1;todc=2;dir=app").expect("intent");
+        let next_move = "from=9;to=1;epoch=4;fromdc=2;todc=1;dir=app";
+        m.intents.put(&m.keys.move_key(U), next_move).await.unwrap();
+        assert_eq!(m.resolve(&late).await, Ok(Outcome::Moved(DirEpoch(4))));
+        assert_eq!(left_keys(&m.intents, &m.keys).await, Ok(vec![]), "stale resolve must not write left note");
+    }
 }

@@ -5850,4 +5850,56 @@ mod tests {
         want.sort();
         assert_eq!(got, want);
     }
+
+    /// A keeper starting without a warm cursor (or whose floor jumped ahead)
+    /// anchors its S3 warm listing at `Floor::Below(f)` instead of listing from
+    /// index 0, and `fetch_missing` checks `have(index)` before `metadata`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_keeper_anchors_warm_listing_at_floor_and_skips_stat_when_have() {
+        let (_d1, dir1) = data("warm-floor-anchor").await;
+        let s = MemStore::new(DcId(1));
+        let g = GroupId(1);
+        let seg = |i: u64| sealed(format!("w{i}").as_bytes());
+        // More than two S3 list pages (`LIST_PAGE = 1000`) below the floor.
+        for i in 1..=2_500u64 {
+            s.insert(&object_key(g, Kind::Warm, LogIndex(i)), seg(i));
+        }
+        s.insert(&floor_key(g), b"2500".to_vec());
+        let keeper = keeper_status().remove(0);
+        let mut k = Keeper::new(HOUR);
+        assert_eq!(k.sync_history(&s, &dir1, &keeper).await, Ok(1));
+        assert_eq!(local_warm(&dir1, g), BTreeSet::from([LogIndex(2_500)]));
+        // 1 warm list call (anchored at 2499) + 1 block list call = 2 total,
+        // not 3 warm list pages + 1 block list = 4.
+        assert_eq!(*lock(&s.lists), 2, "warm listing must start at Floor::Below(2500)");
+
+        // Subsequent segment past the cursor still mirrors in 1 warm list call.
+        s.insert(&object_key(g, Kind::Warm, LogIndex(2_501)), seg(2_501));
+        *lock(&s.lists) = 0;
+        assert_eq!(k.sync_history(&s, &dir1, &keeper).await, Ok(1));
+        assert_eq!(local_warm(&dir1, g), BTreeSet::from([LogIndex(2_500), LogIndex(2_501)]));
+        assert_eq!(*lock(&s.lists), 2);
+
+        // Floor jumping far ahead of an existing cursor also skips intervening pages.
+        for i in 2_502..=5_000u64 {
+            s.insert(&object_key(g, Kind::Warm, LogIndex(i)), seg(i));
+        }
+        s.insert(&floor_key(g), b"5000".to_vec());
+        *lock(&s.lists) = 0;
+        assert_eq!(k.sync_history(&s, &dir1, &keeper).await, Ok(1));
+        assert_eq!(local_warm(&dir1, g), BTreeSet::from([LogIndex(2_500), LogIndex(2_501), LogIndex(5_000)]));
+        assert_eq!(*lock(&s.lists), 2, "existing cursor must jump to newer Floor::Below(5000)");
+
+        // `fetch_missing` must not `stat` keys already covered by `have(index)`:
+        // placing a regular file at `warm/1` makes `metadata("warm/1/...")` fail
+        // with ENOTDIR if called.
+        let (_d2, dir2) = data("fetch-missing-have-first").await;
+        let s2 = MemStore::new(DcId(1));
+        for i in 1..=2u64 {
+            s2.insert(&object_key(g, Kind::Warm, LogIndex(i)), seg(i));
+        }
+        put(&dir2, "warm/1", b"not a directory");
+        let mut k2 = Keeper::new(HOUR);
+        assert_eq!(k2.fetch_missing(&s2, &dir2, (g, Kind::Warm), String::new(), |i| i < LogIndex(3)).await, Ok(0));
+    }
 }

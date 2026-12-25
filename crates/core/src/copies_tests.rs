@@ -771,3 +771,44 @@ fn new_groups_spread_over_servers_and_few_partners() {
     let mut two = Placement::new(c.engines.iter().filter(|(_, v)| v.server != "s0").map(|(e, v)| (*e, v.server.as_str())).collect(), BTreeMap::new(), Pairs::new());
     assert_eq!((two.place_group(3), two.slots.len()), (None, 0), "16 engines, but on two servers");
 }
+
+/// An absent voter marked stuck is still retried on its own engine when no
+/// spare server can replace it, or when too many servers are cut off at once
+/// to replace stuck copies elsewhere. A drained one is not restarted, and a
+/// spare server still replaces it when allowed.
+#[test]
+fn a_stuck_absent_voter_is_still_retried_when_it_cannot_be_replaced() {
+    let add = |group, node| CopyStep::Add { group: g(group), node: n(node) };
+    // 3 servers, no 4th server to replace stuck absent voter 3.
+    let mut c = dc(3, 3, &[[1, 2, 3]]);
+    c.group(1).caught_up.remove(&n(3));
+    c.group(1).absent.insert(n(3));
+    c.group(1).stuck.insert(n(3));
+    let p = plan(&c, true);
+    assert_eq!(p.no_place, vec![g(1)], "still alarms no spare server");
+    assert_eq!(p.steps, vec![add(1, 3)], "still retries JoinGroup on engine 3");
+    // A drained absent stuck voter is not restarted.
+    c.engine(3).drained = true;
+    let p = plan(&c, true);
+    assert_eq!((p.no_place, p.steps), (vec![g(1)], vec![]), "drained voter is not restarted");
+
+    // Spare servers exist, but too many servers are stuck at once
+    // (`replace_stuck == false`): no replacement elsewhere, still retry own engines.
+    let mut c = dc(5, 5, &[[1, 2, 3], [2, 3, 1]]);
+    for (group, node) in [(1, 3), (2, 1)] {
+        c.group(group).caught_up.remove(&n(node));
+        c.group(group).absent.insert(n(node));
+        c.group(group).stuck.insert(n(node));
+    }
+    let p = plan(&c, true);
+    assert_eq!(p.too_many_gone, Some(2));
+    assert_eq!(p.steps, vec![add(1, 3), add(2, 1)], "retries absent voters without moving them");
+
+    // Spare server exists and replacement is allowed -> still replaces on 4.
+    let mut c = dc(4, 4, &[[1, 2, 3]]);
+    c.group(1).caught_up.remove(&n(3));
+    c.group(1).absent.insert(n(3));
+    c.group(1).stuck.insert(n(3));
+    let p = plan(&c, true);
+    assert_eq!((p.no_place, p.steps), (vec![], vec![add(1, 4)]), "replaces on spare server 4");
+}
