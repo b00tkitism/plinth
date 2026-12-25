@@ -34,8 +34,8 @@ const NOT_HERE_PAUSE_MS: u64 = 50;
 /// `Paused` asked of a source when the state cannot judge a delivery now
 /// (still loading).
 pub const LATER_PAUSE_MS: u32 = 50;
-/// `Paused` asked of a source when a delivery's read was refused for load
-///: long enough for the disk queue to drain.
+/// `Paused` asked of a source when a delivery's read was refused for load, or
+/// failed: long enough for the disk queue to drain.
 pub const LOAD_PAUSE_MS: u32 = 200;
 /// Most decoded bytes of spilled records one `Outbox` keeps between frames
 /// (`OutStream::tail`); past it a record is read again per frame.
@@ -86,10 +86,14 @@ fn take_frame<I>(s: &mut OutStream<I>, mut entries: Vec<StreamEntry<I>>, now: Mo
         s.acked = s.acked.max(first - 1);
     }
     s.next = last + 1;
+    frame_sent(s, now);
+    Some(entries)
+}
+
+fn frame_sent<I>(s: &mut OutStream<I>, now: Mono) {
     s.sent_at = now;
     s.quiet_until = now.plus_ms(STREAM_QUIET_MS);
     s.counts.frames = s.counts.frames.saturating_add(1);
-    Some(entries)
 }
 
 struct OutStream<I> {
@@ -106,9 +110,12 @@ struct OutStream<I> {
     sent_at: Mono,
     /// No sends before this (after `NotHere` or `Paused`).
     paused_until: Mono,
-    /// Tries answered `NotHere` in a row: from the second on a try is one
-    /// entry (`room`), until the destination answers otherwise.
+    /// Tries in a row answered `NotHere` or not at all: from the second on a
+    /// try is a frame without entries (`pump`), which costs neither a copy nor
+    /// a disk read, until the destination answers otherwise.
     refused: u32,
+    /// Such a frame is on its way.
+    asking: bool,
     /// Decoded entries of the last spilled record read, from `next` on
     ///: the next frames take them without reading the record again.
     /// Dropped when the stream goes back (`rewind`).
@@ -158,7 +165,7 @@ fn mark_ready<I>(ready: &mut VecDeque<StreamKey>, s: &mut OutStream<I>, key: Str
 /// flight, its pause end if paused (whichever is first), else the end of
 /// its quiet period.
 fn next_check<I>(s: &OutStream<I>) -> Mono {
-    let resend = (s.next > s.acked + 1).then(|| s.sent_at.plus_ms(RESEND_AFTER_MS));
+    let resend = in_flight(s).then(|| s.sent_at.plus_ms(RESEND_AFTER_MS));
     let wake = (s.paused_until != Mono(0)).then_some(s.paused_until);
     match (resend, wake) {
         (Some(a), Some(b)) => a.min(b),
@@ -291,20 +298,24 @@ struct Wait {
     mark: u64,
 }
 
-/// How many entries `s` may send now: the in-flight window's room (one
-/// entry for a stream refused again and again), up to the sequence it is
-/// open to (`OutStream::open`).
+/// Whether a frame of `s` waits for its answer.
+fn in_flight<I>(s: &OutStream<I>) -> bool {
+    s.next > s.acked + 1 || s.asking
+}
+
+/// How many entries `s` may send now: the in-flight window's room, up to the
+/// sequence it is open to (`OutStream::open`).
 fn room<I>(s: &OutStream<I>) -> u64 {
     let in_flight = s.next.saturating_sub(s.acked + 1);
     let open = s.open.saturating_sub(s.next.saturating_sub(1));
-    let window = if s.refused > 1 { 1 } else { INFLIGHT_PER_STREAM };
-    window.saturating_sub(in_flight).min(open)
+    INFLIGHT_PER_STREAM.saturating_sub(in_flight).min(open)
 }
 
 /// Send `s` again from its acknowledged mark: entries after it may be
 /// lost. Its spill tail no longer starts at `next`, so it goes.
 fn rewind<I>(s: &mut OutStream<I>, tail_bytes: &mut usize) {
     s.next = s.acked + 1;
+    s.asking = false;
     drop_tail(s, tail_bytes);
 }
 
@@ -409,6 +420,7 @@ impl<I: Item> Outbox<I> {
             sent_at: Mono(0),
             paused_until: Mono(0),
             refused: 0,
+            asking: false,
             tail: VecDeque::new(),
             tail_bytes: 0,
             recorded: 0,
@@ -502,8 +514,9 @@ impl<I: Item> Outbox<I> {
         !self.ready.is_empty()
     }
 
-    /// Frames to send now: `(stream, entries)`, entries consecutive. Takes
-    /// up to `PUMP_STREAMS_MAX` streams from the front of `ready`, each
+    /// Frames to send now: `(stream, entries)`, entries consecutive, or none
+    /// to a destination that only refused or was silent of late: it is asked
+    /// whether it takes them now, and gets them once it says so. Takes up to `PUMP_STREAMS_MAX` streams from the front of `ready`, each
     /// once; one with more to send goes to the back (round robin).
     pub fn pump(&mut self, src: &impl OutboxSource<Item = I>, now: Mono) -> Vec<(StreamKey, Vec<StreamEntry<I>>)> {
         let mut frames = Vec::new();
@@ -525,6 +538,16 @@ impl<I: Item> Outbox<I> {
             }
             if s.reading {
                 // `on_spill_read` marks it ready again.
+                continue;
+            }
+            if s.refused > 1 && src.retained(key) {
+                // The answer, or `tick`, marks it ready again.
+                if !in_flight(s) {
+                    s.asking = true;
+                    frame_sent(s, now);
+                    frames.push((key, Vec::new()));
+                    recheck(&mut self.checks, s, key);
+                }
                 continue;
             }
             // `room` is at most INFLIGHT_PER_STREAM, so the cast is lossless.
@@ -620,7 +643,7 @@ impl<I: Item> Outbox<I> {
     /// if any did. O(streams); entries arrive at most once a second per DC.
     pub fn route_found(&mut self, dc: DcId) -> bool {
         let mut found: Vec<StreamKey> = (self.streams.iter())
-            .filter(|(key, s)| key.dst_dc == dc && s.sent_to.is_none() && s.next > s.acked + 1)
+            .filter(|(key, s)| key.dst_dc == dc && s.sent_to.is_none() && in_flight(s))
             .map(|(key, _)| *key)
             .collect();
         // Stream order, as `tick` sends them.
@@ -669,7 +692,7 @@ impl<I: Item> Outbox<I> {
     pub fn on_not_here(&mut self, stream: StreamKey, now: Mono) -> Option<NodeId> {
         let s = self.streams.get_mut(&stream)?;
         // Every frame of a try is refused: the first refusal counts.
-        if s.next > s.acked + 1 {
+        if in_flight(s) {
             s.refused = s.refused.saturating_add(1);
         }
         rewind(s, &mut self.tail_bytes);
@@ -732,13 +755,14 @@ impl<I: Item> Outbox<I> {
             let Some(s) = self.streams.get_mut(&key).filter(|s| s.check_at == Some(at)) else { continue };
             last = Some(key);
             s.check_at = None;
-            let in_flight = s.next > s.acked + 1;
+            let in_flight = in_flight(s);
             if in_flight && now.since(s.sent_at) >= RESEND_AFTER_MS * 1_000_000 {
                 rewind(s, &mut self.tail_bytes);
                 // Raft may have dropped the `DeliveryAck` too, and a cut
                 // acknowledgement is cut at the same mark again: the next
                 // one is proposed whatever its mark.
                 s.recorded = 0;
+                s.refused = s.refused.saturating_add(1);
                 s.counts.timeouts = s.counts.timeouts.saturating_add(1);
                 timed_out.push((key, s.sent_to));
                 mark_ready(&mut self.ready, s, key);
@@ -805,6 +829,7 @@ impl<I: Item> Outbox<I> {
         let s = self.streams.get_mut(&stream)?;
         s.counts.acks = s.counts.acks.saturating_add(1);
         s.refused = 0;
+        s.asking = false;
         if applied.0 > s.acked {
             s.acked = applied.0;
         }
@@ -1238,6 +1263,15 @@ impl<I: Item> Inbound<I> {
             return;
         }
         s.src_acked = s.src_acked.max(acked.0);
+        if entries.is_empty() && skipped.is_empty() {
+            // The source asks whether its entries are taken now
+            // (`Outbox::pump`). What waits here answers it once applied.
+            let waits = hold || s.reading || s.proposed > applied || !s.queue.is_empty() || !s.skips.is_empty();
+            if !waits {
+                ack(s, stream, applied, acts);
+            }
+            return;
+        }
         let queued = s.queue.back().map(|e| e.seq.0).max(s.skips.back().copied());
         let held = queued.unwrap_or(applied.max(s.proposed));
         let room = INBOUND_QUEUE_MAX.saturating_sub(s.queue.len() + s.skips.len());
@@ -1566,15 +1600,15 @@ impl<I: Item> Inbound<I> {
     }
 
     /// The reads of a delivery failed: forget the queue; returns where to
-    /// send `Resume` or `Paused` (the caller picks by the failure).
-    pub fn read_failed(&mut self, stream: StreamKey, applied: StreamSeq) -> Option<(NodeId, StreamSeq)> {
+    /// send `Paused`.
+    pub fn read_failed(&mut self, stream: StreamKey, applied: StreamSeq) -> Option<NodeId> {
         let s = self.get_mut(stream)?;
         s.reading = false;
         s.stale_read = false;
         clear_queue(s);
         s.proposed = applied.0;
-        s.counts.resumes = s.counts.resumes.saturating_add(1);
-        Some((s.from, applied))
+        s.counts.paused = s.counts.paused.saturating_add(1);
+        Some(s.from)
     }
 
     /// A proposed `Deliver` reached its result. If it did not apply (it was
@@ -2488,12 +2522,12 @@ mod tests {
     }
 
     /// A destination that refuses for long (a 1-voter engine fenced until
-    /// its groups are restored, a group without a quorum) is asked with one
-    /// entry a try, not with the whole window; the first try after a
+    /// its groups are restored, a group without a quorum) is asked with a
+    /// frame without entries, not with the whole window; the first try after a
     /// refusal is a full one (the next member usually leads), and so is
     /// everything after an answer.
     #[test]
-    fn a_stream_refused_twice_in_a_row_tries_with_one_entry() {
+    fn a_stream_refused_twice_in_a_row_asks_first() {
         let all = src(1..=1_000);
         let mut o = Outbox::new();
         o.track(SK);
@@ -2518,7 +2552,7 @@ mod tests {
             now = now.plus_ms(25);
         }
         let entries: usize = tries.iter().sum();
-        assert!(tries.len() > 100 && tries[..2] == [256, 256] && tries[2..].iter().all(|n| *n == 1), "{} tries, {entries} entries", tries.len());
+        assert!(tries.len() > 100 && tries[..2] == [256, 256] && tries[2..].iter().all(|n| *n == 0), "{} tries, {entries} entries", tries.len());
         // Each other answer opens the window again.
         let after = |answer: &dyn Fn(&mut Outbox<KvItem>)| {
             let mut o = Outbox::new();
@@ -2528,7 +2562,7 @@ mod tests {
                 o.on_not_here(SK, Mono(0));
                 o.tick(Mono(0).plus_ms(NOT_HERE_PAUSE_MS), &all);
             }
-            assert_eq!(sent(&mut o, Mono(0).plus_ms(NOT_HERE_PAUSE_MS)), [1]);
+            assert_eq!(sent(&mut o, Mono(0).plus_ms(NOT_HERE_PAUSE_MS)), [0]);
             answer(&mut o);
             let later = Mono(0).plus_ms(500);
             o.tick(later, &all);
@@ -2537,6 +2571,94 @@ mod tests {
         assert_eq!(after(&|o| assert!(o.on_ack::<Command>(SK, 0, 0, StreamSeq(1), vec![], vec![]).is_some())), 256);
         assert_eq!(after(&|o| o.on_paused(SK, LOAD_PAUSE_MS, Mono(0))), 256);
         assert_eq!(after(&|o| o.on_resume(SK, StreamSeq(0))), 256);
+    }
+
+    /// What a stream sends from `from` on for `ms`, ticked and pumped every
+    /// 25 ms and never answered: (when, entries) of every frame, and how many
+    /// disk reads it took.
+    fn unanswered(o: &mut Outbox<KvItem>, all: &impl OutboxSource<Item = KvItem>, from: u64, ms: u64) -> (Vec<(u64, usize)>, usize) {
+        let (mut frames, mut reads) = (Vec::new(), 0);
+        for at in (from..from + ms).step_by(25) {
+            let now = Mono(0).plus_ms(at);
+            o.tick(now, all);
+            while o.has_ready() {
+                frames.extend(o.pump(all, now).iter().map(|(_, e)| (at, e.len())));
+                for (stream, seq, _) in o.take_reads() {
+                    reads += 1;
+                    frames.extend(o.on_spill_read(stream, seq, Some(b"rec"), all, now).map(|e| (at, e.len())));
+                }
+            }
+        }
+        (frames, reads)
+    }
+
+    /// A destination that is silent (its DC is away) got the whole window
+    /// again every second, read from disk if it was spilled: with many streams
+    /// an engine did little else. It is asked every second instead, and gets
+    /// all at once when it answers.
+    #[test]
+    fn a_silent_destination_is_asked_every_second_without_entries() {
+        let all = src(1..=1_000);
+        let mut o = Outbox::new();
+        o.track(SK);
+        let (frames, _) = unanswered(&mut o, &all, 0, 60_000);
+        assert_eq!(frames.iter().map(|(_, n)| n).sum::<usize>(), 2 * 256, "two tries with entries");
+        let asked: Vec<u64> = frames.iter().filter(|(_, n)| *n == 0).map(|(at, _)| *at).collect();
+        assert!(asked.len() >= 50 && asked.windows(2).all(|w| w[1] - w[0] <= RESEND_AFTER_MS + 100), "{asked:?}");
+        // New entries change nothing while it is asked.
+        o.track(SK);
+        assert!(o.pump(&all, Mono(0).plus_ms(60_000)).is_empty());
+        // It takes them again: the first answer opens the whole window.
+        assert!(o.on_ack::<Command>(SK, 0, 0, StreamSeq(0), vec![], vec![]).is_none());
+        let (frames, _) = unanswered(&mut o, &all, 60_000, 25);
+        assert_eq!(frames, [(60_000, 64); 4]);
+        // Once its entries are gone from the state nothing asks any more.
+        let gone = Src(vec![]);
+        let (frames, _) = unanswered(&mut o, &gone, 60_025, 20_000);
+        assert_eq!((frames, o.streams.len()), (vec![], 0));
+    }
+
+    #[test]
+    fn a_silent_destination_costs_no_disk_reads() {
+        let all = Spilled { disk: 200, last: 200 };
+        let mut o = Outbox::new();
+        o.track(SK);
+        let (frames, reads) = unanswered(&mut o, &all, 0, 60_000);
+        assert!(frames.len() > 50 && reads == 2, "{reads} reads");
+        // The answer: read once, and sent whole.
+        o.on_ack::<Command>(SK, 0, 0, StreamSeq(0), vec![], vec![]);
+        let (frames, reads) = unanswered(&mut o, &all, 60_000, 25);
+        assert_eq!((frames.iter().map(|(_, n)| n).sum::<usize>(), reads), (200, 1));
+    }
+
+    /// Without a route the frames go nowhere: a route found asks at once.
+    #[test]
+    fn a_route_found_asks_a_destination_that_was_away() {
+        let all = src(1..=1_000);
+        let mut o = Outbox::new();
+        o.track(SK);
+        unanswered(&mut o, &all, 0, 10_000);
+        assert!(!o.has_ready() && o.route_found(SK.dst_dc));
+        assert_eq!(o.pump(&all, Mono(0).plus_ms(10_000)), [(SK, vec![])]);
+    }
+
+    /// A read of a spilled record that comes back once the stream only asks
+    /// still sends what it holds.
+    #[test]
+    fn a_late_spill_read_is_sent_to_a_destination_that_refuses() {
+        let all = Spilled { disk: 200, last: 200 };
+        let mut o = Outbox::new();
+        o.track(SK);
+        for _ in 0..2 {
+            o.pump(&all, Mono(0));
+            o.streams.get_mut(&SK).expect("tracked").refused += 1;
+        }
+        assert_eq!(o.take_reads().len(), 1);
+        assert!(o.pump(&all, Mono(0)).is_empty());
+        assert_eq!(o.on_spill_read(SK, StreamSeq(1), Some(b"rec"), &all, Mono(0)).expect("a frame").len(), 64);
+        assert!(o.pump(&all, Mono(0)).is_empty(), "one try at a time");
+        o.on_ack::<Command>(SK, 0, 0, StreamSeq(64), vec![], vec![]);
+        assert_eq!(seqs(&o.pump(&all, Mono(0))), (65..=128).collect::<Vec<_>>());
     }
 
     #[test]
@@ -2621,6 +2743,32 @@ mod tests {
         assert!(matches!(acts[0], InAction::Ack { applied: StreamSeq(5), to: NodeId(7), .. }));
     }
 
+    /// A frame without entries asks whether the destination takes some now: it
+    /// answers with its mark if it does. While entries wait there it does not:
+    /// their own acknowledgement is the answer.
+    #[test]
+    fn a_frame_without_entries_is_answered_once_entries_are_taken() {
+        let ask = |i: &mut Inbound<KvItem>, d: &Dst| {
+            let mut acts = Vec::new();
+            i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![], vec![], NodeId(4), d, &mut acts);
+            acts
+        };
+        let d = Dst::new(3);
+        let mut i = Inbound::new();
+        i.set_hold(true);
+        assert!(ask(&mut i, &d).is_empty(), "nothing is taken under load");
+        i.set_hold(false);
+        assert!(matches!(ask(&mut i, &d)[..], [InAction::Ack { to: NodeId(4), applied: StreamSeq(3), .. }]));
+        let mut acts = Vec::new();
+        i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![credit(4)], vec![], NodeId(1), &d, &mut acts);
+        assert_eq!(proposed(&acts), [4]);
+        assert!(ask(&mut i, &d).is_empty(), "entry 4 is proposed");
+        *d.applied.borrow_mut() = 4;
+        acts.clear();
+        i.on_applied(SK, StreamSeq(4), &d, &mut acts);
+        assert!(matches!(acts[..], [InAction::Ack { to: NodeId(4), applied: StreamSeq(4), .. }]), "the one that asked last hears it");
+    }
+
     #[test]
     fn gap_asks_for_resume() {
         let mut i = Inbound::new();
@@ -2669,7 +2817,7 @@ mod tests {
         d.script.borrow_mut().push(Prep::NeedRead(vec![], 1));
         let mut acts = Vec::new();
         i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![refund(1)], Vec::new(), NodeId(7), &d, &mut acts);
-        assert_eq!(i.read_failed(SK, StreamSeq(0)), Some((NodeId(7), StreamSeq(0))));
+        assert_eq!(i.read_failed(SK, StreamSeq(0)), Some(NodeId(7)));
     }
 
     /// Rebase actions of `acts`: (epoch, base).

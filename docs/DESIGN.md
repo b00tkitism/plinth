@@ -540,7 +540,8 @@ then nobody sends it again.
   another base. The note stays until a stored snapshot has the `Release`: the
   planner asks the group that has the key's vshard to let the key go (it did,
   unless a restore gave it an older copy), and deletes the note once the
-  leader's log begins after that (`Driver::settle_left`).
+  leader's log begins after that (`Driver::settle_left`). In a DC whose helpers
+  run no planner the first registered helper does this, once a minute.
 - *G was the source, and the move may be undone.* G2 keeps a key frozen that G
   had frozen: a write G2 took would be thrown away with its copy if the move is
   committed. S may be from before the freeze: the restore freezes every key
@@ -1324,6 +1325,13 @@ log (`DeliveryAck`) and drops entries up to it. A new source leader resends
 every pending stream from its oldest kept entry, and a destination that sees
 a gap asks the source to resume from its mark. Each stream is therefore
 delivered in order and applied once across crashes, leader changes and moves.
+
+A destination that refused two tries in a row, or did not answer them, gets no
+entries until it takes some again: every second (after a refusal every 50 ms) a
+frame without entries asks it. Its leader answers with its mark, unless entries
+of the stream still wait there or its load holds deliveries back, and then the
+whole window goes out. So a DC that is away costs a small frame per stream and
+second, and no disk read.
 
 **Epochs.** A source that lost its last sync window (periodic sync) numbers
 its next entries again from the end of its shorter log. Entries go out only

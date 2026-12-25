@@ -224,11 +224,12 @@ pub fn client_conns_max(configured: u32, fd_soft: u64) -> usize {
     usize::try_from(n.max(1)).unwrap_or(usize::MAX)
 }
 
-/// Descriptors open in this process (entries of `/proc/self/fd`, less the
-/// one the listing itself holds); `None` if it cannot be listed.
+/// Descriptors open in this process: Linux gives the number as the size of
+/// `/proc/self/fd`, without a listing, whose time grows with it. `None` before
+/// Linux 6.2, which gives 0.
 fn process_fds() -> Option<usize> {
-    let n = std::fs::read_dir("/proc/self/fd").ok()?.count();
-    Some(n.saturating_sub(1))
+    let n = std::fs::metadata("/proc/self/fd").ok()?.len();
+    usize::try_from(n).ok().filter(|n| *n > 0)
 }
 
 // ----- helpers ------------------------------------------------------------
@@ -2827,7 +2828,29 @@ mod tests {
         // A second call finds it raised and changes nothing.
         let again = raise_fd_limit().expect("rlimit");
         assert_eq!((again.old_soft, again.soft), (l.soft, l.soft));
-        assert!(process_fds().is_some_and(|n| n >= 3), "stdin, stdout, stderr at least");
+    }
+
+    /// The count is printed from the engine's loop: listing the directory held
+    /// it up for a tenth of a second at 100,000 open files.
+    #[test]
+    fn open_files_are_counted_without_listing_them() {
+        raise_fd_limit().expect("rlimit");
+        // Linux tells since 6.2.
+        let Some(before) = process_fds() else { return };
+        assert!(before >= 3, "stdin, stdout, stderr at least");
+        let files: Vec<_> = (0..1_000).map(|_| std::fs::File::open("/dev/null").expect("open")).collect();
+        assert!(process_fds().is_some_and(|n| n >= before + files.len()));
+        let quickest = |f: &dyn Fn() -> Option<usize>| {
+            let took = |_| {
+                let began = std::time::Instant::now();
+                std::hint::black_box(f());
+                began.elapsed()
+            };
+            (0..20).map(took).min().expect("some")
+        };
+        let listing = quickest(&|| Some(std::fs::read_dir("/proc/self/fd").ok()?.count()));
+        let counting = quickest(&process_fds);
+        assert!(counting * 10 < listing, "{counting:?}, a listing takes {listing:?}");
     }
 
     #[test]

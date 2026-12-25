@@ -17,20 +17,66 @@ struct Store {
     log: Vec<(i64, String, Option<String>)>,
     /// Changes up to this revision are gone from the log.
     compacted: i64,
-    /// Reads of all keys answered.
+    /// Reads of all keys begun.
     full_reads: usize,
+    /// Bytes of the largest answer.
+    largest: usize,
+    /// Written once the next page that is not the last is answered.
+    between: Vec<(String, Option<String>)>,
+    /// The changes up to then are forgotten with it.
+    forget: bool,
 }
 
 impl Store {
-    fn now(&self) -> BTreeMap<String, (i64, String)> {
+    /// The keys as of revision `at`.
+    fn as_of(&self, at: i64) -> BTreeMap<String, (i64, String)> {
         let mut out = BTreeMap::new();
-        for (rev, key, value) in &self.log {
+        for (rev, key, value) in self.log.iter().take_while(|(rev, ..)| *rev <= at) {
             match value {
                 Some(v) => out.insert(key.clone(), (*rev, v.clone())),
                 None => out.remove(key),
             };
         }
         out
+    }
+
+    fn write(&mut self, key: &str, value: Option<&str>) {
+        self.revision += 1;
+        self.log.push((self.revision, format!("/plinth/{key}"), value.map(str::to_string)));
+    }
+
+    /// The answer to a read: the keys from `key` to before `range_end`, at most
+    /// `limit` of them, as of a revision. `None` if that is compacted.
+    fn range(&mut self, asked: &[u8]) -> Option<Vec<u8>> {
+        let mut answer = Vec::new();
+        put_bytes(&mut answer, 1, &header(self.revision));
+        if number(asked, 9) != 0 {
+            return Some(answer);
+        }
+        let (at, limit) = (number(asked, 4) as i64, number(asked, 3) as usize);
+        if at != 0 && at < self.compacted {
+            return None;
+        }
+        let bound = |n| String::from_utf8(field(asked, n).unwrap_or_default().to_vec()).expect("a key");
+        let (from, to) = (bound(1), bound(2));
+        self.full_reads += usize::from(at == 0 && from == "/plinth/");
+        let mut found = self.as_of(if at == 0 { self.revision } else { at }).split_off(&from);
+        found.split_off(&to);
+        let more = limit != 0 && found.len() > limit;
+        for (key, (rev, value)) in found.iter().take(if more { limit } else { found.len() }) {
+            put_bytes(&mut answer, 2, &key_value(key, *rev, Some(value)));
+        }
+        put_number(&mut answer, 3, u64::from(more));
+        self.largest = self.largest.max(answer.len());
+        if more {
+            for (key, value) in std::mem::take(&mut self.between) {
+                self.write(&key, value.as_deref());
+            }
+            if std::mem::take(&mut self.forget) {
+                self.compacted = self.revision;
+            }
+        }
+        Some(answer)
     }
 }
 
@@ -81,11 +127,7 @@ impl Server {
     }
 
     fn write(&self, key: &str, value: Option<&str>) {
-        let mut s = self.store.lock().expect("lock");
-        s.revision += 1;
-        let rev = s.revision;
-        s.log.push((rev, format!("/plinth/{key}"), value.map(str::to_string)));
-        drop(s);
+        self.store.lock().expect("lock").write(key, value);
         self.changed.notify_waiters();
     }
 
@@ -117,20 +159,13 @@ impl Server {
             return std::future::pending().await;
         }
         let mut send = respond.send_response(head, false).expect("head sent");
-        let mut answer = Vec::new();
-        {
-            let mut s = self.store.lock().expect("lock");
-            put_bytes(&mut answer, 1, &header(s.revision));
-            if number(&asked, 9) == 0 {
-                s.full_reads += 1;
-                for (key, (rev, value)) in s.now() {
-                    put_bytes(&mut answer, 2, &key_value(&key, rev, Some(&value)));
-                }
-            }
+        let answer = self.store.lock().expect("lock").range(&asked);
+        let status = if answer.is_some() { "0" } else { "11" };
+        if let Some(answer) = answer {
+            let _ = send.send_data(framed(&answer), false);
         }
-        let _ = send.send_data(framed(&answer), false);
         let mut end = http::HeaderMap::new();
-        end.insert("grpc-status", http::HeaderValue::from_static("0"));
+        end.insert("grpc-status", http::HeaderValue::from_static(status));
         let _ = send.send_trailers(end);
     }
 
@@ -276,6 +311,58 @@ async fn a_view_reads_what_is_there_and_follows_every_change() {
     a.write("clients/3", Some("three"));
     address(&mut view, 3, Some("three")).await;
     assert_eq!(a.full_reads(), 1);
+}
+
+/// `n` records that no view needs.
+fn many(server: &Server, n: usize) {
+    let mut s = server.store.lock().expect("lock");
+    for i in 0..n {
+        s.write(&format!("left/u{i:05}"), Some("to=2;epoch=9"));
+    }
+}
+
+/// A large DC's records do not fit the 4 MiB that the client takes at once.
+#[tokio::test]
+async fn a_view_of_a_large_dc_is_read_in_pages() {
+    let [a, _] = etcd().await;
+    a.write("clients/1", Some("one"));
+    many(&a, 80_000);
+    a.write("peers/1", Some("last"));
+    let mut view = view_of(std::slice::from_ref(&a));
+    address(&mut view, 1, Some("one")).await;
+    assert_eq!(view.borrow().peers.get(&NodeId(1)).map(String::as_str), Some("last"));
+    assert_eq!(a.full_reads(), 1);
+    assert!(a.store.lock().expect("lock").largest < 1 << 20);
+}
+
+/// What changes between two pages is not half there: the watch brings it. If
+/// etcd forgot the first page's revision by then, all is read again.
+#[tokio::test]
+async fn the_pages_of_a_view_are_of_one_moment() {
+    for forget in [false, true] {
+        let [a, _] = etcd().await;
+        a.write("clients/1", Some("old"));
+        many(&a, 5_000);
+        a.write("peers/1", Some("old"));
+        {
+            let mut s = a.store.lock().expect("lock");
+            s.between = ["clients/1", "peers/1"].map(|k| (k.to_string(), Some("new".to_string()))).to_vec();
+            s.forget = forget;
+        }
+        let mut view = view_of(std::slice::from_ref(&a));
+        loop {
+            tokio::time::timeout(Duration::from_secs(10), view.changed()).await.expect("a view").expect("followed");
+            let v = view.borrow_and_update().clone();
+            let (client, peer) = (v.clients[&NodeId(1)].clone(), v.peers[&NodeId(1)].clone());
+            // The watch's changes come together.
+            assert_eq!(client, peer);
+            assert!(!forget || client == "new");
+            if client == "new" {
+                break;
+            }
+        }
+        assert_eq!(a.full_reads(), if forget { 2 } else { 1 });
+    }
 }
 
 /// The server the view watched lost its power: nothing told the watch, and

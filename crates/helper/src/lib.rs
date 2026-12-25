@@ -139,7 +139,7 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
         None => None,
     };
     let members = Arc::new(cluster::HelperCluster::new(own.clone(), Duration::from_millis(cfg.planner.step_timeout_ms)));
-    let views = link::merge_views(vec![(cfg.dc, own)]);
+    let views = link::merge_views(vec![(cfg.dc, own.clone())]);
 
     let (events_tx, mut events_rx) = mpsc::channel::<CoreEvent>(EVENTS_MAX);
     let (out_tx, out_rx) = mpsc::channel::<ToEngine>(OUTGOING_MAX);
@@ -153,8 +153,11 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(&cfg.admin_addr).await.map_err(|e| format!("bind {}: {e}", cfg.admin_addr))?;
     tokio::spawn(proto::serve(listener, events_tx.clone()));
 
+    let planner = planner(&cfg, &keys, etcd.clone(), own);
     if cfg.planner.enabled {
-        spawn_planner(&cfg, &keys, etcd.clone());
+        tokio::spawn(planner::run(planner));
+    } else {
+        tokio::spawn(planner::settle_notes(planner));
     }
 
     // One pool of upload slots per store, and one for reindex jobs: a
@@ -192,12 +195,11 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
     Err("event channel closed".into())
 }
 
-/// Run the DC's placement planner here while this helper holds its lock.
-fn spawn_planner(cfg: &HelperConfig, keys: &EtcdKeys, etcd: EtcdCoord) {
-    let view = plinth_directory::spawn_etcd_view(cfg.dc_etcd.clone(), keys.clone(), Duration::from_secs(1));
+/// This helper's placement planner, which works while it holds the DC's lock.
+fn planner(cfg: &HelperConfig, keys: &EtcdKeys, etcd: EtcdCoord, view: watch::Receiver<Arc<plinth_directory::ClusterView>>) -> planner::Driver<cluster::HelperCluster, EtcdCoord> {
     let step_timeout = Duration::from_millis(cfg.planner.step_timeout_ms);
     let mover = mover::Mover { cluster: cluster::HelperCluster::new(view.clone(), step_timeout), map: etcd, keys: keys.clone(), dc: cfg.dc, step_timeout };
-    tokio::spawn(planner::run(planner::Driver::new(mover, view, cfg.node, cfg.planner.clone())));
+    planner::Driver::new(mover, view, cfg.node, cfg.planner.clone())
 }
 
 /// Claim the disk and register, once etcd answers. After a power cut of the

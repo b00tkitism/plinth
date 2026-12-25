@@ -26,7 +26,8 @@ impl From<etcd_client::Error> for CoordError {
 pub trait Coord: Send + Sync + 'static {
     /// The value of a key.
     fn get(&self, key: &str) -> impl Future<Output = Result<Option<String>, CoordError>> + Send;
-    /// Every (key, value) under a prefix, sorted by key.
+    /// Every (key, value) under a prefix (not empty), sorted by key, all as of
+    /// one moment.
     fn get_prefix(&self, prefix: &str) -> impl Future<Output = Result<Vec<(String, String)>, CoordError>> + Send;
     /// Set a key.
     fn put(&self, key: &str, value: &str) -> impl Future<Output = Result<(), CoordError>> + Send;
@@ -104,14 +105,8 @@ impl Coord for EtcdCoord {
     }
 
     async fn get_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, CoordError> {
-        let mut kv = self.client.kv_client();
-        let resp = kv.get(prefix, Some(etcd_client::GetOptions::new().with_prefix())).await?;
-        let mut out: Vec<(String, String)> = resp
-            .kvs()
-            .iter()
-            .filter_map(|kv| Some((kv.key_str().ok()?.to_string(), kv.value_str().ok()?.to_string())))
-            .collect();
-        out.sort();
+        let mut out = Vec::new();
+        plinth_directory::view::read_prefix(&self.client, prefix, |k, v| out.push((k.to_string(), v.to_string()))).await.map_err(|e| *e)?;
         Ok(out)
     }
 
