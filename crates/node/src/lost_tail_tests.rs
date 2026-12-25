@@ -409,6 +409,59 @@ fn a_member_that_gave_up_defers_to_a_longer_log_that_asked() {
     assert!(full(r, ask(9, 5)));
 }
 
+/// A candidate that gave up waiting and hears a (pre-)vote request from a
+/// longer log while its election is in flight weakens its own vote at once,
+/// so a grant from a shorter peer cannot elect it without the longer log's
+/// entries.
+#[test]
+fn a_candidate_that_hears_a_longer_log_ask_does_not_win() {
+    for (msg_type, term_delta) in [
+        (MessageType::MsgRequestPreVote, 1i64),
+        (MessageType::MsgRequestVote, 0),
+        (MessageType::MsgRequestPreVote, -1),
+    ] {
+        let mut rs = members([2, 2, 3]);
+        rs[0].lost_tail = true;
+        rs[0].lost_tail_may_vote = true;
+        // Reach Candidate with member 2's pre-vote, then hold member 2's
+        // vote grant.
+        campaign(&mut rs, 0);
+        let pre_to_2: Vec<Message> = std::mem::take(&mut rs[0].msgs).into_iter().filter(|m| m.to == 2).collect();
+        for m in pre_to_2 {
+            rs[1].step(m).unwrap();
+        }
+        for m in std::mem::take(&mut rs[1].msgs) {
+            rs[0].step(m).unwrap();
+        }
+        assert_eq!(rs[0].state, StateRole::Candidate);
+        let term = rs[0].term;
+        let vote_to_2: Vec<Message> = std::mem::take(&mut rs[0].msgs).into_iter().filter(|m| m.to == 2).collect();
+        for m in vote_to_2 {
+            rs[1].step(m).unwrap();
+        }
+        let grant = std::mem::take(&mut rs[1].msgs);
+        assert!(grant.iter().any(|m| m.get_msg_type() == MessageType::MsgRequestVoteResponse && !m.reject));
+        // Before 2's grant arrives, a peer holding a longer log asks for a
+        // vote (it may be no voter in our cut configuration).
+        let ask = Message {
+            msg_type: msg_type.into(),
+            from: 9,
+            to: 1,
+            term: (term as i64 + term_delta) as u64,
+            index: 3,
+            log_term: 1,
+            ..Message::default()
+        };
+        rs[0].step(ask).unwrap();
+        assert_eq!(rs[0].state, StateRole::Candidate);
+        for m in grant {
+            rs[0].step(m).unwrap();
+        }
+        assert_ne!(rs[0].state, StateRole::Leader, "won after hearing a longer log ({msg_type:?}, delta {term_delta})");
+        assert_eq!(rs[0].lost_tail_longer, (1, 3));
+    }
+}
+
 #[test]
 fn a_member_that_gave_up_votes_weakly_for_a_log_below_a_longer_one() {
     // As above, but 2 holds as much as 1: 1's full vote would elect 2

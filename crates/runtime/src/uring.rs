@@ -4605,4 +4605,78 @@ mod tests {
         releaser.join().expect("releaser");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Closing a paused client that already dropped `put_off` bytes discards
+    /// its later queued `Input::Received` chunks so no hole appears in its
+    /// TCP byte stream, while keeping other connections and non-paused
+    /// write-then-close clients intact.
+    #[test]
+    fn closing_a_paused_client_drops_queued_receives_after_put_off() {
+        let (mut exec, dir) = idle_executor("paused-close", RecvRingSize { buffers: 0, buffer_bytes: 1 << 10 });
+        let drain = |exec: &mut Executor<Spinner>| {
+            let mut got = Vec::new();
+            let mut times = Vec::new();
+            while let Some(i) = exec.next_input() {
+                if matches!(i, Input::Received { .. }) {
+                    times.push(exec.received_at.pop_front());
+                }
+                got.push(i);
+            }
+            (got, times)
+        };
+
+        // Case 1: `put_off_bytes > SEND_QUEUE_MAX` closes `conn` inside
+        // `next_input`; a later queued chunk of `conn` must not follow.
+        let (fd1, _c1) = socket_pair();
+        let (fd2, _c2) = socket_pair();
+        let conn = exec.add_conn(fd1, true).expect("conn");
+        let other = exec.add_conn(fd2, true).expect("other");
+        exec.conns.get_mut(conn.0).expect("open").queue.plain_bytes = CLIENT_PAUSE_BYTES + 1;
+        exec.awake_at = 10;
+        exec.queue_received(conn, vec![1; SEND_QUEUE_MAX + 1]);
+        exec.awake_at = 20;
+        exec.queue_received(other, vec![9; 4]);
+        exec.awake_at = 30;
+        exec.queue_received(conn, vec![2; 16]);
+        let (got, times) = drain(&mut exec);
+        assert_eq!(got.len(), 2, "later chunk of closed paused client leaked");
+        assert!(matches!(&got[0], Input::Received { conn: id, data } if *id == other && data == &[9; 4]));
+        assert!(matches!(&got[1], Input::Closed { conn: id } if *id == conn));
+        assert_eq!(times, vec![Some(20)]);
+        assert!(exec.received_at.is_empty());
+
+        // Case 2: EOF / send error closes a client with non-empty `put_off`
+        // while a later chunk is already queued in `inputs`.
+        let (fd3, _c3) = socket_pair();
+        let conn2 = exec.add_conn(fd3, true).expect("conn2");
+        exec.conns.get_mut(conn2.0).expect("open").queue.plain_bytes = CLIENT_PAUSE_BYTES + 1;
+        exec.awake_at = 40;
+        exec.queue_received(conn2, vec![3; 16]);
+        assert!(exec.next_input().is_none(), "first chunk put off");
+        exec.awake_at = 50;
+        exec.queue_received(conn2, vec![4; 16]);
+        exec.close_conn(conn2);
+        let (got, times) = drain(&mut exec);
+        assert_eq!(got.len(), 1, "chunk after dropped put_off leaked on close");
+        assert!(matches!(&got[0], Input::Closed { conn: id } if *id == conn2));
+        assert!(times.is_empty());
+        assert!(exec.received_at.is_empty());
+
+        // Case 3: normal client (no `put_off`) that writes and closes still
+        // has its final request delivered before `Closed`.
+        let (fd4, _c4) = socket_pair();
+        let conn3 = exec.add_conn(fd4, true).expect("conn3");
+        exec.awake_at = 60;
+        exec.queue_received(conn3, vec![5; 8]);
+        exec.close_conn(conn3);
+        let (got, times) = drain(&mut exec);
+        assert_eq!(got.len(), 2);
+        assert!(matches!(&got[0], Input::Received { conn: id, data } if *id == conn3 && data == &[5; 8]));
+        assert!(matches!(&got[1], Input::Closed { conn: id } if *id == conn3));
+        assert_eq!(times, vec![Some(60)]);
+        assert!(exec.received_at.is_empty());
+
+        drop(exec);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

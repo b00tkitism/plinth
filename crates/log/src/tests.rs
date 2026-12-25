@@ -1626,6 +1626,114 @@ fn many_reads_are_bounded() {
     assert_eq!(ev.iter().filter(|e| matches!(e, LogEvent::ReadDone { .. })).count(), 20);
 }
 
+/// A disk read of an older region in the open segment clamps its end to
+/// `seg.written`: a new index point buffered past `seg.written` (e.g. after
+/// an unnumbered `Record::Applied`) must not make the read pass EOF.
+#[test]
+fn disk_read_clamps_next_point_to_written_end() {
+    let mut disk = FakeDisk::default();
+    let (mut log, _) = open(&mut disk, 4 << 20, true);
+    // One chunk >= INDEX_STRIDE (1 MiB) in segment 1 so Point 0 is the only
+    // point and the next append adds Point 1.
+    let ev = persist(&mut log, &mut disk, 1, entries(1, 16, 1, 64 << 10), Some(hard(1, 0, 16)));
+    assert_eq!(persisted(&ev), vec![1]);
+    assert_eq!(log.state.points.len(), 1);
+    // Buffer Record::Applied(15) (unwritten) and evict 1..=15 from RAM.
+    log.ram_budget = 0;
+    log.set_applied(LogIndex(15));
+    // Persist entry 17: Point 1 lands past seg.written while its Write is
+    // still in flight.
+    let mut write_out = Vec::new();
+    log.persist(2, None, vec![entry(17, 1, 64)], None, &mut write_out);
+    assert_eq!(log.state.points.len(), 2);
+    assert!(log.state.points[1].offset > log.segments[0].written);
+    // Start and complete a disk read of entry 1 before the Write completes.
+    let mut read_out = Vec::new();
+    log.read_committed(1, LogIndex(1), LogIndex(2), usize::MAX, &mut read_out);
+    let read_ev = drive(&mut log, &mut disk, read_out);
+    assert!(!fatal(&read_ev), "short read past seg.written: {read_ev:?}");
+    let got = read_ev.iter().find_map(|e| match e {
+        LogEvent::ReadDone { request: 1, entries } => Some(entries.clone()),
+        _ => None,
+    });
+    assert_eq!(got, Some(vec![entry(1, 1, 64 << 10)]));
+    assert_eq!(persisted(&drive(&mut log, &mut disk, write_out)), vec![2]);
+}
+
+/// An in-flight or waiting `read_committed` whose range is taken back by
+/// `lower_floors` (or replaced by a divergent tail overwrite) returns empty
+/// rather than rolled-back or mixed-term entries; an uncommitted overwrite
+/// above its range leaves it intact.
+#[test]
+fn read_committed_drops_entries_when_lower_floors_or_overwrite_runs_mid_read() {
+    let read_done = |ev: &[LogEvent], req| {
+        ev.iter()
+            .find_map(|e| match e {
+                LogEvent::ReadDone { request, entries } if *request == req => Some(entries.clone()),
+                _ => None,
+            })
+            .expect("ReadDone")
+    };
+
+    // In-flight disk read across a lower_floors + divergent overwrite.
+    let mut disk = FakeDisk::default();
+    let (mut log, _) = open(&mut disk, 4 << 20, true);
+    persist(&mut log, &mut disk, 1, entries(1, 15, 2, 100), Some(hard(2, 1, 15)));
+    log.ram_budget = 0;
+    log.set_applied(LogIndex(10));
+    let mut read_out = Vec::new();
+    log.read_committed(1, LogIndex(1), LogIndex(16), usize::MAX, &mut read_out);
+    let mut out = Vec::new();
+    log.lower_floors(LogIndex(5), &mut out);
+    drive(&mut log, &mut disk, out);
+    persist(&mut log, &mut disk, 2, entries(6, 15, 3, 100), Some(hard(3, 2, 15)));
+    let ev = drive(&mut log, &mut disk, read_out);
+    assert!(read_done(&ev, 1).is_empty(), "returned rolled-back or mixed entries: {ev:?}");
+
+    // In-flight disk read across lower_floors alone (no overwrite yet).
+    let mut disk = FakeDisk::default();
+    let (mut log, _) = open(&mut disk, 4 << 20, true);
+    persist(&mut log, &mut disk, 1, entries(1, 10, 2, 100), Some(hard(2, 1, 10)));
+    log.ram_budget = 0;
+    log.set_applied(LogIndex(5));
+    let mut read_out = Vec::new();
+    log.read_committed(2, LogIndex(1), LogIndex(11), usize::MAX, &mut read_out);
+    let mut out = Vec::new();
+    log.lower_floors(LogIndex(5), &mut out);
+    drive(&mut log, &mut disk, out);
+    let ev = drive(&mut log, &mut disk, read_out);
+    assert!(read_done(&ev, 2).is_empty(), "returned un-committed entries: {ev:?}");
+
+    // Waiting read_committed (queued behind MAX_READS) across lower_floors.
+    let mut disk = FakeDisk::default();
+    let (mut log, _) = open(&mut disk, 4 << 20, true);
+    persist(&mut log, &mut disk, 1, entries(1, 10, 2, 100), Some(hard(2, 1, 10)));
+    log.ram_budget = 0;
+    log.set_applied(LogIndex(5));
+    let mut fill_out = Vec::new();
+    for r in 10..10 + crate::reads::MAX_READS as u64 {
+        log.read_committed(r, LogIndex(1), LogIndex(3), usize::MAX, &mut fill_out);
+    }
+    log.read_committed(99, LogIndex(1), LogIndex(11), usize::MAX, &mut fill_out);
+    let mut out = Vec::new();
+    log.lower_floors(LogIndex(5), &mut out);
+    drive(&mut log, &mut disk, out);
+    let ev = drive(&mut log, &mut disk, fill_out);
+    assert!(read_done(&ev, 99).is_empty(), "waiting read returned un-committed entries: {ev:?}");
+
+    // Uncommitted tail overwrite above the read's range does not cancel it.
+    let mut disk = FakeDisk::default();
+    let (mut log, _) = open(&mut disk, 4 << 20, true);
+    persist(&mut log, &mut disk, 1, entries(1, 12, 2, 100), Some(hard(2, 1, 10)));
+    log.ram_budget = 0;
+    log.set_applied(LogIndex(5));
+    let mut read_out = Vec::new();
+    log.read_committed(3, LogIndex(1), LogIndex(6), usize::MAX, &mut read_out);
+    persist(&mut log, &mut disk, 2, entries(11, 12, 3, 100), Some(hard(3, 2, 10)));
+    let ev = drive(&mut log, &mut disk, read_out);
+    assert_eq!(read_done(&ev, 3), entries(1, 5, 2, 100));
+}
+
 #[test]
 fn storage_term_and_entries_errors() {
     let mut disk = FakeDisk::default();
