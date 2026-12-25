@@ -23,7 +23,7 @@ use crate::leave::Past;
 use crate::logging::raft_logger;
 use crate::mirror::Mirror;
 use crate::sink::{ClientRef, IoSink, Sink};
-use crate::space::Disks;
+use crate::space::{DiskWait, Disks, SLOW_MS};
 use crate::stats::{GroupStats, RamReport, Refusal};
 use plinth_core::cmd::{Batch, EntryData, LogCmd};
 use plinth_core::engine::{CoreAnswer, CoreError};
@@ -62,10 +62,14 @@ const INFLIGHT_MSGS: usize = 256;
 /// this: raft drops proposals while it catches up (up to an election
 /// timeout), so a balancer must not pick a lagging member.
 const TRANSFER_LAG_MAX: u64 = 1_000;
-/// A leader on a full disk, or one that cannot load, asks another voter to
-/// take over at most this often: raft drops proposals while a hand-over runs,
-/// and one the voter does not take lasts an election timeout.
+/// A leader on a full or slow disk, or one that cannot load, asks another
+/// voter to take over at most this often: raft drops proposals while a
+/// hand-over runs, and one the voter does not take lasts an election timeout.
 const HAND_OVER_EVERY_MS: u64 = 10_000;
+/// A leader hands over once what the others committed has waited this long for
+/// its own disk. Longer than `space::SLOW_MS`: by then the voters whose disks
+/// are slow too have said so.
+const SLOW_LEADER_MS: u64 = 2_000;
 
 /// A follower copy dropped (lag, memory, a failure) is built again only
 /// after a wait: this at first, doubled with each drop up to
@@ -464,9 +468,11 @@ pub(crate) struct Group<E: NodeEngine> {
     /// one came.
     vote_fence_ticks: usize,
     answered: Answered,
-    /// When a leader that should not lead (its disk is full, or it cannot
-    /// load) may next try to hand over (`HAND_OVER_EVERY_MS`).
+    /// When a leader that should not lead (its disk is full or slow, or it
+    /// cannot load) may next try to hand over (`HAND_OVER_EVERY_MS`).
     next_hand_over: Mono,
+    /// How long the log here has waited for this engine's disk.
+    disk_wait: DiskWait,
     /// What it can load without the stores, for a leader that cannot.
     own_files: OwnFiles,
     /// Periodic-sync mode: a member
@@ -544,6 +550,7 @@ impl<E: NodeEngine> Group<E> {
             vote_fence_ticks: 0,
             answered: Answered::default(),
             next_hand_over: Mono(0),
+            disk_wait: DiskWait::default(),
             own_files: OwnFiles::default(),
             tail_guard_until: None,
             copy_to_end: None,
@@ -1639,14 +1646,8 @@ impl<E: NodeEngine> Group<E> {
         }
         hand_over_if_removed(raw);
         self.tell_durable(env, sink);
+        self.leave_bad_disk(env, sink.now);
         let Store::Running(raw) = &mut self.store else { return };
-        if sink.now >= self.next_hand_over && env.disks.stops(self.me) {
-            if let Some(to) = env.disks.successor(self.id, &raw.raft, TRANSFER_LAG_MAX) {
-                self.next_hand_over = sink.now.plus_ms(HAND_OVER_EVERY_MS);
-                info!(self.log, "leadership handed over: this engine's disk is full"; "group" => self.id.0, "to" => to.0);
-                raw.transfer_leader(to_raft(self.id, to));
-            }
-        }
         if let Some(leader) = self.leader.as_mut() {
             leader.expire_downloads(raw, env, sink);
             if !env.fenced {
@@ -1659,6 +1660,33 @@ impl<E: NodeEngine> Group<E> {
             self.trim_if_safe(env, sink);
             self.ask_who_loads_alone(sink);
         }
+    }
+
+    /// This member's disk is full, or so slow that what the others committed
+    /// waits for it (a leader applies only what its own log holds): if it
+    /// leads, it hands over. From a slow disk not to another slow one: were
+    /// all slow, the group would go round between them.
+    fn leave_bad_disk(&mut self, env: &Env<'_, E>, now: Mono) {
+        let Store::Running(raw) = &mut self.store else { return };
+        let log = &raw.raft.raft_log;
+        self.disk_wait.tick(log.last_index(), log.persisted);
+        let full = env.disks.stops(self.me);
+        let slow = log.committed > log.persisted && self.disk_wait.ms(tick_ms(&self.tune)) >= SLOW_LEADER_MS;
+        if now < self.next_hand_over || !(full || slow) {
+            return;
+        }
+        let Some(to) = env.disks.successor(self.id, &raw.raft, TRANSFER_LAG_MAX) else { return };
+        if full || !env.disks.is_slow(to) {
+            self.next_hand_over = now.plus_ms(HAND_OVER_EVERY_MS);
+            info!(self.log, "leadership handed over: this engine's disk is full or slow"; "group" => self.id.0, "to" => to.0, "full" => full, "slow" => slow);
+            raw.transfer_leader(to_raft(self.id, to));
+        }
+    }
+
+    /// Whether a log write here has waited so long that this engine's disk
+    /// is slow.
+    pub fn disk_is_slow(&self) -> bool {
+        self.disk_wait.ms(tick_ms(&self.tune)) >= SLOW_MS
     }
 
     /// The leader here cannot load, and the stores do not help it: ask the
@@ -2403,8 +2431,13 @@ impl<E: NodeEngine> Group<E> {
             }
             Admin::TransferLeader { to, .. } => {
                 let id = to_raft(self.id, *to);
-                let silent = || Err(format!("no answer from node {} lately: is it up?", to.0));
-                let result = transfer_check(raw, self.id, *to).and_then(|()| if self.answered.lacks(&raw.raft, id) { silent() } else { Ok(()) });
+                let slow = id != raw.raft.id && env.disks.is_slow(*to);
+                let fit = || match (self.answered.lacks(&raw.raft, id), slow) {
+                    (true, _) => Err(format!("no answer from node {} lately: is it up?", to.0)),
+                    (_, true) => Err(format!("the disk of node {} is slow", to.0)),
+                    _ => Ok(()),
+                };
+                let result = transfer_check(raw, self.id, *to).and_then(|()| fit());
                 if result.is_ok() && id != raw.raft.id && raw.raft.lead_transferee != Some(id) {
                     raw.transfer_leader(id);
                 }

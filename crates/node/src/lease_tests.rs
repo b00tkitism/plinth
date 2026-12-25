@@ -302,6 +302,104 @@ fn a_leader_with_a_slow_log_answers_nothing_older_than_its_followers_serve() {
     }
 }
 
+/// Run for `ms`, every log sync of node `i` ending `late_ms[i]` late.
+/// `each_tick` runs whenever the clock moved.
+fn run_slow_disks<M: KvMode>(w: &mut WorldOf<M>, late_ms: [u64; 3], ms: u64, mut each_tick: impl FnMut(&mut WorldOf<M>)) {
+    let (until, mut seen) = (w.now.plus_ms(ms), w.now);
+    let mut late: Vec<(Mono, usize, Input)> = Vec::new();
+    while w.now < until {
+        if w.now > seen {
+            seen = w.now;
+            each_tick(w);
+        }
+        if let Some(at) = late.iter().position(|(end, ..)| *end <= w.now) {
+            let (_, i, input) = late.remove(at);
+            w.queue.push_front((i, input));
+            w.step();
+        } else if let Some((i, input)) = w.queue.pop_front_if(|(i, input)| late_ms[*i] > 0 && matches!(input, Input::Synced { token, .. } if token.tag == tag::LOG)) {
+            late.push((w.now.plus_ms(late_ms[i]), i, input));
+        } else {
+            w.step();
+        }
+    }
+    w.queue.extend(late.into_iter().map(|(_, i, input)| (i, input)));
+}
+
+/// The term of the group, as the nodes know it.
+fn term<M: KvMode>(w: &WorldOf<M>) -> u64 {
+    w.nodes.iter().filter_map(|n| n.group_status(GROUP)).map(|s| s.term).max().unwrap_or(0)
+}
+
+/// The others commit what a leader proposes, but it applies only what its
+/// own log holds: one whose disk hangs hands over, and gets no group back
+/// before that disk is well again for a while.
+#[test]
+fn a_leader_whose_disk_hangs_hands_over() {
+    use plinth_core::control::{Admin, ToEngine};
+    let (mut w, helpers, a, client, key) = leased_cluster_of::<Early>();
+    w.send_test(client, &to_bytes(&ClientFrame::Request { id: 5, request: send(key, 2) }));
+    let mut late = Vec::new();
+    run_slow_log(&mut w, a, &mut late, 5_000);
+    let b = w.leader().expect("one leads");
+    assert_ne!(b, a, "it still leads: {}", w.describe());
+    let at_b = w.connect_test(b, Listener::Client);
+    w.send_test(at_b, &to_bytes(&ClientFrame::Request { id: 6, request: send(key, 3) }));
+    run_slow_log(&mut w, a, &mut late, 1_000);
+    let done = client_replies(&mut w, at_b);
+    assert!(matches!(done[..], [(6, KvReply::Done { .. })]), "{done:?}");
+
+    // The planner evens the leaders out by their number.
+    let back = Admin::TransferLeader { group: GROUP, to: nid(a as u64 + 1) };
+    let hand_back = |w: &mut WorldOf<Early>| {
+        w.control(helpers[b], &ToEngine::Admin(back.clone()));
+        w.run_until(100, |_| false);
+        format!("{:?}", admin_results(w, helpers[b]))
+    };
+    w.queue.extend(late);
+    w.run_until(1_000, |_| false);
+    let answer = hand_back(&mut w);
+    assert!(answer.contains(&format!("the disk of node {} is slow", nid(a as u64 + 1).0)), "{answer}");
+    w.run_until(60_000, |_| false);
+    let answer = hand_back(&mut w);
+    assert!(answer.contains("Ok"), "{answer}");
+    assert!(w.run_until(1_000, |w| w.serving(a)), "{}", w.describe());
+}
+
+/// With every disk slow a hand-over helps nobody: the group stays where it
+/// is, or it would go round.
+#[test]
+fn a_group_is_not_passed_round_when_every_disk_is_slow() {
+    let (mut w, _, a, client, key) = leased_cluster_of::<Early>();
+    let mut late = [2_500; 3];
+    late[a] = 4_000;
+    let before = term(&w);
+    let mut id = 100;
+    run_slow_disks(&mut w, late, 60_000, |w| {
+        id += 1;
+        let to = w.leader().filter(|l| *l != a).map_or(client, |l| w.connect_test(l, Listener::Client));
+        w.send_test(to, &to_bytes(&ClientFrame::Request { id, request: send(key, id) }));
+    });
+    assert_eq!((w.leader(), term(&w)), (Some(a), before), "{}", w.describe());
+}
+
+/// A leader's process stands still for a moment while a write is under way:
+/// that time says nothing of its disk.
+#[test]
+fn a_leader_that_stood_still_keeps_its_group() {
+    let (mut w, _, a, client, key) = leased_cluster_of::<Early>();
+    let before = term(&w);
+    w.send_test(client, &to_bytes(&ClientFrame::Request { id: 5, request: send(key, 2) }));
+    let mut late = Vec::new();
+    run_slow_log(&mut w, a, &mut late, 100);
+    assert!(!late.is_empty());
+    // Everybody does: nobody misses it. Its timer fires before the sync ends.
+    w.now = w.now.plus_ms(30_000);
+    run_slow_log(&mut w, a, &mut late, 100);
+    w.queue.extend(late);
+    assert!(w.run_until(1_000, |w| !client_replies(w, client).is_empty()));
+    assert_eq!((w.leader(), term(&w)), (Some(a), before), "{}", w.describe());
+}
+
 /// The last read replica of a group is removed while the leader has not
 /// applied a write that the replica served (it reads the entry back from
 /// its log): the leader's answers still must not come from before it.

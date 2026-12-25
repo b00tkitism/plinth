@@ -114,7 +114,7 @@ use crate::peers::Peers;
 use crate::routing::Routing;
 use crate::spare::{Slice, SpareQueues};
 use crate::sink::{Class, ClientRef, Sink};
-use crate::space::Disks;
+use crate::space::{Disks, SLOW_FOR_MS, SLOW_MS};
 use crate::subs::Subs;
 use crate::stats::{DiskBytes, NodeStats, RamReport, Refusal, WriteTimes};
 use crate::takeover::{SnapEnd, TakeOver, Taken, ALONE};
@@ -303,8 +303,10 @@ pub struct Node<E: NodeEngine> {
     fenced: bool,
     /// The loop is busy (`Input::Load`).
     busy: bool,
-    /// The room on this engine's disk and its peers'.
+    /// What is known of this engine's disk and its peers'.
     disks: Disks,
+    /// This engine's disk counts as slow until then (`watch_disk`).
+    slow_until: Mono,
     /// The time of this engine's batches.
     clock: Clock,
     /// `Clock::checked` at the last tick.
@@ -397,6 +399,7 @@ impl<E: NodeEngine> Node<E> {
             routing: Routing::new(dc, caps),
             memory: MemoryLevel::Normal,
             disks: Disks::default(),
+            slow_until: Mono(0),
             clock: Clock::default(),
             clock_checked: false,
             gate,
@@ -1200,9 +1203,7 @@ impl<E: NodeEngine> Node<E> {
         if second {
             self.next_status = sink.now.plus_ms(STATUS_MS);
             self.peers.close_idle(sink);
-            for node in self.peers.up().filter(|n| n.is_in(self.cfg.dc)) {
-                sink.peer.push((node, self.beat()));
-            }
+            self.send_beats(sink);
             self.ask_for_clocks(sink);
             self.correct_clock(sink);
             let groups: usize = self.groups.values().map(|g| g.ram_bytes()).sum();
@@ -1254,6 +1255,7 @@ impl<E: NodeEngine> Node<E> {
         let mut rebuild = Vec::new();
         let budget_ns = env.cfg.tune.admission_budget_ms.saturating_mul(1_000_000);
         let mut behind = false;
+        let mut slow = false;
         let mut closed = Vec::new();
         for (id, g) in groups.iter_mut() {
             g.tick(second, &mut env, sink);
@@ -1265,8 +1267,10 @@ impl<E: NodeEngine> Node<E> {
                 rebuild.push(*id);
             }
             behind |= g.spare_copy_behind(sink.now, budget_ns);
+            slow |= g.disk_is_slow();
         }
         self.copies_behind = behind;
+        self.watch_disk(slow, sink);
         for (id, past) in closed {
             self.groups.remove(&id);
             self.uploads.forget(id);
@@ -1591,7 +1595,30 @@ impl<E: NodeEngine> Node<E> {
 
     /// What this engine tells the others of its DC once a second.
     fn beat<I>(&self) -> PeerMsg<I> {
-        PeerMsg::Beat { disk: self.disks.level(self.cfg.node), clock_ms: self.clock.server_ms(), periodic: !self.cfg.sync_on_commit }
+        let me = self.cfg.node;
+        PeerMsg::Beat { disk: self.disks.level(me), slow: self.disks.is_slow(me), clock_ms: self.clock.server_ms(), periodic: !self.cfg.sync_on_commit }
+    }
+
+    fn send_beats(&self, sink: &mut Sink<E>) {
+        for node in self.peers.up().filter(|n| n.is_in(self.cfg.dc)) {
+            sink.peer.push((node, self.beat()));
+        }
+    }
+
+    /// `slow`: a log write here waits for the disk for long. The others hear
+    /// of it at once: they may be about to hand their groups over to this one.
+    fn watch_disk(&mut self, slow: bool, sink: &mut Sink<E>) {
+        if slow {
+            self.slow_until = sink.now.plus_ms(SLOW_FOR_MS);
+        }
+        let slow = sink.now < self.slow_until;
+        if self.disks.set_slow(self.cfg.node, slow) {
+            match slow {
+                true => warn!(self.log, "ALARM: this engine's disk is slow, a log write waits for it"; "ms" => SLOW_MS),
+                false => info!(self.log, "this engine's disk is no longer slow"),
+            }
+            self.send_beats(sink);
+        }
     }
 
     /// A group here waits for another server's clock (`Group::needs_nobody`),
@@ -1652,9 +1679,10 @@ impl<E: NodeEngine> Node<E> {
         match msg {
             // `forwarded` learned the standby's address, all it is for.
             PeerMsg::Hello { .. } | PeerMsg::Standby { .. } => {}
-            PeerMsg::Beat { disk, clock_ms, periodic } => {
+            PeerMsg::Beat { disk, slow, clock_ms, periodic } => {
                 if from.is_in(self.cfg.dc) {
                     self.disks.set(from, disk);
+                    self.disks.set_slow(from, slow);
                     if self.periodic.set(from, periodic) {
                         self.sync_changed(from, periodic);
                     }
@@ -1986,6 +2014,7 @@ impl<E: NodeEngine> Node<E> {
             ToEngine::PeerGone { node } => {
                 self.peers.remove(node, sink);
                 self.disks.set(node, DiskSpace::Ok);
+                self.disks.set_slow(node, false);
             }
             ToEngine::DiskSpace(level) => {
                 if self.disks.set(self.cfg.node, level) {
@@ -3850,7 +3879,7 @@ mod tests {
             // This server's clock is a day ahead.
             let ahead = n.clock.time(Mono(0), 2 * day);
             let mut s = sink();
-            n.peer_msg(nid(2), PeerMsg::Beat { disk: DiskSpace::Ok, clock_ms: day, periodic: false }, &mut s);
+            n.peer_msg(nid(2), PeerMsg::Beat { disk: DiskSpace::Ok, slow: false, clock_ms: day, periodic: false }, &mut s);
             assert_eq!((s.wall_ms, n.clock.checked(s.now)), (ahead, false), "whose clock is that?");
             n.control(ToEngine::PeerAddr { node: nid(1), addr: "10.0.0.1:1".into() }, &mut s);
             n.control(ToEngine::PeerAddr { node: nid(2), addr: peer.into() }, &mut s);

@@ -338,7 +338,7 @@ fn a_second_servers_clock_does_not_stop_the_time_of_groups_that_were_there() {
         let clock_ms = c.w.now.0 / 1_000_000;
         let peer = c.w.connect_test(0, Listener::Peer);
         c.w.send_test(peer, &to_bytes(&PeerMsg::Hello { node: nid(2), addr: String::new() }));
-        c.w.send_test(peer, &to_bytes(&PeerMsg::Beat { disk: DiskSpace::Ok, clock_ms, periodic: false }));
+        c.w.send_test(peer, &to_bytes(&PeerMsg::Beat { disk: DiskSpace::Ok, slow: false, clock_ms, periodic: false }));
         c.run_until(10_000, |_, _| false);
         assert!(matches!(c.ask(0, n, send(k, n)), KvReply::Done { .. }), "{}", c.w.describe());
         let late = (c.w.now.0 / 1_000_000 + HOUR).abs_diff(c.w.nodes[0].leader_state(G1).expect("it leads").last_time().0);
@@ -368,7 +368,7 @@ fn hear_second_server(c: &mut Lone, ahead_ms: u64) {
     let peer = c.w.connect_test(0, Listener::Peer);
     let clock_ms = c.w.now.0 / 1_000_000 + ahead_ms;
     c.w.send_test(peer, &to_bytes(&PeerMsg::Hello { node: nid(2), addr: String::new() }));
-    c.w.send_test(peer, &to_bytes(&PeerMsg::Beat { disk: DiskSpace::Ok, clock_ms, periodic: false }));
+    c.w.send_test(peer, &to_bytes(&PeerMsg::Beat { disk: DiskSpace::Ok, slow: false, clock_ms, periodic: false }));
 }
 
 /// How far the time of the newest batch of `g` on node 1 is ahead of the true

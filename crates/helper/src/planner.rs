@@ -1543,8 +1543,10 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     async fn execute(&self, d: &Decision, view: &ClusterView) -> Result<String, String> {
         let deadline = Instant::now() + self.mover.step_timeout;
         match d {
+            // Once: a leader refuses for as long as the other disk is slow,
+            // and the next round decides anew.
             Decision::Transfer { group, to } => {
-                cluster::step(&self.mover.cluster, *group, &Admin::TransferLeader { group: *group, to: *to }, deadline).await.map(|()| "done".into())
+                cluster::step(&self.mover.cluster, *group, &Admin::TransferLeader { group: *group, to: *to }, Instant::now()).await.map(|()| "done".into())
             }
             Decision::Move { vshard, to, .. } => self.mover.move_vshard(*vshard, *to).await.map(|o| format!("{o:?}")),
             Decision::Dedicate { vshard, .. } => dedicate(&self.mover, view, *vshard, self.cfg.voters, deadline).await.map(|g| format!("now alone in group {}", g.0)),
@@ -3369,6 +3371,24 @@ pub(crate) mod tests {
         assert_eq!(new_steps(&d), vec![]);
         d.round(1_001 + after).await.unwrap();
         assert_eq!(new_steps(&d), vec![Admin::JoinGroup { group: dc1(1) }, change(&[1, 2, 3], &[4])]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_transfer_does_not_hold_up_the_round() {
+        let mut c = fake();
+        c.statuses = (1..=3).map(|n| (NodeId(n), vec![status(1, if n == 1 { Role::Leader } else { Role::Keeper }, 1, 100)])).collect();
+        let refused = Admin::TransferLeader { group: dc1(1), to: NodeId(2) };
+        lock(&c.refuse).push(refused.clone());
+        let (_tx, rx) = plinth_directory::static_view(view_for(&c));
+        let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(60) };
+        let d = Driver::new(m, rx.clone(), NodeId(7), cfg());
+        let view = rx.borrow().clone();
+        let transfer = Decision::Transfer { group: dc1(1), to: NodeId(2) };
+        let done = tokio::time::timeout(Duration::from_secs(5), d.execute(&transfer, &view)).await.expect("tried for long");
+        assert!(done.is_err_and(|e| e.contains("refused")));
+        lock(&d.mover.cluster.refuse).clear();
+        assert_eq!(d.execute(&transfer, &view).await, Ok("done".into()));
+        assert_eq!(d.mover.cluster.steps(), vec![refused]);
     }
 
     #[tokio::test]

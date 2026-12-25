@@ -1745,6 +1745,17 @@ the disk is really full, and its engine then ends, as a server that died; it
 runs again once there is space. An engine without its helper keeps the last
 level it was told.
 
+**A slow disk.** A leader applies only what its own log holds on disk, so one
+whose disk hangs answers no write, also of those the other voters committed.
+Once a committed entry has waited two seconds for the leader's own disk, it
+hands the group to a caught-up voter, at most every ten seconds. An engine
+where any log write waits a second calls its disk slow (`ALARM`) and tells the
+others (`PeerMsg::Beat`); that lasts until a minute after the last such write.
+No leader hands over to a slow disk for this, nor when the planner evens the
+leaders out (`Admin::TransferLeader` is refused), so with every disk slow the
+groups stay where they are instead of going round. The waits are counted in
+ticks: a process that stood still did not wait for its disk.
+
 ## Members that come, forget and go
 
 **A new voter is a learner first.** `Admin::ChangeMembers` with a voter that
