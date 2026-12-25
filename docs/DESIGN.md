@@ -1400,7 +1400,10 @@ new home in order. While the old home cannot be reached, both wait for it.
 **Held entries.** The source holds bounced entries, in order, under their key
 or vshard, with later entries for that key behind them. Every second, and at
 once on a map change, the leader proposes `Requeue` for held keys whose group
-now serves them; the first per key goes out marked `unblocks`. In a move,
+now serves them; the first per key goes out marked `unblocks`. One `Requeue`
+moves at most 4,096 entries, so a data centre that comes back after hours
+stops no loop: what it leaves keeps its place, behind an entry that bounces
+again and before new ones, and the next one follows once it applied. In a move,
 entries already sequenced stay on the old group's stream, and the new group
 holds the unit's new entries until the old group answers `Drained`. Its leader
 answers as it does a read, under its lease or after a ReadIndex round: one

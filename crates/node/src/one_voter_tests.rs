@@ -843,6 +843,30 @@ fn units_held_for_a_dc_that_is_away_are_not_walked_for_every_batch() {
     }
 }
 
+/// Many credits held for one vshard of a DC that is back: they go in parts,
+/// one right after the other and not one each second.
+#[test]
+fn a_long_list_of_held_entries_goes_part_after_part() {
+    const HELD: u64 = 40_000;
+    let (a, b) = (key(42), key(43));
+    let (mut c, ga, _) = two_dcs(&[a, b], vec![(far(9), "dead:9".into())]);
+    assert!(matches!(c.ask(0, 1, send(a, 1)), KvReply::Done { .. }));
+    assert!(matches!(c.ask(1, 2, send(b, 1)), KvReply::Done { .. }));
+    let held = |w: &mut TestWorld<Kv>| w.nodes[0].leader_state(ga).map_or(0, |s| s.sh.outbox.tally.held_total());
+    let leader = c.w.nodes[0].groups.get_mut(&ga).and_then(|g| g.leader_mut()).expect("leads");
+    for _ in 0..HELD {
+        let to = KeyAt { key: b, dc: DcId(2) };
+        leader.state_mut().sh.outbox.enqueue(a, to, None, plinth_kvtest::KvItem::Refund { amount: 1 }, &mut Vec::new());
+    }
+    let door = c.w.addrs[1].clone();
+    c.w.control(c.helpers[0], &ToEngine::Dc { dc: DcId(2), doors: vec![(far(2), door)] });
+    assert!(c.run_until(10_000, |w, _| held(w) < HELD), "not located: {}", c.w.describe());
+    let at = c.w.now;
+    assert!(c.run_until(20_000, |w, _| held(w) == 0), "still held: {}", held(&mut c.w));
+    let took = c.w.now.since(at) / 1_000_000;
+    assert!(took < 1_500, "all were let go after {took} ms");
+}
+
 /// Credits held behind those still on their way to the vshard's old group in
 /// a DC that is away: each has an owner, so nothing is asked, and they are
 /// looked at once a second. One whose owner is not known any more is asked

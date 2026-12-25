@@ -114,7 +114,13 @@ impl<E: ShellEngine> State<E> {
         // The old group could let a key go only once its last home was
         // drained, so nothing of it waits for that any more. Behind the bases
         // just set, or its destinations would take the entries for old ones.
-        let keys = left.iter().map(|l| (HeldKey::Src(MoveUnit::Key(l.key)), None)).collect();
+        let keys: Vec<_> = left.iter().map(|l| (HeldKey::Src(MoveUnit::Key(l.key)), None)).collect();
+        for (key, _) in &keys {
+            // What does not go now goes with the leader's next `Requeue`.
+            if let Some(h) = self.sh.outbox.streams.held.get_mut(key) {
+                h.from = None;
+            }
+        }
         self.sh.outbox.requeue(&Requeue { keys }, &mut fx.outbox);
         if to == self.sh.group {
             self.sh.left = Vec::new();

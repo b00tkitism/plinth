@@ -1858,6 +1858,7 @@ impl<E: NodeEngine> Leader<E> {
                     self.begin_snapshot(sink);
                 }
             }
+            Waiter::Requeue => self.requeue_now = true,
             Waiter::Invalidate(name) => {
                 self.invalidating.remove(&name);
             }
@@ -3062,7 +3063,7 @@ impl<E: NodeEngine> Leader<E> {
         let retargeting = &self.retargeting;
         let group_of = |dc, v| usable(retargeting, routing.dest_group(dc, v).or_else(|| located_group(routing, located, dc, v))?);
         if let Some(cmd) = self.state.requeue_due(group_of, &drained, REQUEUE_KEYS_MAX) {
-            self.propose(cmd, Waiter::Nobody, raw, env, sink);
+            self.propose(cmd, Waiter::Requeue, raw, env, sink);
         }
         if !ask {
             return;

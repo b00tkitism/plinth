@@ -923,35 +923,44 @@ impl<E: ShellEngine> State<E> {
     /// `drained` (its old group said so) and served here. An inactive
     /// import keeps its key: nothing is held under it yet, and a live
     /// move's delta import checks it (the source is drained once it
-    /// freezes, before the delta). At most `max` keys.
+    /// freezes, before the delta). At most `max` keys, and no more than one
+    /// `Requeue` takes: the next one goes on.
     pub fn requeue_due(
         &self,
         group_of: impl Fn(DcId, VShardId) -> Option<GroupId>,
         drained: &[MoveUnit],
         max: usize,
     ) -> Option<E::Cmd> {
-        let me = self.sh.me();
-        let keys: Vec<(HeldKey, Option<GroupId>)> = self
-            .sh.outbox.streams
-            .held
-            .iter()
+        let streams = &self.sh.outbox.streams;
+        let mut room = outbox::REQUEUE_MAX;
+        let mut keys = Vec::new();
+        for (k, h) in &streams.held {
+            if keys.len() >= max || room == 0 {
+                break;
+            }
             // Entries a bounce waits for are still on the way (`Held::wait`).
-            .filter(|(_, h)| !self.sh.outbox.streams.waits(h))
-            .filter_map(|(k, h)| match *k {
-                HeldKey::Src(u) => (drained.contains(&u) && self.unit_served(u)).then_some((*k, None)),
+            if streams.waits(h) {
+                continue;
+            }
+            let group = match *k {
+                HeldKey::Src(u) if h.from.is_some() && !(drained.contains(&u) && self.unit_served(u)) => continue,
+                HeldKey::Src(_) => None,
                 HeldKey::Dst(dc, u) => {
                     let v = match u {
                         MoveUnit::VShard(v) => v,
                         MoveUnit::Key(b) => b.vshard(),
                     };
-                    let g = group_of(dc, v)?;
-                    let streams = &self.sh.outbox.streams;
-                    let blocked = h.iter().any(|e| streams.pending_on(me, e.to).is_some_and(|p| p != g));
-                    (!blocked).then_some((*k, Some(g)))
+                    let Some(g) = group_of(dc, v) else { continue };
+                    let elsewhere = |e: &streams::HeldEntry<_>| streams.pending_on(self.sh.me(), e.to).is_some_and(|p| p != g);
+                    if h.iter().take(room).any(elsewhere) {
+                        continue;
+                    }
+                    Some(g)
                 }
-            })
-            .take(max)
-            .collect();
+            };
+            room -= h.len().min(room);
+            keys.push((*k, group));
+        }
         (!keys.is_empty()).then(|| CoreCmd::Requeue(Requeue { keys }).into())
     }
 

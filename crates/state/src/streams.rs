@@ -101,7 +101,7 @@ impl OutboxTally {
     }
 
     /// Every held entry.
-    pub(crate) fn held_total(&self) -> u64 {
+    pub fn held_total(&self) -> u64 {
         self.held_total
     }
 
@@ -451,6 +451,9 @@ pub struct HeldEntry<I> {
     pub to: KeyAt,
     /// The group it goes to (`None`: not known; the leader's map says).
     pub group: Option<GroupId>,
+    /// It bounced, with nothing older of its key: it opens the key at the
+    /// destination again (`StreamEntry::unblocks`).
+    pub unblocks: bool,
     /// What to do.
     pub item: I,
 }
@@ -463,19 +466,25 @@ impl<I> HeldEntry<I> {
 }
 
 /// The held entries of one key, in the order they must leave: first the
-/// ones that bounced (in stream order), then the ones held when they were
-/// made or requeued. A bounced entry is always older than every entry held
-/// behind its key, so it goes in front of them (order).
+/// ones that bounced (in stream order), then what a `Requeue` left of them,
+/// then the ones held when they were made or requeued. A bounced entry is
+/// always older than every entry held behind its key, so it goes in front of
+/// them (order).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held<I> {
     /// For a `Src` key: the group the unit came from (asked whether it is
-    /// drained). `None` for `Dst` keys.
+    /// drained). `None` for `Dst` keys, and once it is: a `Requeue` moved
+    /// the first entries, the rest goes too.
     pub from: Option<GroupId>,
     /// For a `Src` key: `(crc, len)` of the export imported last, the base
     /// or its delta (`State::imported`).
     pub object: Option<(u32, u64)>,
     /// Bounced entries, in stream order.
     pub bounced: VecDeque<HeldEntry<I>>,
+    /// What the last `Requeue` had no room for, or had to hold again.
+    /// Entries it moved may bounce again: those go into `bounced`, before
+    /// these.
+    pub next: VecDeque<HeldEntry<I>>,
     /// Entries held when made or requeued, in order.
     pub later: VecDeque<HeldEntry<I>>,
     /// Per stream its bounced entries came back from: the stream's last
@@ -488,20 +497,46 @@ pub struct Held<I> {
 
 impl<I> Default for Held<I> {
     fn default() -> Self {
-        Self { from: None, object: None, bounced: VecDeque::new(), later: VecDeque::new(), wait: Vec::new() }
+        Self { from: None, object: None, bounced: VecDeque::new(), next: VecDeque::new(), later: VecDeque::new(), wait: Vec::new() }
     }
 }
 
 impl<I> Held<I> {
     /// The entries in the order they leave.
     pub fn iter(&self) -> impl Iterator<Item = &HeldEntry<I>> {
-        self.bounced.iter().chain(self.later.iter())
+        self.bounced.iter().chain(&self.next).chain(&self.later)
     }
 
     /// Number of entries.
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.bounced.len() + self.later.len()
+        self.bounced.len() + self.next.len() + self.later.len()
+    }
+
+    /// Take the first `max` entries out.
+    pub(crate) fn take(&mut self, max: usize) -> Vec<HeldEntry<I>> {
+        let mut out = Vec::with_capacity(max.min(self.len()));
+        for q in [&mut self.bounced, &mut self.next, &mut self.later] {
+            let n = q.len().min(max - out.len());
+            out.extend(q.drain(..n));
+            fit_queue(q);
+        }
+        out
+    }
+
+    /// After a `Requeue` took entries out: `again` had to be held again, in
+    /// front of what is left. O(`again`), unless a second long run bounced
+    /// since the last `Requeue`.
+    pub(crate) fn put_back(&mut self, again: VecDeque<HeldEntry<I>>) {
+        let mut front = std::mem::take(&mut self.bounced);
+        if front.is_empty() {
+            front = std::mem::take(&mut self.next);
+        } else {
+            front.append(&mut self.next);
+        }
+        for e in again.into_iter().rev() {
+            front.push_front(e);
+        }
+        self.next = front;
     }
 }
 
@@ -580,8 +615,8 @@ impl<I> Default for Streams<I> {
 }
 
 /// Smallest encoded held entry besides its item: src option 1, key at 11,
-/// group option 1.
-const HELD_SHELL_MIN: usize = 13;
+/// group option 1, unblocks 1.
+const HELD_SHELL_MIN: usize = 14;
 
 /// True if stream `k` has group `g` at either end.
 #[inline]
@@ -691,7 +726,7 @@ impl<I> Streams<I> {
             for (k, _) in &mut h.wait {
                 *k = renamed(*k, from, to);
             }
-            for e in h.bounced.iter_mut().chain(h.later.iter_mut()) {
+            for e in h.bounced.iter_mut().chain(&mut h.next).chain(&mut h.later) {
                 if e.group == Some(from) {
                     e.group = Some(to);
                 }
@@ -862,13 +897,11 @@ impl<I> Streams<I> {
                 put_u32(o, *crc);
                 put_u64(o, *len);
             });
-            put_len(out, h.bounced.len());
-            for e in &h.bounced {
-                put_held_entry::<C>(out, e);
-            }
-            put_len(out, h.later.len());
-            for e in &h.later {
-                put_held_entry::<C>(out, e);
+            for q in [&h.bounced, &h.next, &h.later] {
+                put_len(out, q.len());
+                for e in q {
+                    put_held_entry::<C>(out, e);
+                }
             }
             put_vec(out, &h.wait, |o, (k, seq)| {
                 put_stream_key(o, *k);
@@ -915,15 +948,16 @@ impl<I> Streams<I> {
             s.inbound.insert(k, InStream { applied, bounced, drop_at, blocked, epoch });
         }
         s.recount_blocked();
-        let n = d.len("held", 15)?;
+        // Key 4, two options 1, three lists and `wait` 4.
+        let n = d.len("held", 22)?;
         for _ in 0..n {
             let k = get_held_key(d)?;
             let from = d.option(|d| Ok(GroupId(d.u64()?)))?;
             let object = d.option(|d| Ok((d.u32()?, d.u64()?)))?;
-            let bounced = d.vec("held bounced", HELD_SHELL_MIN + C::MIN_BYTES, get_held_entry::<C>)?.into();
-            let later = d.vec("held later", HELD_SHELL_MIN + C::MIN_BYTES, get_held_entry::<C>)?.into();
+            let mut entries = |what| Ok(d.vec(what, HELD_SHELL_MIN + C::MIN_BYTES, get_held_entry::<C>)?.into());
+            let (bounced, next, later) = (entries("held bounced")?, entries("held next")?, entries("held later")?);
             let wait = d.vec("held wait", STREAM_KEY_BYTES + 8, |d| Ok((get_stream_key(d)?, StreamSeq(d.u64()?))))?;
-            s.held.insert(k, Held { from, object, bounced, later, wait });
+            s.held.insert(k, Held { from, object, bounced, next, later, wait });
         }
         let n = d.len("marks", 15)?;
         for _ in 0..n {
@@ -983,6 +1017,7 @@ fn put_held_entry<C: ItemCodec>(out: &mut Vec<u8>, e: &HeldEntry<C::Item>) {
     put_option(out, &e.src, |o, k| put_key(o, *k));
     put_key_at(out, e.to);
     put_option(out, &e.group, |o, g| put_u64(o, g.0));
+    put_bool(out, e.unblocks);
     C::put(&e.item, out);
 }
 
@@ -991,6 +1026,7 @@ fn get_held_entry<C: ItemCodec>(d: &mut Dec<'_>) -> Result<HeldEntry<C::Item>, D
         src: d.option(get_key)?,
         to: get_key_at(d)?,
         group: d.option(|d| Ok(GroupId(d.u64()?)))?,
+        unblocks: d.bool()?,
         item: C::get(d)?,
     })
 }
@@ -1074,7 +1110,7 @@ pub fn entry<I>(seq: u64, item: I) -> StreamEntry<I> {
 /// One held entry for key 9 in DC 2 (test samples).
 #[cfg(any(test, feature = "testkit"))]
 pub fn held<I>(src: Option<u64>, group: Option<u64>, item: I) -> HeldEntry<I> {
-    HeldEntry { src: src.map(|id| Key::new(0, id)), to: KeyAt { key: Key::new(0, 9), dc: DcId(2) }, group: group.map(GroupId), item }
+    HeldEntry { src: src.map(|id| Key::new(0, id)), to: KeyAt { key: Key::new(0, 9), dc: DcId(2) }, group: group.map(GroupId), unblocks: false, item }
 }
 
 /// Group 1's streams with every part filled (out, spilled, inbound with a
@@ -1098,7 +1134,8 @@ pub fn pin_sample<I: Clone>(item: I) -> Streams<I> {
     let inbound = StreamKey { src_dc: DcId(2), src_group: GroupId(7), dst_dc: DcId(1), dst_group: GroupId(1) };
     s.inbound.insert(inbound, InStream { applied: StreamSeq(4), bounced: vec![receipt(4)], epoch: 3, ..Default::default() });
     let mut h = Held::default();
-    h.bounced.push_back(held_entry(Some(1), Some(3)));
+    h.bounced.push_back(HeldEntry { unblocks: true, ..held_entry(Some(1), Some(3)) });
+    h.next.push_back(held_entry(Some(2), None));
     h.later.push_back(held_entry(None, None));
     s.held.insert(HeldKey::Dst(DcId(2), MoveUnit::Key(Key::new(0, 9))), h);
     s.held.insert(HeldKey::Src(MoveUnit::VShard(VShardId(4))), Held { from: Some(GroupId(5)), object: Some((7, 90)), ..Held::default() });
@@ -1146,11 +1183,11 @@ mod tests {
         assert_eq!(t.ram((DcId(2), GroupId(2))), 1);
         assert_eq!(t.disk((DcId(2), GroupId(3))), 1);
         assert_eq!(t.held((DcId(2), GroupId(3))), 1);
-        assert_eq!(t.held((DcId(2), UNKNOWN_GROUP)), 1, "a held entry of no known group");
-        assert_eq!(t.held_total(), 2);
+        assert_eq!(t.held((DcId(2), UNKNOWN_GROUP)), 2, "held entries of no known group");
+        assert_eq!(t.held_total(), 3);
         assert_eq!(t.segments_of(GroupId(1)), vec![LogIndex(9)]);
         assert!(s.fixed_ram() > 0);
-        assert_eq!(s.held.values().map(Held::len).sum::<usize>(), 2);
+        assert_eq!(s.held.values().map(Held::len).sum::<usize>(), 3);
     }
 
     #[test]

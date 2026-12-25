@@ -189,7 +189,9 @@ pub enum HeldKey {
 // CONTRACT: added (streams per group pair).
 /// Put held outbox entries back on streams, in order (proposed by the
 /// leader on its 1 s tick and when the map changes). Each key's entries are
-/// routed again one by one: one that still cannot go is held again.
+/// routed again one by one: one that still cannot go is held again. One
+/// command moves a bounded number of entries, and the leader proposes the
+/// next once it applied.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Requeue {
     /// The keys, each with the group its entries go to now (from the

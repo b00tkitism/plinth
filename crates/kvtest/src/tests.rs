@@ -1641,6 +1641,36 @@ fn a_unit_whose_entries_wait_for_its_last_move_is_not_frozen_again() {
     }
 }
 
+/// More entries wait for a unit's old group than one `Requeue` moves. Once
+/// that group said that it is drained, all of them go, part after part: it
+/// is not asked again, and they need no answer of it.
+#[test]
+fn a_drained_units_entries_all_go_after_one_answer() {
+    const HELD: u32 = 10_000;
+    let unit = MoveUnit::Key(key(3));
+    let mut far = H::of(GroupId::in_dc(DcId(2), 1).unwrap(), DcId(2));
+    far.put(3, 1, None);
+    let mut h = H::new();
+    move_in(&mut far, &mut h, unit, 2);
+    for n in 0..HELD {
+        let to = KeyAt { key: key(100 + u64::from(n % 5)), dc: DC };
+        h.s.sh.outbox.enqueue(key(3), to, Some(OTHER), KvItem::Refund { amount: u64::from(n) }, &mut Vec::new());
+    }
+    assert!(h.s.requeue_due(|_, _| None, &[], 16).is_none(), "the old group did not answer yet");
+    let mut drained = vec![unit];
+    let mut parts = 0;
+    while let Some(requeue) = h.s.requeue_due(|_, _| None, &std::mem::take(&mut drained), 16) {
+        h.one(requeue);
+        // A restart in between changes nothing.
+        h = restored_as(&mut h, G);
+        parts += 1;
+    }
+    assert!((3..10).contains(&parts), "{parts} parts");
+    assert!(h.s.held_keys().is_empty());
+    let sent = &h.s.sh.outbox.streams.out[&sk(G, OTHER)].entries;
+    assert!(sent.iter().map(|e| e.entry.item.clone()).eq((0..HELD).map(|n| KvItem::Refund { amount: u64::from(n) })), "in order");
+}
+
 // ----- a key that left and came back --------------------------------------
 
 /// A group for `unit` to move to: one of another DC for a key, a new one of
