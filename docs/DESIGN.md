@@ -1159,7 +1159,8 @@ position of an ask is served, in this order:
   the feed off is crossed a segment an ask. While S3 fails, or leaves a
   request unanswered for 5 s, the positions go to the leader instead, but
   for one read at a time, after 10 ms doubling to 1 s, that tries whether S3
-  answers again;
+  answers again. A segment the relay keeps a copy of is read from that
+  whatever S3 does, and such a read is no sign that S3 answers;
 - **from the leader**, as the last resort: one position per group at a
   time on its *back* connection, asked at once, and its answer kept for
   every consumer at that position.

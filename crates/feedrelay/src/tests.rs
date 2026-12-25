@@ -196,10 +196,11 @@ impl World {
                         }
                         In::Read { ask, result: Ok(self.leader_answer(&from)) }
                     }
-                    Out::Fetch { req, owner, seg, offset, len } => {
+                    Out::Fetch { req, ask, owner, seg, offset, len } => {
+                        assert!(ask, "S3 answers here");
                         self.fetches.push((owner, seg));
                         let cut = |b: &Vec<u8>| b[(offset as usize).min(b.len())..((offset + u64::from(len)) as usize).min(b.len())].to_vec();
-                        In::Fetched { req, result: Ok(self.s3.get(&(owner, seg)).map(cut)) }
+                        In::Fetched { req, asked: true, result: Ok(self.s3.get(&(owner, seg)).map(cut)) }
                     }
                     Out::List { req, owner, after, below } => {
                         self.lists.push((after, below));
@@ -1459,7 +1460,7 @@ fn a_slow_read_delays_the_others_a_moment_and_is_kept() {
         Out::Fetch { req, offset, len, .. } => {
             fetches += 1;
             let from = *offset as usize;
-            Some(In::Fetched { req: *req, result: Ok(Some(bytes[from..(from + *len as usize).min(bytes.len())].to_vec())) })
+            Some(In::Fetched { req: *req, asked: true, result: Ok(Some(bytes[from..(from + *len as usize).min(bytes.len())].to_vec())) })
         }
         Out::List { .. } => panic!("listed again"),
         _ => None,
@@ -1527,10 +1528,11 @@ fn a_position_s3_hangs_for_is_served_by_the_leader() {
         let mut hung = Vec::new();
         let mut run = |r: &mut Relay, now: u64, out: Vec<Out>| {
             let got = drive(r, now, out, &mut |o| match o {
+                Out::Fetch { req, ask: false, .. } => Some(In::Fetched { req: *req, asked: false, result: Ok(None) }),
                 // Hangs for the first two, then has no such object.
                 Out::List { req, .. } | Out::Fetch { req, .. } => {
                     hung.push(*req);
-                    (hung.len() > 2).then_some(In::Fetched { req: *req, result: Ok(None) })
+                    (hung.len() > 2).then_some(In::Fetched { req: *req, asked: true, result: Ok(None) })
                 }
                 o => stored(o).or_else(|| l.answer(o)),
             });
@@ -1562,15 +1564,93 @@ fn a_position_s3_hangs_for_is_served_by_the_leader() {
         // leader may have stored more meanwhile); the first request's late
         // answer changes nothing.
         let mut out = Vec::new();
-        r.handle(In::Fetched { req: asked[0], result: Ok(None) }, now, &mut out);
+        r.handle(In::Fetched { req: asked[0], asked: true, result: Ok(None) }, now, &mut out);
         assert_eq!(out, vec![], "nobody's");
-        r.handle(In::Fetched { req: asked[1], result: Ok(None) }, now, &mut out);
+        r.handle(In::Fetched { req: asked[1], asked: true, result: Ok(None) }, now, &mut out);
         let (got, asked) = run(&mut r, now, out);
         assert_eq!((got, asked.len()), (vec![(4, records(G1))], 3));
         let out = asks(&mut r, now, 6, &[FeedPos { offset: at.offset + 2, ..tries }], 0);
         let (got, asked) = run(&mut r, now, out);
         assert_eq!((got, asked.len()), (vec![(6, records(G1))], 4), "S3 is used again");
     }
+}
+
+/// S3 hangs while a consumer reads a segment the relay keeps a copy of:
+/// that consumer goes on, without the leader, and what it reads tells
+/// nothing of S3, so the others are served by their leader at once, but for
+/// the one read that tries S3.
+#[test]
+fn a_kept_copy_is_read_whatever_s3_does_and_is_no_sign_of_it() {
+    let wr = three_closed();
+    let segs: Vec<LogIndex> = wr.segs.keys().copied().collect();
+    let kept = at(FeedPos { seg: segs[0], ..FeedPos::start(G1) }).pos;
+    let mut r = relay(&[(G1, None), (G2, None)]);
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    let mut hung = 0;
+    let mut run = |r: &mut Relay, now: u64, out: Vec<Out>| {
+        let got = drive(r, now, out, &mut |o| match o {
+            Out::Info { ask, groups, .. } => {
+                let info = |g: &GroupId| if *g == G1 { wr.info(segs[2].0) } else { FeedInfo { stored: LogIndex(9), ..info_of(*g) } };
+                Some(In::Info { ask: *ask, result: Ok((groups.iter().map(info).collect(), vec![])) })
+            }
+            Out::Fetch { req, owner: G1, seg, offset, len, .. } => {
+                let from = *offset as usize;
+                let bytes = &wr.segs[seg];
+                Some(In::Fetched { req: *req, asked: false, result: Ok(Some(bytes[from..(from + *len as usize).min(bytes.len())].to_vec())) })
+            }
+            Out::Fetch { req, ask: false, .. } => Some(In::Fetched { req: *req, asked: false, result: Ok(None) }),
+            Out::Fetch { .. } | Out::List { .. } => {
+                hung += 1;
+                None
+            }
+            Out::Read { from, .. } if from[0].pos.group == G1 => panic!("the leader is asked for what is kept: {o:?}"),
+            o => l.answer(o),
+        });
+        (got.into_iter().map(|(conn, a)| (conn, chunks(&a)[0].records.len())).collect::<Vec<_>>(), hung)
+    };
+    let out = asks(&mut r, 0, 1, &[p(G2, 3)], 0);
+    assert_eq!(run(&mut r, 0, out), (vec![], 1), "S3 may answer yet");
+    let out = tick(&mut r, S3_WAIT_MS);
+    assert_eq!(run(&mut r, S3_WAIT_MS, out), (vec![(1, 1)], 1), "the leader's");
+    let now = S3_WAIT_MS + BACKOFF_MIN_MS;
+    let of_segment = |r: &mut Relay, conn| asks(r, now, conn, &[kept], 0);
+    let out = of_segment(&mut r, 2);
+    let (read, _) = run(&mut r, now, out);
+    assert!(read.len() == 1 && read[0].1 > 0, "{read:?}");
+    // The next one tries S3: what was read before was no try.
+    let out = asks(&mut r, now, 3, &[p(G2, 4)], 0);
+    assert_eq!(run(&mut r, now, out), (vec![], 2));
+    for (conn, offset) in [(4, 5), (5, 6)] {
+        let out = asks(&mut r, now, conn, &[p(G2, offset)], 0);
+        assert_eq!(run(&mut r, now, out), (vec![(conn, 1)], 2), "the leader's at once");
+        let out = of_segment(&mut r, 2);
+        assert_eq!(run(&mut r, now, out), (read.clone(), 2), "from the copy, while another read tries S3");
+    }
+}
+
+/// A kept copy that cannot be read is the leader's to replace, and no fault
+/// of S3: the next position is read from S3.
+#[test]
+fn a_kept_copy_that_cannot_be_read_does_not_count_against_s3() {
+    let mut r = relay(&[(G1, None)]);
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    let mut fetches = Vec::new();
+    let mut run = |r: &mut Relay, conn: u64| {
+        let out = asks(r, 0, conn, &[p(G1, conn)], 0);
+        drive(r, 0, out, &mut |o| match o {
+            Out::Info { ask, .. } => Some(In::Info { ask: *ask, result: Ok((vec![FeedInfo { stored: LogIndex(9), ..info_of(G1) }], vec![])) }),
+            Out::Fetch { req, ask, .. } => {
+                fetches.push(*ask);
+                Some(In::Fetched { req: *req, asked: false, result: Err("bad disk".into()) })
+            }
+            o => l.answer(o),
+        })
+    };
+    for conn in 1..=3 {
+        let got = run(&mut r, conn);
+        assert_eq!(chunks(&got[0].1), [records_to(G1, &[10], 10, true)]);
+    }
+    assert_eq!(fetches, [true, true, true]);
 }
 
 /// The leader cannot read G2's position now: the answers of the groups

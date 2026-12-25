@@ -199,11 +199,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                         self.relay_send(ask, node, Link::of(lane), request);
                     }
                     Out::Info { ask, node, groups } => self.relay_send(ask, node, Link::Info, CoreRequest::FeedInfo { groups }),
-                    Out::Fetch { req, owner, seg, offset, len } => {
+                    // Its process keeps no copy here.
+                    Out::Fetch { req, ask: false, .. } => queue.push_back(In::Fetched { req, asked: false, result: Ok(None) }),
+                    Out::Fetch { req, ask: true, owner, seg, offset, len } => {
                         let key = self.relay_key(owner, seg);
                         let cut = |b: &Vec<u8>| b[(offset as usize).min(b.len())..(offset as usize).saturating_add(len as usize).min(b.len())].to_vec();
                         let found = self.s3.get(&key).map(cut);
-                        self.relay_s3(found, |result| In::Fetched { req, result });
+                        self.relay_s3(found, |result| In::Fetched { req, asked: true, result });
                     }
                     Out::List { req, owner, after, below } => {
                         let found = self.relay_list(owner, after, below);

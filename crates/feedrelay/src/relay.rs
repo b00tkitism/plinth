@@ -27,8 +27,9 @@
 //!    next, so a long stretch is crossed a segment an ask. A position is
 //!    read once for every part at it; what a read finds after its asks were
 //!    answered is kept in the cache for the next. While S3 fails, or does
-//!    not answer within `S3_WAIT_MS`, the leader is asked instead (`S3`),
-//!    whose disk holds the segments of the last days.
+//!    not answer within `S3_WAIT_MS`, the leader, whose disk holds the
+//!    segments of the last days, is asked for what no copy kept here holds
+//!    (`S3`).
 //! 5. **Leader.** Anything else is asked of the group's leader, at most
 //!    one position per group and lane at a time (`Lane::Back`,
 //!    `Lane::Slow`), and its answer is kept for every part at that position.
@@ -219,10 +220,14 @@ pub enum In {
         node: NodeId,
     },
     /// `Out::Fetch` finished: the bytes (fewer at the object's end), or
-    /// `None` if S3 has no such object.
+    /// `None` if S3 has no such object, or was not to be asked and no copy is
+    /// kept.
     Fetched {
         /// Request.
         req: u64,
+        /// S3 was asked: the result is its answer. (Not if a kept copy of
+        /// the segment was read.)
+        asked: bool,
         /// Bytes.
         result: Result<Option<Vec<u8>>, String>,
     },
@@ -274,10 +279,13 @@ pub enum Out {
         /// Groups.
         groups: Vec<GroupId>,
     },
-    /// Read `len` bytes at `offset` of `owner`'s warm segment `seg` in S3.
+    /// Read `len` bytes at `offset` of `owner`'s warm segment `seg`, from a
+    /// copy kept here or from S3.
     Fetch {
         /// Request.
         req: u64,
+        /// S3 may be asked; if not, only a kept copy is read.
+        ask: bool,
         /// The group that wrote it.
         owner: GroupId,
         /// Segment.
@@ -341,26 +349,43 @@ struct Info {
 type PartId = (u64, u64, usize);
 
 /// Whether S3 answers. After a failure it is left alone for a while
-/// (`backoff`), then one read tries it: it is used again once one succeeds.
+/// (`backoff`), then one read tries it: it is used again once it answers one.
 #[derive(Default)]
 struct S3 {
-    /// Failures since a read last succeeded.
+    /// Failures since it last answered.
     fails: u32,
     /// Until then the leaders are asked in its place.
     until: u64,
 }
 
+/// Whether a job may ask S3.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    /// It answers.
+    Yes,
+    /// It failed before: this job is the one that tries it.
+    Try,
+    /// No: only copies kept here are read, and the rest is the leader's.
+    No,
+}
+
 impl S3 {
-    /// True if a read may go to S3 now. If it failed before, the read is the
-    /// one that tries it, and the others are the leaders' until that ends.
-    fn usable(&mut self, now: u64) -> bool {
-        if self.fails > 0 {
-            if now < self.until {
-                return false;
-            }
-            self.until = now + S3_WAIT_MS;
+    /// Whether a job that begins now may ask S3. If S3 failed before, the job
+    /// is the one that tries it, and the others leave it alone until that ends.
+    fn usable(&mut self, now: u64) -> Use {
+        if self.fails == 0 {
+            return Use::Yes;
         }
-        true
+        if now < self.until {
+            return Use::No;
+        }
+        self.until = now + S3_WAIT_MS;
+        Use::Try
+    }
+
+    /// The job that was to try S3 did not ask it: the next may.
+    fn untried(&mut self, now: u64) {
+        self.until = now;
     }
 
     fn failed(&mut self, now: u64) {
@@ -553,6 +578,7 @@ struct Job {
     began: u64,
     /// The S3 request in flight has failed if it is not answered by then.
     until: u64,
+    s3: Use,
     /// The position the parts asked at.
     asked: FeedPos,
     /// Where the read is.
@@ -720,7 +746,7 @@ impl Relay {
             In::Read { ask, result } => self.read_done(ask, result, out),
             In::Info { ask, result } => self.info_done(ask, result, out),
             In::NodeLost { node } => self.node_lost(node, out),
-            In::Fetched { req, result } => self.fetched(req, result, out),
+            In::Fetched { req, asked, result } => self.fetched(req, asked, result, out),
             In::Listed { req, result } => self.listed(req, result, out),
             In::Groups(view) => self.set_groups(view, out),
             In::Tick => self.tick(out),
@@ -918,16 +944,20 @@ impl Relay {
         if pos.seg != LogIndex(0) && pos.seg >= below {
             return self.back(sg, from, p, now);
         }
-        if !self.s3.usable(now) {
-            return self.back(sg, from, p, 0);
-        }
         if let Some(parts) = grp.reading.get_mut(&key(&pos)) {
+            // The read may be one that S3 does not answer.
+            if self.s3.fails > 0 {
+                return self.back(sg, from, p, 0);
+            }
             wait_in(parts, p, &self.asks);
             return self.settle(p, PartState::Pending);
         }
         grp.reading.insert(key(&pos), vec![p]);
         let (at, trailer) = self.quiet.read_from(src.owner, pos);
-        let job = Job { group: sg, epoch: grp.epoch, began: now, until: now, asked: pos, pos, at, src, below, budget, window: 0, step: Step::Window };
+        let s3 = self.s3.usable(now);
+        // (S3 holds no more for a job that may not ask it: `back`.)
+        let began = if s3 == Use::No { 0 } else { now };
+        let job = Job { group: sg, epoch: grp.epoch, began, until: now, s3, asked: pos, pos, at, src, below, budget, window: 0, step: Step::Window };
         self.settle(p, PartState::Pending);
         // The start, or nothing more in the segment: the next one.
         if pos.seg == LogIndex(0) || trailer {
@@ -990,7 +1020,12 @@ impl Relay {
         self.next_req
     }
 
+    /// List the segment after `job.pos.seg`, or have the leader find it if
+    /// S3 is not to be asked.
     fn list(&mut self, mut job: Job, out: &mut Vec<Out>) {
+        if job.s3 == Use::No {
+            return self.back_job(job);
+        }
         let req = self.req();
         job.until = self.now + S3_WAIT_MS;
         out.push(Out::List { req, owner: job.src.owner, after: job.pos.seg, below: job.below });
@@ -1006,7 +1041,7 @@ impl Relay {
             Step::Holes(s) => (s.span.0, (s.span.1 - s.span.0) as u32),
             _ => (job.at, job.window as u32),
         };
-        out.push(Out::Fetch { req, owner: job.src.owner, seg: job.pos.seg, offset, len });
+        out.push(Out::Fetch { req, ask: job.s3 != Use::No, owner: job.src.owner, seg: job.pos.seg, offset, len });
         self.jobs.insert(req, job);
     }
 
@@ -1021,10 +1056,12 @@ impl Relay {
         self.groups.get_mut(&job.group).and_then(|g| g.reading.remove(&key(&job.asked))).unwrap_or_default()
     }
 
-    /// S3 failed, or did not answer in time: the leader serves the job's
-    /// parts.
+    /// S3 failed, or did not answer in time (or, for a job that did not ask
+    /// it, the copy kept here failed): the leader serves the job's parts.
     fn job_failed(&mut self, job: Job) {
-        self.s3.failed(self.now);
+        if job.s3 != Use::No {
+            self.s3.failed(self.now);
+        }
         self.stats.failures += 1;
         self.back_job(Job { began: 0, ..job });
     }
@@ -1096,9 +1133,17 @@ impl Relay {
         }
     }
 
-    fn fetched(&mut self, req: u64, result: Result<Option<Vec<u8>>, String>, out: &mut Vec<Out>) {
+    fn fetched(&mut self, req: u64, asked: bool, result: Result<Option<Vec<u8>>, String>, out: &mut Vec<Out>) {
         let Some(mut job) = self.jobs.remove(&req) else { return };
-        if result.is_ok() {
+        if !asked {
+            // A kept copy tells nothing of S3.
+            if job.s3 == Use::Try {
+                self.s3.untried(self.now);
+            }
+            if job.s3 == Use::Try || result.is_err() {
+                job.s3 = Use::No;
+            }
+        } else if result.is_ok() {
             self.s3 = S3::default();
         }
         if !self.job_valid(&job) {

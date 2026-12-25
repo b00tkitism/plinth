@@ -11,8 +11,8 @@
 //!   other frame closes the connection. A connection that fails is
 //!   `NodeLost`.
 //! - **S3**: a segment is downloaded whole into `cache_dir` once, and its
-//!   windows are read from that file; at most `files_max` are kept (the
-//!   oldest go). Closed segments never change, so a kept file stays good
+//!   windows are read from that file, whether S3 answers or not; at most
+//!   `files_max` are kept (the oldest go). Closed segments never change, so a kept file stays good
 //!   while the process runs. A new process starts with none: files of an
 //!   earlier one are removed (nothing counts them, and a power loss may
 //!   have damaged them).
@@ -170,13 +170,13 @@ pub async fn run<C: FeedCodec, S: ObjectStore>(cfg: ShellConfig, mut view: watch
                 Out::Info { ask, node, groups } => {
                     send_up::<C>((node, None), ask, C::Request::from(CoreRequest::FeedInfo { groups }), &clients, &mut links, &tx);
                 }
-                Out::Fetch { req, owner, seg, offset, len } => {
+                Out::Fetch { req, ask, owner, seg, offset, len } => {
                     let (store, tx, files, max) = (store.clone(), tx.clone(), files.clone(), cfg.files_max);
                     let key = object_key(owner, Kind::Warm, seg);
                     let path = segment_file(&cfg.cache_dir, owner, seg);
                     tokio::spawn(async move {
-                        let result = fetch(store.as_ref(), &key, path, (offset, len), &files, max).await;
-                        let _ = tx.send(Ev::Done(In::Fetched { req, result }));
+                        let (asked, result) = fetch(store.as_ref(), &key, path, (offset, len), ask, &files, max).await;
+                        let _ = tx.send(Ev::Done(In::Fetched { req, asked, result }));
                     });
                 }
                 Out::List { req, owner, after, below } => {
@@ -381,14 +381,24 @@ struct Kept {
 }
 
 /// `len` bytes at `offset` of a segment (fewer at its end), from its copy
-/// at `path`, downloaded first if not kept; `None` if S3 has no such
-/// object. Fetches of one segment download it once: the others wait for
-/// that download and read its copy.
-async fn fetch<S: ObjectStore>(store: &S, key: &str, path: PathBuf, window: (u64, u32), kept: &Kept, max: usize) -> Result<Option<Vec<u8>>, String> {
+/// at `path`, downloaded first if not kept and `ask`; `None` if S3 has no such
+/// object, or was not to be asked. And whether S3 was asked. Fetches of one
+/// segment download it once: the others wait for that download and read its
+/// copy.
+async fn fetch<S: ObjectStore>(store: &S, key: &str, path: PathBuf, window: (u64, u32), ask: bool, kept: &Kept, max: usize) -> (bool, Result<Option<Vec<u8>>, String>) {
+    // A kept copy is read whatever S3 does.
+    match read_copy(&path, window).await {
+        Ok(None) if ask => {}
+        got => return (false, got),
+    }
     let gate = kept.loading.lock().await.entry(path.clone()).or_default().clone();
     let result = {
         let _one = gate.lock().await;
-        fetch_one(store, key, &path, window, &kept.files, max).await
+        match read_copy(&path, window).await {
+            Ok(None) => (true, download(store, key, &path, window, &kept.files, max).await),
+            // The one before downloaded it.
+            got => (false, got),
+        }
     };
     let mut loading = kept.loading.lock().await;
     // Nobody else holds or waits for the lock: forget it.
@@ -398,31 +408,40 @@ async fn fetch<S: ObjectStore>(store: &S, key: &str, path: PathBuf, window: (u64
     result
 }
 
-async fn fetch_one<S: ObjectStore>(store: &S, key: &str, path: &Path, (offset, len): (u64, u32), files: &Mutex<VecDeque<PathBuf>>, max: usize) -> Result<Option<Vec<u8>>, String> {
-    let path = path.to_path_buf();
-    if tokio::fs::metadata(&path).await.is_err() {
-        let tmp = path.with_extension("part");
-        let got = match store.get_to_file(key, &tmp).await {
-            Ok(Some(got)) if got.meta_crc.is_some_and(|c| c != got.crc) => Err("checksum mismatch".to_string()),
-            Ok(Some(_)) => Ok(()),
-            Ok(None) => return Ok(None),
-            Err(e) => Err(e.to_string()),
-        };
-        if let Err(e) = got {
-            // Perhaps partly written.
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(format!("{key}: {e}"));
-        }
-        tokio::fs::rename(&tmp, &path).await.map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut kept = files.lock().await;
-        kept.push_back(path.clone());
-        while kept.len() > max {
-            if let Some(old) = kept.pop_front() {
-                let _ = tokio::fs::remove_file(old).await;
-            }
+/// Download a segment to `path` and read `window` of it.
+async fn download<S: ObjectStore>(store: &S, key: &str, path: &Path, window: (u64, u32), files: &Mutex<VecDeque<PathBuf>>, max: usize) -> Result<Option<Vec<u8>>, String> {
+    let tmp = path.with_extension("part");
+    let got = match store.get_to_file(key, &tmp).await {
+        Ok(Some(got)) if got.meta_crc.is_some_and(|c| c != got.crc) => Err("checksum mismatch".to_string()),
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => return Ok(None),
+        Err(e) => Err(e.to_string()),
+    };
+    if let Err(e) = got {
+        // Perhaps partly written.
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(format!("{key}: {e}"));
+    }
+    tokio::fs::rename(&tmp, path).await.map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut kept = files.lock().await;
+    kept.push_back(path.to_path_buf());
+    while kept.len() > max {
+        if let Some(old) = kept.pop_front() {
+            let _ = tokio::fs::remove_file(old).await;
         }
     }
-    let mut f = tokio::fs::File::open(&path).await.map_err(|e| format!("{}: {e}", path.display()))?;
+    drop(kept);
+    read_copy(path, window).await
+}
+
+/// `len` bytes at `offset` of the copy at `path` (fewer at its end), or
+/// `None` if none is kept. (A copy has its name only once it is whole.)
+async fn read_copy(path: &Path, (offset, len): (u64, u32)) -> Result<Option<Vec<u8>>, String> {
+    let mut f = match tokio::fs::File::open(path).await {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
     let size = f.metadata().await.map_err(|e| e.to_string())?.len();
     let from = offset.min(size);
     let mut out = vec![0u8; u64::from(len).min(size - from) as usize];
@@ -444,6 +463,11 @@ mod tests {
     use super::*;
     use plinth_helper::store::{Downloaded, MemStore, ObjectMeta, StoreError};
 
+    /// `fetch` that may ask the store: what it read.
+    async fn read<S: ObjectStore>(store: &S, key: &str, path: PathBuf, window: (u64, u32), kept: &Kept, max: usize) -> Result<Option<Vec<u8>>, String> {
+        fetch(store, key, path, window, true, kept, max).await.1
+    }
+
     #[tokio::test]
     async fn segments_are_listed_below_the_bound_and_read_in_windows_from_a_kept_copy() {
         let s = MemStore::new(DcId(1));
@@ -460,11 +484,11 @@ mod tests {
         let files = Kept::default();
         let key = |i| object_key(g, Kind::Warm, LogIndex(i));
         let at = |i: u64| dir.join(format!("{i}.seg"));
-        assert_eq!(fetch(&s, &key(3), at(3), (10, 5), &files, 1).await, Ok(Some(vec![10, 11, 12, 13, 14])));
-        assert_eq!(fetch(&s, &key(3), at(3), (98, 5), &files, 1).await, Ok(Some(vec![98, 99])), "fewer at the end");
-        assert_eq!(fetch(&s, &key(3), at(3), (200, 5), &files, 1).await, Ok(Some(vec![])));
-        assert_eq!(fetch(&s, &key(7), at(7), (0, 5), &files, 1).await, Ok(None), "no such object");
-        assert_eq!(fetch(&s, &key(9), at(9), (0, 1), &files, 1).await, Ok(Some(vec![0])));
+        assert_eq!(read(&s, &key(3), at(3), (10, 5), &files, 1).await, Ok(Some(vec![10, 11, 12, 13, 14])));
+        assert_eq!(read(&s, &key(3), at(3), (98, 5), &files, 1).await, Ok(Some(vec![98, 99])), "fewer at the end");
+        assert_eq!(read(&s, &key(3), at(3), (200, 5), &files, 1).await, Ok(Some(vec![])));
+        assert_eq!(read(&s, &key(7), at(7), (0, 5), &files, 1).await, Ok(None), "no such object");
+        assert_eq!(read(&s, &key(9), at(9), (0, 1), &files, 1).await, Ok(Some(vec![0])));
         assert!(!at(3).exists() && at(9).exists(), "the oldest copy goes past files_max");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -530,15 +554,78 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("feedrelay-failed-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = segment_file(&dir, GroupId(4), LogIndex(3));
-        assert!(fetch(&CutStore, "k", path.clone(), (0, 5), &Kept::default(), 4).await.is_err());
+        assert!(read(&CutStore, "k", path.clone(), (0, 5), &Kept::default(), 4).await.is_err());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "cut");
         let s = MemStore::new(DcId(1));
         let upload = dir.join("upload");
         std::fs::write(&upload, b"bytes").unwrap();
         s.put_file("k", &upload, 5, 0, false).await.unwrap();
         std::fs::remove_file(&upload).unwrap();
-        assert!(fetch(&s, "k", path, (0, 5), &Kept::default(), 4).await.is_err(), "not the checksum uploaded");
+        assert!(read(&s, "k", path, (0, 5), &Kept::default(), 4).await.is_err(), "not the checksum uploaded");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A store that takes a download and never answers.
+    struct HungStore;
+
+    impl ObjectStore for HungStore {
+        fn dc(&self) -> DcId {
+            DcId(1)
+        }
+
+        async fn put_file(&self, _: &str, _: &Path, _: u64, _: u32, _: bool) -> Result<(), StoreError> {
+            unreachable!("only read from")
+        }
+
+        async fn head(&self, _: &str) -> Result<Option<ObjectMeta>, StoreError> {
+            unreachable!("only downloaded from")
+        }
+
+        async fn get_to_file(&self, _: &str, _: &Path) -> Result<Option<Downloaded>, StoreError> {
+            std::future::pending().await
+        }
+
+        async fn list(&self, _: &str, _: Option<&str>, _: usize) -> Result<Vec<String>, StoreError> {
+            unreachable!("only downloaded from")
+        }
+
+        async fn delete(&self, _: &str) -> Result<(), StoreError> {
+            unreachable!("only read from")
+        }
+    }
+
+    /// A kept copy is read without the store, and the read says so; one that
+    /// may not ask the store finds nothing at once, also while a download of
+    /// the segment hangs.
+    #[tokio::test]
+    async fn a_read_says_whether_the_store_was_asked_and_a_kept_copy_needs_none() {
+        let dir = std::env::temp_dir().join(format!("feedrelay-asked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = MemStore::new(DcId(1));
+        s.insert("k", b"bytes".to_vec());
+        let kept = Kept::default();
+        let path = |i| segment_file(&dir, GroupId(4), LogIndex(i));
+        let bytes = || Ok(Some(b"byt".to_vec()));
+        assert_eq!(fetch(&s, "k", path(3), (0, 3), false, &kept, 4).await, (false, Ok(None)), "not to be asked");
+        assert_eq!(fetch(&s, "k", path(3), (0, 3), true, &kept, 4).await, (true, bytes()));
+        assert_eq!(fetch(&s, "no such key", path(5), (0, 3), true, &kept, 4).await, (true, Ok(None)));
+        for ask in [true, false] {
+            assert_eq!(fetch(&HungStore, "k", path(3), (0, 3), ask, &kept, 4).await, (false, bytes()), "kept");
+        }
+        let hung = fetch(&HungStore, "k", path(9), (0, 3), true, &kept, 4);
+        let other = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            fetch(&HungStore, "k", path(9), (0, 3), false, &kept, 4).await
+        };
+        tokio::select! {
+            _ = hung => panic!("the store answered"),
+            got = other => assert_eq!(got, (false, Ok(None))),
+        }
+        // A copy that cannot be read says nothing of the store either.
+        std::fs::create_dir(path(7)).unwrap();
+        let (asked, got) = fetch(&s, "k", path(7), (0, 3), true, &kept, 4).await;
+        assert!(!asked && got.is_err(), "{got:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -551,7 +638,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let kept = Kept::default();
         let path = dir.join("3.seg");
-        let reads = (0..8u64).map(|i| fetch(&s, &key, path.clone(), (i, 2), &kept, 4));
+        let reads = (0..8u64).map(|i| read(&s, &key, path.clone(), (i, 2), &kept, 4));
         let got = futures_join(reads).await;
         for (i, r) in got.into_iter().enumerate() {
             assert_eq!(r, Ok(Some(vec![i as u8, i as u8 + 1])));
