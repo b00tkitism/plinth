@@ -188,9 +188,22 @@ pub struct KeyAt {
     pub dc: DcId,
 }
 
+/// One numbering of a group's outbox streams (`docs/DESIGN.md`, "Epochs"): the
+/// later of two is the greater. The low half is the term of the leader that
+/// started it; the high half is the group if it was restored from another, whose
+/// id is lower. 0: none was started.
+pub type SourceEpoch = u128;
+
+/// The first source epoch of a group restored as `group` (`StreamEpoch::Adopt`):
+/// above every epoch of the groups before it, whose ids are lower. Its own
+/// leaders' epochs start above it, or equal it and change nothing.
+pub fn restored_epoch(group: GroupId) -> SourceEpoch {
+    SourceEpoch::from(group.0) << 64 | 1
+}
+
 /// A key whose home moved from this DC to another. A group restored from
 /// before it let the key go has to let it go again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeftKey {
     /// The key.
     pub key: Key,

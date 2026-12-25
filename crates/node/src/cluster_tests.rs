@@ -2245,7 +2245,7 @@ fn credits_land_once_across_a_leader_change(sync_on_commit: bool) {
     let st = w.nodes[f].leader_state(GROUP).expect("leader");
     let term = w.nodes[f].group_status(GROUP).expect("member").term;
     let stream = plinth_core::StreamKey { src_dc: DcId(1), src_group: GROUP, dst_dc: DcId(1), dst_group: GROUP };
-    let want = if sync_on_commit { 0 } else { term };
+    let want = if sync_on_commit { 0 } else { u128::from(term) };
     assert_eq!((st.outbox_epoch(), st.inbound_epoch(stream), st.outbox_bases(stream)), (want, want, vec![]));
 }
 

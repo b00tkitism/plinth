@@ -37,6 +37,7 @@ pub mod hooks;
 pub mod moves;
 mod outbox;
 pub mod inbound;
+pub mod positions;
 pub mod shell;
 pub mod snapshot;
 pub mod store;
@@ -52,13 +53,13 @@ pub mod fuzz;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use plinth_core::cmd::{CoreCmd, CoreCmdRef, HeldKey, LogCmd, Requeue, RunRef};
+use plinth_core::cmd::{CoreCmd, CoreCmdRef, HeldKey, LogCmd, Requeue, RunRef, StreamEpoch};
 use plinth_core::config::{GroupTune, Tune};
 use plinth_core::engine::{CoreError, Engine, Pace, StreamEntry, TimerId};
 use plinth_core::feed::FeedPos;
 use plinth_core::{
-    KeyAt, DcId, FastMap, FastSet, GroupId, LeftKey, LogIndex, LogTime, MapEpoch, MoveUnit, StreamKey, StreamSeq,
-    VShardId,
+    KeyAt, DcId, FastMap, FastSet, GroupId, LeftKey, LogIndex, LogTime, MapEpoch, MoveUnit, SourceEpoch, StreamKey,
+    StreamSeq, VShardId,
 };
 
 use crate::hooks::{ColdJobs, Due, LeaderEngine, ShellEngine};
@@ -312,9 +313,9 @@ pub struct Shell<E: ShellEngine> {
     /// Delivery streams of the group, held entries and their totals
     ///.
     pub outbox: outbox::Outbox<<E as Engine>::Item>,
-    /// A restored group, until it takes over (`State::adopt`): keys the old
-    /// one may have let go after the snapshot. Not encoded: no snapshot is
-    /// taken before, and the base restored names them.
+    /// A restored group, until it takes over: keys the old one may have let go
+    /// after the snapshot, for the leader's `Adopt` (`State::takeover`). Not
+    /// encoded: no snapshot is taken before, and the base restored names them.
     pub(crate) left: Vec<LeftKey>,
     /// Every vshard this log ever had state for (guards bootstrap `Activate`).
     pub(crate) seen: BTreeSet<VShardId>,
@@ -545,6 +546,7 @@ impl<E: ShellEngine> State<E> {
         for cmd in cmds {
             match cmd.core() {
                 Some(CoreCmdRef::Move(m)) => self.move_touches(m, &mut f),
+                Some(CoreCmdRef::StreamEpoch(StreamEpoch::Adopt { left, .. })) => left.iter().for_each(|l| f(store::bkey(l.key))),
                 Some(_) => {}
                 None => E::cmd_touches(cmd, |k| f(store::bkey(k))),
             }
@@ -722,11 +724,12 @@ impl<E: ShellEngine> State<E> {
         self.sh.outbox.lasts()
     }
 
-    /// The bases of `StreamEpoch::Adopt`, given what `outbox_lasts` was
-    /// after the last entry the old group is known to have committed.
-    /// O(streams).
-    pub fn restored_bases(&self, shared: &FastMap<StreamKey, StreamSeq>) -> Vec<(StreamKey, StreamSeq)> {
-        self.sh.outbox.bases_from(shared)
+    /// The step with which this restored group takes over from the old one
+    /// (`StreamEpoch::Adopt`), given what `outbox_lasts` was after the last
+    /// entry the old group is known to have committed. O(streams).
+    pub fn takeover(&self, shared: &FastMap<StreamKey, StreamSeq>) -> E::Cmd {
+        let (bases, left) = (self.sh.outbox.bases_from(shared), self.sh.left.clone());
+        CoreCmd::StreamEpoch(StreamEpoch::Adopt { to: self.sh.group, bases, left }).into()
     }
 
     /// Outbox entries of `stream` in RAM from `from`, at most `max`. Empty
@@ -776,13 +779,18 @@ impl<E: ShellEngine> State<E> {
 
     /// This group's source epoch (`StreamEpoch::Start`): every frame
     /// carries it, and only acknowledgements of it count.
-    pub fn outbox_epoch(&self) -> u64 {
+    pub fn outbox_epoch(&self) -> SourceEpoch {
         self.sh.outbox.streams.epoch
+    }
+
+    /// `outbox_epoch` once a leader of `term` started its own.
+    pub fn outbox_epoch_in(&self, term: u64) -> SourceEpoch {
+        self.outbox_epoch().max(outbox::epoch_in_term(self.outbox_epoch(), term))
     }
 
     /// The epochs `stream`'s destination has not acknowledged, with their
     /// bases (`OutStream::epochs`): empty, without allocating, once it has.
-    pub fn outbox_bases(&self, stream: StreamKey) -> Vec<(u64, StreamSeq)> {
+    pub fn outbox_bases(&self, stream: StreamKey) -> Vec<(SourceEpoch, StreamSeq)> {
         self.out_stream(stream).map_or_else(Vec::new, |s| s.epochs.clone())
     }
 
@@ -804,7 +812,7 @@ impl<E: ShellEngine> State<E> {
     }
 
     /// The source epoch inbound `stream` rebased into (0: none).
-    pub fn inbound_epoch(&self, stream: StreamKey) -> u64 {
+    pub fn inbound_epoch(&self, stream: StreamKey) -> SourceEpoch {
         self.sh.outbox.streams.inbound.get(&stream).map_or(0, |s| s.epoch)
     }
 
@@ -1088,6 +1096,7 @@ impl<E: ShellEngine> State<E> {
     /// later `snapshot_begin` confirmed it.
     pub fn snapshot_abort(&mut self) {
         self.sh.snap = None;
+        self.sh.outbox.streams.pending.snapshot_abort();
         self.eng.side_drop();
         self.sh.units.snapshot_abort();
     }

@@ -11,19 +11,18 @@ use std::collections::VecDeque;
 
 use plinth_core::cmd::{ForgetStreams, HeldKey, Requeue};
 use plinth_core::engine::{Item, StreamEntry};
-use plinth_core::{KeyAt, Key, DcId, FastMap, FastSet, GroupId, MoveUnit, StreamKey, StreamSeq};
+use plinth_core::{KeyAt, Key, DcId, FastMap, FastSet, GroupId, MoveUnit, restored_epoch, SourceEpoch, StreamKey, StreamSeq};
 
 use crate::streams::{entry_ram, held_ram, stream_key, unit_has, Dst, HeldEntry, OutEntry, OutStream, OutboxTally, Streams, EPOCHS_MAX};
 
-/// The source epoch a restored group starts (`Outbox::adopt`): above 0,
-/// the epoch its destinations' adopted inbound streams restart at. Its
-/// own leaders' epochs (their terms) start above it, or equal it and
-/// change nothing.
-pub const RESTORE_EPOCH: u64 = 1;
+/// The source epoch of a leader of `term` in a group at epoch `now`.
+pub(crate) fn epoch_in_term(now: SourceEpoch, term: u64) -> SourceEpoch {
+    now >> 64 << 64 | SourceEpoch::from(term)
+}
 
 /// The epochs of a stream new in source epoch `epoch`: from base 0, none
 /// before any epoch started (sync-on-commit mode never starts one).
-fn epoch_start(epoch: u64) -> Vec<(u64, StreamSeq)> {
+fn epoch_start(epoch: SourceEpoch) -> Vec<(SourceEpoch, StreamSeq)> {
     if epoch == 0 {
         Vec::new()
     } else {
@@ -240,7 +239,7 @@ impl<I: Item> Outbox<I> {
     pub fn ack(
         &mut self,
         stream: StreamKey,
-        epoch: u64,
+        epoch: SourceEpoch,
         applied: StreamSeq,
         bounced: &[StreamEntry<I>],
         moved_home: impl Fn(Key) -> Option<DcId>,
@@ -311,7 +310,16 @@ impl<I: Item> Outbox<I> {
         Ok(())
     }
 
-    /// Start source epoch `epoch` (`StreamEpoch::Start`): each stream
+    /// The epoch of a leader of `term` starts (`StreamEpoch::Start`), unless
+    /// it did already.
+    pub(crate) fn start_epoch(&mut self, term: u64) {
+        let epoch = epoch_in_term(self.streams.epoch, term);
+        if epoch > self.streams.epoch {
+            self.begin_epoch(epoch);
+        }
+    }
+
+    /// Start source epoch `epoch`, above ours: each stream
     /// records its last sequence as the epoch's base, for destinations
     /// that have not acknowledged an epoch since (at most `EPOCHS_MAX`
     /// kept). A stream whose destination acknowledged the epoch ending
@@ -319,14 +327,9 @@ impl<I: Item> Outbox<I> {
     /// destination that is back at an older epoch (it lost a window, or
     /// it is a restored group) then rebases to the mark, not to a later
     /// base its old numbering may be above (`docs/DESIGN.md`, "Stream
-    /// handover"). An epoch not above ours changes nothing. O(streams),
-    /// once per leader.
-    pub(crate) fn start_epoch(&mut self, epoch: u64) {
-        let old = self.streams.epoch;
-        if epoch <= old {
-            return;
-        }
-        self.streams.epoch = epoch;
+    /// handover"). O(streams), once per leader and restore.
+    fn begin_epoch(&mut self, epoch: SourceEpoch) {
+        let old = std::mem::replace(&mut self.streams.epoch, epoch);
         for out in self.streams.out.values_mut() {
             if out.epochs.is_empty() && old > 0 {
                 out.epochs.push((old, out.applied));
@@ -411,25 +414,23 @@ impl<I: Item> Outbox<I> {
 
     /// `StreamEpoch::Adopt`: this end is group `to` from now on. Its
     /// streams become `to`'s at both ends (`Streams::rename`), and its
-    /// outbox streams start the restore epoch `RESTORE_EPOCH`, each with its
-    /// last sequence as the base, or the lower one in `bases`: entries the
-    /// old group sent after what is held here and destinations applied stay
-    /// applied, the kept ones up to the base apply once, those after it are
-    /// new to the destination (`docs/DESIGN.md`, "Stream handover"). One
-    /// that is `to` already changes nothing. O(streams); the caller recounts
-    /// the totals.
+    /// outbox streams start `to`'s first epoch, each with its last sequence
+    /// as the base, or the lower one in `bases`: entries the old group sent
+    /// after what is held here and destinations applied stay applied, the kept
+    /// ones up to the base apply once, those after it are new to the
+    /// destination (`docs/DESIGN.md`, "Stream handover"). The bases of epochs
+    /// a destination has not acknowledged stay: it may hear of this restore
+    /// and the one before at once. One that is `to` already changes nothing.
+    /// O(streams); the caller recounts the totals.
     pub(crate) fn adopt(&mut self, to: GroupId, bases: &[(StreamKey, StreamSeq)]) {
         let from = std::mem::replace(&mut self.me.1, to);
         if from == to {
             return;
         }
-        self.streams.epoch = RESTORE_EPOCH;
-        for s in self.streams.out.values_mut() {
-            s.epochs = vec![(RESTORE_EPOCH, s.last)];
-        }
+        self.begin_epoch(restored_epoch(to));
         for (stream, base) in bases {
-            if let Some(s) = self.streams.out.get_mut(stream) {
-                s.epochs = vec![(RESTORE_EPOCH, s.last.min(*base))];
+            for (_, kept) in self.streams.out.get_mut(stream).into_iter().flat_map(|s| &mut s.epochs) {
+                *kept = (*kept).min(*base);
             }
         }
         // A new group has no stream of its own yet: nothing is taken.
@@ -723,7 +724,45 @@ mod tests {
         assert_eq!(bases, vec![(stream(old, 2), StreamSeq(2)), (stream(old, 3), StreamSeq(3)), (stream(old, 4), StreamSeq(0))]);
         o.adopt(new, &bases);
         let base = |g| o.streams.out[&StreamKey { dst_group: GroupId(g), ..stream(new, 2) }].epochs.clone();
-        assert_eq!([2, 3, 4, 5].map(base), [2, 3, 0, 2].map(|b| vec![(RESTORE_EPOCH, StreamSeq(b))]));
+        assert_eq!([2, 3, 4, 5].map(base), [2, 3, 0, 2].map(|b| vec![(restored_epoch(new), StreamSeq(b))]));
+    }
+
+    /// A restored group is restored again. A destination that has not heard of
+    /// the first restore still counts the first group's entries, and goes back
+    /// to where that one's snapshot ended; one that has, to where the second's
+    /// ended. A later group's epochs are above all of an earlier one, also if
+    /// it does not know that there was one.
+    #[test]
+    fn a_group_restored_again_keeps_the_base_a_destination_has_not_heard_of() {
+        let mut o = Outbox::<Note>::new((DcId(1), GroupId(1)));
+        let mut new = Vec::new();
+        let mut send = |o: &mut Outbox<Note>, group: u64| {
+            let to = KeyAt { key: Key::new(0, 70 + group), dc: DcId(1) };
+            o.enqueue(Key::new(0, 1), to, Some(GroupId(group)), Note(0), &mut new);
+        };
+        let stream = |src, dst| stream_key((DcId(1), GroupId(src)), DcId(1), GroupId(dst));
+        send(&mut o, 2);
+        send(&mut o, 3);
+        o.adopt(GroupId(8), &[]);
+        // The stream to 4 is new, but the lost group may have had one.
+        for g in [2, 3, 4] {
+            send(&mut o, g);
+        }
+        let [first, second, third] = [8, 9, 10].map(|g| restored_epoch(GroupId(g)));
+        o.ack(stream(8, 3), first, StreamSeq(1), &[], |_| None).unwrap();
+        o.adopt(GroupId(9), &[]);
+        let bases = |o: &Outbox<Note>, src, dst| o.streams.out[&stream(src, dst)].epochs.iter().map(|(e, b)| (*e, b.0)).collect::<Vec<_>>();
+        assert_eq!([2, 3, 4].map(|g| bases(&o, 9, g)), [vec![(first, 1), (second, 2)], vec![(first, 1), (second, 2)], vec![(first, 0), (second, 1)]]);
+        // Entries that may never have been committed go again to all of them.
+        o.adopt(GroupId(10), &[(stream(9, 2), StreamSeq(0)), (stream(9, 4), StreamSeq(1))]);
+        assert_eq!(bases(&o, 10, 2), [(first, 0), (second, 0), (third, 0)]);
+        assert_eq!(bases(&o, 10, 4), [(first, 0), (second, 1), (third, 1)]);
+        // Its leaders' epochs go on from there.
+        o.start_epoch(1);
+        assert_eq!(o.streams.epoch, third);
+        o.start_epoch(7);
+        assert_eq!(o.streams.epoch, epoch_in_term(third, 7));
+        assert!(third < o.streams.epoch && epoch_in_term(second, u64::MAX) < third);
     }
 
     /// An epoch records each stream's last sequence as its base; only an
@@ -763,7 +802,7 @@ mod tests {
             o.start_epoch(e);
         }
         let epochs = &o.streams.out[&key].epochs;
-        assert_eq!((epochs.len(), epochs[0].0, epochs[EPOCHS_MAX - 1].0), (EPOCHS_MAX, 9, 8 + EPOCHS_MAX as u64));
+        assert_eq!((epochs.len(), epochs[0].0, epochs[EPOCHS_MAX - 1].0), (EPOCHS_MAX, 9, 8 + EPOCHS_MAX as u128));
         // A stream made in an epoch starts it at base 0 (its first entries
         // may renumber a lost window's); before any epoch, with none.
         let mut late = Outbox::<Note>::new(me);

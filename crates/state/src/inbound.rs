@@ -4,7 +4,7 @@
 //! says, per delivery, whether it took it or it bounces.
 
 use plinth_core::engine::{CoreError, Engine, StreamEntry};
-use plinth_core::{Key, StreamKey, StreamSeq};
+use plinth_core::{Key, SourceEpoch, StreamKey, StreamSeq};
 
 use crate::hooks::ShellEngine;
 use crate::{Effects, Shell};
@@ -97,18 +97,11 @@ impl<E: ShellEngine> Shell<E> {
     }
 
     /// Inbound `stream` consumed sequences up to `last` (from `applied`),
-    /// bouncing `bounced`; bounced entries the source recorded (up to
-    /// `acked`) go.
+    /// bouncing `bounced`; the source recorded what bounced up to `acked`.
     #[inline]
     fn consumed(&mut self, stream: StreamKey, acked: StreamSeq, applied: u64, last: u64, bounced: Vec<StreamEntry<<E as Engine>::Item>>, fx: &mut Effects<E>) {
         if let Some(s) = self.outbox.streams.inbound.get_mut(&stream) {
-            // The source recorded every bounce up to its `acked` mark.
-            if s.bounced.first().is_some_and(|e| e.seq <= acked) {
-                s.bounced.retain(|e| e.seq > acked);
-                if s.bounced.is_empty() {
-                    s.bounced = Vec::new();
-                }
-            }
+            s.source_recorded(acked, self.time);
         }
         if last > applied {
             let s = self.outbox.streams.inbound.entry(stream).or_default();
@@ -150,13 +143,15 @@ impl<E: ShellEngine> Shell<E> {
     /// records and requeues. The leader that proposed it then asks the
     /// source to resume from the mark. An epoch not above the stream's
     /// changes nothing.
-    pub(crate) fn rebase_inbound(&mut self, stream: StreamKey, epoch: u64, base: Option<StreamSeq>) -> Result<(), CoreError> {
+    pub(crate) fn rebase_inbound(&mut self, stream: StreamKey, epoch: SourceEpoch, base: Option<StreamSeq>) -> Result<(), CoreError> {
         self.outbox.takes(&stream).map_err(|why| CoreError::Invalid(why.into()))?;
         let s = self.outbox.streams.inbound.entry(stream).or_default();
         if epoch <= s.epoch {
             return Ok(());
         }
         s.epoch = epoch;
+        // A restored source may have recorded less than it said before.
+        s.drop_at = None;
         if let Some(b) = base.filter(|b| *b < s.applied) {
             s.applied = b;
             s.bounced.retain(|e| e.seq <= b);
@@ -169,13 +164,13 @@ impl<E: ShellEngine> Shell<E> {
     /// here puts it below (the source records only marks this group
     /// acknowledged, so applied): the entries up to it were applied in that
     /// window, and the source dropped them, so they are lost with it.
-    /// Bounced entries up to the new mark go (the source recorded them).
+    /// The source recorded what bounced up to there.
     pub(crate) fn raise_inbound(&mut self, stream: StreamKey, applied: StreamSeq) -> Result<(), CoreError> {
         self.outbox.takes(&stream).map_err(|why| CoreError::Invalid(why.into()))?;
         let s = self.outbox.streams.inbound.entry(stream).or_default();
         if applied > s.applied {
             s.applied = applied;
-            s.bounced.retain(|e| e.seq > applied);
+            s.source_recorded(applied, self.time);
         }
         Ok(())
     }

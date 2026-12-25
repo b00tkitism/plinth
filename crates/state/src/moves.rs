@@ -44,7 +44,7 @@
 use std::collections::VecDeque;
 
 use plinth_core::cmd::{CoreCmdRef, HeldKey, LogCmd, MoveCmd, ObjectRef};
-use plinth_core::{DcId, GroupId, Key, MoveUnit, StreamKey, StreamSeq, VShardId};
+use plinth_core::{DcId, GroupId, Key, LeftKey, MoveUnit, StreamKey, StreamSeq, VShardId};
 use plinth_wire::DecodeError;
 
 use crate::hooks::ShellEngine;
@@ -286,7 +286,7 @@ impl<E: ShellEngine> State<E> {
     /// active here or the step is stale; a repeat freeze answers Ok and only
     /// notes a later move's epoch. A closing slice runs first (see the module
     /// docs), then the unit's stream positions are noted (`drained`).
-    pub(crate) fn freeze(&mut self, ctx: Ctx, unit: MoveUnit, epoch: u64, fx: &mut Effects<E>) -> CoreReply {
+    fn freeze(&mut self, ctx: Ctx, unit: MoveUnit, epoch: u64, fx: &mut Effects<E>) -> CoreReply {
         if self.stale_step(unit, epoch) {
             return invalid("stale freeze: the unit has the move's epoch already");
         }
@@ -335,10 +335,15 @@ impl<E: ShellEngine> State<E> {
                 }
             }
         }
-        let at = self.unit_marks(unit);
-        self.sh.outbox.streams.marks.insert(unit, Mark { epoch, at });
+        self.mark_unit(unit, epoch);
         fx.moves.push(MoveEvent::Frozen(unit));
         done0()
+    }
+
+    /// Note what `unit`, gone or going with the move to `epoch`, has in flight.
+    fn mark_unit(&mut self, unit: MoveUnit, epoch: u64) {
+        let at = self.unit_marks(unit);
+        self.sh.outbox.streams.marks.insert(unit, Mark { epoch, at });
     }
 
     /// A freeze of a unit frozen already: a repeat, or a later move's.
@@ -653,7 +658,7 @@ impl<E: ShellEngine> State<E> {
     /// deliveries that still arrive for it bounce back to their source,
     /// whose ack names `home`. A vshard moves within
     /// this DC, so `home` is not needed.
-    pub(crate) fn release(&mut self, unit: MoveUnit, home: DcId, epoch: u64, fx: &mut Effects<E>) -> CoreReply {
+    fn release(&mut self, unit: MoveUnit, home: DcId, epoch: u64, fx: &mut Effects<E>) -> CoreReply {
         if self.stale_step(unit, epoch) {
             return invalid("stale release: the unit has the move's epoch already");
         }
@@ -673,11 +678,7 @@ impl<E: ShellEngine> State<E> {
                     None if away => return done0(),
                     Some(UnitStatus::Frozen) if self.sh.vshards.contains_key(&key.vshard()) => {
                         self.remove_key(bkey(key));
-                        if let Some(vs) = self.sh.vshards.get_mut(&key.vshard()) {
-                            let before = vs.fixed_ram();
-                            vs.away.insert(key, home);
-                            self.sh.meta_bytes = self.sh.meta_bytes.saturating_sub(before).saturating_add(vs.fixed_ram());
-                        }
+                        self.note_away(key, home);
                     }
                     _ => return invalid("only a frozen key is released"),
                 }
@@ -685,6 +686,36 @@ impl<E: ShellEngine> State<E> {
         }
         fx.moves.push(MoveEvent::Released(unit));
         done0()
+    }
+
+    /// Whether this group, restored from an older copy, still has to let `l`
+    /// go: its vshard is here, and the key neither went already nor came back.
+    pub(crate) fn still_here(&self, l: &LeftKey) -> bool {
+        let Some(vs) = self.sh.vshards.get(&l.key.vshard()) else { return false };
+        match self.sh.units.get(&bkey(l.key)) {
+            Some(b) => b.epoch() < l.epoch.0,
+            None => vs.away.get(&l.key) != Some(&l.dc),
+        }
+    }
+
+    /// Let `l` go whatever it is in this copy: served, frozen, an import, never
+    /// written, or in a vshard not served here. The move that took it away is
+    /// over, so nothing refuses it as a `Freeze` and `Release` would be.
+    pub(crate) fn drop_left(&mut self, l: &LeftKey, fx: &mut Effects<E>) {
+        let unit = MoveUnit::Key(l.key);
+        self.mark_unit(unit, l.epoch.0);
+        self.remove_key(bkey(l.key));
+        self.note_away(l.key, l.dc);
+        fx.moves.push(MoveEvent::Released(unit));
+    }
+
+    /// Key `key` lives in DC `home` now.
+    fn note_away(&mut self, key: Key, home: DcId) {
+        if let Some(vs) = self.sh.vshards.get_mut(&key.vshard()) {
+            let before = vs.fixed_ram();
+            vs.away.insert(key, home);
+            self.sh.meta_bytes = self.sh.meta_bytes.saturating_sub(before).saturating_add(vs.fixed_ram());
+        }
     }
 
     fn drop_import(&mut self, unit: MoveUnit, epoch: u64, fx: &mut Effects<E>) -> CoreReply {

@@ -6,8 +6,9 @@
 use std::collections::BTreeMap;
 
 use plinth_core::cmd::{CoreCmd, MoveCmd};
-use plinth_core::{KeyAt, DcId, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, VShardId};
+use plinth_core::{KeyAt, DcId, DirEpoch, GroupId, LeftKey, LogIndex, LogTime, MapEpoch, MoveUnit, VShardId};
 use plinth_state::cache::{Evict, Locate, SnapFileId, SpanRead};
+use plinth_state::codec::read_record_io;
 use plinth_state::store::Loaded;
 use plinth_state::Effects;
 
@@ -132,6 +133,42 @@ impl<M: KvMode> C<M> {
         s.sh.units.evict_all_clean();
         C { s, index: newest.0, disk: self.disk.clone(), whole: self.whole.clone() }
     }
+}
+
+/// A group restored from a snapshot, most of its units out of RAM, takes over:
+/// of the keys noted as gone it lets go the one it still has from before, and
+/// keeps the one that was back at the snapshot.
+#[test]
+fn a_takeover_reads_back_the_keys_that_left() {
+    fn run<M: KvMode>() {
+        const NEW: GroupId = GroupId(9);
+        let mut c = C::<M>::new();
+        c.apply((1..=3).map(|id| KvCmd::Put { key: key(id), value: id, if_version: None }).collect());
+        let back = MoveUnit::Key(key(2));
+        c.apply([MoveCmd::Freeze { unit: back, epoch: 5 }, MoveCmd::Unfreeze { unit: back, epoch: 5 }].map(|m| KvCmd::Core(CoreCmd::Move(m))).to_vec());
+        c.snapshot(true);
+        let left = [1, 2].map(|id| LeftKey { key: key(id), dc: DcId(2), epoch: DirEpoch(4) });
+        let mut base = Vec::new();
+        plinth_state::snapfile::regroup(&mut &c.disk.values().next_back().unwrap()[..], NEW, &left, &mut base).unwrap();
+        c.s = StateOf::<M>::new(NEW, DC, &Tune::default());
+        c.s.sh.units.set_cache_budget(1);
+        let file = SnapFileId { index: LogIndex(c.index), base: true };
+        if M::EVICT != Evict::Off {
+            c.s.restore_open(file);
+        }
+        c.s.restore_chunk(&base).unwrap();
+        c.s.restore_finish(file.index).unwrap();
+        c.disk = BTreeMap::from([(file, base)]);
+        c.s.sh.units.evict_all_clean();
+
+        let replies = c.apply(vec![c.s.takeover(&c.s.outbox_lasts())]);
+        assert_eq!(replies, [KvReply::Done { version: 0 }]);
+        assert_eq!([1, 2].map(|id| c.s.sh.moved_to(key(id))), [Some(DcId(2)), None], "{:?}", M::EVICT);
+        assert_eq!([2, 3].map(|id| c.get(id)), [2, 3].map(|id| KvReply::Value { version: 1, value: id, balance: INITIAL_BALANCE }));
+    }
+    run::<Ram>();
+    run::<PerKey>();
+    run::<IndexOnly>();
 }
 
 /// The vshards of the test's keys.
@@ -272,6 +309,51 @@ fn a_chain_with_a_gap_is_refused() {
     refused::<Ram>();
     refused::<PerKey>();
     refused::<IndexOnly>();
+}
+
+/// A snapshot that lacks a record of its global part, or has the first one late,
+/// is refused: it would load as a group without its streams.
+#[test]
+fn a_snapshot_without_all_of_its_global_part_is_refused() {
+    fn loads<M: KvMode>(records: &[Vec<u8>]) -> bool {
+        let mut file = Vec::new();
+        records.iter().for_each(|r| put_record(&mut file, r));
+        let mut s = StateOf::<M>::new(G, DC, &Tune::default());
+        if M::EVICT != Evict::Off {
+            s.restore_open(SnapFileId { index: LogIndex(1), base: true });
+        }
+        s.restore_chunk(&file).is_ok()
+    }
+    fn refused<M: KvMode>(entries: u64) {
+        let mut c = C::<M>::new();
+        c.apply(vec![KvCmd::Put { key: key(1), value: 7, if_version: None }]);
+        for i in 0..entries {
+            let to = KeyAt { key: key(1_000 + i), dc: DC };
+            c.s.sh.outbox.enqueue(key(1), to, Some(GroupId(2)), KvItem::Refund { amount: 1 }, &mut Vec::new());
+        }
+        c.snapshot(true);
+        let mut file = &c.disk.values().next_back().unwrap()[..];
+        let records: Vec<Vec<u8>> = std::iter::from_fn(|| read_record_io(&mut file).unwrap()).collect();
+        assert!(loads::<M>(&records));
+        let global: Vec<usize> = (0..records.len()).filter(|i| records[*i][0] == 2).collect();
+        assert!(global.len() >= if entries == 0 { 2 } else { 4 }, "{global:?}");
+        for i in &global {
+            let mut without = records.clone();
+            without.remove(*i);
+            assert!(!loads::<M>(&without), "{:?}, {entries} entries: without record {i} of {global:?}", M::EVICT);
+        }
+        let mut late = records.clone();
+        late.swap(global[0], global[1]);
+        assert!(!loads::<M>(&late), "{:?}, {entries} entries: the first one late", M::EVICT);
+        let mut none = records;
+        none.retain(|r| r[0] != 2);
+        assert!(!loads::<M>(&none), "{:?}, {entries} entries: without any", M::EVICT);
+    }
+    for entries in [0, 20_000] {
+        refused::<Ram>(entries);
+        refused::<PerKey>(entries);
+        refused::<IndexOnly>(entries);
+    }
 }
 
 #[test]

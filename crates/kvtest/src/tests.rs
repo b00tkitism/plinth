@@ -4,7 +4,7 @@
 use plinth_core::cmd::{CoreCmd, CursorCmd, DeliveryAck, IndexMerge, MoveCmd, ObjectRef, Slice, StreamEpoch};
 use plinth_core::engine::{CoreError, Engine, EngineFiles, ReplyClass, Route, StreamEntry};
 use plinth_core::request::CoreRequest;
-use plinth_core::{KeyAt, DcId, DirEpoch, GroupId, LeftKey, LogIndex, LogTime, MapEpoch, MoveUnit, StreamKey, StreamSeq, VShardId};
+use plinth_core::{KeyAt, DcId, DirEpoch, GroupId, LeftKey, LogIndex, LogTime, MapEpoch, MoveUnit, restored_epoch, SourceEpoch, StreamKey, StreamSeq, VShardId};
 use plinth_state::hooks::LeaderEngine;
 use plinth_state::{Effects, Prepared, PreparedDelivery, Queried};
 use plinth_wire::Wire;
@@ -14,6 +14,8 @@ use super::*;
 const DC: DcId = DcId(1);
 const G: GroupId = GroupId(1);
 const OTHER: GroupId = GroupId(2);
+/// `OTHER` restored.
+const RESTORED: GroupId = GroupId(9);
 
 struct H {
     s: State,
@@ -43,6 +45,12 @@ impl H {
         let mut fx = Effects::default();
         self.s.apply(LogIndex(self.index), 1, LogTime(1_000 + self.index), &cmds, &mut fx);
         fx
+    }
+
+    /// The log time goes on by `ms`.
+    fn later(&mut self, ms: u64) {
+        self.index += ms;
+        self.s.apply(LogIndex(self.index), 1, LogTime(1_000 + self.index), &[], &mut Effects::default());
     }
 
     fn one(&mut self, cmd: KvCmd) -> (KvReply, Effects<Kv>) {
@@ -248,12 +256,87 @@ fn an_acknowledgement_cut_at_its_size_goes_on_with_the_next_one() {
     assert_eq!(h.s.inbound_ack(inbound(), StreamSeq(1), usize::MAX).1.len(), 2);
 }
 
+/// How long a bounced entry stays at least once its source recorded it.
+const KEPT_MS: u64 = 10 * 60_000;
+
+/// The sequences of the bounced entries kept on the inbound stream.
+fn kept(h: &H) -> Vec<u64> {
+    h.s.sh.outbox.streams.inbound[&inbound()].bounced.iter().map(|e| e.seq.0).collect()
+}
+
+/// A source records that an entry bounced, and is then restored from a
+/// snapshot that has the entry on its stream still. It names the lower mark
+/// and gets the entry back: it holds no other copy of it.
+#[test]
+fn a_restored_source_gets_the_bounced_entries_back_it_had_recorded() {
+    let mut h = H::new();
+    h.put(2, 1, None);
+    h.one(credit(1, 2, 1));
+    h.one(D { unresolved: true, ..d(2, 3, 5) }.cmd());
+    h.one(D { unresolved: true, ..d(3, 4, 5) }.cmd());
+    h.one(D { acked: 3, ..d(4, 2, 1) }.cmd());
+    assert_eq!(h.s.inbound_ack(inbound(), StreamSeq(3), usize::MAX), (StreamSeq(4), vec![]), "its source has them");
+    // The snapshot has entries 2 and 3, and mark 1 as recorded.
+    h.one(retarget(OTHER, RESTORED));
+    let stream = sk(RESTORED, G);
+    h.one(KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Rebase { stream, epoch: restored_epoch(RESTORED), base: Some(StreamSeq(3)) })));
+    let (mark, bounced) = h.s.inbound_ack(stream, StreamSeq(1), usize::MAX);
+    assert_eq!((mark, bounced.iter().map(|e| e.seq.0).collect::<Vec<_>>()), (StreamSeq(3), vec![2, 3]));
+    // It records them one by one: what it has not stays, however long.
+    h.one(D { stream, acked: 2, ..d(4, 2, 1) }.cmd());
+    h.later(KEPT_MS);
+    h.one(D { stream, acked: 2, ..d(5, 2, 1) }.cmd());
+    assert_eq!(h.s.inbound_ack(stream, StreamSeq(1), usize::MAX).1.iter().map(|e| e.seq.0).collect::<Vec<_>>(), [3]);
+}
+
+/// A bounced entry its source recorded stays for a while, then goes with the
+/// next entry of the stream. Too many go before that, the oldest first; those
+/// the source has not recorded all stay.
+#[test]
+fn a_recorded_bounce_is_kept_for_a_while_only() {
+    let mut h = H::new();
+    let bounce = |h: &mut H, seq, acked| {
+        h.one(D { unresolved: true, acked, ..d(seq, 3, 5) }.cmd());
+    };
+    bounce(&mut h, 1, 0);
+    h.later(KEPT_MS);
+    bounce(&mut h, 2, 0);
+    assert_eq!(kept(&h), [1, 2], "not recorded: however long");
+    bounce(&mut h, 3, 1);
+    h.later(KEPT_MS - 10);
+    bounce(&mut h, 4, 3);
+    assert_eq!(kept(&h), [1, 2, 3, 4]);
+    // It survives a snapshot, and so does the time of 1.
+    let mut h = restored_as(&mut h, G);
+    h.later(10);
+    bounce(&mut h, 5, 4);
+    assert_eq!(kept(&h), [2, 3, 4, 5]);
+    // 2 to 4 were recorded by then: they go together.
+    h.later(KEPT_MS);
+    bounce(&mut h, 6, 4);
+    bounce(&mut h, 7, 5);
+    assert_eq!(kept(&h), [5, 6, 7]);
+    // Of a quiet stream they go with a slice.
+    let mut quiet = restored_as(&mut h, G);
+    quiet.later(KEPT_MS);
+    quiet.one(slice());
+    assert_eq!(kept(&quiet), [6, 7]);
+    const MOST: u64 = 1_024;
+    for seq in 8..=MOST + 7 {
+        bounce(&mut h, seq, 5);
+    }
+    assert_eq!((kept(&h).len() as u64, kept(&h)[0]), (MOST + 2, 6), "none that is not recorded goes");
+    bounce(&mut h, MOST + 8, MOST);
+    assert_eq!((kept(&h).len() as u64, kept(&h)[0]), (MOST + 1, 8));
+}
+
 /// A skip consumes its sequences with no item and no engine call: the
 /// mark moves to its last, the leader hears of it (`applied`), a blocked
 /// key stays blocked and nothing bounces; the next entry applies after
 /// it. One past the mark plus one is refused; one at or below the mark
 /// changes nothing; an empty one or one into another group is refused.
-/// The bounces the source recorded (up to `acked`) go, as for a delivery.
+/// The bounces the source recorded (up to `acked`) go after a while, as for a
+/// delivery.
 #[test]
 fn a_skip_consumes_its_sequences_without_the_engine() {
     let mut h = H::new();
@@ -282,16 +365,20 @@ fn a_skip_consumes_its_sequences_without_the_engine() {
     let wrong = KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Skip { stream: StreamKey { dst_group: OTHER, ..inbound() }, first: StreamSeq(7), last: StreamSeq(7), acked: StreamSeq(0) }));
     assert_eq!(h.one(wrong).0, KvReply::Err(CoreError::Invalid("stream into another group".into())));
     assert_eq!(applied(&h), 6);
-    // The source recorded the bounce of entry 1: it goes.
+    // The source recorded the bounce of entry 1: it stays for a while, and
+    // goes with the first skip after that.
     h.one(skip(7, 7, 1));
-    assert!(h.s.sh.outbox.streams.inbound[&inbound()].bounced.is_empty());
+    assert_eq!(kept(&h), [1]);
+    h.later(KEPT_MS);
+    h.one(skip(8, 8, 1));
+    assert_eq!(kept(&h), [0; 0]);
     // A skip that opens a stream (its first sequence 1) makes it.
     let fresh = StreamKey { src_group: GroupId(5), ..inbound() };
     h.one(KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Skip { stream: fresh, first: StreamSeq(1), last: StreamSeq(2), acked: StreamSeq(0) })));
     assert_eq!(h.s.inbound_applied(fresh), StreamSeq(2));
 }
 
-fn rebase(epoch: u64, base: Option<u64>) -> KvCmd {
+fn rebase(epoch: SourceEpoch, base: Option<u64>) -> KvCmd {
     KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Rebase { stream: inbound(), epoch, base: base.map(StreamSeq) }))
 }
 
@@ -332,8 +419,9 @@ fn a_rebase_lowers_the_mark_to_the_base_and_renumbered_entries_apply() {
 }
 
 /// A raise lifts the mark to the source's recorded one if below it (this
-/// group lost a window the source dropped) and drops the bounces up to
-/// it; never lowers it; a stream into another group is refused.
+/// group lost a window the source dropped); never lowers it; a stream into
+/// another group is refused. The bounces up to it stay for a while, as they do
+/// when a delivery names it.
 #[test]
 fn a_raise_lifts_the_mark_to_the_sources_and_never_lowers_it() {
     let mut h = H::new();
@@ -344,9 +432,10 @@ fn a_raise_lifts_the_mark_to_the_sources_and_never_lowers_it() {
     assert_eq!(h.one(raise(1)).0, KvReply::Done { version: 0 });
     assert_eq!((applied(&h), h.s.sh.outbox.streams.inbound[&inbound()].bounced.len()), (2, 2), "below the mark: nothing");
     h.one(raise(4));
-    assert_eq!((applied(&h), h.s.sh.outbox.streams.inbound[&inbound()].bounced.len()), (4, 0));
-    h.one(credit(5, 2, 1));
-    assert_eq!(applied(&h), 5, "the next entry applies");
+    assert_eq!((applied(&h), kept(&h)), (4, vec![1, 2]));
+    h.later(KEPT_MS);
+    h.one(credit(5, 4, 1));
+    assert_eq!((applied(&h), kept(&h)), (5, vec![]), "the next entry applies");
     let wrong = KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Raise { stream: StreamKey { dst_group: OTHER, ..inbound() }, applied: StreamSeq(9) }));
     assert!(matches!(h.one(wrong).0, KvReply::Err(CoreError::Invalid(_))));
 }
@@ -358,7 +447,7 @@ fn an_ack_of_another_epoch_than_the_sources_changes_nothing() {
     h.put(1, 1, None);
     let to = KeyAt { key: key(2), dc: DC };
     h.one(KvCmd::Debit { from: key(1), to, group: Some(OTHER), amount: 1 });
-    h.one(KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Start { epoch: 7 })));
+    h.one(KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Start { term: 7 })));
     let stream = StreamKey { src_dc: DC, src_group: G, dst_dc: DC, dst_group: OTHER };
     assert_eq!((h.s.outbox_epoch(), h.s.outbox_bases(stream)), (7, vec![(7, StreamSeq(1))]));
     let ack = |epoch| KvCmd::Ack(DeliveryAck { stream, applied: StreamSeq(1), epoch, bounced: Vec::new(), moved: Vec::new() });
@@ -382,7 +471,7 @@ fn an_unresolved_delivery_bounces_and_blocks_its_key_until_the_requeue() {
     assert_eq!(h.get(2), value(1, 1, INITIAL_BALANCE));
     h.one(D { unblocks: true, acked: 2, ..d(3, 2, 5) }.cmd());
     let s = &h.s.sh.outbox.streams.inbound[&inbound()];
-    assert!(s.blocked.is_empty() && s.bounced.is_empty(), "acked bounces are pruned");
+    assert!(s.blocked.is_empty());
     assert_eq!(h.get(2), value(1, 1, INITIAL_BALANCE + 5));
 }
 
@@ -660,6 +749,39 @@ fn a_snapshot_with_a_long_outbox_has_no_long_record() {
     assert!(plinth_state::snapfile::verify(&mut &short[..]).is_err());
 }
 
+/// With a long backlog a snapshot walks the positions of its entries a few at a
+/// time, and none in the step it begins in. It holds those of that step, though
+/// entries come and go before it has written them.
+#[test]
+fn a_snapshot_walks_a_backlog_in_short_steps() {
+    use plinth_state::streams::POSITIONS_WALKED;
+    const BACKLOG: usize = 100_000;
+    let mut h = H::new();
+    let send = |h: &mut H, to: u64| {
+        let to = KeyAt { key: key(to), dc: DC };
+        h.s.sh.outbox.enqueue(key(1), to, Some(OTHER), KvItem::Refund { amount: 1 }, &mut Vec::new());
+    };
+    (0..BACKLOG as u64).for_each(|i| send(&mut h, 1_000 + i));
+    let then = h.s.sh.outbox.streams.clone();
+    POSITIONS_WALKED.set(0);
+    h.s.snapshot_begin().unwrap();
+    assert_eq!(POSITIONS_WALKED.get(), 0);
+    let mut file = Vec::new();
+    let mut longest = 0;
+    while let Some(chunk) = h.s.snapshot_next(1) {
+        file.extend(chunk);
+        longest = longest.max(POSITIONS_WALKED.replace(0));
+        let n = file.len() as u64;
+        send(&mut h, 1_000 + n % 50_000);
+        send(&mut h, 1_000_000 + n);
+        h.one(ack(sk(G, OTHER), n / 100, 0));
+    }
+    assert!(longest > 0 && longest < BACKLOG / 5, "{longest} in one step");
+    let mut s = State::new(G, DC, &Tune::default());
+    s.restore_chunk(&file).unwrap();
+    assert!(s.sh.outbox.streams == then);
+}
+
 /// A restored base (`snapfile::regroup`) loads into the new group with the
 /// old group's side part, and into no other group; merged with the new
 /// group's deltas it is a plain base of the new group. A delta cannot be
@@ -778,7 +900,7 @@ fn debit(to: u64, group: GroupId) -> KvCmd {
 }
 
 /// An acknowledgement of `stream` up to `applied`, of source epoch `epoch`.
-fn ack(stream: StreamKey, applied: u64, epoch: u64) -> KvCmd {
+fn ack(stream: StreamKey, applied: u64, epoch: SourceEpoch) -> KvCmd {
     KvCmd::Ack(DeliveryAck { stream, applied: StreamSeq(applied), epoch, bounced: Vec::new(), moved: Vec::new() })
 }
 
@@ -786,8 +908,9 @@ fn retarget(from: GroupId, to: GroupId) -> KvCmd {
     KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Retarget { from, to }))
 }
 
-fn adopt(to: GroupId) -> KvCmd {
-    KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Adopt { to, bases: Vec::new() }))
+/// What `r`'s first leader proposes once it has replayed the old group's log.
+fn takeover(r: &H) -> KvCmd {
+    r.s.takeover(&r.s.outbox_lasts())
 }
 
 /// `h`'s whole state loaded in group `to` (`snapfile::regroup`, then the
@@ -813,7 +936,7 @@ fn loaded_without(h: &mut H, to: GroupId, left: &[LeftKey]) -> H {
 /// `loaded_as`, and the streams taken over.
 fn restored_as(h: &mut H, to: GroupId) -> H {
     let mut r = loaded_as(h, to);
-    r.one(adopt(to));
+    r.one(takeover(&r));
     r
 }
 
@@ -847,16 +970,16 @@ fn a_restored_state_replays_the_old_groups_log_and_then_takes_over_its_streams()
         assert_eq!(r.s.sh.outbox.streams, h.s.sh.outbox.streams);
         assert!(!r.s.sh.outbox.streams.pending.is_empty());
     }
-    r.one(adopt(NEW));
+    r.one(takeover(&r));
     assert!(r.s.stream_group() == NEW && !r.s.names_group(G));
     let s = &r.s.sh.outbox.streams.out[&sk(NEW, OTHER)];
-    assert_eq!((s.last, s.applied, s.epochs.clone()), (StreamSeq(3), StreamSeq(1), vec![(1, StreamSeq(3))]));
+    assert_eq!((s.last, s.applied, s.epochs.clone()), (StreamSeq(3), StreamSeq(1), vec![(restored_epoch(NEW), StreamSeq(3))]));
     assert_eq!(r.s.inbound_applied(sk(OTHER, NEW)), StreamSeq(2));
     assert_eq!(r.s.feed_history().restored().iter().map(|r| (r.group, r.at)).collect::<Vec<_>>(), [(G, at)]);
     // A second one, after a leader that lost its first one's answer.
     r.one(ack(sk(NEW, OTHER), 2, 1));
     let before = r.s.sh.outbox.streams.clone();
-    r.one(adopt(NEW));
+    r.one(takeover(&r));
     assert_eq!(r.s.sh.outbox.streams, before);
 }
 
@@ -891,7 +1014,7 @@ fn a_restored_group_lets_the_keys_go_that_left_after_the_snapshot() {
     steps(&mut r, &[MoveCmd::Freeze { unit: unit(4), epoch: 1 }, MoveCmd::Release { unit: unit(4), home: away, epoch: 1 }]);
     r.put(1, 6, None);
 
-    r.one(adopt(NEW));
+    r.one(takeover(&r));
     assert_eq!(r.s.stream_group(), NEW);
     let refused = KvReply::Err(CoreError::Moved { epoch: MapEpoch(0) });
     for id in [1, 2, 4, 7] {
@@ -902,7 +1025,7 @@ fn a_restored_group_lets_the_keys_go_that_left_after_the_snapshot() {
     assert!(r.s.frozen_keys().is_empty());
     // The transfer of key 1 is still on its way: not before it lands.
     assert!(!r.s.drained(unit(1)) && r.s.drained(unit(7)));
-    r.one(ack(sk(NEW, OTHER), 1, 1));
+    r.one(ack(sk(NEW, OTHER), 1, restored_epoch(NEW)));
     assert!(r.s.drained(unit(1)));
     // A credit sent to the old home goes on to the new one.
     let from_other = |seq, to| D { stream: sk(OTHER, NEW), ..d(seq, to, 1) }.cmd();
@@ -912,6 +1035,126 @@ fn a_restored_group_lets_the_keys_go_that_left_after_the_snapshot() {
     // Its own snapshots say so from now on.
     let again = restored_as(&mut r, GroupId(10));
     assert_eq!(again.s.sh.moved_to(key(1)), Some(away));
+}
+
+/// `h`, restored as `NEW` from a snapshot in which key 1 has not left yet, and
+/// serving. Whatever the snapshot had the key in, it is gone: refused here, and
+/// what comes for it bounces.
+fn restored_without_key_1(h: &mut H) -> H {
+    const NEW: GroupId = GroupId(9);
+    let away = DcId(2);
+    let mut r = loaded_without(h, NEW, &[LeftKey { key: key(1), dc: away, epoch: DirEpoch(9) }]);
+    assert_eq!(r.one(takeover(&r)).0, KvReply::Done { version: 0 });
+    assert_eq!((r.s.stream_group(), r.s.sh.moved_to(key(1))), (NEW, Some(away)));
+    assert_eq!(r.get(1), KvReply::Err(CoreError::Moved { epoch: MapEpoch(0) }));
+    assert!(r.s.frozen_keys().is_empty() && r.s.end_import(MoveUnit::Key(key(1))).is_none());
+    let from = sk(GroupId(5), NEW);
+    r.one(D { stream: from, ..d(1, 1, 5) }.cmd());
+    assert_eq!(r.s.inbound_ack(from, StreamSeq(0), usize::MAX).1.len(), 1);
+    r
+}
+
+/// The key had just come home at the snapshot, and what it wrote since still
+/// waited for its last home to be drained. The old group ended that wait, or it
+/// could not have let the key go: the entries go out, behind what every
+/// destination has from the old group, and the key's new home waits for them.
+#[test]
+fn a_key_that_left_takes_no_wait_for_its_last_home_along() {
+    let unit = MoveUnit::Key(key(1));
+    let mut h = H::new();
+    h.put(3, 1, None);
+    h.one(KvCmd::Debit { from: key(3), to: KeyAt { key: key(2), dc: DC }, group: Some(OTHER), amount: 1 });
+    let mut home = away_group(unit);
+    home.put(1, 5, None);
+    move_in(&mut home, &mut h, unit, 2);
+    let (_, fx) = h.one(debit(2, OTHER));
+    assert!(fx.outbox.is_empty(), "the transfer waits");
+    let mut r = restored_without_key_1(&mut h);
+    let stream = sk(r.s.sh.group, OTHER);
+    let out = &r.s.sh.outbox.streams.out[&stream];
+    assert_eq!((out.epochs.last().map(|e| e.1), out.last), (Some(StreamSeq(1)), StreamSeq(2)));
+    assert!(r.s.sh.outbox.streams.held.is_empty());
+    assert!(!r.s.drained(unit));
+    let epoch = r.s.outbox_epoch();
+    r.one(ack(stream, 2, epoch));
+    assert!(r.s.drained(unit));
+}
+
+/// The key was an import at the snapshot, not served yet.
+#[test]
+fn a_key_that_left_is_let_go_where_the_snapshot_has_an_import_of_it() {
+    let unit = MoveUnit::Key(key(1));
+    let mut h = H::new();
+    let mut home = away_group(unit);
+    home.put(1, 5, None);
+    import_in(&mut home, &mut h, unit, 2);
+    let r = restored_without_key_1(&mut h);
+    assert!(r.s.sh.outbox.streams.held.is_empty());
+}
+
+/// The key had been away before the snapshot, in another DC than now.
+#[test]
+fn a_key_that_left_again_is_noted_with_its_newest_home() {
+    let mut h = H::new();
+    let unit = MoveUnit::Key(key(1));
+    steps(&mut h, &[MoveCmd::Freeze { unit, epoch: 1 }, MoveCmd::Release { unit, home: DcId(3), epoch: 1 }]);
+    restored_without_key_1(&mut h);
+}
+
+/// The key's vshard was moving at the snapshot: away (frozen) or here (an
+/// import). The move ended since, and the key goes in either copy; the end of
+/// the vshard's move serves the rest.
+#[test]
+fn a_key_that_left_is_let_go_where_its_vshard_is_not_served() {
+    let unit = MoveUnit::VShard(key(1).vshard());
+    let mut h = H::new();
+    h.put(1, 5, None);
+    let mut to = away_group(unit);
+    import_in(&mut h, &mut to, unit, 2);
+    for (h, end) in [(&mut h, MoveCmd::Unfreeze { unit, epoch: 3 }), (&mut to, MoveCmd::Activate { unit, epoch: 2 })] {
+        let mut r = restored_without_key_1(h);
+        steps(&mut r, &[end]);
+        assert!(r.s.sh.vshard_active(key(1).vshard()));
+        assert_eq!(r.get(1), KvReply::Err(CoreError::Moved { epoch: MapEpoch(0) }));
+        let bounced = r.s.inbound_ack(sk(GroupId(5), r.s.sh.group), StreamSeq(0), usize::MAX).1;
+        assert_eq!(r.s.moved_units(&bounced).len(), 1, "sent on to DC 2");
+    }
+}
+
+/// A group is rescued again before it stored a snapshot of its own: the same
+/// base, and its log replayed with the first takeover in it. That one does what
+/// it did then, though other keys have left by now: key 1 left after it, key 2
+/// had left before it and came home since.
+#[test]
+fn a_replayed_takeover_lets_go_the_keys_it_let_go_then() {
+    let (first, second) = (GroupId(9), GroupId(10));
+    let left = |id, epoch| LeftKey { key: key(id), dc: DcId(2), epoch: DirEpoch(epoch) };
+    let unit = |id| MoveUnit::Key(key(id));
+    let mut h = H::new();
+    h.put(1, 1, None);
+    h.put(2, 2, None);
+    let mut a = loaded_without(&mut h, first, &[left(2, 1)]);
+    let mut b = loaded_without(&mut h, second, &[left(1, 1)]);
+    let mut home = away_group(unit(2));
+    home.put(2, 22, None);
+    let log = [
+        takeover(&a),
+        debit(3, OTHER),
+        mv(MoveCmd::Freeze { unit: unit(1), epoch: 1 }),
+        mv(MoveCmd::Release { unit: unit(1), home: DcId(2), epoch: 1 }),
+    ];
+    for cmd in log {
+        let did = a.one(cmd.clone()).0;
+        assert_eq!((b.one(cmd).0, matches!(did, KvReply::Done { .. })), (did, true));
+        assert_eq!(a.s.sh.outbox.streams, b.s.sh.outbox.streams);
+    }
+    for r in [&mut a, &mut b] {
+        move_in(&mut home, r, unit(2), 2);
+    }
+    b.one(takeover(&b));
+    assert_eq!((b.s.stream_group(), b.s.sh.moved_to(key(1))), (second, Some(DcId(2))));
+    assert_eq!(b.get(2), a.get(2));
+    assert_eq!(b.get(2), value(1, 22, INITIAL_BALANCE));
 }
 
 /// A key's last writes go to a closed segment before it is let go. If the
@@ -924,10 +1167,10 @@ fn a_takeover_that_cannot_let_a_key_go_yet_is_tried_again() {
     let mut r = loaded_without(&mut h, NEW, &[LeftKey { key: key(1), dc: DcId(2), epoch: DirEpoch(1) }]);
     let put = |value| KvCmd::Put { key: key(1), value, if_version: None };
     let close = KvCmd::Core(CoreCmd::Slice(Slice { close: true }));
-    let fx = r.apply(vec![put(2), close, put(3), adopt(NEW)]);
+    let fx = r.apply(vec![put(2), close, put(3), takeover(&r)]);
     assert!(matches!(fx.results.last(), Some(KvReply::Err(CoreError::RetryLater { .. }))), "{:?}", fx.results);
     assert_eq!((r.s.stream_group(), read(&r.s, 1)), (G, value(3, 3, 100)));
-    r.one(adopt(NEW));
+    r.one(takeover(&r));
     assert_eq!((r.s.stream_group(), r.s.sh.moved_to(key(1))), (NEW, Some(DcId(2))));
 }
 
@@ -963,11 +1206,11 @@ fn a_restored_group_adopts_the_streams_of_the_group_it_was_made_from() {
     let out: Vec<_> = o.out.keys().copied().collect();
     assert!(out.contains(&sk(NEW, OTHER)) && out.contains(&sk(NEW, NEW)) && out.len() == 2, "{out:?}");
     let s = &o.out[&sk(NEW, OTHER)];
-    assert_eq!((s.last, s.applied, s.entries.len(), s.epochs.clone()), (StreamSeq(3), StreamSeq(1), 2, vec![(1, StreamSeq(3))]));
-    assert_eq!(o.out[&sk(NEW, NEW)].epochs, vec![(1, StreamSeq(1))]);
-    assert_eq!(r.s.outbox_epoch(), 1, "the restore epoch");
+    assert_eq!((s.last, s.applied, s.entries.len(), s.epochs.clone()), (StreamSeq(3), StreamSeq(1), 2, vec![(restored_epoch(NEW), StreamSeq(3))]));
+    assert_eq!(o.out[&sk(NEW, NEW)].epochs, vec![(restored_epoch(NEW), StreamSeq(1))]);
+    assert_eq!(r.s.outbox_epoch(), restored_epoch(NEW));
     assert_eq!((r.s.inbound_applied(sk(OTHER, NEW)), r.s.inbound_epoch(sk(OTHER, NEW))), (StreamSeq(3), 5), "the source's epoch stays");
-    assert_eq!((r.s.inbound_applied(sk(NEW, NEW)), r.s.inbound_epoch(sk(NEW, NEW))), (StreamSeq(1), 0), "its own epochs start anew");
+    assert_eq!((r.s.inbound_applied(sk(NEW, NEW)), r.s.inbound_epoch(sk(NEW, NEW))), (StreamSeq(1), 0), "it heard of no epoch yet");
     assert!(!r.s.names_group(G), "nothing names the old group");
     assert_eq!(r.s.pending_streams(), vec![sk(NEW, OTHER), sk(NEW, NEW)]);
     // New entries continue the streams (the pending positions moved too).
@@ -976,7 +1219,7 @@ fn a_restored_group_adopts_the_streams_of_the_group_it_was_made_from() {
     let (_, fx2) = r.one(debit(3, NEW));
     assert_eq!((fx.outbox, fx2.outbox), (vec![(sk(NEW, OTHER), StreamSeq(4))], vec![(sk(NEW, NEW), StreamSeq(2))]));
     // An acknowledgement of the restore epoch drains what was kept.
-    r.one(ack(sk(NEW, OTHER), 4, 1));
+    r.one(ack(sk(NEW, OTHER), 4, restored_epoch(NEW)));
     assert_eq!((r.s.outbox_acked(sk(NEW, OTHER)), r.s.outbox_bases(sk(NEW, OTHER))), (StreamSeq(4), vec![]));
     // A delivery still addressed to the old group is refused.
     let old = D { stream: sk(OTHER, G), ..d(4, 2, 1) }.cmd();
@@ -987,7 +1230,7 @@ fn a_restored_group_adopts_the_streams_of_the_group_it_was_made_from() {
 /// `StreamEpoch::Retarget`: every stream of a group with a restored group
 /// becomes the same stream with the new group. The outbox stream keeps its
 /// sequences, recorded mark, epochs and entries, and the leader is told to
-/// send them; the inbound stream keeps its mark and restarts at epoch 0;
+/// send them; the inbound stream keeps its mark and epoch;
 /// held entries, their wait positions and pending positions follow. A
 /// second retarget changes nothing, and one whose new name is taken is
 /// refused, changing nothing.
@@ -997,7 +1240,7 @@ fn a_retarget_hands_every_stream_with_a_restored_group_to_its_new_group() {
     let mut h = H::new();
     h.put(1, 1, None);
     h.put(2, 1, None);
-    h.one(KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Start { epoch: 7 })));
+    h.one(KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Start { term: 7 })));
     for _ in 0..4 {
         h.one(debit(2, OTHER));
     }
@@ -1019,7 +1262,7 @@ fn a_retarget_hands_every_stream_with_a_restored_group_to_its_new_group() {
     let o = &h.s.sh.outbox.streams;
     let s = &o.out[&sk(G, NEW)];
     assert_eq!((s.last, s.applied, s.entries.len()), (StreamSeq(4), StreamSeq(2), 2));
-    assert_eq!((h.s.inbound_applied(sk(NEW, G)), h.s.inbound_epoch(sk(NEW, G))), (StreamSeq(3), 0));
+    assert_eq!((h.s.inbound_applied(sk(NEW, G)), h.s.inbound_epoch(sk(NEW, G))), (StreamSeq(3), 5));
     let held: Vec<_> = o.held.values().flat_map(|h| h.iter()).map(|e| e.group).collect();
     assert_eq!(held, vec![None, Some(NEW)], "the bounced entry's group is the map's");
     assert!(o.held.values().all(|h| h.wait.iter().all(|(k, _)| *k == sk(G, NEW))));
@@ -1028,7 +1271,7 @@ fn a_retarget_hands_every_stream_with_a_restored_group_to_its_new_group() {
     let from_new = |seq| D { stream: sk(NEW, G), ..d(seq, 2, 1) }.cmd();
     h.one(from_new(3));
     assert_eq!(h.get(2), value(1, 1, INITIAL_BALANCE + 3), "a duplicate is not applied");
-    h.one(KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Rebase { stream: sk(NEW, G), epoch: 1, base: Some(StreamSeq(3)) })));
+    h.one(KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Rebase { stream: sk(NEW, G), epoch: restored_epoch(NEW), base: Some(StreamSeq(3)) })));
     h.one(from_new(4));
     assert_eq!(h.get(2), value(1, 1, INITIAL_BALANCE + 4));
     // Again: nothing to change. Taken: refused, nothing changes.

@@ -4,7 +4,7 @@
 use crate::config::FollowerApply;
 use crate::control::DiskSpace;
 use crate::engine::StreamEntry;
-use crate::{Key, DcId, GroupId, LogTime, MapEpoch, MoveUnit, NodeId, StreamKey, StreamSeq, VShardId};
+use crate::{Key, DcId, GroupId, LogTime, MapEpoch, MoveUnit, NodeId, SourceEpoch, StreamKey, StreamSeq, VShardId};
 use serde::{Deserialize, Serialize};
 
 /// One frame between two engine processes.
@@ -35,12 +35,12 @@ pub enum PeerMsg<I> {
         /// The source's stream epoch (`Streams::epoch`): the destination
         /// takes entries only of the epoch it rebased into, and rebases
         /// first when this one is newer.
-        epoch: u64,
+        epoch: SourceEpoch,
         /// Epochs the destination has not acknowledged yet, ascending,
         /// with the stream's last sequence when each began (`OutStream::epochs`):
         /// a destination still at an older epoch lowers its mark to the
         /// base of the first one after it. Empty once acknowledged.
-        bases: Vec<(u64, StreamSeq)>,
+        bases: Vec<(SourceEpoch, StreamSeq)>,
         /// Ascending sequences: with `skipped`, consecutive.
         entries: Vec<StreamEntry<I>>,
         // CONTRACT: added (merged sends; encoded under its own tag when
@@ -65,7 +65,7 @@ pub enum PeerMsg<I> {
         applied: StreamSeq,
         /// The source epoch the destination rebased into: the source takes
         /// only an ack of its current epoch.
-        epoch: u64,
+        epoch: SourceEpoch,
         /// The bounced entries the source has not recorded yet (ascending,
         /// at or below `applied`): consumed without being applied because
         /// their key or vshard is not served there now. Sent again with
@@ -108,7 +108,7 @@ pub enum PeerMsg<I> {
         /// Highest applied sequence.
         applied: StreamSeq,
         /// As `Ack::epoch`.
-        epoch: u64,
+        epoch: SourceEpoch,
     },
     /// Destination -> source: the destination leader is overloaded; send
     /// nothing on this stream for `ms`, then resend from the acknowledged

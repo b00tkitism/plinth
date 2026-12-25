@@ -503,9 +503,12 @@ then nobody sends it again.
   bounce to its new home, which G2 does not know. So the mover notes it before
   it sends G the `Release`: `left/<key>` in the DC's etcd, with the new home and
   the move's epoch. The base G2 starts from names those keys
-  (`snapfile::regroup`), and G2 lets each go before it takes its first delivery
-  (`StreamEpoch::Adopt`), unless it is gone from there already or is back at a
-  later epoch. The note stays until a stored snapshot has the `Release`: the
+  (`snapfile::regroup`), and G2 lets each go before it takes its first delivery,
+  unless it is gone from there already or is back at a later epoch. It goes
+  whatever S has it in: served, frozen, an import, or in a vshard that is not
+  served. The takeover's log entry (`StreamEpoch::Adopt`) names the keys, so a
+  replay of it does the same: a group rescued a second time may replay it from
+  another base. The note stays until a stored snapshot has the `Release`: the
   planner asks the group that has the key's vshard to let the key go (it did,
   unless a restore gave it an older copy), and deletes the note once the
   leader's log begins after that (`Driver::settle_left`).
@@ -567,12 +570,22 @@ group's own helper deletes its objects, and uploads never replace one.
 
 What is lost: G's writes after S, and the outbox items they made. Items
 G acknowledged after S are lost with them (G applied them after S).
-Everything else on G's streams is handed to G2, below. Two things follow
+Everything else on G's streams is handed to G2, below. A few things follow
 from losing the end of the log:
 
 - An entry G *held* at S (its destination was not known yet) and sent after
   S goes out again: that it was sent is among the lost writes. It is applied
   twice, never lost.
+- An entry on G's stream at S that *bounced* after S goes back to G2, which
+  sends it to where its key is now ("Bounces"). If G had done so before the
+  loss, it is applied twice.
+- Entries of one key may change places if the *destination* was lost. It bounced
+  one and acknowledged it; the next one was on the stream by then, and the
+  destination died before it came. Restored from before the bounce, it serves
+  the key and does not know that the second has to wait for the first. The
+  source would have to say so in every frame, and the destination to record it,
+  for a machine that dies in the round trip after a bounce. So this is a known
+  limit; neither entry is lost.
 - A change-stream cursor behind S starts again from a snapshot: G2's log
   begins at S.
 
@@ -586,19 +599,19 @@ numbered again and nothing G did not acknowledge is dropped.
   them, at both ends for its stream to
   itself (`Outbox::adopt`), with held entries, pending positions and
   marks. It is an entry, not a part of the load, as a rescued group replays
-  G's own log first, which names G. Its outbox streams start the restore
-  epoch 1 (also if it has none yet: the next one it opens must not look like
+  G's own log first, which names G. Its outbox streams start G2's first
+  epoch (also if it has none yet: the next one it opens must not look like
   G's), each with its last sequence as the base (a rescued group's may be
-  lower: "Rescue"). A destination D renamed its inbound stream from G
-  (below) and restarted it at epoch 0, so it rebases into epoch 1: its
+  lower: "Rescue"). It is above every epoch of G, so a destination D, whose
+  inbound stream is still at one of G's, rebases into it: its
   mark goes down to the base if above it. Entries G sent after S that D
   applied stay applied, the kept ones it applied are taken as duplicates
   and the rest apply once. The sequences up to the base are those of G's
   state at S on both sides. G2's inbound streams keep their marks and
   their sources' epochs: G2 is G after losing what came after S, the case
   a destination's lost window already covers (`Raise`). G2's leaders
-  start epochs at their terms as usual, above 1 (or at 1, which changes
-  nothing). A second `Adopt` changes nothing.
+  start epochs at their terms as usual, above G2's first. A second `Adopt`
+  changes nothing.
 - *Every other group.* G's etcd record names G2 from the fence on, and
   for good. Each helper sends every engine `DropGroup { G, to: G2 }` on
   every connection, before the map and before G2's voters (the fence
@@ -622,7 +635,8 @@ numbered again and nothing G did not acknowledge is dropped.
   recorded the acknowledgement yet), entries G acknowledged after S the
   sender dropped, so G2 raises to the sender's mark (`Raise`), and the
   rest, everything G did not acknowledge, apply once. An inbound stream
-  from G keeps its mark and restarts at epoch 0, for G2's epoch 1. Until
+  from G keeps its mark and its epoch, which says whose entries the mark
+  counts. Until
   the map names G2, entries for G's vshards go to G2 already
   (`Routing::dest_group`): a stream to G never opens again.
 - *What waits.* A 1-voter engine takes no frame from a group known as
@@ -643,7 +657,13 @@ Group ids are never used twice (claims take a free id of their DC's
 range), so a retargeted
 stream never meets a stream of the same name. A restored group restored
 again chains (G to G2 to G3): entries go to the last one, and each
-retarget renames G straight to it.
+retarget renames G straight to it. G3's streams keep the bases of the epochs
+their destinations have not acknowledged, G2's first one among them. So one
+that hears of both restores at once, its mark still counting G's entries, goes
+back to where G's snapshot ended, and takes what G2 had sent it in vain; one
+that took entries of G2 goes back to where G2's ended. An epoch holds the
+number of its group, and ids only grow: G3's are above G2's even if G3 comes
+from a copy that does not know of G2.
 
 A sender that lost a sync window of its own after S numbers its entries
 again under a new epoch, and G may have acknowledged some of them before
@@ -756,8 +776,13 @@ chain, since a missing delta would silently drop units. A restored base
 The leader writes a delta every `snapshot_interval_ms` (60 s). It first closes
 the open warm segment, so a snapshot point is always a segment boundary. The
 snapshot is written in slices between batches, and copy-on-write makes it
-exactly the state at the moment it began. An engine may add a side part to
-each snapshot; the core frames it and checks its place in the chain.
+exactly the state at the moment it began. That holds for the units and for the
+outbox's positions: there is one for each key with an entry on its way, so
+millions while another DC is away, and `Positions` keeps the old one of a key
+that changes before it is written. The rest outside the units is encoded in the
+step the snapshot begins in, the outbox entries in RAM among it. An engine may
+add a side part to each snapshot; the core frames it and checks its place in the
+chain.
 
 The helper uploads and verifies each file. A snapshot's upload waits until
 every warm segment at or below its index is verified, so no loadable snapshot
@@ -1223,9 +1248,11 @@ delivered in order and applied once across crashes, leader changes and moves.
 its next entries again from the end of its shorter log. Entries go out only
 once durable (above), so no destination's mark counts a lost entry; a
 restored group (below) is behind its destinations' marks the same way, and
-they would take its new entries for duplicates. So in periodic mode each new leader starts a source epoch (its
-term, `StreamEpoch::Start`) in front of the first batch raft takes from it,
-before anything it sequences. Each stream records its last sequence as the
+they would take its new entries for duplicates. So in periodic mode each new
+leader starts a source epoch (its term, `StreamEpoch::Start`) in front of the
+first batch raft takes from it, before anything it sequences, and a restored
+group starts one when it takes over. Epochs are ordered by group, then by term
+(`SourceEpoch`; a group that was never restored counts as 0). Each stream records its last sequence as the
 epoch's base (a stream made later starts at base 0) and keeps the bases of the
 epochs its destination has not acknowledged (at most 64), behind the epoch it
 last acknowledged, with the acknowledged mark as that epoch's base. Frames carry the
@@ -1239,7 +1266,7 @@ destination acknowledged the source's current epoch), drops bounced entries
 above the new mark and asks the source to resume there. Without a loss the
 mark is never above the base, so nothing changes; after one, the renumbered
 entries apply once, and the lost ones applied before stay applied.
-Sync-on-commit mode starts no epochs.
+Sync-on-commit mode starts no epochs but those of a restore.
 
 A destination can lose its window too. In periodic mode its leader
 acknowledges a mark only once a quorum holds on disk the log up to where
@@ -1268,7 +1295,11 @@ key is not served there, its unit is frozen, or the entry was prepared while
 the key was not served. Bounced entries go back in every acknowledgement
 until a frame names a recorded mark past them, so a lost ack loses nothing,
 and neither does a source that loses the record with its sync window: it
-names a mark only once that cannot happen. One acknowledgement holds at most
+names a mark only once that cannot happen. The destination keeps a bounced
+entry for 10 minutes more, at most 1,024 on a stream: a source restored from a
+snapshot older than the record has the entry on its stream again, at a sequence
+consumed here, and no other copy. It names its lower mark, and gets the entry
+back. One acknowledgement holds at most
 4 MiB of them; its mark then stops before the first one left out, and the next
 one, after the source named that mark, goes on from there. The key is
 then blocked on that stream: every later entry for it bounces too, until one

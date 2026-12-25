@@ -79,7 +79,7 @@ fn a_settled_rebase_or_raise_is_acknowledged() {
         let (mut w, _, l) = world(sync_on_commit);
         let source = connect(&mut w, l);
         // The acks and resumes, as (mark, epoch), a frame is answered with.
-        let mut answers = |epoch: u64, acked: u64, bases: Vec<(u64, StreamSeq)>, seq: u64| {
+        let mut answers = |epoch: u128, acked: u64, bases: Vec<(u128, StreamSeq)>, seq: u64| {
             let entry = StreamEntry { seq: StreamSeq(seq), key: here(), item: KvItem::Refund { amount: 1 }, unblocks: false };
             let frame = PeerMsg::Deliveries { stream, acked: StreamSeq(acked), epoch, bases, entries: vec![entry], skipped: vec![], restores: vec![] };
             w.send_test(source, &to_bytes(&frame));
@@ -123,10 +123,10 @@ fn an_ack_of_the_epoch_before_the_leaders_own_is_not_taken() {
     w.control(helpers[old], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(new as u64 + 1) }));
     assert!(w.run_until(10_000, |w| w.leader() == Some(new) && w.serving(new)), "leadership did not move: {}", w.describe());
     let before = epoch(&w).expect("it leads");
-    let own = w.nodes[new].group_status(GROUP).expect("a member").term;
+    let own = u128::from(w.nodes[new].group_status(GROUP).expect("a member").term);
     assert!(before < own, "its epoch {own} has not started");
 
-    let ack = |w: &mut World, epoch: u64| {
+    let ack = |w: &mut World, epoch: u128| {
         let ack = PeerMsg::Ack { stream, applied: StreamSeq(1), epoch, bounced: vec![], moved: vec![], owners: vec![], restores: vec![] };
         w.send_test(destination, &to_bytes(&ack));
     };
