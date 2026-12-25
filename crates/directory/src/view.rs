@@ -4,6 +4,7 @@
 use crate::keys::{self, EtcdKeys, GroupMembers, Rescue, RestoreRecord};
 use plinth_core::{GroupId, MapEpoch, NodeId, VShardId};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -175,52 +176,120 @@ pub fn static_view(view: ClusterView) -> (watch::Sender<Arc<ClusterView>>, watch
     watch::channel(Arc::new(view))
 }
 
+/// How often a view asks its etcd server for a sign of life, and how long
+/// it waits for each answer.
+const CHECK: Duration = Duration::from_secs(5);
+
+/// A client of etcd whose calls end: a server that went away without a
+/// word (power, network) is an error, never a wait without end.
+pub async fn connect_etcd(endpoints: &[String]) -> Result<etcd_client::Client, Box<etcd_client::Error>> {
+    // etcd refuses pings that come more often than every 5 s, and any on a
+    // connection without a call.
+    let options = etcd_client::ConnectOptions::new()
+        .with_connect_timeout(Duration::from_secs(3))
+        .with_timeout(Duration::from_secs(10))
+        .with_keep_alive(Duration::from_secs(10), Duration::from_secs(5))
+        .with_keep_alive_while_idle(false);
+    Ok(etcd_client::Client::connect(endpoints, Some(options)).await?)
+}
+
 /// Start a background task that keeps a view in sync with a DC's etcd.
-/// The receiver starts empty and is updated on every change; on any etcd
-/// error the task reconnects after `retry` and re-reads everything.
+/// The receiver starts empty and is updated on every change. The task
+/// follows one server at a time; when that one fails, falls silent or has
+/// no majority behind it, the task goes on at the next one, trying each
+/// about every `retry`.
 pub fn spawn_etcd_view(endpoints: Vec<String>, keys: EtcdKeys, retry: Duration) -> watch::Receiver<Arc<ClusterView>> {
     let (tx, rx) = watch::channel(Arc::new(ClusterView::default()));
-    tokio::spawn(async move {
-        loop {
-            if let Err(e) = sync_view(&endpoints, &keys, &tx).await {
-                eprintln!("etcd view: {e}; reconnecting");
-            }
-            if tx.is_closed() {
-                return;
-            }
-            tokio::time::sleep(retry).await;
-        }
-    });
+    // Many views share one etcd: each starts at a server of its own choice.
+    let first = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0) as usize % endpoints.len().max(1);
+    tokio::spawn(async move { keep(&endpoints, first, &keys, retry, CHECK, &tx).await });
     rx
 }
 
-/// Read everything under the keys' root, publish it, then follow changes
-/// until the watch ends or fails.
-/// The error is boxed: `etcd_client::Error` is large and this result is
-/// only logged.
-async fn sync_view(endpoints: &[String], keys: &EtcdKeys, tx: &watch::Sender<Arc<ClusterView>>) -> Result<(), Box<etcd_client::Error>> {
-    use etcd_client::{GetOptions, WatchOptions};
-    let mut client = etcd_client::Client::connect(endpoints, None).await?;
-    let resp = client.get(keys.root(), Some(GetOptions::new().with_prefix())).await?;
-    let revision = resp.header().map(|h| h.revision()).unwrap_or(0);
-    let mut view = ClusterView::default();
-    for kv in resp.kvs() {
-        if let (Ok(k), Ok(v)) = (kv.key_str(), kv.value_str()) {
-            view.apply(keys, k, Some(v));
+/// Follow etcd until nobody reads the view, at the server `at` of
+/// `endpoints` and, each time one fails, at the next.
+async fn keep(endpoints: &[String], mut at: usize, keys: &EtcdKeys, retry: Duration, check: Duration, tx: &watch::Sender<Arc<ClusterView>>) {
+    let mut read = None;
+    while let Some(endpoint) = endpoints.get(at % endpoints.len().max(1)) {
+        if let Err(e) = follow(endpoint, keys, check, &mut read, tx).await {
+            eprintln!("etcd view: {endpoint}: {e}; going on at the next server");
+            at += 1;
         }
+        if tx.is_closed() {
+            return;
+        }
+        tokio::time::sleep(retry / endpoints.len() as u32).await;
     }
-    tx.send_replace(Arc::new(view.clone()));
-    let options = WatchOptions::new().with_prefix().with_start_revision(revision + 1);
+}
+
+/// `call`'s answer, or an error if there is none after `limit`.
+async fn within<T>(limit: Duration, call: impl Future<Output = Result<T, etcd_client::Error>>) -> Result<T, String> {
+    match tokio::time::timeout(limit, call).await {
+        Ok(r) => r.map_err(|e| e.to_string()),
+        Err(_) => Err(format!("no answer within {limit:?}")),
+    }
+}
+
+/// Follow the keys at one server until it fails, nobody reads the view, or
+/// everything is to be read again. `read` is the view as of the revision
+/// beside it, kept from server to server; `None`: everything is read first.
+///
+/// The watch alone does not tell a quiet etcd from a server that is gone,
+/// or that is cut off from the others and hears of no change. So every
+/// `check` the same server answers a read, which takes a majority.
+async fn follow(
+    endpoint: &str,
+    keys: &EtcdKeys,
+    check: Duration,
+    read: &mut Option<(ClusterView, i64)>,
+    tx: &watch::Sender<Arc<ClusterView>>,
+) -> Result<(), String> {
+    use etcd_client::{GetOptions, WatchOptions};
+    let mut client = connect_etcd(&[endpoint.to_string()]).await.map_err(|e| e.to_string())?;
+    if read.is_none() {
+        let resp = client.get(keys.root(), Some(GetOptions::new().with_prefix())).await.map_err(|e| e.to_string())?;
+        let mut view = ClusterView::default();
+        for kv in resp.kvs() {
+            if let (Ok(k), Ok(v)) = (kv.key_str(), kv.value_str()) {
+                view.apply(keys, k, Some(v));
+            }
+        }
+        tx.send_replace(Arc::new(view.clone()));
+        *read = Some((view, resp.header().map_or(0, |h| h.revision())));
+    }
+    let Some((view, revision)) = read.as_mut() else { return Ok(()) };
+    let options = WatchOptions::new().with_prefix().with_start_revision(*revision + 1);
     // `_watcher` must stay alive: dropping it ends the watch.
-    let (_watcher, mut stream) = client.watch(keys.root(), Some(options)).await?;
-    while let Some(resp) = stream.message().await? {
+    let (_watcher, mut stream) = within(check, client.watch(keys.root(), Some(options))).await?;
+    let mut next_check = tokio::time::Instant::now() + check;
+    loop {
+        let resp = tokio::select! {
+            resp = stream.message() => resp.map_err(|e| e.to_string())?,
+            () = tokio::time::sleep_until(next_check) => {
+                if tx.is_closed() {
+                    return Ok(());
+                }
+                let count = GetOptions::new().with_count_only();
+                let resp = within(check, client.get(keys.root(), Some(count))).await?;
+                // A store put back from a backup: nothing read holds.
+                if resp.header().is_some_and(|h| h.revision() < *revision) {
+                    *read = None;
+                    return Ok(());
+                }
+                next_check = tokio::time::Instant::now() + check;
+                continue;
+            }
+        };
+        let Some(resp) = resp else { return Err("the watch ended".into()) };
         if resp.canceled() {
-            // Compacted past our revision or cancelled by the server: resync.
+            // The changes since `revision` are compacted away.
+            *read = None;
             return Ok(());
         }
         let mut changed = false;
         for event in resp.events() {
             let Some(kv) = event.kv() else { continue };
+            *revision = kv.mod_revision().max(*revision);
             let Ok(key) = kv.key_str() else { continue };
             // A delete event carries a tombstone with version 0; a put always
             // has version >= 1. Reading the version avoids `event_type()`,
@@ -239,8 +308,11 @@ async fn sync_view(endpoints: &[String], keys: &EtcdKeys, tx: &watch::Sender<Arc
             return Ok(());
         }
     }
-    Ok(())
 }
+
+#[cfg(test)]
+#[path = "view_etcd_tests.rs"]
+mod etcd_tests;
 
 #[cfg(test)]
 mod tests {

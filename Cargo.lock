@@ -1957,7 +1957,10 @@ name = "plinth-directory"
 version = "1.7.0"
 dependencies = [
  "arc-swap",
+ "bytes",
  "etcd-client",
+ "h2",
+ "http",
  "plinth-core",
  "tokio",
 ]

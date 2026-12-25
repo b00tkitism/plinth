@@ -92,7 +92,7 @@ pub struct EtcdCoord {
 impl EtcdCoord {
     /// Connect to these endpoints.
     pub async fn connect(endpoints: &[String]) -> Result<Self, CoordError> {
-        Ok(Self { client: etcd_client::Client::connect(endpoints, None).await? })
+        Ok(Self { client: plinth_directory::view::connect_etcd(endpoints).await.map_err(|e| *e)? })
     }
 }
 

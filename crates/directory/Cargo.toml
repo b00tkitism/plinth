@@ -11,3 +11,10 @@ plinth-core.workspace = true
 tokio.workspace = true
 etcd-client.workspace = true
 arc-swap = "1.9"
+
+[dev-dependencies]
+# The tests' fake etcd server.
+bytes = "1"
+h2 = "0.4"
+http = "1"
+tokio = { workspace = true, features = ["test-util"] }
