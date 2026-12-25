@@ -527,12 +527,12 @@ impl RaftLog {
         self.state.confs.first().filter(|(index, _)| at_start && *index == 0).map(|(_, conf)| conf)
     }
 
-    /// The configurations before and after the newest change, while the
-    /// log still keeps the one before (until a compaction passes the
-    /// change).
+    /// The configurations before and after the newest change, until a
+    /// committed trim passes the change, done or still owed: every member
+    /// that holds the trim's entry holds all that the voters before committed.
     pub fn newest_change(&self) -> Option<(&ConfState, &ConfState)> {
         match self.state.confs.as_slice() {
-            [.., (_, before), (_, after)] => Some((before, after)),
+            [.., (_, before), (at, after)] if self.owed_trim().is_none_or(|below| below.0 <= *at) => Some((before, after)),
             _ => None,
         }
     }

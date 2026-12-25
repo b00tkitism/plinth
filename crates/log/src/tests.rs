@@ -873,6 +873,28 @@ fn conf_history_answers_snapshot_metadata() {
     assert_eq!(log.initial_state().unwrap().conf_state, voters(&[1, 2, 3]));
 }
 
+/// A committed trim past the change is enough, though it cannot be done yet.
+#[test]
+fn the_newest_change_is_kept_until_an_owed_trim_passes_it() {
+    let mut disk = FakeDisk::default();
+    let (mut log, _) = open(&mut disk, 1 << 20, true);
+    let mut out = Vec::new();
+    log.bootstrap(1, voters(&[1, 2, 3]), &mut out);
+    drive(&mut log, &mut disk, out);
+    fill(&mut log, &mut disk, 1, 10, 1, 100);
+    let mut out = Vec::new();
+    log.set_conf_state(LogIndex(5), voters(&[2, 3]), &mut out);
+    log.set_commit(10, &mut out);
+    let marker = |index| SnapshotMarker { index: LogIndex(index), term: 1 };
+    log.owe_trim(LogIndex(5), marker(4));
+    assert_eq!(log.newest_change(), Some((&voters(&[1, 2, 3]), &voters(&[2, 3]))), "entry 5 stays");
+    log.owe_trim(LogIndex(6), marker(5));
+    drive(&mut log, &mut disk, out);
+    assert_eq!((log.newest_change(), log.first_index().unwrap()), (None, 1));
+    persist(&mut log, &mut disk, 11, Vec::new(), None);
+    assert_eq!(reopen(&mut disk, 1 << 20).newest_change(), None, "recovered");
+}
+
 #[test]
 fn the_newest_change_is_kept_until_a_compaction_passes_it() {
     let mut disk = FakeDisk::default();

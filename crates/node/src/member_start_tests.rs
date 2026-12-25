@@ -708,6 +708,37 @@ fn voters_known(w: &World, i: usize) -> Vec<NodeId> {
     voters.into_iter().map(|id| crate::raft_id::from_raft(GROUP, id)).collect()
 }
 
+/// Where the log of node `i` ends: its last file and the last byte in it.
+fn log_end(w: &World, i: usize) -> (String, usize) {
+    let dir = format!("log/{}/", GROUP.0);
+    w.disks[i].files.iter().rfind(|(p, _)| p.starts_with(&dir)).map(|(p, b)| (p.clone(), b.iter().rposition(|b| *b != 0).unwrap_or(0))).expect("a log")
+}
+
+/// Sim seed 740703234: one of three voters was removed, and etcd names it
+/// still. The logs of both others are damaged behind that. The one that
+/// kept more knows all three: it leads with the votes of the two others.
+#[test]
+fn a_damaged_member_leads_while_etcd_names_one_that_was_removed() {
+    for sync_on_commit in MODES {
+        let (mut w, mut helpers, l, client, key) = with_writes(sync_on_commit, 20);
+        let (kept, out) = ((l + 1) % 3, (l + 2) % 3);
+        let early = log_end(&w, l);
+        done(&mut w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters: ids(&[l.min(kept), l.max(kept)]), learners: vec![] });
+        for i in 21..=30 {
+            assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+        }
+        catch_up(&mut w, kept, l);
+        let late = log_end(&w, kept);
+        for (i, (path, end)) in [(l, (early.0, early.1 + 9)), (kept, (late.0, late.1 - 9))] {
+            w.disks[i].files.get_mut(&path).expect("the log")[end] ^= 0x10;
+            w.restart(i, EngineConfig { sync_on_commit, ..config(i as u64 + 1) });
+            helpers[i] = connect_helper(&mut w, i);
+            w.control(helpers[i], &ToEngine::Members { dc: DcId(1), group: GROUP, voters: ids(&[0, 1, 2]) });
+        }
+        assert!(w.run_until(30_000, |w| role(w, kept) == Some(Role::Leader)), "sync {sync_on_commit}, without node {}: {}", out + 1, w.describe());
+    }
+}
+
 /// Sim seed 731605751: a group of two voters got two others and lost one of
 /// the first two, which was away. The logs of both were then damaged in front
 /// of all that: by them, these two were the voters still, and with both their
@@ -729,10 +760,7 @@ fn members_cut_back_to_the_old_voters_do_not_lead_beside_the_new_ones() {
         }
         catch_up(&mut w, gone, l);
         // Where each of the two logs ends now.
-        let ends = [l, gone].map(|i| {
-            let dir = format!("log/{}/", GROUP.0);
-            w.disks[i].files.iter().rfind(|(p, _)| p.starts_with(&dir)).map(|(p, b)| (i, p.clone(), b.iter().rposition(|b| *b != 0).unwrap_or(0))).expect("a log")
-        });
+        let ends = [l, gone].map(|i| (i, log_end(&w, i)));
         for i in [3, 4] {
             done(&mut w, helpers[i], &Admin::JoinGroup { group: GROUP });
         }
@@ -749,7 +777,7 @@ fn members_cut_back_to_the_old_voters_do_not_lead_beside_the_new_ones() {
         let acked = committed(&w, l);
         // The two new ones are out of reach for a while.
         (w.cut, w.frozen) = (Some(3), Some(4));
-        for (i, path, end) in ends {
+        for (i, (path, end)) in ends {
             w.disks[i].files.get_mut(&path).expect("the log")[end + 9] ^= 0x10;
             w.restart(i, cfg(i));
             helpers[i] = connect_helper(&mut w, i);

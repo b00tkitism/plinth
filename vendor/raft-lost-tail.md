@@ -75,8 +75,8 @@ on one whose log was last opened in another machine boot
    holds more refuses (rule 7 and `vendor/raft-lost-tail-longer-log.md`
    then let it win and hand its entries on); one that is gone for good
    leaves the election to the guard's timeouts (rule 5). Nothing changes
-   while the list is empty. The list empties once a compaction passes
-   the change. A trim passes it only below a snapshot at or above the
+   while the list is empty. The list empties once a committed trim passes
+   the change, also while the member still owes the compaction. A trim passes it only below a snapshot at or above the
    change that the proposing leader wrote itself (a leader tracks only
    its own snapshots), so its proposer applied the change: it commits
    the trim with the new configuration and never sends it to the removed

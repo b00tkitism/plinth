@@ -267,6 +267,35 @@ fn a_removed_voter_stays_while_the_group_may_need_its_vote() {
     assert!(f.run(180_000, |w| gone(w, out)), "{:?}: {}", files(&f.w, out), f.w.describe());
 }
 
+/// Sim seed 740503117: the leader trimmed its log past the change, and the
+/// removed member left. The other voter knows of that trim but cannot do it
+/// yet, for want of the snapshot. When the leader's log is damaged, it leads
+/// without asking the one that is gone.
+#[test]
+fn a_member_that_waits_to_trim_does_not_ask_a_removed_one_that_left() {
+    let mut f = four();
+    let (l, [other, out]) = (f.l, f.others);
+    let start = f.w.disks[l].files.iter().rfind(|(p, _)| p.starts_with("log/")).map(|(p, b)| (p.clone(), b.iter().rposition(|b| *b != 0).unwrap_or(0))).expect("a log");
+    for n in 2..=20 {
+        f.write(n);
+    }
+    let two = [l.min(other), l.max(other)];
+    assert_eq!(f.change(&two, &[]), Ok(()));
+    for i in 0..3 {
+        f.name(i, &two);
+    }
+    assert!(f.run(50_000, |w| gone(w, out)), "{:?}: {}", files(&f.w, out), f.w.describe());
+    let first = |f: &Four, i: usize| f.w.nodes[i].group_status(GROUP).map(|s| s.first_index.0);
+    assert!(first(&f, l) > first(&f, other), "the other waits: {:?} {:?}", first(&f, l), first(&f, other));
+    f.w.disks[l].files.get_mut(&start.0).expect("the log")[start.1 + 9] ^= 0x10;
+    f.w.restart(l, config_of(l));
+    f.helpers[l] = f.w.connect_test(l, Listener::Control);
+    f.greet(l);
+    f.name(l, &two);
+    let leads = |w: &World| w.nodes[other].group_status(GROUP).is_some_and(|s| s.role == Role::Leader);
+    assert!(f.run(30_000, leads), "{}", f.w.describe());
+}
+
 #[test]
 fn members_never_leave_however_long_they_hear_no_leader() {
     // One voter cut off, then a group without a majority.

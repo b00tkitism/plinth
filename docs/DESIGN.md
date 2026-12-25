@@ -340,10 +340,12 @@ writes). Until it has caught up with a leader:
   snapshots as soon as it applies such a change (or leads with one not
   yet compacted; an idle group gets an empty batch past the change, as a
   snapshot is taken at the last applied batch), and the trim after the
-  upload compacts past it;
+  upload compacts past it. A member that knows of that trim asks no removed
+  member any more, also while it cannot do the trim yet: with the trim's
+  entry it holds all that the voters before committed;
 - if its log was cut at damage, it does not campaign while the log says that
   it is the only voter, or while the voters etcd names (`ToEngine::Members`)
-  include one that the log does not, or are not here yet. What it lost may
+  include one that the log neither has nor just removed, or are not here yet. What it lost may
   have changed the voters, and every voter it still knows may have forgotten
   as much, or have been removed since: their votes would make it a second
   leader beside the voters there are now, without what those acknowledged. It

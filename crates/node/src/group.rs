@@ -2657,11 +2657,17 @@ impl<E: NodeEngine> Group<E> {
     }
 
     /// Busy delivery streams of this member's leader, and its raft view of
-    /// the peers (for simulation traces).
+    /// the peers; what the next vote depends on, if it hears no leader (for
+    /// simulation traces).
     pub fn debug_streams(&self) -> Vec<String> {
         let mut out = self.leader.as_ref().map_or_else(Vec::new, |l| l.debug_streams());
         if let (Some(_), Store::Running(raw)) = (&self.leader, &self.store) {
             out.push(raft_view(raw));
+        }
+        if let Store::Running(raw) = &self.store {
+            if !hears_leader(raw) {
+                out.push(vote_view(raw, self.past.last));
+            }
         }
         out
     }
@@ -2748,6 +2754,28 @@ pub(crate) fn conf_state(group: GroupId, voters: &[NodeId], learners: &[NodeId])
         learners: to_raft_all(group, learners),
         ..Default::default()
     }
+}
+
+/// What this member's votes and elections depend on, for traces. `past`: how
+/// far its log went when it left the group before.
+fn vote_view(raw: &Raw, past: (u64, u64)) -> String {
+    let (r, log) = (&raw.raft, &raw.raft.raft_log);
+    let guard = if r.lost_tail { "guards its lost tail" } else { "whole" };
+    format!(
+        "no leader: {:?} in term {}, voted for {}, log {} to {} (term {}), commit {}, conf {:?}, {guard} (cut {}, votes in full {}, longer log {:?}, asks {:?} too), past {past:?}",
+        r.state,
+        r.term,
+        r.vote,
+        log.first_index(),
+        log.last_index(),
+        log.last_term(),
+        log.committed,
+        r.prs().conf().to_conf_state(),
+        raw.store().is_cut(),
+        r.lost_tail_may_vote,
+        r.lost_tail_longer,
+        r.lost_tail_removed
+    )
 }
 
 /// A leader's raft view for traces: commit, log bounds, the marker it
@@ -3034,15 +3062,16 @@ fn added_voters(entries: &[Entry]) -> impl Iterator<Item = u64> + '_ {
 /// of all that the log names, others that forgot as much, this member would
 /// lead beside the voters there are now (sim seed 731605751). It does not
 /// campaign while the lost-tail guard waits for them, nor while it defers to a
-/// longer log.
+/// longer log. (Etcd may still name a voter that the newest change removed: a
+/// campaign asks that one too, `raft.lost_tail_removed`.)
 fn may_lack_voters(raw: &Raw, group: GroupId, named: &[NodeId]) -> bool {
     let (r, log) = (&raw.raft, &raw.raft.raft_log);
     let waits = !r.lost_tail_may_vote || (log.last_term(), log.last_index()) < r.lost_tail_longer;
     if !(r.lost_tail && waits && raw.store().is_cut()) {
         return false;
     }
-    let known = r.prs().conf().voters();
-    raw.store().is_alone() || named.is_empty() || named.iter().any(|n| !known.contains(to_raft(group, *n)))
+    let known = |id: u64| r.prs().conf().voters().contains(id) || r.lost_tail_removed.contains(&id);
+    raw.store().is_alone() || named.is_empty() || named.iter().any(|n| !known(to_raft(group, *n)))
 }
 
 /// The next tick makes this member campaign, if raft lets it.
