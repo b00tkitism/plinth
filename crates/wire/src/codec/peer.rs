@@ -6,6 +6,8 @@ use plinth_core::peer::{DurableMark, MovedUnit, Owner, PeerMsg, Restore};
 /// Most restores one frame names: restores are rare operator steps, and a
 /// chain of them is short.
 const RESTORES_MAX: usize = 4_096;
+/// The tag of `PeerMsg::Forward`.
+const FORWARD: u8 = 13;
 use plinth_core::config::FollowerApply;
 use plinth_core::control::DiskSpace;
 use plinth_core::{Key, DcId, GroupId, LogTime, MapEpoch, MoveUnit, NodeId, StreamKey, StreamSeq, VShardId};
@@ -147,7 +149,7 @@ impl<I: Wire> Wire for PeerMsg<I> {
                 clock_ms.encode(out);
             }
             PeerMsg::Forward { origin, addr, hops, frame } => {
-                put_tag(out, 13);
+                put_tag(out, FORWARD);
                 origin.encode(out);
                 addr.encode(out);
                 hops.encode(out);
@@ -200,13 +202,18 @@ impl<I: Wire> Wire for PeerMsg<I> {
                 owners: r.vec("PeerMsg.owners", plinth_core::VSHARDS as usize)?,
                 restores: r.vec("PeerMsg.restores", RESTORES_MAX)?,
             }),
-            13 => {
+            FORWARD => {
                 let (origin, addr, hops) = (NodeId::decode(r)?, String::decode(r)?, r.u8()?);
-                // A `Forward` is not forwarded, so there is no nesting.
+                let refused = DecodeError::BadTag { what: "PeerMsg.Forward", tag: FORWARD };
+                // A `Forward` is not forwarded, so there is no nesting. Not
+                // even decoded: each level would take its share of the stack.
+                if r.peek() == Some(FORWARD) {
+                    return Err(refused);
+                }
                 let frame = PeerMsg::decode(r)?;
                 match frame.forwarded_to() {
                     Some(_) => Ok(PeerMsg::Forward { origin, addr, hops, frame: Box::new(frame) }),
-                    None => Err(DecodeError::BadTag { what: "PeerMsg.Forward", tag: 13 }),
+                    None => Err(refused),
                 }
             }
             14 => Ok(PeerMsg::Restored { stream: StreamKey::decode(r)?, restores: r.vec("PeerMsg.restores", RESTORES_MAX)? }),
@@ -313,6 +320,21 @@ mod tests {
         0u8.encode(&mut bad);
         PeerMsg::<u32>::Locate { asker: far, vshards: vec![] }.encode(&mut bad);
         assert_eq!(PeerMsg::<u32>::decode(&mut Reader::new(&bad)), Err(DecodeError::BadTag { what: "PeerMsg.Forward", tag: 13 }));
+    }
+
+    /// A frame of nothing but the heads of `Forward`s, one in the other, is
+    /// refused at the second, however many there are.
+    #[test]
+    fn nested_forwards_are_refused_at_the_second() {
+        let mut head = Vec::new();
+        put_tag(&mut head, 13);
+        NodeId(4).encode(&mut head);
+        String::new().encode(&mut head);
+        0u8.encode(&mut head);
+        for n in [plinth_core::limits::PEER_FRAME_MAX / head.len(), 2] {
+            let bytes = head.repeat(n);
+            assert_eq!(PeerMsg::<u32>::decode(&mut Reader::new(&bytes)), Err(DecodeError::BadTag { what: "PeerMsg.Forward", tag: 13 }), "{n}");
+        }
     }
 
     /// A frame without skipped sequences keeps tag 2 and its bytes; one
