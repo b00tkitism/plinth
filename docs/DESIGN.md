@@ -2172,13 +2172,14 @@ A new leader loads its group's state, so a group with more than
 the least state, if that stays under the limit with it, else to a new group.
 The leaders tell the state of their groups, not of single vshards. So a vshard
 counts for an average one until it was moved once: its new group then grew by its
-size, which the planner remembers for as long as it runs. One known to be much
-larger than the others goes only where its real size fits. It goes first, also if
-it is among the hottest, when it is over the limit itself, and so to be alone, or
-when all its bytes have to go anyway; else it stays, as less has to move without
-it. While no new group can be made (servers or a store are missing) the vshards
-that fit elsewhere go, and it ends alone where it is. A vshard whose move failed
-waits a round, and the others have their turn.
+size, which the planner remembers for as long as it runs. One known to be larger
+than the average goes only where its real size fits, or it would come back in the
+next round. One that is much larger goes first, also if it is among the hottest,
+when it is over the limit itself, and so to be alone, or when all its bytes have
+to go anyway; else it stays, as less has to move without it. While no new group
+can be made (servers or a store are missing) the vshards that fit elsewhere go,
+and it ends alone where it is. A vshard whose move failed waits a round, and the
+others have their turn.
 
 ### The planner at work
 

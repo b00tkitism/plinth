@@ -677,8 +677,7 @@ impl Planner {
             // dedicated vshard): never a target.
             // Never past the state limit (it would only move back).
             let limit = self.cfg.max_group_state_mib.saturating_mul(1 << 20);
-            let (large, average) = self.sizes_in(g);
-            let bytes = large.iter().find(|(_, v)| *v == vshard).map_or(average, |(bytes, _)| *bytes);
+            let bytes = self.bytes_of(vshard, self.sizes_in(g).1);
             let room = |tg: &GroupView| limit == 0 || tg.state_bytes.saturating_add(bytes) <= limit;
             let target = led.iter().filter(|(t, tg)| *t != from && tg.vshards >= 2 && free.contains(t) && room(tg) && s.has_room(tg)).min_by_key(|(t, tg)| (tg.load, *t));
             let Some(&(to, tg)) = target else { continue };
@@ -726,16 +725,15 @@ impl Planner {
     }
 
     /// What `g`, which is over the limit, may give, with its bytes, best first:
-    /// each of its large vshards, and of the others the lowest that is not among
+    /// each of its large vshards, and the smallest of the others that is not among
     /// its hottest (so the move's delta stays small). The largest goes first if
     /// all its bytes have to go, or if it is over the limit itself and is to be
     /// alone, hot or not; else the smallest, as that is enough.
     fn to_give(&self, g: &GroupView, limit: u64) -> Vec<(u64, VShardId)> {
         let (large, average) = self.sizes_in(g);
         let hot: BTreeSet<VShardId> = g.hot.iter().map(|h| h.0).collect();
-        let mut others = g.owned.iter().filter(|v| large.binary_search_by_key(*v, |l| l.1).is_err()).peekable();
-        let lowest = others.peek().copied();
-        let other = others.find(|v| !hot.contains(v)).or(lowest).map(|v| (average, *v));
+        let others = g.owned.iter().filter(|v| large.binary_search_by_key(*v, |l| l.1).is_err());
+        let other = others.map(|v| (self.bytes_of(*v, average), *v)).min_by_key(|(bytes, v)| (hot.contains(v), *bytes, *v));
         let too_much = g.state_bytes.saturating_sub(limit);
         let (mut first, mut then): (Vec<_>, Vec<_>) = large.into_iter().chain(other).partition(|(bytes, _)| *bytes <= too_much || *bytes > limit);
         first.sort_unstable_by_key(|given| Reverse(*given));
@@ -752,6 +750,12 @@ impl Planner {
         let large: Vec<(u64, VShardId)> = known.filter(|(bytes, _)| *bytes > average(*bytes, 1).saturating_mul(2)).collect();
         let average = average(large.iter().map(|l| l.0).sum(), large.len());
         (large, average)
+    }
+
+    /// The bytes to expect of `vshard`, in a group whose vshards have `average`: at
+    /// least that many, as one that was small when it was moved may have grown.
+    fn bytes_of(&self, vshard: VShardId, average: u64) -> u64 {
+        self.sizes.get(&vshard).map_or(average, |known| average.max(*known))
     }
 
     /// What became of the last move, once the vshard's group is in no move and
@@ -2917,6 +2921,31 @@ pub(crate) mod tests {
             dc.load.extend(hot.then_some((500, 60)));
             dc.play(&mut p, |_| NewGroup::Made);
             assert!(dc.moves_of(500) == 1 + moves && dc.fits(), "{more} more, hot {hot}: {:?}", dc.moved);
+        }
+    }
+
+    /// Vshards of ordinary sizes in groups that are nearly full. One that was
+    /// moved as an average one, and is larger, went back in the next round, as the
+    /// average fitted there again, and so on for ever.
+    #[test]
+    fn a_vshard_does_not_go_back_and_forth_between_full_groups() {
+        for new_group in [NewGroup::Made, NewGroup::Fails, NewGroup::NotNow] {
+            let groups = vec![small(1_000, 126).chain([(1, 7), (1_999, 2)]).collect(), small(2_000, 126).chain([(2_999, 3)]).collect(), small(3_000, 128).collect()];
+            let mut dc = Played { groups, load: BTreeMap::new(), moved: vec![] };
+            dc.play(&mut Planner::new(cfg_512(), 0), |_| new_group);
+            assert_eq!(dc.moved, [(0, 1), (1, 2_000)], "{new_group:?}: another one goes, which fits");
+            assert!(dc.fits());
+        }
+        // 1 to 8 MiB each, and each step some of them grow.
+        let size = |v: u16| u64::from(v.wrapping_mul(7_919) >> 7) % 8 + 1;
+        let mut dc = Played { groups: (0..10u16).map(|g| (g * 113..(g + 1) * 113).map(|v| (v, size(v))).collect()).collect(), load: BTreeMap::new(), moved: vec![] };
+        let mut p = Planner::new(cfg_512(), 0);
+        for step in 0..20 {
+            dc.groups.iter_mut().flatten().filter(|(v, _)| **v % 20 == step).for_each(|(_, mib)| *mib += 1);
+            dc.moved.clear();
+            dc.play(&mut p, |_| NewGroup::Made);
+            let most = dc.groups.iter().flat_map(BTreeMap::keys).map(|v| dc.moves_of(*v)).max();
+            assert!(dc.fits() && most <= Some(2) && dc.moved.len() <= 40, "step {step}: {} moves, one vshard {most:?} times", dc.moved.len());
         }
     }
 
