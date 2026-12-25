@@ -1087,10 +1087,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             if !self.renewed(&mut log).await {
                 break;
             }
-            let r = self.execute(&d, &view).await;
-            if let (Err(_), Decision::Move { vshard, .. } | Decision::Dedicate { vshard, .. } | Decision::Split { vshard, .. }) = (&r, &d) {
-                self.unfinished.insert(*vshard);
-            }
+            let r = self.carry_out(&d, &view).await;
             log.push(format!("{d:?}: {}", r.unwrap_or_else(|e| format!("failed: {e}"))));
         }
         Ok(log)
@@ -1434,13 +1431,27 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         told.map(|_| ()).map_err(|e| e.to_string())
     }
 
-    async fn execute(&self, d: &Decision, view: &ClusterView) -> Result<String, String> {
-        if let Decision::Move { vshard, from, .. } | Decision::Dedicate { vshard, from } | Decision::Split { vshard, from } = d {
-            let now = self.mover.read_map(*vshard).await?;
-            if now.map(|(g, _)| g) != Some(*from) {
-                return Err(format!("vshard {} changed groups meanwhile", vshard.0));
-            }
+    /// Carry `d` out. A move of a vshard that fails half way is this planner's
+    /// to finish; one that somebody else made since the round began is not.
+    async fn carry_out(&mut self, d: &Decision, view: &ClusterView) -> Result<String, String> {
+        let (Decision::Move { vshard, from, .. } | Decision::Dedicate { vshard, from } | Decision::Split { vshard, from }) = d else {
+            return self.execute(d, view).await;
+        };
+        if self.mover.read_map(*vshard).await?.map(|(g, _)| g) != Some(*from) {
+            return Err(format!("vshard {} changed groups meanwhile", vshard.0));
         }
+        let record = self.mover.keys.move_key(MoveUnit::VShard(*vshard));
+        if self.mover.map.get(&record).await.map_err(|e| e.to_string())?.is_some() {
+            return Err(format!("somebody moves vshard {} already", vshard.0));
+        }
+        let r = self.execute(d, view).await;
+        if r.is_err() {
+            self.unfinished.insert(*vshard);
+        }
+        r
+    }
+
+    async fn execute(&self, d: &Decision, view: &ClusterView) -> Result<String, String> {
         let deadline = Instant::now() + self.mover.step_timeout;
         match d {
             Decision::Transfer { group, to } => {
@@ -2468,14 +2479,22 @@ pub(crate) mod tests {
         let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
         record_groups(&m, &view);
         put_map(&m, &[(1, 3, 2), (2, 1, 1)]).await;
-        let d = Driver::new(m, rx, NodeId(7), cfg());
+        let mut d = Driver::new(m, rx, NodeId(7), cfg());
         let from = dc1(1);
         for decision in [Decision::Move { vshard: V, from, to: dc1(2) }, Decision::Dedicate { vshard: V, from }, Decision::Split { vshard: V, from }] {
-            let e = d.execute(&decision, &view).await.unwrap_err();
+            let e = d.carry_out(&decision, &view).await.unwrap_err();
             assert!(e.contains("changed groups meanwhile"), "{e}");
         }
         assert_eq!(d.mover.cluster.steps(), vec![]);
         assert_eq!(d.mover.read_map(V).await, Ok(Some((dc1(3), MapEpoch(2)))));
+        // Or it is on its way: that move is not this planner's to end.
+        put_map(&d.mover, &[(1, 1, 3)]).await;
+        let theirs = MoveIntent { unit: MoveUnit::VShard(V), from, to: dc1(3), epoch: 3, dcs: None, dir: String::new(), object: None };
+        d.mover.map.put(&d.mover.keys.move_key(theirs.unit), &intent_value(&theirs)).await.unwrap();
+        assert!(d.carry_out(&Decision::Move { vshard: V, from, to: dc1(2) }, &view).await.unwrap_err().contains("already"));
+        d.finish_moves(&mut Vec::new()).await.unwrap();
+        assert_eq!(d.mover.cluster.steps(), vec![]);
+        assert_eq!(d.mover.map.get(&d.mover.keys.move_key(theirs.unit)).await.unwrap(), Some(intent_value(&theirs)));
     }
 
     #[tokio::test]
