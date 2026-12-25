@@ -457,6 +457,7 @@ pub(crate) struct Group<E: NodeEngine> {
     /// at every heartbeat, and at a restart, which forgets when the last
     /// one came.
     vote_fence_ticks: usize,
+    answered: Answered,
     /// When a leader that should not lead (its disk is full, or it cannot
     /// load) may next try to hand over (`HAND_OVER_EVERY_MS`).
     next_hand_over: Mono,
@@ -535,6 +536,7 @@ impl<E: NodeEngine> Group<E> {
             log_events: Vec::new(),
             stats: GroupStats::default(),
             vote_fence_ticks: 0,
+            answered: Answered::default(),
             next_hand_over: Mono(0),
             own_files: OwnFiles::default(),
             tail_guard_until: None,
@@ -1577,6 +1579,7 @@ impl<E: NodeEngine> Group<E> {
                 // it votes for another, and no longer counts as led.
                 raw.raft.election_elapsed += 1;
             } else {
+                self.answered.note(&raw.raft);
                 raw.tick();
             }
             if let Some(dc) = self.id.dc().filter(|dc| *dc != env.cfg.dc) {
@@ -2342,7 +2345,7 @@ impl<E: NodeEngine> Group<E> {
                     sink.admin_done(admin.clone(), Err("not leader".into()));
                     return;
                 }
-                if let Err(why) = keeps_leader(self.me, voters) {
+                if let Err(why) = keeps_leader(env.cfg.voters, self.me, voters) {
                     sink.admin_done(admin.clone(), Err(why));
                     return;
                 }
@@ -2350,7 +2353,7 @@ impl<E: NodeEngine> Group<E> {
                     sink.admin_done(admin.clone(), Err(why));
                     return;
                 }
-                if let Err(why) = valid_members(self.id, voters).and(valid_members(self.id, learners)) {
+                if let Err(why) = valid_members(self.id, voters, learners) {
                     sink.admin_done(admin.clone(), Err(why));
                     return;
                 }
@@ -2360,6 +2363,10 @@ impl<E: NodeEngine> Group<E> {
                 }
                 let current = raw.raft.prs().conf().to_conf_state();
                 let behind = new_voters_behind(raw, self.id, voters);
+                if let Err(why) = self.answered.keep_a_quorum(&raw.raft, self.id, voters, &behind) {
+                    sink.admin_done(admin.clone(), Err(why));
+                    return;
+                }
                 if let Some(first) = behind.first() {
                     let why = format!("node {} is a learner until it holds the log; retry", first.0);
                     let nodes = |ids: &[u64]| ids.iter().map(|id| from_raft(self.id, *id)).collect::<Vec<_>>();
@@ -2384,8 +2391,9 @@ impl<E: NodeEngine> Group<E> {
                 }
             }
             Admin::TransferLeader { to, .. } => {
-                let result = transfer_check(raw, self.id, *to);
                 let id = to_raft(self.id, *to);
+                let silent = || Err(format!("no answer from node {} lately: is it up?", to.0));
+                let result = transfer_check(raw, self.id, *to).and_then(|()| if self.answered.lacks(&raw.raft, id) { silent() } else { Ok(()) });
                 if result.is_ok() && id != raw.raft.id && raw.raft.lead_transferee != Some(id) {
                     raw.transfer_leader(id);
                 }
@@ -2737,16 +2745,67 @@ pub(crate) fn hand_over_if_removed<S: Storage>(raw: &mut RawNode<S>) -> Option<u
     Some(to)
 }
 
+/// The members that answered this leader between raft's last two quorum
+/// checks. raft forgets who did (`recent_active`) at each check, so just after
+/// one it alone would call every member silent.
+#[derive(Default)]
+struct Answered {
+    term: u64,
+    members: Vec<u64>,
+}
+
+impl Answered {
+    /// Before a tick: keep what raft forgets in it.
+    fn note<S: Storage>(&mut self, raft: &raft::Raft<S>) {
+        if raft.state != StateRole::Leader || raft.election_elapsed + 1 < raft.election_timeout() {
+            return;
+        }
+        self.term = raft.term;
+        self.members.clear();
+        self.members.extend(raft.prs().iter().filter(|(_, p)| p.recent_active).map(|(id, _)| *id));
+    }
+
+    /// Whether member `id` answered this leader within the last one or two
+    /// election timeouts.
+    fn has<S: Storage>(&self, raft: &raft::Raft<S>, id: u64) -> bool {
+        let before = self.term == raft.term && self.members.contains(&id);
+        id == raft.id || before || raft.prs().get(id).is_some_and(|p| p.recent_active)
+    }
+
+    /// Whether member `id` is known to be silent: a leader just elected heard
+    /// nobody yet, and may hand over all the same.
+    fn lacks<S: Storage>(&self, raft: &raft::Raft<S>, id: u64) -> bool {
+        self.term == raft.term && !self.has(raft, id)
+    }
+
+    /// Refuse `voters` in place of the voters `group` has if most of them would
+    /// not be there: the change is committed by those that leave too, and
+    /// nothing after it. Those `behind` are on their way in: they are asked
+    /// for once they have the log.
+    fn keep_a_quorum<S: Storage>(&self, raft: &raft::Raft<S>, group: GroupId, voters: &[NodeId], behind: &[NodeId]) -> Result<(), String> {
+        let now = raft.prs().conf().voters().ids();
+        if voters.len() == now.iter().count() && voters.iter().all(|v| now.contains(to_raft(group, *v))) {
+            return Ok(());
+        }
+        let silent: Vec<String> = voters.iter().filter(|v| !behind.contains(v) && !self.has(raft, to_raft(group, **v))).map(|v| v.0.to_string()).collect();
+        if (voters.len() - silent.len()) * 2 > voters.len() {
+            return Ok(());
+        }
+        Err(format!("no answer from node {} lately: with these voters the group could not go on; keep those that are up", silent.join(", ")))
+    }
+}
+
 /// A member change must keep the leader `me` a
 /// voter. raft leaves a removed or demoted leader leading (its TODO in
 /// `post_conf_change`): it drops every proposal while its heartbeats keep
 /// the others from electing anyone, so writes stop. The operator transfers
-/// leadership first, then changes the members.
-fn keeps_leader(me: NodeId, voters: &[NodeId]) -> Result<(), String> {
-    if voters.contains(&me) {
-        Ok(())
-    } else {
-        Err(format!("node {} leads this group and must stay a voter; transfer leadership first", me.0))
+/// leadership first, then changes the members. A 1-voter group has nobody to
+/// transfer it to.
+fn keeps_leader(cfg: Voters, me: NodeId, voters: &[NodeId]) -> Result<(), String> {
+    match voters.contains(&me) {
+        true => Ok(()),
+        false if cfg == Voters::ONE => Err(format!("node {} is this group's one voter and must stay it; move the group's vshards to a group on another engine", me.0)),
+        false => Err(format!("node {} leads this group and must stay a voter; transfer leadership first", me.0)),
     }
 }
 
@@ -3347,9 +3406,9 @@ mod tests {
 
     #[test]
     fn the_leader_must_stay_a_voter() {
-        assert_eq!(keeps_leader(NodeId(1), &[NodeId(1), NodeId(2)]), Ok(()));
-        assert!(keeps_leader(NodeId(1), &[NodeId(2), NodeId(3)]).is_err_and(|e| e.contains("transfer leadership first")));
-        assert!(keeps_leader(NodeId(1), &[]).is_err());
+        assert_eq!(keeps_leader(Voters::THREE, NodeId(1), &[NodeId(1), NodeId(2)]), Ok(()));
+        assert!(keeps_leader(Voters::THREE, NodeId(1), &[NodeId(2), NodeId(3)]).is_err_and(|e| e.contains("transfer leadership first")));
+        assert!(keeps_leader(Voters::THREE, NodeId(1), &[]).is_err());
     }
 
     #[test]

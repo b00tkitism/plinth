@@ -205,6 +205,12 @@ impl MemCoord {
         Self::default()
     }
 
+    /// Write `key` in the setup of a test, which may not be async.
+    #[cfg(test)]
+    pub fn seed(&self, key: &str, value: &str) {
+        crate::store::lock(&self.inner).set(key, value.into());
+    }
+
     /// Simulate an unreachable etcd.
     #[cfg(any(test, feature = "testkit"))]
     pub fn set_down(&self, down: bool) {

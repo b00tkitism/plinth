@@ -144,6 +144,8 @@ const SETTLE_ROUNDS_MAX: usize = 8;
 /// Why a read-only engine (`EngineConfig::read_only`) refuses a group
 /// that would make it a voter.
 const READ_ONLY_VOTER: &str = "a read-only engine holds read replicas only, never a voter";
+/// Why an engine of 1-voter groups refuses to join one.
+const ONE_VOTER_JOINS: &str = "this engine runs voters = 1: a group has one voter, and no other engine joins it";
 /// Bytes of log one spare-time slice applies (`Machine::idle`): small, so
 /// an input that arrives meanwhile waits at most about one slice.
 const SPARE_SLICE_BYTES: usize = 32 << 10;
@@ -2116,7 +2118,7 @@ impl<E: NodeEngine> Node<E> {
                     sink.admin_done(admin.clone(), Err(why));
                     return;
                 }
-                if let Err(why) = raft_id::valid_members(*group, voters).and(raft_id::valid_members(*group, learners)) {
+                if let Err(why) = raft_id::valid_members(*group, voters, learners) {
                     sink.admin_done(admin.clone(), Err(why));
                     return;
                 }
@@ -2133,6 +2135,15 @@ impl<E: NodeEngine> Node<E> {
                 groups.insert(id, g);
             }
             Admin::JoinGroup { group } => {
+                // It is to be a voter beside others.
+                let never = match self.cfg.voters {
+                    Voters::ONE => Some(ONE_VOTER_JOINS),
+                    _ => self.cfg.read_only.then_some(READ_ONLY_VOTER),
+                };
+                if let Some(why) = never {
+                    sink.admin_done(admin.clone(), Err(why.into()));
+                    return;
+                }
                 let (id, conf) = (*group, ConfState::default());
                 if self.start_again(id, &conf, None, &admin, sink) {
                     return;

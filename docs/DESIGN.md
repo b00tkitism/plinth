@@ -446,7 +446,7 @@ voter is its own quorum:
   check-quorum never steps the voter down, and no other member can be
   elected, as there is none.
 - The voter cannot be replaced by a member change (it leads and must stay a
-  voter). To take data off an engine, move its vshards to a group on another
+  voter), and no other engine joins its group. To take data off an engine, move its vshards to a group on another
   one; moves between 1-voter groups work as with three.
 - There are no learners: a learner could hold entries the voter lost to a
   power loss, and raft cannot take back entries a member has committed.
@@ -1800,15 +1800,27 @@ new one. Copies move for three reasons, in this order:
   that is a broken network rather than broken servers. An engine that answers
   but has no member of the group (its disk is new) gets the copy again.
 - **An operator empties an engine** (the key `drains/<node>`): it gives all its
-  copies away and gets none.
+  copies away and gets none. Refused for an engine that never registered, and
+  with one voter per group for one that runs: no copy leaves it by itself.
 - **To even out** (`even_copies`), while nothing else moves: one copy at a time
   goes from the fullest engine to one with at least two fewer, such as a new
   server.
+
+The read replicas of a group (`SetReplicas`) leave a read-only engine for the
+first two reasons too, a new one first (`replica_changes`). With no engine left
+for a new one, those on an emptied engine go all the same: the voters have the
+data. Those on a silent one stay, as it may come back.
 
 At most 8 copies are on their way at once, one per receiving engine. A copy
 goes to the engine with the fewest voters on a server without another copy of
 the group, and with room on its disk; among equals to one that shares groups
 with the others already.
+
+An operator may change a group's members by hand too. The leader refuses a
+change if most of the voters it names did not answer it within the last two
+election timeouts, but for those that are still to join: the voters that leave
+would commit it, and nobody could commit anything after it. It refuses a
+transfer to a silent voter in the same way.
 
 Nothing is remembered between rounds. A learner on an engine that is not
 read-only *is* a copy on its way, whoever added it. What a group's members are,

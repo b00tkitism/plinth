@@ -142,6 +142,7 @@ pub const COPIES_AT_ONCE: usize = 8;
 /// Copies are made again while at most one server in so many is gone (and
 /// always for one server).
 const GONE_SHARE: usize = 10;
+
 /// Engines one engine should share groups with (as voters) at most;
 /// placement goes past it only to keep slots even. Every loop turn sends
 /// once per engine it has traffic for, so the fewer partners, the fewer

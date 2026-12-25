@@ -168,6 +168,11 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
         if self.arrivals.get(&self.keys.move_key(unit)).await.map_err(|e| e.to_string())?.is_some() {
             return Err("the last move of this key is still recorded in the target DC; run recover there first".into());
         }
+        for (etcd, dc, group) in [(&self.intents, self.src_dc, from), (&self.arrivals, self.dst_dc, to)] {
+            if self.owner_in(etcd, key).await? != Some(group) {
+                return Err(format!("group {} does not have vshard {} in DC {}: name the group that has it now", group.0, key.vshard().0, dc.0));
+            }
+        }
         let mut intent = MoveIntent { unit, from, to, epoch: home.epoch.0, dcs: Some((self.src_dc, self.dst_dc)), dir: self.dir.name().into(), object: None };
         let created = self.intents.cas(&self.keys.move_key(unit), None, &intent_value(&intent)).await.map_err(|e| e.to_string())?;
         if !created {
@@ -395,9 +400,13 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
     /// move's, unless that was lost and restored or the key's vshard went on
     /// to another with the key.
     async fn target_now(&self, key: Key, to: GroupId) -> Result<GroupId, String> {
-        let entry = self.arrivals.get(&self.keys.map_key(key.vshard())).await.map_err(|e| e.to_string())?;
-        let owner = entry.as_deref().and_then(parse_map_value).map_or(to, |(g, _)| g);
-        Ok(self.dst.restored_as(owner))
+        Ok(self.dst.restored_as(self.owner_in(&self.arrivals, key).await?.unwrap_or(to)))
+    }
+
+    /// The group that has the key's vshard in the DC of `etcd`.
+    async fn owner_in(&self, etcd: &K, key: Key) -> Result<Option<GroupId>, String> {
+        let entry = etcd.get(&self.keys.map_key(key.vshard())).await.map_err(|e| e.to_string())?;
+        Ok(entry.as_deref().and_then(parse_map_value).map(|(g, _)| g))
     }
 
     /// Whether `heir`, which has the key's vshard now, can have what the move
@@ -560,6 +569,9 @@ mod tests {
             reader: FAKE,
             step_timeout: Duration::ZERO,
         };
+        for (etcd, group) in [(&m.intents, A), (&m.arrivals, B)] {
+            etcd.seed(&m.keys.map_key(KEY.vshard()), &plinth_directory::keys::map_value(group, MapEpoch(1)));
+        }
         m.dir.set(KEY, Home { dc: DcId(1), epoch: DirEpoch(3), moving: false });
         m
     }
@@ -888,6 +900,7 @@ mod tests {
 
         // The two moves share the directory, and DC 2's etcd.
         let mut on = HomeMover { src: fake(B, 2), dst: fake(D, 3), src_dc: DcId(2), dst_dc: DcId(3), ..mover("third-2") };
+        on.arrivals.put(&on.keys.map_key(KEY.vshard()), &plinth_directory::keys::map_value(D, MapEpoch(1))).await.unwrap();
         on.dst_store.insert(&export_key(D, U, 5), EXPORT_BYTES.to_vec());
         let shared = |m: &mut HomeMover<_, _, _, _>, on: &mut HomeMover<_, _, _, _>| {
             std::mem::swap(&mut m.dir, &mut on.dir);
@@ -902,6 +915,19 @@ mod tests {
         assert_eq!(m.src.steps(), vec![release]);
         shared(&mut m, &mut on);
         assert_eq!(on.move_key(KEY, B, D).await, Ok(Outcome::Moved(DirEpoch(5))));
+    }
+
+    /// A group mistyped, or right a while ago: no step of the move would ever
+    /// be done there, nor undone.
+    #[tokio::test]
+    async fn a_move_between_groups_that_do_not_have_the_keys_vshard_is_refused() {
+        let m = mover("wrong-groups");
+        for (from, to, wrong) in [(C, B, "DC 1"), (A, C, "DC 2")] {
+            let why = m.move_key(KEY, from, to).await.unwrap_err();
+            assert!(why.contains(&format!("group {} does not have vshard {} in {wrong}", C.0, KEY.vshard().0)), "{why}");
+        }
+        assert_eq!((m.src.steps(), m.dst.steps(), recorded(&m).await), (vec![], vec![], [false, false]));
+        assert!(!m.dir.home(KEY).await.unwrap().moving);
     }
 
     /// The key's vshard went on to another group of the target DC before the
