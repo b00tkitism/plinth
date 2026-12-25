@@ -1707,4 +1707,64 @@ mod tests {
         assert!(part.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// True in a process whose open descriptors are capped at 128; in any other,
+    /// runs `name` once in such a process and asserts it passes.
+    fn without_fds(name: &str) -> bool {
+        const LIMITED: &str = "PLINTH_TEST_LOW_NOFILE";
+        if std::env::var_os(LIMITED).is_some() {
+            return true;
+        }
+        let script = "ulimit -n 128 && exec \"$0\" --exact \"$1\" --test-threads=1";
+        let run = std::process::Command::new("sh").args(["-c", script]).arg(std::env::current_exe().unwrap()).arg(name).env(LIMITED, "1").output().unwrap();
+        let said = [run.stdout, run.stderr].concat();
+        let said = String::from_utf8_lossy(&said);
+        assert!(run.status.success() && said.contains("1 passed"), "without fds: {said}");
+        false
+    }
+
+    /// A file that could not be checked for lack of descriptors is neither
+    /// reported unhealed nor asked from the group's members, and stays free to
+    /// be checked again once descriptors return.
+    #[tokio::test]
+    async fn an_unchecked_file_is_not_taken_for_damaged() {
+        if !without_fds("tests::an_unchecked_file_is_not_taken_for_damaged") {
+            return;
+        }
+        use plinth_core::cold::FileId;
+        use plinth_core::{DcId, LogIndex};
+        let dir = std::env::temp_dir().join(format!("plinth-heal-emfile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.to_string_lossy().into_owned();
+        files::reset_tmp(&data).await.unwrap();
+        let key = FileId::of(GroupId(1), LogIndex(3), b"whole").key();
+        let path = dir.join(&key);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"whole").unwrap();
+        let store = Arc::new(store::MemStore::new(DcId(1)));
+        let (rt, mut reported) = runtime(&dir, vec![store.clone()]).await;
+        let mut c = Core::new(vec![DcId(1)], 10);
+        c.handle(CoreEvent::EngineUp);
+        assert_eq!(c.handle(CoreEvent::Engine(FromEngine::Damaged { path: key.clone() })), vec![Action::Heal { path: key.clone() }]);
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        let mut held = Vec::new();
+        loop {
+            match std::fs::File::open("/dev/null") {
+                Ok(f) => held.push(f),
+                Err(e) if e.raw_os_error() == Some(24) => break,
+                Err(e) => panic!("open /dev/null: {e}"),
+            }
+        }
+        rt.execute(Action::Heal { path: key.clone() });
+        let event = tokio::time::timeout(Duration::from_secs(5), reported.recv()).await.expect("in time").unwrap();
+        let mut replaced = Vec::new();
+        let gap = heal::heal_into::<plinth_kvtest::Kv, _>(&[store], &data, key.clone(), &mut replaced).await;
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(gap, None, "unchecked file must not ask members");
+        assert!(replaced.is_empty());
+        let actions = c.handle(event);
+        assert!(!actions.iter().any(|a| matches!(a, Action::ToEngine(ToEngine::NotHealed { .. } | ToEngine::FileChanged { .. }) | Action::AskMembers(_))), "{actions:?}");
+        assert_eq!(c.handle(CoreEvent::Engine(FromEngine::Damaged { path: key.clone() })), vec![Action::Heal { path: key }]);
+    }
 }

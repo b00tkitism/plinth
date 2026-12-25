@@ -5715,4 +5715,114 @@ mod tests {
         assert_eq!(b.delay(2), Duration::from_millis(40));
         assert_eq!(b.delay(40), Duration::from_millis(100));
     }
+
+    /// A local directory that cannot be listed must fail the keeper pass rather
+    /// than count as empty and trigger S3 downloads for every file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_keeper_whose_directory_cannot_be_listed_downloads_nothing() {
+        let g = GroupId(1);
+        let keeper = keeper_status().remove(0);
+        // Kept list present: unreadable `runs/<group>` in `split_blocks` / `Keeper::look`.
+        let (_d1, data1) = data("keeper-unread-kept").await;
+        let s1 = MemStore::new(DcId(1));
+        let [blk1] = stored_blocks(&s1, [5]);
+        s1.insert(&kept_blocks_key(g), kept(9, &[&blk1]).encode());
+        put(&data1, "runs/1", b"not a directory");
+        *lock(&s1.fail_get_of) = Some(blk1.key());
+        let mut k1 = Keeper::new(HOUR);
+        let e1 = k1.sync_history(&s1, &data1, &keeper).await.unwrap_err();
+        assert!(e1.contains("runs/1"), "kept look: {e1}");
+        assert_eq!(*lock(&s1.fail_get_of), Some(blk1.key()), "kept look must not download block");
+
+        // No kept list yet: unreadable `runs/<group>` in `newest_block` / `Keeper::mirror_blocks`.
+        let (_d2, data2) = data("keeper-unread-blocks").await;
+        let s2 = MemStore::new(DcId(1));
+        let [blk2] = stored_blocks(&s2, [5]);
+        put(&data2, "runs/1", b"not a directory");
+        *lock(&s2.fail_get_of) = Some(blk2.key());
+        let mut k2 = Keeper::new(HOUR);
+        let e2 = k2.sync_history(&s2, &data2, &keeper).await.unwrap_err();
+        assert!(e2.contains("runs/1"), "mirror blocks: {e2}");
+        assert_eq!(*lock(&s2.fail_get_of), Some(blk2.key()), "mirror blocks must not download block");
+
+        // Unreadable `warm/<group>` in `warm_start` / `Keeper::sync_history`.
+        let (_d3, data3) = data("keeper-unread-warm").await;
+        let s3 = MemStore::new(DcId(1));
+        let seg = object_key(g, Kind::Warm, LogIndex(1));
+        s3.insert(&seg, sealed(b"w1"));
+        put(&data3, "warm/1", b"not a directory");
+        *lock(&s3.fail_get_of) = Some(seg.clone());
+        let mut k3 = Keeper::new(HOUR);
+        let e3 = k3.sync_history(&s3, &data3, &keeper).await.unwrap_err();
+        assert!(e3.contains("warm/1"), "warm start: {e3}");
+        assert_eq!(*lock(&s3.fail_get_of), Some(seg), "warm start must not download segment");
+    }
+
+    /// A keeper that led or applied its own segments drops its old warm cursor
+    /// so stepping back down does not re-download archived warm history.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_keeper_that_led_or_applied_does_not_redownload_archived_warm_segments() {
+        let g = GroupId(1);
+        let seg = |i: u64| sealed(format!("w{i}").as_bytes());
+        let cases = [
+            ("leader", GroupStatus { role: Role::Leader, ..keeper_status().remove(0) }),
+            ("applies", GroupStatus { applies: true, ..keeper_status().remove(0) }),
+        ];
+        for (name, own) in cases {
+            let (_d, data) = data(&format!("stepdown-{name}")).await;
+            let s = MemStore::new(DcId(1));
+            for i in 1..=5 {
+                s.insert(&object_key(g, Kind::Warm, LogIndex(i)), seg(i));
+            }
+            s.insert(&floor_key(g), b"all".to_vec());
+            let keeper = keeper_status().remove(0);
+            let mut k = Keeper::new(HOUR);
+            assert_eq!(k.sync_history(&s, &data, &keeper).await, Ok(5), "{name}");
+            for i in 6..=20 {
+                s.insert(&object_key(g, Kind::Warm, LogIndex(i)), seg(i));
+            }
+            for i in 1..=5 {
+                std::fs::remove_file(Path::new(&data).join(local_path(g, Kind::Warm, LogIndex(i)))).unwrap();
+            }
+            put(&data, &local_path(g, Kind::Warm, LogIndex(20)), &seg(20));
+            assert_eq!(k.sync_history(&s, &data, &own).await, Ok(0), "{name}");
+            assert_eq!(k.sync_history(&s, &data, &keeper).await, Ok(0), "{name}: archived segments re-downloaded");
+            assert_eq!(local_warm(&data, g), BTreeSet::from([LogIndex(20)]), "{name}");
+            s.insert(&object_key(g, Kind::Warm, LogIndex(21)), seg(21));
+            assert_eq!(k.sync_history(&s, &data, &keeper).await, Ok(1), "{name}: new segment still mirrored");
+            assert_eq!(local_warm(&data, g), BTreeSet::from([LogIndex(20), LogIndex(21)]), "{name}");
+        }
+    }
+
+    /// Neither a snapshot nor a base goes to a store that lacks its side part:
+    /// not when the local part is damaged, and not when it vanished before its
+    /// sweep. A store that already holds the part still gets both.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sweep_never_uploads_a_snapshot_or_base_without_its_side_part() {
+        let (_d, data) = data("sweep-side-guard").await;
+        let g = GroupId(1);
+        let now = LogTime(unix_ms().unwrap());
+        let snap = snapshot_at(8, now);
+        put(&data, &local_path(g, Kind::Snap, LogIndex(8)), &snap);
+        put(&data, &local_path(g, Kind::Base, LogIndex(8)), &snap);
+        // Damaged local side part: neither snap nor base goes to store 0.
+        put(&data, &local_path(g, Kind::Sec, LogIndex(8)), b"damaged side part");
+        let stores = [Arc::new(MemStore::new(DcId(1))), Arc::new(MemStore::new(DcId(2)))];
+        let stored_sec = crate::files::side_key(g, LogIndex(8), now);
+        stores[1].insert(&stored_sec, b"good part".to_vec());
+        let files = [Kind::Sec, Kind::Snap, Kind::Base].map(|k| (g, k, LogIndex(8)));
+        sweep_files::<plinth_kvtest::Kv, _>(&stores, &data, &files, &BTreeMap::new(), B, &SLOTS).await;
+        assert_eq!(stores[0].keys(), Vec::<String>::new(), "damaged part: neither snap nor base goes without it");
+        // Side part listed in `files` vanished before `sweep_one` read it.
+        std::fs::remove_file(Path::new(&data).join(local_path(g, Kind::Sec, LogIndex(8)))).unwrap();
+        let empty = [Arc::new(MemStore::new(DcId(1)))];
+        sweep_files::<plinth_kvtest::Kv, _>(&empty, &data, &files, &BTreeMap::new(), B, &SLOTS).await;
+        assert_eq!(empty[0].keys(), Vec::<String>::new(), "gone part: neither snap nor base goes without it");
+        // Store 1 already had the part, so both snap and base went there.
+        let mut got = stores[1].keys();
+        got.sort();
+        let mut want = vec![object_key(g, Kind::Base, LogIndex(8)), stored_sec, object_key(g, Kind::Snap, LogIndex(8))];
+        want.sort();
+        assert_eq!(got, want);
+    }
 }
