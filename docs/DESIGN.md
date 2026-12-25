@@ -424,7 +424,10 @@ count in the planner):
    the same records under a header naming G2 and G; it keeps the term of the
    entry at S, as every snapshot's does) and copies G's side
    part at S under G2. The restored base's header names G so G2 accepts
-   that side part; G2's own later files name only G2. With no snapshot in
+   that side part; G2's own later files name only G2. A base that an attempt
+   which stopped left under G2 goes first, but only while the claim waits for
+   this engine's: a helper that was held up may come late, with G2 running
+   elsewhere. With no snapshot in
    S3 the restore stops here and G is untouched.
 3. **Fence.** G's etcd record loses its members and names G2, unless the
    old voter's helper is registered again (one etcd transaction), and G2's
