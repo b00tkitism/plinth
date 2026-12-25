@@ -1628,18 +1628,10 @@ fn a_delivery_ack_waits_for_a_write_to_share_its_round() {
     assert_eq!(applied(&c.w, 0, G1), before + 1);
 }
 
-/// An engine refuses to start a group whose log was written under the
-/// other `voters`, and stops with the reason: a 1-voter group on a
-/// `voters = 3` engine, and a 3-voter group's member on a `voters = 1` one.
+/// An engine for one voter per group stops at its start if it has a member of
+/// a group with three (the other way see [`grow`]).
 #[test]
-fn a_group_written_under_the_other_voters_stops_the_engine() {
-    let mut c = Lone::new(1, |cfg| cfg);
-    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
-    c.wait_serving(0, G1, 5_000);
-    c.restart(0, EngineConfig { voters: Voters::THREE, ..config(1) });
-    assert!(c.run_until(5_000, |w, _| w.nodes[0].should_exit()), "a 1-voter group started under voters = 3: {}", c.w.describe());
-    assert!(!serves(&c.w, 0, G1), "it serves the group");
-
+fn a_member_of_three_stops_an_engine_for_one_voter() {
     let (mut w, _helpers, l) = crate::testkit::serving_cluster::<plinth_kvtest::Kv>();
     let f = (l + 1) % 3;
     w.restart(f, EngineConfig { voters: Voters::ONE, ..config(f as u64 + 1) });
@@ -2634,6 +2626,7 @@ fn what_a_delivery_sends_on_goes_to_the_group_in_the_map() {
 /// The applied-change feed of a lone voter's group, and of a restored one.
 mod feed_info;
 mod feed_reads;
+mod grow;
 mod rescue;
 
 /// Closed warm segments of group `g` on node `i`'s disk, by first index.

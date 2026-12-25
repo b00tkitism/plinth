@@ -1505,6 +1505,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         self.drive_strays();
         self.drive_followers();
         self.drive_replicas();
+        self.drive_growth();
         self.drive_copies();
         if !self.finished {
             self.schedule_in(300 * MS, Event::AdminTick);

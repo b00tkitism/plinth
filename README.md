@@ -162,14 +162,54 @@ A profile changes only inlining and code layout, never what the code does. A
 stale one costs speed, not correctness. Keep the profile you built a release
 with: builds with it are repeatable, a new training run gives other bytes.
 
+### Settings of a deployment
+
+Each engine process has a config file, and so has the helper beside it. The
+fields without a default (`EngineConfig` in `crates/core/src/config.rs`,
+`HelperConfig` in `crates/helper/src/config.rs`) are addresses, the data
+directory, the memory budget, etcd and the S3 store. The defaults of the others
+are for three servers or more on hosts with disks that keep what was synced.
+Look at these before the first start:
+
+- `voters` (engine, default 3): set 1 on every engine while there are fewer than
+  three servers. The helpers and the planner learn it from the engines. With
+  three servers set 3 everywhere, and restart one engine after the other.
+- `sync_on_commit` (engine, default `true`): every write is on the disks of a
+  majority before it is answered. For what `false` may lose see
+  [docs/DESIGN.md](docs/DESIGN.md).
+- `[planner] enabled` (helper, default `true`): leave it. Every helper of a DC
+  may run the planner, and one at a time does. It alone replaces a lost server,
+  restores the groups it had, empties an engine, places read replicas and
+  carries out a rescue. Where no planner is at work a drain or a rescue is
+  refused at once.
+- `[planner] restore_after_ms` (helper, default 10 minutes, for engines with
+  `voters = 1`): a server that is away for longer counts as lost. If there is
+  another one its groups go on there from their newest snapshots in S3, without
+  the writes since. If a server is to be off for longer and come back, set 0 in
+  its helper and restart the helper first.
+- `[planner] replace_after_ms` (helper, default 10 minutes, for three voters): a
+  server that is away for longer loses its copies to others. No write is lost.
+- `[planner] max_group_state_mib` (helper, default 512): a bigger group gives
+  shards to others, or to new groups. 0 switches that off.
+- `[backup_s3]` (helper, default none): without it the S3 store of the DC has the
+  only copy of old snapshots, and of values that left the local disks. Its
+  objects must survive the loss of a disk by the store's own means, or name the
+  store of another DC here.
+- The same on both sides: `node`, `dc` and `data_dir`; `read_only` of the engine
+  and `engine_read_only` of its helper; `warm_window_ms` in the engine's `[tune]`
+  and in the helper's file, if you change it.
+
+Nothing between the processes is encrypted or asks who connects: keep the client,
+peer and admin ports, and etcd, on a network where only your own servers are.
+
 ### Host setup
 
 - Log and data disks: xfs. io_uring writes buffered data on it inline; on a
   filesystem without async buffered writes each write goes through an io-wq
   worker thread on the engine's core.
 - Keep room on the data disks. Below 10 % free (`disk_low_pct` in the helper's
-  config; at most 100 and 50 GiB for the two marks) the helper logs an alarm and nothing new is placed on the engine;
-  below 5 % (`disk_stop_pct`) the engine gives its leaderships away, and a
+  config; at most 100 and 50 GiB for the two marks) the helper logs an alarm and
+  nothing new is placed on the engine; below 5 % (`disk_stop_pct`) the engine gives its leaderships away, and a
   group takes no new writes once most of its voters are that full. It heals
   by itself when there is space again.
 - A node id belongs to one disk. An engine whose data directory was lost or
@@ -213,9 +253,10 @@ with: builds with it are repeatable, a new training run gives other bytes.
   lease timed by the machine's clock; if that clock stands still while the
   others run on, the leader may return old values for up to half an election
   timeout after it wakes. With leases off every read waits for a round to the
-  followers. Set `restore_after_ms = 0` for 1-voter engines on such
-  machines: their self-fence trusts the same clock. Physical hosts,
-  containers and stopped processes are fine.
+  followers. With `voters = 1` set `restore_after_ms = 0` too, in the helper's
+  `[planner]`: an engine that is to stop serving before its groups are restored
+  elsewhere trusts the same clock. Physical hosts, containers and stopped
+  processes are fine.
 
 ## Usage
 
@@ -311,9 +352,13 @@ matter more than the time without a leader. The `tail_unguarded` metric records
 that a group went on and the newest writes may be gone. Place the three replicas
 of a group on separate power feeds and this case needs a whole-site outage.
 
-With `voters = 1` a group has no replicas: a crash loses nothing with
-`sync_on_commit = true`, a power loss may take the last sync window without
-it, and a lost disk loses the group (see [docs/DESIGN.md](docs/DESIGN.md#one-voter)).
+With `voters = 1` a group has no replicas. It syncs every write, so a crash or
+a power loss loses nothing, and a lost disk loses the writes since the newest
+snapshot in S3 (see [docs/DESIGN.md](docs/DESIGN.md#one-voter)). So you may begin
+with one server, and have three copies of everything later: add two servers,
+set `voters = 3` in the config of every engine, and restart one engine after the
+other. The planner makes the copies while the groups serve. There is no way
+back to one copy.
 
 Snapshots and cold pages are uploaded to S3 and only referenced once the upload
 has finished. Files are deleted only when nothing refers to them.

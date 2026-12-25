@@ -42,7 +42,8 @@ pub(crate) const BOOT: u8 = 9;
 pub(crate) const OWED: u8 = 10;
 /// What was committed above an index is taken back (`State::lower`).
 pub(crate) const LOWER: u8 = 11;
-/// The segment was synced up to an offset (`RaftLog::note_synced`).
+/// The segment was synced up to an offset (`RaftLog::note_synced`), and the
+/// log is its group's only copy (`LogState::only_copy`).
 pub(crate) const SYNCED: u8 = 12;
 
 /// One decoded record.

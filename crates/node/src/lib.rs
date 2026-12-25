@@ -118,7 +118,7 @@ use crate::sink::{Class, ClientRef, Sink};
 use crate::space::{Disks, SLOW_FOR_MS, SLOW_MS};
 use crate::subs::Subs;
 use crate::stats::{DiskBytes, NodeStats, RamReport, Refusal, WriteTimes};
-use crate::takeover::{SnapEnd, TakeOver, Taken, ALONE};
+use crate::takeover::{SnapEnd, TakeOver, Taken};
 use crate::uploads::Uploads;
 use std::fmt::Write as _;
 use plinth_core::config::{EngineConfig, GroupTune, Voters, MEMORY_MIB_MIN};
@@ -784,11 +784,10 @@ impl<E: NodeEngine> Node<E> {
         for (group, past) in names.iter().filter_map(|n| Past::of_name(n)) {
             self.leaves.found(group, past);
         }
-        let alone = marked(ALONE);
         self.set_aside = names.iter().filter(|n| dropped.contains(n.as_str())).filter_map(|n| n.parse().ok()).map(GroupId).collect();
-        let mut found = BTreeMap::new();
+        let mut found = BTreeSet::new();
         for name in &names {
-            if dropped.contains(name.as_str()) || left.contains(name.as_str()) || name.ends_with(DROPPED) || name.ends_with(ALONE) || Past::of_name(name).is_some() {
+            if dropped.contains(name.as_str()) || left.contains(name.as_str()) || name.ends_with(DROPPED) || Past::of_name(name).is_some() {
                 continue;
             }
             if let Some(id) = name.strip_suffix(LEFT).and_then(|n| n.parse().ok()) {
@@ -800,12 +799,12 @@ impl<E: NodeEngine> Node<E> {
                 warn!(self.log, "ignoring unexpected entry in log/"; "name" => name);
                 continue;
             };
-            found.insert(GroupId(id), alone.contains(name.as_str()));
+            found.insert(GroupId(id));
         }
-        for (id, alone) in found {
+        for id in found {
             let (seed, log) = (self.seed, self.log.clone());
             let (env, groups) = self.env();
-            groups.insert(id, Group::restart(id, alone, &env, seed, log, sink));
+            groups.insert(id, Group::restart(id, &env, seed, log, sink));
             self.unread.waiting.push_back(id);
         }
         self.read_logs(sink);
@@ -841,7 +840,7 @@ impl<E: NodeEngine> Node<E> {
                 // `FileChanged` notices sent while no helper was connected
                 // are lost: drop every cached read handle (reopened by name).
                 self.disk.fds.forget_all(&mut sink.out);
-                self.send_helper(FromEngine::Hello { node: self.cfg.node }, sink);
+                self.send_helper(FromEngine::Hello { node: self.cfg.node, voters: self.cfg.voters }, sink);
                 // The helper forgets queued work when its link breaks:
                 // announce unverified files and ask pending fetches again
                 // (a fenced engine does once its fence ends).
@@ -1281,9 +1280,8 @@ impl<E: NodeEngine> Node<E> {
                 self.leaves.add(id, past, sink);
             }
         }
-        if let Some(t) = self.takeover.as_mut() {
-            t.tick(sink);
-        }
+        let taken = self.takeover.as_mut().and_then(|t| t.tick(sink));
+        self.taken(taken, sink);
         if second {
             self.leaves.start(sink);
             self.leaves.look(sink);
@@ -2178,11 +2176,11 @@ impl<E: NodeEngine> Node<E> {
             Admin::JoinGroup { group } => {
                 // It is to be a voter beside others.
                 let never = match self.cfg.voters {
-                    Voters::ONE => Some(ONE_VOTER_JOINS),
-                    _ => self.cfg.read_only.then_some(READ_ONLY_VOTER),
+                    Voters::ONE => Some(format!("{ONE_VOTER_JOINS}; {}", group::TO_THREE)),
+                    _ => self.cfg.read_only.then(|| READ_ONLY_VOTER.into()),
                 };
                 if let Some(why) = never {
-                    sink.admin_done(admin.clone(), Err(why.into()));
+                    sink.admin_done(admin.clone(), Err(why));
                     return;
                 }
                 let (id, conf) = (*group, ConfState::default());
@@ -2209,8 +2207,8 @@ impl<E: NodeEngine> Node<E> {
                     sink.admin_done(admin.clone(), Err(format!("group {} still stops here, or another log is taken over", from.0)));
                     return;
                 }
-                if self.cfg.voters != Voters::ONE {
-                    let log = self.set_aside.contains(from).then(|| group::new_log(*from, &self.cfg));
+                if self.cfg.voters != Voters::ONE && self.set_aside.contains(from) {
+                    let log = group::new_log(*from, &self.cfg);
                     self.takeover = Some(TakeOver::start(*from, (id, end, raft_id::to_raft(id, self.cfg.node)), admin.clone(), log, sink));
                     return;
                 }

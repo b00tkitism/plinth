@@ -199,6 +199,10 @@ pub struct Args {
     /// and the group is rescued on the third.
     #[arg(long)]
     pub rescues: bool,
+    /// With --copies: groups have one voter at first, and get to three once
+    /// their engines start again with that.
+    #[arg(long)]
+    pub grows: bool,
 }
 
 /// `--followers` values.
@@ -326,6 +330,7 @@ pub fn config(args: &Args, seed: u64) -> SimConfig {
             sync_changes: args.sync_changes,
             copies: args.copies,
             rescues: args.rescues,
+            grows: args.grows,
         },
         ..base
     }

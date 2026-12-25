@@ -103,7 +103,7 @@ fn a_rescued_group_has_every_write_of_its_last_copy() {
         let start = rescue(&mut c);
         assert!(files(&c, "log/1/") > 0 && c.w.nodes[LAST].groups.get(&G1).is_none());
         assert_eq!(c.step(LAST, start.clone()), Ok(()));
-        assert_eq!((files(&c, "log/1/"), files(&c, "log/3.alone")), (0, 1));
+        assert_eq!(files(&c, "log/1/"), 0);
         serve_restored(&mut c, LAST, &[K]);
         assert_eq!(history_len(&c.ask(LAST, 100, history(K))), 9, "{}", c.w.describe());
         assert_eq!(c.step(LAST, start.clone()), Ok(()), "again: it is there");
@@ -459,8 +459,6 @@ fn an_engine_of_the_same_server_is_not_another_clock() {
 enum Crash {
     /// The log got its new configuration.
     Written,
-    /// The marker of the new group is there.
-    Marked,
     /// The log has its new name, and the step is not answered.
     Renamed,
     Answered,
@@ -471,7 +469,7 @@ enum Crash {
 /// the new one.
 #[test]
 fn a_rescue_crashed_at_each_step_starts_again() {
-    for at in [Crash::Written, Crash::Marked, Crash::Renamed, Crash::Answered] {
+    for at in [Crash::Written, Crash::Renamed, Crash::Answered] {
         let mut c = three(true);
         write(&mut c, 0, 1..=3);
         snapshot_of_all(&mut c, 0);
@@ -485,8 +483,7 @@ fn a_rescue_crashed_at_each_step_starts_again() {
         let reached = c.run_until(10_000, |w, done| {
             let there = |p: &str| w.disks[LAST].files.keys().any(|f| f.starts_with(p));
             match at {
-                Crash::Written => bytes(w) != before && !there("log/3.alone"),
-                Crash::Marked => there("log/3.alone") && there("log/1/"),
+                Crash::Written => bytes(w) != before && there("log/1/"),
                 Crash::Renamed => there("log/3/") && done.is_empty(),
                 Crash::Answered => !done.is_empty(),
             }
@@ -496,7 +493,7 @@ fn a_rescue_crashed_at_each_step_starts_again() {
         c.restart(LAST, cfg);
         c.run_until(1_000, |_, _| false);
         let here: Vec<GroupId> = c.w.nodes[LAST].groups.keys().copied().collect();
-        assert_eq!(here, if at == Crash::Written || at == Crash::Marked { vec![] } else { vec![G3] }, "{at:?}");
+        assert_eq!(here, if at == Crash::Written { vec![] } else { vec![G3] }, "{at:?}");
         assert_eq!(c.step(LAST, start), Ok(()), "{at:?}");
         serve_restored(&mut c, LAST, &[K]);
         assert_eq!(history_len(&c.ask(LAST, 100, history(K))), 6, "{at:?}: {}", c.w.describe());

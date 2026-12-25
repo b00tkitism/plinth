@@ -720,6 +720,26 @@ mod tests {
         assert!(seen.iter().all(|n| *n > 0) && seen[2] > 24, "{seen:?}");
     }
 
+    /// A DC gets from one voter per group to three under load: one server gets
+    /// others, or each of several changes in turn. Engines crash, die and lose
+    /// power meanwhile, and the planner ends now and then: the checkers find
+    /// nothing, and at the end every group has its three voters.
+    #[test]
+    fn groups_of_one_voter_get_to_three() {
+        let base = SimConfig::default();
+        let mut seen = [0; 5];
+        for seed in 1..=16 {
+            let extra = crate::Extra { copies: true, grows: true, ..base.extra };
+            let cfg = SimConfig { seed, nodes: 4, extra, ..base.clone() };
+            let r = crate::run::<_, KvSim>(cfg, plinth_node::Node::<Kv>::new);
+            assert!(r.violations.is_empty(), "seed {seed}: {:?}\n{}", r.violations, r.history.notes.join("\n"));
+            for (n, what) in seen.iter_mut().zip(["with three voters per group (sync_on_commit=true", "with three voters per group (sync_on_commit=false", "moved from nodes", "dies for", "the planner ends"]) {
+                *n += r.history.notes.iter().filter(|l| l.contains(what)).count();
+            }
+        }
+        assert!(seen.iter().all(|n| *n > 0), "{seen:?}");
+    }
+
     /// The same with one voter per group (which syncs on commit): no
     /// member changes.
     #[test]

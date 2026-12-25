@@ -43,7 +43,7 @@ pub(crate) struct SimPlanner {
     /// When the first of them was sent.
     sent: Option<u64>,
     /// Engines that do not start again before a time (`u64::MAX`: never).
-    dead: BTreeMap<usize, u64>,
+    pub(super) dead: BTreeMap<usize, u64>,
     died: bool,
     /// The learners each group's leader named last, as etcd records them.
     learners: BTreeMap<GroupId, Vec<NodeId>>,
@@ -346,8 +346,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 
     /// The groups of `dc` the planner looks after.
     fn shared_groups(&self, dc: DcId) -> Vec<GroupId> {
-        let copied = |g: &GroupId, v: &Vec<usize>| v.len() > 1 || (v.len() == 1 && self.restored.values().any(|to| to == g));
-        self.groups.iter().filter(|(g, v)| copied(g, v) && self.group_dc.get(*g) == Some(&dc)).map(|(g, _)| *g).collect()
+        let copied = |v: &Vec<usize>| v.len() > 1 || v.first().is_some_and(|i| !self.runs_one(*i));
+        self.groups.iter().filter(|(g, v)| copied(v) && self.group_dc.get(*g) == Some(&dc)).map(|(g, _)| *g).collect()
     }
 
     /// Record the members groups have where a planner ended before it did.
@@ -422,7 +422,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             } else {
                 Presence::Down
             };
-            let filling = self.nodes[i].room != DiskSpace::Ok;
+            let filling = self.nodes[i].room != DiskSpace::Ok || self.runs_one(i);
             engines.insert(node, EngineView { server: format!("s{i}"), presence, drained: emptied, filling });
         }
         let told = copies::told(&statuses);
@@ -477,6 +477,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
         if self.planner.works() {
             return Some("the planner has steps to do".into());
+        }
+        if let Some(i) = (0..self.nodes.len()).find(|i| self.runs_one(*i)) {
+            return Some(format!("node {} still runs with one voter per group", i + 1));
         }
         for dc in self.group_dc.values().copied().collect::<BTreeSet<_>>() {
             let c = self.copies(dc);

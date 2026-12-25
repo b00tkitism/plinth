@@ -780,6 +780,8 @@ pub struct World<M, E: SimEngine> {
     pub(crate) member_change: Option<MemberChange>,
     pub(crate) member_changes_done: u32,
     pub(crate) planner: copies::SimPlanner,
+    /// When the next engine gets to three voters per group (`Extra::grows`).
+    grows_at: u64,
     /// When final reads were first due (they wait, bounded, for a move or
     /// member change to finish).
     pub(crate) final_due: Option<u64>,
@@ -849,11 +851,17 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             // this long, and by default longer than a run lasts.
             cfg.tune.lost_tail_alone_ms = cfg.tune.lost_tail_alone_ms.min(60_000);
         }
+        if cfg.extra.grows {
+            cfg.voters = Voters::ONE;
+        }
         let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed);
         let (sync_on_commit, memory_mib) = (draw_sync(&cfg), cfg.memory_mib);
-        let always_synced = sync_on_commit && !cfg.extra.sync_changes;
+        let always_synced = sync_on_commit && !cfg.extra.sync_changes && !cfg.extra.grows;
         let (dcs, per_dc) = (cfg.dcs.max(1), cfg.nodes.max(1));
         let voting = per_dc * usize::from(dcs);
+        let first = grow::first_servers(&cfg);
+        let new = |i: usize| cfg.extra.grows && (i >= voting || i % per_dc >= first);
+        let voters_of = |i: usize| if new(i) { Voters::THREE } else { cfg.voters };
         let mut nodes = (0..voting + cfg.readers * usize::from(dcs))
             .map(|i| NodeSlot {
                 machine: None,
@@ -861,7 +869,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 disk: SimDisk::new(),
                 config: EngineConfig {
                     read_only: i >= voting,
-                    ..engine_config(i, node_id_in(i, per_dc, dcs, cfg.readers), &cfg.tune, sync_on_commit, memory_mib, cfg.voters)
+                    ..engine_config(i, node_id_in(i, per_dc, dcs, cfg.readers), &cfg.tune, sync_on_commit, memory_mib, voters_of(i))
                 },
                 mono_offset: rng.gen_range(0..1_000_000) * MS,
                 wall_skew_ms: rng.gen_range(0..50),
@@ -891,7 +899,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             let base = usize::from(d) * per_dc;
             for g in 1..=per_group {
                 let id = GroupId::in_dc(DcId(d + 1), u64::from(g)).expect("a sim DC's group ids fit its range");
-                let voters: Vec<usize> = (0..per_dc.min(cfg.voters.get())).map(|k| base + (g as usize - 1 + k) % per_dc).collect();
+                let voters: Vec<usize> = (0..per_dc.min(cfg.voters.get())).map(|k| base + (g as usize - 1 + k) % first).collect();
                 groups.insert(id, voters);
                 group_dc.insert(id, DcId(d + 1));
             }
@@ -946,6 +954,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             member_change: None,
             member_changes_done: 0,
             planner: copies::SimPlanner::default(),
+            grows_at: 5_000 * MS,
             final_due: None,
             deliveries_due: None,
             ended_at: None,
@@ -1535,7 +1544,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             }
             self.nodes[i].disk.process_crash();
         }
-        if self.cfg.extra.sync_changes && self.cfg.voters != Voters::ONE && self.rng.gen_bool(0.5) {
+        if self.cfg.extra.sync_changes && !self.runs_one(i) && self.rng.gen_bool(0.5) {
             let sync = &mut self.nodes[i].config.sync_on_commit;
             *sync = !*sync;
             self.note(format!("node {} comes back with sync_on_commit={}", i + 1, self.nodes[i].config.sync_on_commit));
@@ -1552,7 +1561,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     fn damage_log(&mut self, i: usize) {
         // Numbers of its own: a seed without damage runs as before.
         let mut rng = ChaCha8Rng::seed_from_u64(self.cfg.seed ^ DAMAGE_SALT ^ self.now);
-        if !self.faults_on || self.cfg.voters == Voters::ONE || !rng.gen_bool(0.15) {
+        if !self.faults_on || (self.cfg.voters == Voters::ONE && !self.cfg.extra.grows) || !rng.gen_bool(0.15) {
             return;
         }
         let group = |p: &str| p.strip_prefix("log/")?.split_once('/')?.0.parse().ok().map(GroupId);
@@ -1565,10 +1574,10 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     }
 
     /// Whether every member of `g` but node `i` holds all it ever did. A
-    /// group rescued on its last copy: only with three voters again, as what
-    /// it committed before may be on one node alone.
+    /// group rescued on its last copy, or made for one voter: only with three
+    /// voters, as what it committed before may be on one node alone.
     fn others_whole(&self, g: GroupId, i: usize) -> bool {
-        let few = self.restored.values().any(|to| *to == g) && self.groups.get(&g).is_none_or(|v| v.len() < 3);
+        let few = (self.cfg.extra.grows || self.restored.values().any(|to| *to == g)) && self.groups.get(&g).is_none_or(|v| v.len() < 3);
         if self.restored.contains_key(&g) || few {
             return false;
         }
@@ -2273,6 +2282,7 @@ mod clocks;
 mod copies;
 mod extra;
 mod feed;
+mod grow;
 mod relay;
 
 #[cfg(test)]
@@ -2289,6 +2299,9 @@ mod cross_dc_restore_tests;
 
 #[cfg(test)]
 mod one_voter_move_tests;
+
+#[cfg(test)]
+mod grow_tests;
 
 #[cfg(test)]
 mod feed_crash_tests;

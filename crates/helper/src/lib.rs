@@ -68,7 +68,7 @@ pub mod fuzz;
 use crate::config::HelperConfig;
 use crate::coord::{Coord, EtcdCoord};
 use crate::core::{Action, Core, CoreEvent};
-use crate::fence::Stage;
+use crate::fence::Engine;
 use crate::jobs::Backoff;
 use crate::store::{ObjectStore, S3Store};
 use plinth_directory::keys::{node_key, EtcdKeys};
@@ -133,7 +133,7 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
     let (began, lease) = enroll(&etcd, &keys, &cfg).await?;
     let (renewed_tx, renewed) = watch::channel(Some(began));
     let fence = link::Fence::for_restores(cfg.planner.restore_after_ms, renewed, etcd.clone(), keys.clone());
-    let registration = Registration { etcd: etcd.clone(), keys: keys.clone(), cfg: cfg.clone(), lease: Some(lease), stage: fence.stage.subscribe(), recorded: None };
+    let registration = Registration { etcd: etcd.clone(), keys: keys.clone(), cfg: cfg.clone(), lease: Some(lease), engine: fence.engine.clone() };
     tokio::spawn(registration.keep(renewed_tx));
     // This DC's view only: no other DC is watched (docs/SCALE.md).
     let own = plinth_directory::spawn_etcd_view(cfg.dc_etcd.clone(), keys.clone(), Duration::from_secs(1));
@@ -271,23 +271,33 @@ struct Registration<K> {
     cfg: HelperConfig,
     /// The lease of the helper's entry; `None`: it is to be written anew.
     lease: Option<i64>,
-    /// How far the engine is with fencing itself (`link::Fence`).
-    stage: watch::Receiver<Stage>,
-    /// The lease beside which the time for that was recorded.
-    recorded: Option<i64>,
+    /// What is known of the engine (`link::Fence`).
+    engine: watch::Sender<Engine>,
 }
 
 impl<K: Coord> Registration<K> {
-    /// Renew the lease three times per lease life, forever. `renewed` gets the
-    /// start of each renewal that found the entry in place: a planner misses it
-    /// from then on at the earliest (`link::Fence`).
+    /// Renew the lease three times per lease life, forever, and record what is
+    /// new of the engine at once: one may wait for that before it serves.
+    /// `renewed` gets the start of each renewal that found the entry in place: a
+    /// planner misses it from then on at the earliest (`link::Fence`).
     async fn keep(mut self, renewed: watch::Sender<Option<tokio::time::Instant>>) {
+        let pause = Duration::from_secs(HELPER_LEASE_SECS.unsigned_abs() / 3);
+        let mut news = self.engine.subscribe();
+        // It may have said something before this ran.
+        news.mark_changed();
+        let mut next = tokio::time::Instant::now() + pause;
         loop {
-            tokio::time::sleep(Duration::from_secs(HELPER_LEASE_SECS.unsigned_abs() / 3)).await;
-            let began = tokio::time::Instant::now();
-            if self.renew().await {
-                renewed.send_replace(Some(began));
-                self.record().await;
+            tokio::select! {
+                () = tokio::time::sleep_until(next) => {
+                    let began = tokio::time::Instant::now();
+                    if self.renew().await {
+                        renewed.send_replace(Some(began));
+                        self.record().await;
+                    }
+                    next = tokio::time::Instant::now() + pause;
+                }
+                // It fails only without a sender, and this has one.
+                Ok(()) = news.changed() => self.record().await,
             }
         }
     }
@@ -308,10 +318,8 @@ impl<K: Coord> Registration<K> {
             }
         }
         // An older etcd may have a record that the engine does not keep to.
-        let serves_ms = match *self.stage.borrow() {
-            Stage::Off => 0,
-            Stage::Told | Stage::Kept => self.cfg.planner.restore_after_ms,
-        };
+        let serves_ms = self.engine.borrow().serves_ms(self.cfg.planner.restore_after_ms);
+        fence::learn(&self.engine, |e| e.recorded = false);
         self.lease = match register(&self.etcd, &self.keys, &self.cfg, serves_ms).await {
             Ok(lease) => Some(lease),
             Err(e) => {
@@ -338,19 +346,20 @@ impl<K: Coord> Registration<K> {
         }))
     }
 
-    /// Record how long the engine serves without this helper, once it keeps to
-    /// that; anew with each registration, as etcd may be an older copy since.
-    async fn record(&mut self) {
-        if *self.stage.borrow() != Stage::Kept || self.recorded == self.lease {
-            return;
-        }
-        let registration = [(self.helper_key(), Some(self.cfg.admin_addr.clone())), (self.lease_key(), self.lease.map(|l| l.to_string()))];
-        let key = node_key(self.keys.fences_prefix(), self.cfg.node);
-        match fence::record(&self.etcd, &key, self.cfg.planner.restore_after_ms, &registration).await {
-            Ok(true) => self.recorded = self.lease,
+    /// Record what is known of the engine: its voters per group, and how long it
+    /// serves without this helper once it keeps to that. Anew with each
+    /// registration, as etcd may be an older copy since.
+    async fn record(&self) {
+        let engine = *self.engine.borrow();
+        let Some(lease) = self.lease.filter(|_| !engine.recorded) else { return };
+        let registration = [(self.helper_key(), Some(self.cfg.admin_addr.clone())), (self.lease_key(), Some(lease.to_string()))];
+        let [fence, voters] = [self.keys.fences_prefix(), self.keys.voters_prefix()].map(|prefix| node_key(prefix, self.cfg.node));
+        match fence::record(&self.etcd, (&fence, &voters), self.cfg.planner.restore_after_ms, engine, &registration).await {
+            // Unless it said something else meanwhile.
+            Ok(true) => fence::learn(&self.engine, |e| e.recorded = *e == engine),
             // Lost since: the next renewal sees to it.
             Ok(false) => {}
-            Err(e) => eprintln!("plinth-helper: recording how long the engine serves without a helper: {e}"),
+            Err(e) => eprintln!("plinth-helper: recording what the engine runs with: {e}"),
         }
     }
 
@@ -806,6 +815,8 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
 mod tests {
     use super::*;
     use crate::coord::MemCoord;
+    use crate::fence::Stage;
+    use plinth_core::config::Voters;
 
     #[tokio::test]
     async fn changed_files_go_to_the_core_in_one_event() {
@@ -1186,13 +1197,14 @@ mod tests {
     const LEASE: &str = "/plinth/leases/281474976710660";
     const FENCE: &str = "/plinth/fences/281474976710660";
 
-    /// The registration of `test_config`'s helper, written in `etcd`, and how
-    /// far its engine is with fencing itself.
-    async fn registered(etcd: &Arc<MemCoord>) -> (Registration<Arc<MemCoord>>, watch::Sender<Stage>) {
+    /// The registration of `test_config`'s helper, written in `etcd`, and what it
+    /// knows of its engine: that one keeps one voter per group, and heard of the
+    /// time.
+    async fn registered(etcd: &Arc<MemCoord>) -> (Registration<Arc<MemCoord>>, watch::Sender<Engine>) {
         let (keys, cfg) = (EtcdKeys::default(), test_config());
         let lease = register(etcd, &keys, &cfg, cfg.planner.restore_after_ms).await.unwrap();
-        let (engine, stage) = watch::channel(Stage::Told);
-        (Registration { etcd: etcd.clone(), keys, cfg, lease: Some(lease), stage, recorded: None }, engine)
+        let engine = watch::Sender::new(Engine { voters: Some(Voters::ONE), stage: Stage::Told, recorded: false });
+        (Registration { etcd: etcd.clone(), keys, cfg, lease: Some(lease), engine: engine.clone() }, engine)
     }
 
     #[tokio::test]
@@ -1285,7 +1297,7 @@ mod tests {
         let after = Some(r.cfg.planner.restore_after_ms.to_string());
         r.record().await;
         assert_eq!(etcd.get(FENCE).await, Ok(None), "the engine did not answer yet");
-        engine.send_replace(Stage::Kept);
+        fence::learn(&engine, |e| e.stage = Stage::Kept);
         etcd.set_down(true);
         r.record().await;
         etcd.set_down(false);
@@ -1304,6 +1316,23 @@ mod tests {
         assert_eq!(etcd.get(FENCE).await, Ok(after));
     }
 
+    /// An engine that waits for what it said to be recorded need not wait for
+    /// the next renewal; nor does one that spoke before the helper listened.
+    #[tokio::test(start_paused = true)]
+    async fn what_the_engine_says_is_recorded_at_once() {
+        let etcd = Arc::new(MemCoord::new());
+        let (r, engine) = registered(&etcd).await;
+        let voters = node_key(r.keys.voters_prefix(), r.cfg.node);
+        tokio::spawn(r.keep(watch::Sender::new(None)));
+        for (per_group, value) in [(Voters::ONE, "1"), (Voters::THREE, "3")] {
+            fence::learn(&engine, |e| e.voters = Some(per_group));
+            let mut news = engine.subscribe();
+            let recorded = tokio::time::timeout(Duration::from_millis(100), news.wait_for(|e| e.recorded)).await;
+            assert!(matches!(recorded, Ok(Ok(_))), "{per_group:?}");
+            assert_eq!(etcd.get(&voters).await, Ok(Some(value.into())));
+        }
+    }
+
     /// An engine alone in its DC serves on however long its helper is silent. So
     /// etcd has no record then, or a planner on the next engine would go by
     /// it; nor after it was put back from a copy that has one.
@@ -1311,7 +1340,7 @@ mod tests {
     async fn an_engine_without_a_fence_leaves_no_record() {
         let etcd = Arc::new(MemCoord::new());
         let (mut r, engine) = registered(&etcd).await;
-        engine.send_replace(Stage::Off);
+        fence::learn(&engine, |e| e.stage = Stage::Off);
         r.record().await;
         assert_eq!(etcd.get(FENCE).await, Ok(None));
         etcd.expire_leases();

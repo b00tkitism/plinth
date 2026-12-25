@@ -221,6 +221,7 @@ impl RaftLog {
         self.segments.push(Segment::new(name));
         self.buffer_offset = 0;
         (self.synced, self.synced_noted) = (0, 0);
+        self.segment_says_so = self.is_only_copy();
         for rec in &self.header(name) {
             self.append_raw(|buf| record::write(buf, rec));
         }
@@ -231,7 +232,11 @@ impl RaftLog {
     /// others are too (`Scan::whole`).
     pub(crate) fn header(&self, name: u64) -> Vec<Record> {
         let term = self.state.term_of(name.saturating_sub(1)).unwrap_or(self.state.prev_term);
-        let mut header = vec![Record::Begin { index: name, term }, Record::HardState(self.state.hard.clone())];
+        let mut header = vec![Record::Begin { index: name, term }];
+        if self.is_only_copy() {
+            header.push(Record::Synced(0));
+        }
+        header.push(Record::HardState(self.state.hard.clone()));
         if self.state.applied > 0 {
             header.push(Record::Applied(self.state.applied));
         }
@@ -290,14 +295,16 @@ impl RaftLog {
     }
 
     /// Roll to a new segment before a plain append once the open one is
-    /// full. Only after it holds an entry at or above its own name, so the
-    /// new name (`last + 1`) is strictly larger and file order stays log order.
+    /// full, or says that this is the only copy and it no longer is: with a
+    /// segment that does not say so, no damage can hide that there are others.
+    /// Only after it holds an entry at or above its own name, so the new name
+    /// (`last + 1`) is strictly larger and file order stays log order.
     fn maybe_roll(&mut self, start: u64) {
         let Some(seg) = self.segments.last() else { return };
         let plain_append = start == self.state.last.saturating_add(1);
-        let full = seg.end >= self.segment_bytes;
+        let done = seg.end >= self.segment_bytes || (self.segment_says_so && !self.is_only_copy());
         let holds_entries = self.state.last >= seg.name;
-        if plain_append && full && holds_entries {
+        if plain_append && done && holds_entries {
             self.create_segment(start);
         }
     }
@@ -397,7 +404,7 @@ impl RaftLog {
     /// (`end_segment`). Other groups need no such record: a member that may
     /// lack anything takes it from the leader.
     fn note_synced(&mut self) {
-        if self.only_copy && self.synced > self.synced_noted {
+        if self.is_only_copy() && self.synced > self.synced_noted {
             self.synced_noted = self.synced;
             let synced = Record::Synced(self.synced);
             self.append_raw(|buf| record::write(buf, &synced));

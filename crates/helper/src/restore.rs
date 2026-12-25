@@ -176,7 +176,7 @@ impl Detector {
         });
         let unfenced = (!self.unfenced.is_empty()).then(|| {
             format!(
-                "ALARM: the engines [{}] have groups of one voter and lost their helpers, but may still serve them (restore_after_ms was 0 there, or no other engine was): none of these groups is restored by itself; bring the engines back, or stop them for good and ask for the rescue of each group",
+                "ALARM: the engines [{}] have groups of one voter and lost their helpers, but may still serve them (they run voters = 3, or restore_after_ms was 0 there, or no other engine was): none of these groups is restored by itself; bring the engines back, or stop them for good and ask for the rescue of each group",
                 join_nodes(&self.unfenced.iter().copied().collect::<Vec<_>>())
             )
         });
@@ -960,6 +960,7 @@ mod tests {
         v.fences = voters.map(|n| (NodeId(*n), "10".into())).collect();
         for n in helpers {
             v.helpers.insert(NodeId(*n), format!("h{n}:1"));
+            v.runs_with.insert(NodeId(*n), plinth_core::config::Voters::ONE);
         }
         v
     }
@@ -1472,10 +1473,11 @@ mod tests {
     async fn the_planner_answers_a_rescue_and_finishes_a_stopped_one() {
         let (mut m, mut v) = lost_two().await;
         last_copy(&mut m, Some(Role::Keeper));
+        crate::planner::tests::works_on(&m.map, &m.keys, NodeId(4));
         crate::planner::set_rescue(&m.map, &m.keys, G1, Some(NodeId(3))).await.unwrap();
         v.rescues.insert(G1, Rescue { node: NodeId(3), waits: None });
         let (tx, rx) = tokio::sync::watch::channel(Arc::new(v));
-        let mut d = crate::planner::Driver::new(m, rx, NodeId(2), crate::config::PlannerConfig::default());
+        let mut d = crate::planner::Driver::new(m, rx, NodeId(4), crate::config::PlannerConfig::default());
         d.clock = || 0;
         d.wait_on_takeover = false;
         d.round(1_000).await.unwrap();
@@ -1509,7 +1511,7 @@ mod tests {
     async fn restores_off() -> (crate::planner::Driver<FakeCluster, MemCoord>, tokio::sync::watch::Sender<Arc<ClusterView>>) {
         let (m, v) = cluster().await;
         let (tx, rx) = tokio::sync::watch::channel(Arc::new(v));
-        let cfg = crate::config::PlannerConfig { voters: plinth_core::config::Voters::ONE, restore_after_ms: 0, ..Default::default() };
+        let cfg = crate::config::PlannerConfig { restore_after_ms: 0, ..Default::default() };
         let mut d = crate::planner::Driver::new(m, rx, NodeId(2), cfg);
         d.clock = || 0;
         d.wait_on_takeover = false;
@@ -1530,7 +1532,7 @@ mod tests {
         assert!(restore(&d.mover, &d.view.borrow().clone(), G1, &gone(1), 99).await.is_err());
         lock(&d.mover.cluster.refuse).clear();
         let mut now = loaded(&d.mover).await;
-        now.helpers = d.view.borrow().helpers.clone();
+        (now.helpers, now.runs_with) = (d.view.borrow().helpers.clone(), d.view.borrow().runs_with.clone());
         tx.send_replace(Arc::new(now));
         let lines = d.round(900_010).await.unwrap();
         assert!(matches!(alarms(&lines)[..], [line] if line.contains("on engine 3 from its snapshot at 40: its writes")), "{lines:?}");
@@ -1542,6 +1544,7 @@ mod tests {
     #[tokio::test]
     async fn a_group_of_one_voter_is_rescued_with_restores_off() {
         let (mut d, tx) = restores_off().await;
+        crate::planner::tests::works_on(&d.mover.map, &d.mover.keys, NodeId(2));
         crate::planner::set_rescue(&d.mover.map, &d.mover.keys, G1, Some(NodeId(3))).await.unwrap();
         tx.send_modify(|v| {
             let v = Arc::make_mut(v);
@@ -1569,6 +1572,7 @@ mod tests {
         };
         v.helpers.insert(NodeId(2), "h2:1".into());
         m.cluster.statuses.insert(NodeId(3), copy(50, &[1, 3, 5]));
+        crate::planner::tests::works_on(&m.map, &m.keys, NodeId(2));
         crate::planner::set_rescue(&m.map, &m.keys, G1, Some(NodeId(3))).await.unwrap();
         v.rescues.insert(G1, Rescue { node: NodeId(3), waits: None });
         let (tx, rx) = tokio::sync::watch::channel(Arc::new(v));
@@ -1621,7 +1625,7 @@ mod tests {
         let (mut m, v) = cluster().await;
         with_a_stray(&mut m).await;
         let (_tx, rx) = tokio::sync::watch::channel(Arc::new(v));
-        let cfg = crate::config::PlannerConfig { voters: plinth_core::config::Voters::ONE, restore_after_ms: 10, ..Default::default() };
+        let cfg = crate::config::PlannerConfig { restore_after_ms: 10, ..Default::default() };
         let mut d = crate::planner::Driver::new(m, rx, NodeId(2), cfg);
         d.clock = || 0;
         d.wait_on_takeover = false;
@@ -1670,7 +1674,7 @@ mod tests {
         }
         let m = Mover { cluster: c, map, keys, dc: DcId(1), step_timeout: Duration::ZERO };
         let (tx, rx) = tokio::sync::watch::channel(Arc::new(v));
-        let cfg = crate::config::PlannerConfig { voters: plinth_core::config::Voters::ONE, restore_after_ms: 10, ..Default::default() };
+        let cfg = crate::config::PlannerConfig { restore_after_ms: 10, ..Default::default() };
         let mut d = crate::planner::Driver::new(m, rx, NodeId(1), cfg);
         d.clock = || 0;
         d.wait_on_takeover = false;
@@ -1899,7 +1903,7 @@ mod tests {
         let (mut m, v) = cluster().await;
         let leads = |g: &u64| crate::planner::tests::status(*g, Role::Leader, 1, 500);
         m.cluster.statuses.insert(NodeId(2), [2].iter().chain(runs).map(leads).collect());
-        let cfg = crate::config::PlannerConfig { voters: plinth_core::config::Voters::ONE, restore_after_ms: 10, ..Default::default() };
+        let cfg = crate::config::PlannerConfig { restore_after_ms: 10, ..Default::default() };
         let mut d = crate::planner::Driver::new(m, plinth_directory::static_view(v).1, NodeId(2), cfg);
         d.clock = || 0;
         d.wait_on_takeover = false;
@@ -1963,7 +1967,7 @@ mod tests {
     async fn the_planner_ends_the_moves_of_a_group_it_restored() {
         let (m, v) = cluster().await;
         let (_tx, rx) = tokio::sync::watch::channel(Arc::new(v));
-        let cfg = crate::config::PlannerConfig { voters: plinth_core::config::Voters::ONE, restore_after_ms: 10, ..Default::default() };
+        let cfg = crate::config::PlannerConfig { restore_after_ms: 10, ..Default::default() };
         let mut d = crate::planner::Driver::new(m, rx, NodeId(2), cfg);
         d.clock = || 0;
         d.wait_on_takeover = false;
@@ -1989,7 +1993,7 @@ mod tests {
         with_a_stray(&mut m).await;
         m.cluster.snapshots.clear();
         let (_tx, rx) = tokio::sync::watch::channel(Arc::new(v));
-        let cfg = crate::config::PlannerConfig { voters: plinth_core::config::Voters::ONE, restore_after_ms: 10, ..Default::default() };
+        let cfg = crate::config::PlannerConfig { restore_after_ms: 10, ..Default::default() };
         let mut d = crate::planner::Driver::new(m, rx, NodeId(2), cfg);
         d.clock = || 0;
         d.wait_on_takeover = false;
@@ -2018,7 +2022,7 @@ mod tests {
                 m.cluster.snapshots.clear();
             }
             let (tx, rx) = tokio::sync::watch::channel(Arc::new(v.clone()));
-            let cfg = crate::config::PlannerConfig { voters: plinth_core::config::Voters::ONE, restore_after_ms: 10, ..Default::default() };
+            let cfg = crate::config::PlannerConfig { restore_after_ms: 10, ..Default::default() };
             let mut d = crate::planner::Driver::new(m, rx, NodeId(2), cfg);
             d.clock = || 0;
             d.wait_on_takeover = false;
@@ -2394,7 +2398,7 @@ mod tests {
         let (m, v) = cluster_of_five().await;
         lock(&m.cluster.refuse).push(start(G3, G1, 40));
         let (tx, rx) = tokio::sync::watch::channel(Arc::new(v));
-        let cfg = crate::config::PlannerConfig { voters: plinth_core::config::Voters::ONE, restore_after_ms: 10, ..Default::default() };
+        let cfg = crate::config::PlannerConfig { restore_after_ms: 10, ..Default::default() };
         let mut d = crate::planner::Driver::new(m, rx, NodeId(2), cfg);
         d.clock = || 0;
         d.wait_on_takeover = false;
@@ -2422,6 +2426,7 @@ mod tests {
         lock(&m.cluster.leader).insert(G4, NodeId(5));
         lock(&m.cluster.refuse).push(start(G3, G1, 40));
         v.helpers.insert(NodeId(5), "h5:1".into());
+        crate::planner::tests::works_on(&m.map, &m.keys, NodeId(5));
         let (tx, rx) = tokio::sync::watch::channel(Arc::new(v));
         let mut d = crate::planner::Driver::new(m, rx, NodeId(5), crate::config::PlannerConfig::default());
         d.clock = || 0;
@@ -2482,7 +2487,7 @@ mod tests {
         lock(&m.cluster.leader).insert(dc1(6), NodeId(3));
         lock(&m.cluster.leader).insert(dc1(7), NodeId(2));
         let (_tx, rx) = tokio::sync::watch::channel(Arc::new(v));
-        let cfg = crate::config::PlannerConfig { voters: plinth_core::config::Voters::ONE, restore_after_ms: 10, ..Default::default() };
+        let cfg = crate::config::PlannerConfig { restore_after_ms: 10, ..Default::default() };
         let mut d = crate::planner::Driver::new(m, rx, NodeId(2), cfg);
         d.clock = || 0;
         d.wait_on_takeover = false;
@@ -2617,7 +2622,7 @@ mod tests {
     async fn a_group_is_restored_without_another_dcs_store() {
         let (mut m, v) = cluster().await;
         m.cluster.backup_away = true;
-        let created = crate::planner::create_groups(&m, &v, 1, plinth_core::config::Voters::ONE, Instant::now()).await;
+        let created = crate::planner::create_groups(&m, &v, 1, Instant::now()).await;
         assert!(created.unwrap_err().contains("does not answer"));
         assert!(restore(&m, &v, G1, &gone(1), 99).await.unwrap().starts_with("ALARM"));
     }
@@ -2634,9 +2639,10 @@ mod tests {
         for n in [5, 6] {
             v2.peers.insert(NodeId(n), format!("server{n}:1"));
             v2.helpers.insert(NodeId(n), format!("server{n}:2"));
+            v2.runs_with.insert(NodeId(n), plinth_core::config::Voters::ONE);
         }
         let deadline = Instant::now() + Duration::from_secs(1);
-        let made = crate::planner::create_groups(&m2, &v2, 3, plinth_core::config::Voters::ONE, deadline).await.unwrap();
+        let made = crate::planner::create_groups(&m2, &v2, 3, deadline).await.unwrap();
         assert!(made.iter().all(|g| g.is_in(DcId(2))), "DC 2 created {made:?}");
         restore(&m1, &v1, G1, &gone(1), 99).await.unwrap();
         let to = record(&m1, G1).await.unwrap().to;

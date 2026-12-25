@@ -502,6 +502,113 @@ fn a_changed_bit_in_the_last_write_is_damage() {
     }
 }
 
+/// Start with a log of one segment, on an engine for three voters.
+fn reopen_long(disk: &mut FakeDisk) -> RaftLog {
+    let mut log = RaftLog::new(GROUP, &tune(1 << 20), true);
+    log.set_boot(1);
+    let mut out = Vec::new();
+    log.start(Mono(1), &mut out);
+    assert!(recovered(&drive(&mut log, disk, out)));
+    log
+}
+
+/// The group's engine is to have three voters from now on, and says no longer
+/// that this is the only copy. It is one until there is another: the log knows
+/// it, whichever of its segments is damaged. A write cut short is no damage.
+#[test]
+fn a_log_made_for_one_voter_is_not_cut_while_it_has_one() {
+    let (good, name, [last, before]) = long_writes(true);
+    let mut whole = good.crashed_copy();
+    let mut log = reopen_long(&mut whole);
+    // Written since, and as well known to be on the disk.
+    for i in 17..=20 {
+        persist(&mut log, &mut whole, i, vec![entry(i, 1, 600)], Some(hard(1, 1, i)));
+    }
+    settle(&mut whole);
+    let synced_since = record::decode_all(&whole.files[&name]).unwrap().iter().rev().filter(|(_, r)| matches!(r, Record::Entries { .. })).nth(1).unwrap().0;
+    for (disk, at) in [(&good, 40), (&good, before + 20), (&good, last - 5), (&whole, last + 20), (&whole, synced_since + 20)] {
+        let mut disk = disk.crashed_copy();
+        disk.files.get_mut(&name).unwrap()[at] ^= 0x10;
+        let damaged = disk.files.clone();
+        let (_, events) = start(&mut disk, 1, false);
+        assert!(events.iter().any(|e| matches!(e, LogEvent::Fatal(why) if why.contains("nobody else"))), "byte {at}: {events:?}");
+        assert_eq!(disk.files, damaged, "byte {at}: nothing changed");
+    }
+    let mut torn = good.crashed_copy();
+    let sector = last.next_multiple_of(512);
+    torn.files.get_mut(&name).unwrap()[sector..sector + 512].fill(0);
+    assert!(!reopen(&mut torn).is_cut());
+}
+
+/// A new segment names the only copy before it holds a write: the older ones,
+/// which did, may be gone.
+#[test]
+fn a_new_segment_says_that_it_is_the_only_copy() {
+    let mut disk = FakeDisk::default();
+    let mut log = RaftLog::new(GROUP, &tune(SEGMENT), true);
+    log.set_only_copy();
+    let mut out = Vec::new();
+    log.start(Mono(1), &mut out);
+    drive(&mut log, &mut disk, out);
+    let mut out = Vec::new();
+    log.bootstrap(0, ConfState { voters: vec![1], ..ConfState::default() }, &mut out);
+    drive(&mut log, &mut disk, out);
+    for i in 1..=12 {
+        persist(&mut log, &mut disk, i, vec![entry(i, 1, 60)], Some(hard(1, 1, i)));
+    }
+    settle(&mut disk);
+    let names = disk.segment_names();
+    assert!(names.len() > 2);
+    for name in names {
+        let mut alone = disk.crashed_copy();
+        alone.files.retain(|n, _| *n == name);
+        settle(&mut alone);
+        let bytes = alone.files.get_mut(&name).unwrap();
+        let first_write = record::decode_all(bytes).unwrap().iter().find(|(_, r)| matches!(r, Record::Entries { .. })).unwrap().0;
+        bytes[first_write + 20] ^= 0x10;
+        assert!(!recovered(&start(&mut alone, 1, false).1), "{name}");
+    }
+}
+
+/// The group got more voters since: they have what the damage took, and the
+/// log is cut as any other. Only records behind the damage may say so, also in
+/// the segment after it, if nothing behind it can be read in its own.
+#[test]
+fn a_log_made_for_one_voter_is_cut_once_there_are_more() {
+    for joint in [false, true] {
+        let (mut disk, name, _) = long_writes(true);
+        let mut log = reopen_long(&mut disk);
+        let outgoing = if joint { vec![1] } else { vec![] };
+        let mut out = Vec::new();
+        log.set_conf_state(LogIndex(16), ConfState { voters: vec![1, 2], voters_outgoing: outgoing, ..ConfState::default() }, &mut out);
+        drive(&mut log, &mut disk, out);
+        let grown = disk.files[&name].len();
+        for i in 17..=20 {
+            persist(&mut log, &mut disk, i, vec![entry(i, 1, 600)], Some(hard(1, 1, i)));
+        }
+        settle(&mut disk);
+        let names = disk.segment_names();
+        assert_eq!(names.len(), 2, "the first segment says that it is the only copy");
+        let notes = |disk: &FakeDisk, name: &String| record::decode_all(&disk.files[name]).unwrap().iter().filter(|(_, r)| matches!(r, Record::Synced(_))).count();
+        assert_eq!(notes(&disk, &names[1]), 0);
+        for (at, to) in [(40, 41), (grown - 100, grown - 99), (40, grown), (grown - 100, grown), (grown - 20, grown)] {
+            let mut disk = disk.crashed_copy();
+            disk.files.get_mut(&name).unwrap()[at..to].iter_mut().for_each(|b| *b ^= 0x10);
+            settle(&mut disk);
+            let mut log = reopen_long(&mut disk);
+            assert!(log.is_cut(), "bytes {at} to {to}");
+            // It stays so, whatever is damaged next.
+            let end = disk.files[&name].iter().rposition(|b| *b != 0).unwrap();
+            log.close(&mut Vec::new());
+            settle(&mut disk);
+            assert!(reopen_long(&mut disk).is_cut());
+            disk.files.get_mut(&name).unwrap()[end] ^= 0x10;
+            settle(&mut disk);
+            assert!(reopen_long(&mut disk).is_cut(), "bytes {at} to {to}, and the mark");
+        }
+    }
+}
+
 /// An entry's data can hold the bytes of a record: a term far above the
 /// log's own is not believed.
 #[test]

@@ -216,12 +216,14 @@ pub struct RaftLog {
     need_sync: bool,
     /// This machine boot (`EngineConfig::boot_id`; `set_boot`).
     boot: u64,
-    /// The group has no other copy (`set_only_copy`).
+    /// The engine says that the group has no other copy (`set_only_copy`).
     only_copy: bool,
-    /// With `only_copy`: how far the open segment is synced, and what of
-    /// that is on record (`note_synced`).
+    /// Of an only copy: how far the open segment is synced, and what of that
+    /// is on record (`note_synced`).
     synced: u64,
     synced_noted: u64,
+    /// The open segment says that this is the only copy.
+    segment_says_so: bool,
     /// The damage recovery found (`damage`).
     damage: Option<String>,
     /// `Allocate` calls that failed (space not reserved; harmless).
@@ -283,6 +285,7 @@ impl RaftLog {
             only_copy: false,
             synced: 0,
             synced_noted: 0,
+            segment_says_so: false,
             damage: None,
             allocate_failures: 0,
             reads: BTreeMap::new(),
@@ -373,9 +376,15 @@ impl RaftLog {
 
     /// This member is the group's only one: a damaged log is not cut, as
     /// nobody else has the entries behind the damage; opening it fails.
-    /// Call before `start`.
+    /// Call before `start`. The log keeps to that by itself later on, until
+    /// the group has another voter.
     pub fn set_only_copy(&mut self) {
         self.only_copy = true;
+    }
+
+    /// Whether nobody else has what is here.
+    fn is_only_copy(&self) -> bool {
+        self.only_copy || self.state.only_copy
     }
 
     /// The damage this start found and cut the log at, if any.
@@ -398,11 +407,11 @@ impl RaftLog {
         self.state.boot == recovery::BOOT_JOINED
     }
 
-    /// The group has one voter: a group restored from its last copy, until
-    /// it has more. Its writes are synced in periodic mode too: nobody else
-    /// has them, and a learner would hold entries this voter lost.
+    /// The group has one voter: it was made for one, or restored from its last
+    /// copy, and has no other yet. Its writes are synced in periodic mode too:
+    /// nobody else has them, and a learner would hold entries this voter lost.
     pub fn is_alone(&self) -> bool {
-        self.state.confs.last().is_some_and(|(_, c)| c.voters.len() == 1 && c.voters_outgoing.is_empty())
+        self.state.confs.last().is_some_and(|(_, c)| state::one_voter(c))
     }
 
     /// After `LogEvent::Recovered`: nothing was ever recorded here, not even

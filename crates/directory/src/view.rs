@@ -2,6 +2,7 @@
 //! addresses of engines and helpers, kept in sync with the DC's etcd.
 
 use crate::keys::{self, EtcdKeys, GroupMembers, Rescue, RestoreRecord};
+use plinth_core::config::Voters;
 use plinth_core::{GroupId, MapEpoch, NodeId, VShardId};
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -40,6 +41,8 @@ pub struct ClusterView {
     /// How long, in ms, the groups of a 1-voter engine wait for a missing
     /// helper before they are restored elsewhere, as that helper recorded it.
     pub fences: BTreeMap<NodeId, String>,
+    /// The voters per group each engine runs with, as it told its helper.
+    pub runs_with: BTreeMap<NodeId, Voters>,
     /// Restores of groups that lost their voters, by the old group.
     pub restores: BTreeMap<GroupId, RestoreRecord>,
     /// Rescues an operator asked for, not done yet.
@@ -116,10 +119,20 @@ impl ClusterView {
         g
     }
 
-    /// Whether `g` was restored from a group that lost its voters: it starts
-    /// with one voter.
-    pub fn was_restored(&self, g: GroupId) -> bool {
-        self.restores.values().any(|r| r.to == g)
+    /// Voters per group in this DC: what its engines for voters run with. An
+    /// error where they differ, which is so while a cluster gets from one voter
+    /// to three (docs/DESIGN.md, "From one voter to three"); `None`: none told
+    /// yet. Engines without a helper do not count.
+    pub fn voters_per_group(&self) -> Result<Option<Voters>, String> {
+        let running = || self.runs_with.iter().filter(|(n, _)| self.helpers.contains_key(n) && !self.read_only(**n));
+        let with = |voters| running().filter(move |(_, v)| **v == voters).map(|(n, _)| n.0.to_string()).collect::<Vec<_>>();
+        let (one, three) = (with(Voters::ONE), with(Voters::THREE));
+        match (one.is_empty(), three.is_empty()) {
+            (true, true) => Ok(None),
+            (false, true) => Ok(Some(Voters::ONE)),
+            (true, false) => Ok(Some(Voters::THREE)),
+            _ => Err(format!("the engines [{}] run voters = 1 and [{}] voters = 3: set voters = 3 on every engine and restart one after the other", one.join(", "), three.join(", "))),
+        }
     }
 
     /// True if the disk of `n` is as good as full.
@@ -165,6 +178,9 @@ impl ClusterView {
         }
         if let Some(g) = keys.parse_rescue_key(key) {
             return set(&mut self.rescues, g, value.and_then(keys::parse_rescue_value));
+        }
+        if let Some(n) = keys::parse_node_key(keys.voters_prefix(), key) {
+            return set(&mut self.runs_with, n, value.and_then(keys::parse_voters));
         }
         for (prefix, table) in [
             (keys.peers_prefix(), &mut self.peers),
@@ -439,6 +455,35 @@ mod tests {
     }
 
     #[test]
+    fn a_dc_has_the_voters_that_all_its_engines_run_with() {
+        let node = |n| NodeId(GroupId::in_dc(plinth_core::DcId(1), n).expect("id").0);
+        let mut v = ClusterView::default();
+        let set = |v: &mut ClusterView, name: &str, n: u64, value: Option<&str>| assert!(v.apply(&K, &format!("/plinth/{name}/{}", node(n).0), value));
+        assert_eq!(v.voters_per_group(), Ok(None));
+        for n in 1..=4 {
+            set(&mut v, "helpers", n, Some("h:1"));
+        }
+        assert_eq!(v.voters_per_group(), Ok(None), "none told yet");
+        set(&mut v, "voters", 1, Some("1"));
+        assert_eq!(v.voters_per_group(), Ok(Some(Voters::ONE)), "the others did not tell");
+        set(&mut v, "voters", 2, Some("3"));
+        let why = v.voters_per_group().unwrap_err();
+        assert!(why.contains(&format!("[{}] run voters = 1 and [{}] voters = 3", node(1).0, node(2).0)), "{why}");
+        // An engine without a helper, and one for read replicas, do not count.
+        set(&mut v, "helpers", 1, None);
+        assert_eq!(v.voters_per_group(), Ok(Some(Voters::THREE)));
+        set(&mut v, "helpers", 1, Some("h:1"));
+        set(&mut v, "readers", 2, Some(""));
+        assert_eq!(v.voters_per_group(), Ok(Some(Voters::ONE)));
+        set(&mut v, "voters", 3, Some("2"));
+        assert_eq!((v.voters_per_group(), v.unreadable.len()), (Ok(Some(Voters::ONE)), 1), "no such setting");
+        set(&mut v, "voters", 1, Some("3"));
+        assert_eq!(v.voters_per_group(), Ok(Some(Voters::THREE)));
+        set(&mut v, "voters", 1, None);
+        assert_eq!(v.voters_per_group(), Ok(None));
+    }
+
+    #[test]
     fn an_engine_without_a_readable_fence_record_may_serve_for_ever() {
         let node = NodeId(GroupId::in_dc(plinth_core::DcId(1), 4).expect("id").0);
         let key = format!("/plinth/fences/{}", node.0);
@@ -519,6 +564,7 @@ mod tests {
             ("/plinth/left/v1", "to=2;epoch=3"),
             ("/plinth/drains/x", ""),
             ("/plinth/disks/", "7"),
+            ("/plinth/voters/1", "2"),
         ];
         for (key, value) in bad {
             assert!(v.apply(&K, key, Some(value)), "{key}: news");

@@ -3,7 +3,6 @@
 //! S3 credentials are never in the file: the file names the environment
 //! variables that hold them, so the config can be shared and logged.
 
-use plinth_core::config::Voters;
 use plinth_core::{DcId, NodeId};
 use serde::{Deserialize, Serialize};
 
@@ -48,7 +47,7 @@ pub struct HelperConfig {
     /// every configured S3 (engine `tune.warm_window_ms`).
     #[serde(default = "default_warm_window_ms")]
     pub warm_window_ms: u64,
-    /// Placement planner (off unless `enabled`).
+    /// Placement planner (on unless `enabled = false`).
     #[serde(default)]
     pub planner: PlannerConfig,
     /// Below this free share of the data directory's disk, in percent (or
@@ -289,7 +288,9 @@ pub const RESTORE_AFTER_MIN_MS: u64 = 20_000;
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PlannerConfig {
-    /// Run the planner in this helper (it competes for the DC's lock).
+    /// Run the planner in this helper (default). Every helper of a DC may: one
+    /// at a time works, chosen by a lock in etcd. Where none does, no lost
+    /// server is replaced and no group restored.
     pub enabled: bool,
     /// Pause between rounds.
     pub interval_ms: u64,
@@ -324,27 +325,25 @@ pub struct PlannerConfig {
     /// with room, or to a new group (a new
     /// leader's load time grows with its group's state). 0 = off.
     pub max_group_state_mib: u64,
-    /// Voters of each group it creates: the engines' `voters`, 1 or 3
-    /// (default). The engines refuse a group of another size.
-    pub voters: Voters,
-    /// With `voters = 1`: restore the groups of this helper's engine on others
+    /// If this helper's engine runs `voters = 1`: restore its groups on others
     /// once this helper has been missing from etcd this long; the engine fences
     /// itself in time. That gives up the writes since the last snapshots, so it
     /// is longer than a server's reboot. 0 = never; nor does this helper's
     /// planner then look for groups to restore.
     pub restore_after_ms: u64,
-    /// With `voters = 3`: make the copies of an engine again on others once
-    /// it did not answer for this long. 0 = never.
+    /// Of groups with three voters: make the copies of an engine again on
+    /// others once it did not answer for this long. 0 = never.
     pub replace_after_ms: u64,
-    /// With `voters = 3`: move copies, one at a time, from full engines to
-    /// those with at least two fewer (a server that is new or came back).
+    /// Of groups with three voters: move copies, one at a time, from full
+    /// engines to those with at least two fewer (a server that is new or came
+    /// back).
     pub even_copies: bool,
 }
 
 impl Default for PlannerConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             interval_ms: 10_000,
             transfers_per_round: 4,
             transfer_gap_ms: 60_000,
@@ -356,7 +355,6 @@ impl Default for PlannerConfig {
             lock_ttl_ms: 600_000,
             step_timeout_ms: 60_000,
             max_group_state_mib: 512,
-            voters: Voters::THREE,
             restore_after_ms: 600_000,
             replace_after_ms: 600_000,
             even_copies: true,
@@ -451,7 +449,7 @@ mod tests {
         assert!(c.backup_s3.is_none());
         assert_eq!(c.upload, UploadConfig::default());
         assert_eq!(c.planner, PlannerConfig::default());
-        assert!(!c.planner.enabled);
+        assert!(c.planner.enabled, "nobody else replaces a lost server");
         assert_eq!(c.home_s3.region, "us-east-1");
         assert!(!c.home_s3.send_checksum);
         assert!(!c.home_s3.conditional_put);
@@ -486,19 +484,6 @@ mod tests {
         assert!(with(51, 5).is_err());
     }
 
-    /// The planner's `voters` is 3 unless set; only 1 and 3 load.
-    #[test]
-    fn planner_voters_are_one_or_three() {
-        assert_eq!(HelperConfig::parse(HELPER).unwrap().planner.voters, Voters::THREE);
-        let with = |n: &str| HelperConfig::parse(&format!("{HELPER}\n[planner]\nvoters = {n}\n"));
-        assert_eq!(with("1").unwrap().planner.voters, Voters::ONE);
-        assert_eq!(with("3").unwrap().planner.voters, Voters::THREE);
-        for bad in ["0", "2", "4", "5", "-1"] {
-            let e = with(bad).unwrap_err();
-            assert!(e.contains("1 or 3 voters") || bad == "-1", "voters = {bad}: {e}");
-        }
-    }
-
     /// `restore_after_ms` is 0 (off) or long enough for the self-fence.
     #[test]
     fn restore_after_is_off_or_long_enough_for_the_fence() {
@@ -514,8 +499,8 @@ mod tests {
 
     #[test]
     fn planner_section_overrides_defaults() {
-        let c = HelperConfig::parse(&format!("{HELPER}\n[planner]\nenabled = true\nhot_pct = 300\n")).unwrap();
-        assert!(c.planner.enabled);
+        let c = HelperConfig::parse(&format!("{HELPER}\n[planner]\nenabled = false\nhot_pct = 300\n")).unwrap();
+        assert!(!c.planner.enabled);
         assert_eq!(c.planner.hot_pct, 300);
         assert_eq!(c.planner.hot_rounds, PlannerConfig::default().hot_rounds);
         assert!(HelperConfig::parse(&format!("{HELPER}\n[planner]\nbogus = 1\n")).is_err());

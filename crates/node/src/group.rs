@@ -369,9 +369,6 @@ pub(crate) struct Group<E: NodeEngine> {
     log: Logger,
     store: Store,
     start: Option<Start>,
-    /// A group restored from its last copy: it may start with one voter
-    /// (`log/<group>.alone`).
-    alone: bool,
     /// The last entry the old group's last copy knew as committed
     /// (`TakeOver::committed`), until a restart.
     old_commit: LogIndex,
@@ -513,7 +510,6 @@ impl<E: NodeEngine> Group<E> {
             log,
             store: Store::Recovering(new_log(id, env.cfg)),
             start: Some(start),
-            alone: false,
             old_commit: LogIndex(0),
             awaits_start: false,
             trim_tag: trim_tag::<E::Cmd>(),
@@ -567,10 +563,9 @@ impl<E: NodeEngine> Group<E> {
     }
 
     /// An existing member found on disk at start, its log still to be read
-    /// (`recover_log`). `alone`: it may have one voter on an engine of 3-voter
-    /// groups.
-    pub fn restart(id: GroupId, alone: bool, env: &Env<'_, E>, seed: u64, log: Logger, sink: &Sink<E>) -> Self {
-        Self { alone, ..Self::new(id, env, seed, log, Start::Restart, sink) }
+    /// (`recover_log`).
+    pub fn restart(id: GroupId, env: &Env<'_, E>, seed: u64, log: Logger, sink: &Sink<E>) -> Self {
+        Self::new(id, env, seed, log, Start::Restart, sink)
     }
 
     /// Read the log back, and start with what it holds.
@@ -594,7 +589,7 @@ impl<E: NodeEngine> Group<E> {
     /// A group that took over the log of the group it was restored from,
     /// which had entries up to `committed` committed (`TakeOver`).
     pub fn rescued(id: GroupId, committed: LogIndex, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
-        Self { old_commit: committed, ..Self::restart(id, true, env, seed, log, sink) }.recovering(sink)
+        Self { old_commit: committed, ..Self::restart(id, env, seed, log, sink) }.recovering(sink)
     }
 
     /// `Admin::CreateGroup` on an empty member; `conf` from [`conf_state`],
@@ -607,7 +602,7 @@ impl<E: NodeEngine> Group<E> {
     /// voter, and the log starts after a snapshot marker at `end`.
     pub fn restore(id: GroupId, end: SnapEnd, admin: Admin, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
         let conf = conf_state(id, &[env.cfg.node], &[]);
-        Self { alone: true, ..Self::new(id, env, seed, log, Start::Restore(conf, end, admin), sink) }.recovering(sink)
+        Self::new(id, env, seed, log, Start::Restore(conf, end, admin), sink).recovering(sink)
     }
 
     /// True while this member waits for its create or restore step again
@@ -806,18 +801,13 @@ impl<E: NodeEngine> Group<E> {
                 "group" => self.id.0, "why" => why);
         }
         let has_members = !conf.voters.is_empty() || !conf.learners.is_empty();
-        if has_members {
-            // A group restored from its last copy has one voter until the
-            // planner added others: that one knows it (`alone`), and to a
-            // learner no other group looks like this.
-            let restored = self.alone || !conf.voters.contains(&to_raft(self.id, self.me));
-            let had = if restored { conf.voters.len() } else { 2 };
-            let fits = members_fit(env.cfg.voters, conf.voters.len(), conf.learners.len(), had.max(1));
-            if let Err(why) = fits {
-                // Written under another `voters`: one value per cluster.
-                sink.fail(format!("group {}: {}", self.id.0, why));
-                return;
-            }
+        let (voters, learners) = (conf.voters.len(), conf.learners.len());
+        if env.cfg.voters == Voters::ONE && has_members && (voters, learners) != (1, 0) {
+            sink.fail(format!("group {}: {}", self.id.0, more_than_one(voters, learners)));
+            return;
+        }
+        if env.cfg.voters != Voters::ONE && conf.voters == [to_raft(self.id, self.me)] {
+            warn!(self.log, "ALARM: the group has one copy only, the one here, until the planner made the others"; "group" => self.id.0);
         }
         let initialized = has_members || cut;
         if initialized {
@@ -2890,24 +2880,35 @@ fn new_voters_behind(raw: &Raw, group: GroupId, voters: &[NodeId]) -> Vec<NodeId
     voters.iter().filter(behind).copied().collect()
 }
 
+/// Why an engine set back to one voter per group does not start with a group
+/// that has more members: the others may have writes it lacks.
+fn more_than_one(voters: usize, learners: usize) -> String {
+    format!(
+        "its log says {voters} voters and {learners} learners, and this engine runs voters = 1: \
+         set voters = 3 again, as a group with more than one copy does not go back to one"
+    )
+}
+
+/// How a cluster with one voter per group gets more copies.
+pub(crate) const TO_THREE: &str = "for more copies have three servers, set voters = 3 on every engine and restart one after the other: the planner then makes them";
+
 /// Whether a group with `voters` voters and `learners` learners fits an
 /// engine configured with `cfg` voters per group (`had`: the voters it has
-/// before the change; 0: it is being created). One value per cluster, so 1-
-/// and 3-voter groups never mix: a new 3-voter group has three, and no
-/// change drops one to a single voter (a member change passes through two
-/// or four); only a group restored from its last copy has one, until its
-/// first new copy became a voter. A 1-voter group has one
-/// voter and no learners: no replication.
+/// before the change; 0: it is being created). A new 3-voter group has
+/// three, and no change drops one to a single voter (a member change passes
+/// through two or four); only a group made for one voter, or restored from
+/// its last copy, has one, until its first new copy became a voter. On an
+/// engine for one it has one voter and no learners: no replication.
 pub(crate) fn members_fit(cfg: Voters, voters: usize, learners: usize, had: usize) -> Result<(), String> {
     if cfg == Voters::ONE {
         if voters == 1 && learners == 0 {
             return Ok(());
         }
-        return Err(format!("this engine runs voters = 1: a group has one voter and no learners, not {voters} and {learners}"));
+        return Err(format!("this engine runs voters = 1: a group has one voter and no learners, not {voters} and {learners}; {TO_THREE}"));
     }
     match (had, voters) {
         (0, 3) | (1.., 2..) | (1, 1) => Ok(()),
-        (0, _) => Err(format!("this engine runs voters = 3: a new group has 3 voters, not {voters}")),
+        (0, _) => Err(format!("this engine runs voters = 3: a new group has 3 voters, not {voters}; a cluster of one server runs voters = 1")),
         _ => Err(format!("this engine runs voters = 3: a group keeps at least 2 voters, not {voters}")),
     }
 }

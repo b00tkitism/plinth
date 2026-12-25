@@ -16,6 +16,7 @@
 //! - `<root>disks/<node>` -> random id of the data directory the node started with
 //! - `<root>fences/<node>` -> how long, in ms, the engine's groups of one voter wait for a missing helper before
 //!   they are restored elsewhere: the engine serves them no longer by then (no key: it may for ever)
+//! - `<root>voters/<node>` -> `1` or `3`: the voters per group the engine runs with
 //! - `<root>groups/<group>` -> `voters=1,2,3;learners=7`, or `voters=;learners=;restored=9` once lost and restored as another
 //! - `<root>restores/<group>` -> how far the restore of a lost group is (see [`restore_value`])
 //! - `<root>rescues/<group>` -> `node=3`: an operator asks to start the group again there (see [`Rescue`])
@@ -31,6 +32,7 @@
 //! passed over in silence ([`EtcdKeys::expected`]).
 
 use plinth_core::cmd::ObjectRef;
+use plinth_core::config::Voters;
 use plinth_core::{DcId, DirEpoch, GroupId, Key, LeftKey, LogIndex, MapEpoch, MoveUnit, NodeId, VShardId, VSHARDS};
 
 pub use plinth_core::DEFAULT_ETCD_ROOT as DEFAULT_ROOT;
@@ -53,6 +55,7 @@ pub struct EtcdKeys {
     drains: String,
     disks: String,
     fences: String,
+    voters: String,
     groups: String,
     moves: String,
     left: String,
@@ -84,6 +87,7 @@ impl EtcdKeys {
             drains: under("drains/"),
             disks: under("disks/"),
             fences: under("fences/"),
+            voters: under("voters/"),
             groups: under("groups/"),
             moves: under("moves/"),
             left: under("left/"),
@@ -148,6 +152,11 @@ impl EtcdKeys {
     /// How long the groups of each 1-voter engine wait for a missing helper.
     pub fn fences_prefix(&self) -> &str {
         &self.fences
+    }
+
+    /// The voters per group each engine runs with (`EngineConfig::voters`).
+    pub fn voters_prefix(&self) -> &str {
+        &self.voters
     }
 
     /// Group membership.
@@ -284,6 +293,8 @@ impl EtcdKeys {
             (self.parse_intent(key, value).is_some(), "moves/<unit> with 'from=<group>;to=<group>;epoch=<epoch>'")
         } else if under(&self.left) {
             (self.parse_left(key, value).is_some(), "left/<unit of a key> with 'to=<dc>;epoch=<epoch>'")
+        } else if under(&self.voters) {
+            (parse_node_key(&self.voters, key).is_some() && parse_voters(value).is_some(), "voters/<node> with 1 or 3")
         } else {
             let prefix = self.per_node().into_iter().find(|p| under(p))?;
             (parse_node_key(prefix, key).is_some(), "a key that ends in the number of a node")
@@ -295,6 +306,11 @@ impl EtcdKeys {
     fn per_node(&self) -> [&str; 9] {
         [&self.peers, &self.clients, &self.helpers, &self.leases, &self.readers, &self.space, &self.drains, &self.disks, &self.fences]
     }
+}
+
+/// Value of an engine's voters per group: `1` or `3`.
+pub fn parse_voters(value: &str) -> Option<Voters> {
+    Voters::try_from(value.parse::<u64>().ok()?).ok()
 }
 
 fn parse_vshard(s: &str) -> Option<VShardId> {

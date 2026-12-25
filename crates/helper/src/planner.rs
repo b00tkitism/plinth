@@ -17,9 +17,11 @@
 //! can bring one back (`Driver::settle_left`). In a DC without a planner one
 //! helper does only that ([`settle_notes`]).
 //!
-//! One planner runs per DC: helpers with `[planner] enabled` compete for a
-//! lock in etcd (`<root>planner`) holding the holder and an expiry, renewed
-//! every round and before each action of a round (`Coord` has no leases).
+//! One planner runs per DC: all helpers but those with `[planner] enabled =
+//! false` compete for a lock in etcd (`<root>planner`) with the holder and a
+//! number that goes up, renewed every round and before each action of a round
+//! (`Coord` has no leases). What an operator asks of the planner is refused
+//! where none is at work ([`at_work`]).
 //! Two planners for a while are harmless: moves and group records are
 //! CAS-guarded, and a transfer only hands leadership to a caught-up voter.
 //!
@@ -113,6 +115,9 @@ pub struct Snapshot {
     pub gone: BTreeSet<NodeId>,
     /// Who refused a leadership or a replica lately.
     pub refused: Refused,
+    /// Voters of a new group; `None`: there is to be none now, as the engines
+    /// differ in that, or none told yet.
+    pub voters: Option<Voters>,
 }
 
 impl Snapshot {
@@ -126,9 +131,9 @@ impl Snapshot {
         g.hot.first().copied().filter(|(v, _)| !self.staying.contains(v))
     }
 
-    /// Whether a new group of `voters` can be placed.
-    fn fits_a_group(&self, voters: Voters) -> bool {
-        self.servers.keys().filter(|n| !self.closed.contains(n)).count() >= voters.get()
+    /// Whether a new group can be placed.
+    fn fits_a_group(&self) -> bool {
+        self.voters.is_some_and(|v| self.servers.keys().filter(|n| !self.closed.contains(n)).count() >= v.get())
     }
 }
 
@@ -197,6 +202,8 @@ enum Waits {
     Replicas,
     /// Groups of one voter that lost it.
     Restores,
+    /// Engines that run with one voter per group beside those with three.
+    Voters,
 }
 
 /// Read replica changes at most per round (each is a Raft membership
@@ -277,15 +284,18 @@ pub fn copies_of(view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)], mo
             () if gone(n) || view.drained(n) => Presence::Gone,
             () => Presence::Down,
         };
-        (n, EngineView { server, presence, drained: view.drained(n), filling: view.filling(n) })
+        let filling = view.filling(n) || view.runs_with.get(&n) == Some(&Voters::ONE);
+        (n, EngineView { server, presence, drained: view.drained(n), filling })
     });
     Copies { engines: engines.collect(), groups: groups.collect(), refused: Refused::default() }
 }
 
 /// This DC's groups that are to have three voters: those with more than one,
-/// and those rescued from their last copy.
+/// and those whose one voter's engine runs with three: made before that one
+/// did, or restored.
 fn shared_groups(view: &ClusterView) -> impl Iterator<Item = (&GroupId, &GroupMembers)> {
-    view.groups.iter().filter(|(g, m)| (m.voters.len() > 1 || (!m.voters.is_empty() && view.was_restored(**g))) && m.restored.is_none())
+    let grows = |v: &NodeId| view.runs_with.get(v) == Some(&Voters::THREE);
+    view.groups.iter().filter(move |(_, m)| (m.voters.len() > 1 || m.voters.first().is_some_and(grows)) && m.restored.is_none())
 }
 
 /// The groups whose members are not those etcd records, with those they
@@ -406,7 +416,7 @@ pub fn snapshot(view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)], mov
     }
     let (voting, reading) = live_engines(view);
     let closed = view.space.keys().chain(view.drains.keys()).copied().collect();
-    Snapshot { servers: servers_of(&voting), readers: servers_of(&reading), groups, moving, closed, drained: view.drains.keys().copied().collect(), gone: BTreeSet::new(), staying, refused: Refused::default() }
+    Snapshot { servers: servers_of(&voting), readers: servers_of(&reading), groups, moving, closed, drained: view.drains.keys().copied().collect(), gone: BTreeSet::new(), staying, refused: Refused::default(), voters: view.voters_per_group().ok().flatten() }
 }
 
 /// Read replica changes toward each led group's setting (at most one per
@@ -499,14 +509,17 @@ impl Readers {
 /// The number goes up with each renewal. No server's clock is in it: one
 /// that ran ahead would hold the lock long after its end.
 pub fn take_lock(current: Option<&str>, me: NodeId, idle: bool, gone: impl Fn(NodeId) -> bool) -> Option<String> {
-    let held = current.and_then(|v| {
-        let (node, number) = v.split_once(' ')?;
-        Some((NodeId(node.parse().ok()?), number.parse::<u64>().ok()?))
-    });
+    let held = current.and_then(parse_lock);
     match held {
         Some((node, _)) if node != me && !idle && !gone(node) => None,
         _ => Some(format!("{} {}", me.0, held.map_or(0, |(_, n)| n).wrapping_add(1))),
     }
+}
+
+/// Who holds the lock, and its number.
+fn parse_lock(value: &str) -> Option<(NodeId, u64)> {
+    let (node, number) = value.split_once(' ')?;
+    Some((NodeId(node.parse().ok()?), number.parse().ok()?))
 }
 
 /// Whether `me` wrote this lock value.
@@ -608,7 +621,7 @@ impl Planner {
         // the hot spot to another group.
         let dedicate = led
             .iter()
-            .filter(|(id, _)| ready(&self.alone_streak, id) && s.fits_a_group(self.cfg.voters))
+            .filter(|(id, _)| ready(&self.alone_streak, id) && s.fits_a_group())
             .filter_map(|(id, g)| s.hottest(g).map(|(v, load)| (Reverse(load), *id, v)))
             .min();
         if let Some((_, from, vshard)) = dedicate {
@@ -671,7 +684,7 @@ impl Planner {
             .min_by_key(|(t, tg)| (tg.state_bytes, *t));
         match target {
             Some((to, _)) => Some(Decision::Move { vshard, from: *from, to: *to }),
-            None => s.fits_a_group(self.cfg.voters).then_some(Decision::Split { vshard, from: *from }),
+            None => s.fits_a_group().then_some(Decision::Split { vshard, from: *from }),
         }
     }
 
@@ -831,19 +844,19 @@ fn pair_key(total: i64, a: &Move<'_>, b: &Move<'_>) -> (i64, GroupId, NodeId, Gr
     (total, a.group, a.to, b.group, b.to)
 }
 
-/// Create `count` groups of `voters` voters each, evenly placed (B2), and
-/// no learners; returns their ids. Group ids continue after the highest in
-/// the view, inside this DC's range (`next_group_id`), and after the last one
-/// the stores have an object of (`restore::free_group_id`).
+/// Create `count` groups, evenly placed (B2), with as many voters each as the
+/// engines run with, and no learners; returns their ids. Group ids continue
+/// after the highest in the view, inside this DC's range (`next_group_id`), and
+/// after the last one the stores have an object of (`restore::free_group_id`).
 pub async fn create_groups<C: Cluster, K: Coord>(
     mover: &Mover<C, K>,
     view: &ClusterView,
     count: usize,
-    voters: Voters,
     deadline: Instant,
 ) -> Result<Vec<GroupId>, String> {
-    if let Some((g, m)) = view.groups.iter().find(|(g, m)| !fits_voters(m, voters) && !(voters == Voters::THREE && view.was_restored(**g))) {
-        return Err(format!("group {} has {} voters but [planner] voters = {}: one value per cluster", g.0, m.voters.len(), voters.get()));
+    let voters = view.voters_per_group()?.ok_or("no engine has told its helper yet how many voters a group has")?;
+    if let Some((g, m)) = view.groups.iter().find(|(_, m)| voters == Voters::ONE && m.voters.len() > 1) {
+        return Err(format!("group {} has {} voters, and the engines run voters = 1: set voters = 3 again on every engine", g.0, m.voters.len()));
     }
     let mut live = live_engines(view).0;
     live.retain(|n, _| !view.closed(*n));
@@ -857,7 +870,9 @@ pub async fn create_groups<C: Cluster, K: Coord>(
     let mut made = Vec::with_capacity(count);
     for _ in 0..count {
         let n = voters.get();
-        let chosen = place.place_group(n).ok_or_else(|| format!("fewer than {n} engines with helpers and room on their disk"))?;
+        let chosen = place.place_group(n).ok_or_else(|| {
+            format!("fewer than {n} engines with helpers and room on their disk: with fewer than three servers the engines run voters = 1, and 3 from then on")
+        })?;
         let mut g = next.ok_or_else(|| format!("DC {}'s group ids are exhausted", mover.dc.0))?;
         if let (true, Some(node)) = (made.is_empty(), chosen.first()) {
             g = mover.cluster.free_group_on(*node, FreeId { from: g, restored: false }).await?;
@@ -960,13 +975,6 @@ pub fn next_group_id(view: &ClusterView, dc: DcId) -> Result<Option<GroupId>, St
     Ok(GroupId::in_dc(dc, highest + 1))
 }
 
-/// Whether a recorded group can be one of a cluster of `voters`-voter
-/// groups: one voter with 1, any other count with 3 (a member change passes
-/// through 2 or 4). A record with no voters says nothing.
-fn fits_voters(m: &GroupMembers, voters: Voters) -> bool {
-    m.voters.is_empty() || (m.voters.len() == 1) == (voters == Voters::ONE)
-}
-
 /// Start a recorded group on its voters (repeatable).
 async fn start_group<C: Cluster, K: Coord>(mover: &Mover<C, K>, g: GroupId, m: &GroupMembers, deadline: Instant) -> Result<(), String> {
     let create = Admin::CreateGroup { group: g, voters: m.voters.clone(), learners: m.learners.clone() };
@@ -1028,7 +1036,7 @@ pub async fn change_members<C: Cluster, K: Coord>(mover: &Mover<C, K>, g: GroupI
 /// group that cannot start (a voter is gone) is skipped, so it never blocks
 /// B5. Group ids are recorded before their start (`create_groups`) so an id is
 /// never given twice: an engine answers `CreateGroup` of a group it has as done.
-pub async fn dedicate<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, v: VShardId, voters: Voters, deadline: Instant) -> Result<GroupId, String> {
+pub async fn dedicate<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, v: VShardId, deadline: Instant) -> Result<GroupId, String> {
     let from = view.group_of(v).ok_or_else(|| format!("vshard {} is not assigned", v.0))?;
     let mut owned: BTreeMap<GroupId, usize> = BTreeMap::new();
     for (g, _) in view.map.values() {
@@ -1054,7 +1062,7 @@ pub async fn dedicate<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterV
     }
     let to = match to {
         Some(g) => g,
-        None => create_groups(mover, view, 1, voters, deadline).await?.first().copied().ok_or("no group created")?,
+        None => create_groups(mover, view, 1, deadline).await?.first().copied().ok_or("no group created")?,
     };
     match mover.move_vshard(v, to).await? {
         Outcome::Moved(_) => Ok(to),
@@ -1143,7 +1151,8 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         Ok(won)
     }
 
-    /// Let the lock go, if this planner holds it (the admin tool at its end).
+    /// Let the lock go, if this planner holds it (the admin tool at its end, a
+    /// helper that no longer runs one).
     pub async fn release_lock(&mut self) -> Result<(), String> {
         self.held = false;
         let key = self.mover.keys.planner_lock();
@@ -1205,28 +1214,29 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             MoveUnit::Key(key) => Some(key.vshard()),
             MoveUnit::VShard(_) => None,
         });
-        if self.cfg.voters == Voters::THREE {
-            let unrecorded = unrecorded(&view, &statuses);
-            for (group, members) in &unrecorded {
-                let r = match self.as_seen(*group, &view).await {
-                    Ok(old) => self.record(*group, &old, members).await,
-                    Err(e) => Err(e),
-                };
-                log.push(format!("group {} has other members than etcd recorded: {}", group.0, r.map_or_else(|e| format!("not recorded: {e}"), |()| "recorded".into())));
+        if let Some(why) = view.voters_per_group().err().filter(|_| self.may_alarm(Waits::Voters, now_ms)) {
+            log.push(format!("ALARM: {why}; until then no group is made, and only those on engines with voters = 3 get their copies"));
+        }
+        let unrecorded = unrecorded(&view, &statuses);
+        for (group, members) in &unrecorded {
+            let r = match self.as_seen(*group, &view).await {
+                Ok(old) => self.record(*group, &old, members).await,
+                Err(e) => Err(e),
+            };
+            log.push(format!("group {} has other members than etcd recorded: {}", group.0, r.map_or_else(|e| format!("not recorded: {e}"), |()| "recorded".into())));
+        }
+        let (mut steps, copies) = self.copy_steps(&view, &statuses, &busy, now_ms, &mut log);
+        // What is recorded only now, the next round goes on from.
+        steps.retain(|s| !unrecorded.contains_key(&s.group()));
+        busy.extend(unrecorded.keys());
+        // Beside a change of its members a group stays as it is.
+        busy.extend(copies.groups.iter().filter(|(_, g)| !g.incoming.is_empty()).map(|(id, _)| *id).chain(steps.iter().map(CopyStep::group)));
+        for step in &steps {
+            if !self.renewed(&mut log).await {
+                return Ok(log);
             }
-            let (mut steps, copies) = self.copy_steps(&view, &statuses, &busy, now_ms, &mut log);
-            // What is recorded only now, the next round goes on from.
-            steps.retain(|s| !unrecorded.contains_key(&s.group()));
-            busy.extend(unrecorded.keys());
-            // Beside a change of its members a group stays as it is.
-            busy.extend(copies.groups.iter().filter(|(_, g)| !g.incoming.is_empty()).map(|(id, _)| *id).chain(steps.iter().map(CopyStep::group)));
-            for step in &steps {
-                if !self.renewed(&mut log).await {
-                    return Ok(log);
-                }
-                let r = self.copy_step(step, &copies, &view).await;
-                log.push(format!("{step:?}: {}", r.map_or_else(|e| format!("not done: {e}"), |()| "done".into())));
-            }
+            let r = self.copy_step(step, &copies, &view).await;
+            log.push(format!("{step:?}: {}", r.map_or_else(|e| format!("not done: {e}"), |()| "done".into())));
         }
         let mut snap = snapshot(&view, &statuses, busy, of_keys.collect());
         snap.gone = self.gone_readers(&view, now_ms, &mut log);
@@ -1529,8 +1539,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     /// an operator asked to rescue, and those a restore record claims but does
     /// not mark done (a planner stopped in the middle). True if any finished.
     async fn restore_due(&mut self, view: &ClusterView, now_ms: u64, log: &mut Vec<String>) -> Result<bool, String> {
-        let one = self.cfg.voters == Voters::ONE;
-        let by_itself = one && self.cfg.restore_after_ms > 0;
+        let by_itself = self.cfg.restore_after_ms > 0;
         if !by_itself && view.rescues.is_empty() && view.restores.is_empty() {
             return Ok(false);
         }
@@ -1560,7 +1569,8 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             // waits until its group is due again.
             if let Some((g, rec)) = keys.parse_restore(&key, &value) {
                 if !rec.done && restore::fenced(view, g, &rec) {
-                    due.insert(g, Lost { on: (!one).then_some(rec.node), gone: rec.gone });
+                    let takes_logs = view.runs_with.get(&rec.node) != Some(&Voters::ONE);
+                    due.insert(g, Lost { on: takes_logs.then_some(rec.node), gone: rec.gone });
                     found.remove(&g);
                 }
             }
@@ -1670,9 +1680,9 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
                 led.inspect_err(|_| self.refused.did_not_lead(*to)).map(|()| "done".into())
             }
             Decision::Move { vshard, to, .. } => self.mover.move_vshard(*vshard, *to).await.map(|o| format!("{o:?}")),
-            Decision::Dedicate { vshard, .. } => dedicate(&self.mover, view, *vshard, self.cfg.voters, deadline).await.map(|g| format!("now alone in group {}", g.0)),
+            Decision::Dedicate { vshard, .. } => dedicate(&self.mover, view, *vshard, deadline).await.map(|g| format!("now alone in group {}", g.0)),
             // An empty group, or a new one, as for B5; it then has room.
-            Decision::Split { vshard, .. } => dedicate(&self.mover, view, *vshard, self.cfg.voters, deadline).await.map(|g| format!("moved to group {}", g.0)),
+            Decision::Split { vshard, .. } => dedicate(&self.mover, view, *vshard, deadline).await.map(|g| format!("moved to group {}", g.0)),
             Decision::Replica { group, node, add } => self.replica_step(*group, *node, *add, view).await.map(|()| "done".into()),
         }
     }
@@ -1737,34 +1747,56 @@ fn vshard_of(i: &MoveIntent) -> Option<VShardId> {
     }
 }
 
+/// An error if no planner of this DC is at work: nobody has its lock, or the
+/// helper that has it is gone. For all that only a planner carries out, so that
+/// an operator does not wait for nothing.
+pub async fn at_work<K: Coord>(map: &K, keys: &EtcdKeys) -> Result<(), String> {
+    let get = async |key: &str| map.get(key).await.map_err(|e| e.to_string());
+    let there = match get(keys.planner_lock()).await?.as_deref().and_then(parse_lock) {
+        // The admin tool (node 0) has no registration.
+        Some((node, _)) => node.0 == 0 || get(&node_key(keys.helpers_prefix(), node)).await?.is_some(),
+        None => false,
+    };
+    there.then_some(()).ok_or_else(|| {
+        "no planner is at work in this DC, and nobody else does this: take `enabled = false` out of [planner] in the helpers' configs and restart them; \
+         if the server of the last one was just lost, another takes over within a minute: try again then"
+            .into()
+    })
+}
+
 /// Empty engine `node`, or no longer: the planner gives its copies to others,
 /// and nothing new goes there. It may be switched off once it holds none.
-/// Refused where nobody would do that: for an engine this DC never had, and
-/// with one voter per group (`voters`, as configured) for one that runs. Of one
+/// Refused where nobody would do that: without a planner at work, for an engine
+/// this DC never had, and for one that runs with one voter per group. Of one
 /// that is gone the mark says that it will not come back: its groups of one
 /// voter are restored, however many servers are gone (`Detector::due`).
-pub async fn set_drained<K: Coord>(map: &K, keys: &EtcdKeys, node: NodeId, drained: bool, voters: Voters) -> Result<(), String> {
+pub async fn set_drained<K: Coord>(map: &K, keys: &EtcdKeys, node: NodeId, drained: bool) -> Result<(), String> {
     let key = node_key(keys.drains_prefix(), node);
     if !drained {
         return map.delete(&key).await.map_err(|e| e.to_string());
     }
-    let registered = async |prefix: &str| map.get(&node_key(prefix, node)).await.map(|v| v.is_some()).map_err(|e| e.to_string());
-    if voters == Voters::ONE && registered(keys.helpers_prefix()).await? {
-        return Err(format!("with one voter per group nothing leaves engine {} by itself: its groups' vshards go to groups on other engines only if you move them by hand", node.0));
+    let record = async |prefix: &str| map.get(&node_key(prefix, node)).await.map_err(|e| e.to_string());
+    if record(keys.voters_prefix()).await?.as_deref() == Some("1") && record(keys.helpers_prefix()).await?.is_some() {
+        return Err(format!("engine {} runs voters = 1, so nothing leaves it by itself: move the vshards of its groups to groups on other engines by hand, or set voters = 3 on every engine once there are three servers", node.0));
     }
-    if !registered(keys.peers_prefix()).await? {
+    if record(keys.peers_prefix()).await?.is_none() {
         return Err(format!("no engine {} ever registered in this DC", node.0));
     }
+    at_work(map, keys).await?;
     map.put(&key, "").await.map_err(|e| e.to_string())
 }
 
 /// Ask for the rescue of `group` on engine `node`, which has its last copy
-/// (any other engine if none is left), or take the request back. The planner says in it why it waits, and deletes
-/// it once the restore record is done.
+/// (any other engine if none is left), or take the request back. The planner
+/// says in it why it waits, and deletes it once the restore record is done.
+/// Refused without a planner at work.
 pub async fn set_rescue<K: Coord>(map: &K, keys: &EtcdKeys, group: GroupId, node: Option<NodeId>) -> Result<(), String> {
     let key = keys.rescue_key(group);
     match node {
-        Some(node) => map.put(&key, &rescue_value(&Rescue { node, waits: None })).await,
+        Some(node) => {
+            at_work(map, keys).await?;
+            map.put(&key, &rescue_value(&Rescue { node, waits: None })).await
+        }
         None => map.delete(&key).await,
     }
     .map_err(|e| e.to_string())
@@ -1796,9 +1828,12 @@ pub async fn run<C: Cluster, K: Coord>(mut driver: Driver<C, K>) {
 const NOTES_EVERY: Duration = Duration::from_secs(60);
 
 /// In a helper that runs no planner: see to the notes of keys whose home left
-/// the DC, which would stay for ever if no helper of the DC runs one.
+/// the DC, which would stay for ever if no helper of the DC runs one. The lock
+/// it had before it was started again goes, or it looks like a planner at work.
 pub async fn settle_notes<C: Cluster, K: Coord>(mut driver: Driver<C, K>) {
+    eprintln!("planner: this helper runs none ([planner] enabled = false); if no other of this DC does, no lost server is replaced and no group restored");
     loop {
+        report(driver.release_lock().await.map(|()| Vec::new()));
         tokio::time::sleep(NOTES_EVERY).await;
         report(driver.notes_round(steady_ms()).await);
     }
@@ -1902,7 +1937,7 @@ pub(crate) mod tests {
 
     fn snap(groups: Vec<GroupView>, hosts: u64) -> Snapshot {
         let n = groups.iter().flat_map(|g| g.voters.iter()).map(|v| v.0).max().unwrap_or(0);
-        Snapshot { servers: servers(n, hosts), readers: BTreeMap::new(), groups: groups.into_iter().enumerate().map(|(i, g)| (dc1(i as u64 + 1), g)).collect(), moving: BTreeSet::new(), closed: BTreeSet::new(), drained: BTreeSet::new(), gone: BTreeSet::new(), staying: BTreeSet::new(), refused: Refused::default() }
+        Snapshot { servers: servers(n, hosts), readers: BTreeMap::new(), groups: groups.into_iter().enumerate().map(|(i, g)| (dc1(i as u64 + 1), g)).collect(), moving: BTreeSet::new(), closed: BTreeSet::new(), drained: BTreeSet::new(), gone: BTreeSet::new(), staying: BTreeSet::new(), refused: Refused::default(), voters: Some(Voters::THREE) }
     }
 
     fn transfers(d: &[Decision]) -> Vec<(u64, u64)> {
@@ -2528,6 +2563,17 @@ pub(crate) mod tests {
         }
     }
 
+    /// The planner of node `n`'s helper is at work.
+    pub(crate) fn works_on(map: &MemCoord, keys: &EtcdKeys, n: NodeId) {
+        map.seed(&node_key(keys.helpers_prefix(), n), "h:2");
+        map.seed(keys.planner_lock(), &format!("{} 1", n.0));
+    }
+
+    /// Every engine of `view` runs with `voters` voters per group.
+    pub(crate) fn runs(view: &mut ClusterView, voters: Voters) {
+        view.runs_with = view.peers.keys().map(|n| (*n, voters)).collect();
+    }
+
     fn view_for(c: &FakeCluster) -> ClusterView {
         let mut view = ClusterView::default();
         for (g, voters) in &c.voters {
@@ -2539,6 +2585,7 @@ pub(crate) mod tests {
         }
         view.map.insert(VShardId(1), (dc1(1), MapEpoch(1)));
         view.map.insert(VShardId(2), (dc1(1), MapEpoch(1)));
+        runs(&mut view, Voters::THREE);
         view
     }
 
@@ -2574,7 +2621,7 @@ pub(crate) mod tests {
         record_groups(&m, &view);
         put_map(&m, &[(1, 1, 1)]).await;
         let deadline = Instant::now() + Duration::from_secs(1);
-        assert_eq!(dedicate(&m, &view, VShardId(1), Voters::THREE, deadline).await, Ok(dc1(2)));
+        assert_eq!(dedicate(&m, &view, VShardId(1), deadline).await, Ok(dc1(2)));
         let rec = m.map.get(&m.keys.group_key(dc1(2))).await.unwrap().unwrap();
         let members = parse_group_value(&rec).unwrap();
         assert!(members.voters.contains(&NodeId(4)), "the emptiest engine: {members:?}");
@@ -2584,8 +2631,8 @@ pub(crate) mod tests {
         // A vshard alone in its group, or unassigned: refused.
         let mut alone = view.clone();
         alone.map.remove(&VShardId(2));
-        assert!(dedicate(&m, &alone, VShardId(1), Voters::THREE, deadline).await.unwrap_err().contains("alone"));
-        assert!(dedicate(&m, &view, VShardId(9), Voters::THREE, deadline).await.is_err());
+        assert!(dedicate(&m, &alone, VShardId(1), deadline).await.unwrap_err().contains("alone"));
+        assert!(dedicate(&m, &view, VShardId(9), deadline).await.is_err());
     }
 
     /// A `Split` runs as B5 does: a new group, then the move.
@@ -2614,7 +2661,7 @@ pub(crate) mod tests {
         let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
         record_groups(&m, &view);
         put_map(&m, &[(2, 1, 1)]).await;
-        assert_eq!(dedicate(&m, &view, VShardId(2), Voters::THREE, Instant::now() + Duration::from_secs(1)).await, Ok(dc1(5)));
+        assert_eq!(dedicate(&m, &view, VShardId(2), Instant::now() + Duration::from_secs(1)).await, Ok(dc1(5)));
         assert_eq!(m.map.get(&m.keys.group_key(dc1(6))).await.unwrap(), None, "no new group");
     }
 
@@ -2645,9 +2692,11 @@ pub(crate) mod tests {
             c.voters.insert(dc1(6), vec![NodeId(4)]);
             lock(&c.leader).extend([(dc1(5), NodeId(3)), (dc1(6), NodeId(4))]);
             let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+            let mut view = view;
+            runs(&mut view, Voters::ONE);
             record_groups(&m, &view);
             put_map(&m, &[(2, 1, 1)]).await;
-            assert_eq!(dedicate(&m, &view, VShardId(2), Voters::ONE, deadline_in(1)).await, Ok(dc1(to)), "{name}");
+            assert_eq!(dedicate(&m, &view, VShardId(2), deadline_in(1)).await, Ok(dc1(to)), "{name}");
             let started: Vec<GroupId> = m.cluster.steps().iter().filter(|a| matches!(a, Admin::CreateGroup { .. })).map(Admin::group).collect();
             assert_eq!(started, [dc1(to)], "{name}");
         }
@@ -2789,7 +2838,7 @@ pub(crate) mod tests {
         record_groups(&m, &view);
         put_map(&m, &[(1, 1, 1), (2, 1, 1)]).await;
         let deadline = Instant::now() + Duration::from_millis(300);
-        assert_eq!(dedicate(&m, &view, VShardId(2), Voters::THREE, deadline).await, Ok(dc1(7)), "a new group");
+        assert_eq!(dedicate(&m, &view, VShardId(2), deadline).await, Ok(dc1(7)), "a new group");
         let steps = m.cluster.steps();
         assert!(!steps.iter().any(|a| matches!(a, Admin::CreateGroup { group, .. } if *group == dc1(5))), "group 5 never tried");
     }
@@ -2803,20 +2852,20 @@ pub(crate) mod tests {
         let view = view_for(&fake());
         let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
         let deadline = Instant::now() + Duration::from_secs(1);
-        assert_eq!(create_groups(&m, &view, 2, Voters::THREE, deadline).await, Ok(vec![dc1(2), dc1(3)]));
+        assert_eq!(create_groups(&m, &view, 2, deadline).await, Ok(vec![dc1(2), dc1(3)]));
         let g2 = parse_group_value(&m.map.get(&m.keys.group_key(dc1(2))).await.unwrap().unwrap()).unwrap();
         let g3 = parse_group_value(&m.map.get(&m.keys.group_key(dc1(3))).await.unwrap().unwrap()).unwrap();
         assert_eq!(g2.voters[0], NodeId(4), "engine 4 had no voter");
         assert_ne!(g2.voters, g3.voters, "slots counted between groups");
         // Ids recorded meanwhile are refused, not overwritten.
-        assert!(create_groups(&m, &view, 1, Voters::THREE, deadline).await.unwrap_err().contains("meanwhile"));
+        assert!(create_groups(&m, &view, 1, deadline).await.unwrap_err().contains("meanwhile"));
         let mut small = view.clone();
         small.helpers.retain(|n, _| n.0 <= 2);
-        assert!(create_groups(&m, &small, 1, Voters::THREE, deadline).await.is_err(), "fewer than 3 engines");
+        assert!(create_groups(&m, &small, 1, deadline).await.is_err(), "fewer than 3 engines");
         // Nor on engines whose disk is filling up.
         let mut full = view.clone();
         full.space = view.helpers.keys().skip(2).map(|n| (*n, plinth_directory::view::SPACE_LOW.to_string())).collect();
-        assert!(create_groups(&m, &full, 1, Voters::THREE, deadline).await.unwrap_err().contains("room"));
+        assert!(create_groups(&m, &full, 1, deadline).await.unwrap_err().contains("room"));
     }
 
     /// New groups take ids from their DC's range only, after the highest
@@ -2825,34 +2874,36 @@ pub(crate) mod tests {
     async fn create_groups_takes_ids_from_its_dc_range() {
         let dc2 = |n| GroupId::in_dc(DcId(2), n).unwrap();
         let mut view = view_for(&FakeCluster::default());
+        runs(&mut view, Voters::ONE);
         view.map.clear();
         let m = Mover { cluster: FakeCluster::default(), map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(2), step_timeout: Duration::from_secs(1) };
         let deadline = Instant::now() + Duration::from_secs(1);
-        assert_eq!(create_groups(&m, &view, 2, Voters::ONE, deadline).await, Ok(vec![dc2(1), dc2(2)]));
+        assert_eq!(create_groups(&m, &view, 2, deadline).await, Ok(vec![dc2(1), dc2(2)]));
         view.groups.insert(dc2(7), GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
-        assert_eq!(create_groups(&m, &view, 1, Voters::ONE, deadline).await, Ok(vec![dc2(8)]));
+        assert_eq!(create_groups(&m, &view, 1, deadline).await, Ok(vec![dc2(8)]));
         for foreign in [dc1(3), GroupId::in_dc(DcId(3), 1).unwrap()] {
             let mut bad = view.clone();
             bad.groups.insert(foreign, GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
-            let e = create_groups(&m, &bad, 1, Voters::ONE, deadline).await.unwrap_err();
+            let e = create_groups(&m, &bad, 1, deadline).await.unwrap_err();
             assert!(e.contains(&format!("group {} is not in DC 2's range", foreign.0)), "{e}");
         }
         let mut full = view.clone();
         full.groups.insert(dc2(GroupId::IN_DC_MAX), GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
-        assert_eq!(create_groups(&m, &full, 1, Voters::ONE, deadline).await, Err("DC 2's group ids are exhausted".into()));
+        assert_eq!(create_groups(&m, &full, 1, deadline).await, Err("DC 2's group ids are exhausted".into()));
     }
 
     /// The stores have objects of groups etcd does not know, from before it
     /// lost its data: no new group gets an id of theirs.
     #[tokio::test]
     async fn create_groups_gives_out_no_id_with_objects_in_the_stores() {
-        let view = view_for(&FakeCluster::default());
+        let mut view = view_for(&FakeCluster::default());
+        runs(&mut view, Voters::ONE);
         let c = FakeCluster { last_stored: Some(dc1(40)), ..FakeCluster::default() };
         let mut m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
-        assert_eq!(create_groups(&m, &view, 2, Voters::ONE, deadline_in(1)).await, Ok(vec![dc1(41), dc1(42)]));
+        assert_eq!(create_groups(&m, &view, 2, deadline_in(1)).await, Ok(vec![dc1(41), dc1(42)]));
         // A store that cannot tell may have some.
         m.cluster.gone = view.peers.keys().copied().collect();
-        assert!(create_groups(&m, &view, 1, Voters::ONE, deadline_in(1)).await.is_err());
+        assert!(create_groups(&m, &view, 1, deadline_in(1)).await.is_err());
         assert_eq!(m.map.get_prefix(m.keys.groups_prefix()).await.unwrap().len(), 2);
     }
 
@@ -2865,12 +2916,12 @@ pub(crate) mod tests {
         c.statuses.insert(NodeId(3), vec![status(101, Role::Leader, 1, 100)]);
         let view = view_for(&fake());
         let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
-        let e = create_groups(&m, &view, 1, Voters::THREE, deadline_in(1)).await.unwrap_err();
+        let e = create_groups(&m, &view, 1, deadline_in(1)).await.unwrap_err();
         assert!(e.contains(&format!("group {}", dc1(101).0)) && e.contains("engine 3"), "{e}");
         assert!(m.map.get_prefix("").await.unwrap().is_empty() && m.cluster.steps().is_empty());
     }
 
-    /// With `voters = 1` each new group gets one voter, the engine with the
+    /// Of engines that run `voters = 1` each new group gets one voter, the engine with the
     /// fewest slots: groups spread evenly, also with fewer engines than a
     /// 3-voter group needs, and every engine on one host.
     #[tokio::test]
@@ -2881,9 +2932,10 @@ pub(crate) mod tests {
             view.peers.insert(NodeId(n), format!("devbox:{n}"));
             view.helpers.insert(NodeId(n), format!("devbox:{}", 100 + n));
         }
+        runs(&mut view, Voters::ONE);
         let m = Mover { cluster: FakeCluster::default(), map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
         let deadline = Instant::now() + Duration::from_secs(1);
-        assert_eq!(create_groups(&m, &view, 3, Voters::ONE, deadline).await, Ok(vec![dc1(2), dc1(3), dc1(4)]));
+        assert_eq!(create_groups(&m, &view, 3, deadline).await, Ok(vec![dc1(2), dc1(3), dc1(4)]));
         let mut per_engine: BTreeMap<NodeId, usize> = BTreeMap::from([(NodeId(1), 1)]);
         for g in 2..=4 {
             let members = parse_group_value(&m.map.get(&m.keys.group_key(dc1(g))).await.unwrap().unwrap()).unwrap();
@@ -2897,21 +2949,35 @@ pub(crate) mod tests {
         assert_eq!(creates.len(), 3, "each group started on its one voter");
     }
 
-    /// A planner whose `voters` differs from the cluster's groups creates
-    /// nothing (the engines would refuse every group it records).
+    /// A new group is as the engines run them. Where they differ, none told
+    /// yet, or their groups have more voters than they run with, none is made.
     #[tokio::test]
-    async fn a_planner_with_the_other_voters_creates_no_group() {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let three = view_for(&fake());
-        let m = Mover { cluster: fake(), map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
-        let e = create_groups(&m, &three, 1, Voters::ONE, deadline).await.unwrap_err();
-        assert!(e.contains(&format!("group {} has 3 voters but [planner] voters = 1", dc1(1).0)), "{e}");
-        let mut one = three.clone();
-        one.groups.insert(dc1(1), GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
-        let e = create_groups(&m, &one, 1, Voters::THREE, deadline).await.unwrap_err();
-        assert!(e.contains(&format!("group {} has 1 voters but [planner] voters = 3", dc1(1).0)), "{e}");
-        assert_eq!(m.map.get(&m.keys.group_key(dc1(2))).await.unwrap(), None, "no group recorded");
-        assert!(m.cluster.steps().is_empty(), "no group started");
+    async fn a_new_group_has_the_voters_its_engines_run_with() {
+        let mut c = fake();
+        c.voters.insert(dc1(2), vec![]);
+        let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        let mut view = view_for(&fake());
+        let refused = async |view: &ClusterView, why: &str| {
+            let e = create_groups(&m, view, 1, deadline_in(1)).await.unwrap_err();
+            assert!(e.contains(why), "{e}");
+        };
+        runs(&mut view, Voters::ONE);
+        refused(&view, "has 3 voters, and the engines run voters = 1").await;
+        view.runs_with.clear();
+        refused(&view, "no engine has told").await;
+        // A group from when there was one server.
+        view.groups.insert(dc1(1), GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
+        runs(&mut view, Voters::THREE);
+        view.runs_with.insert(NodeId(1), Voters::ONE);
+        refused(&view, "set voters = 3 on every engine and restart one after the other").await;
+        let mut few = view.clone();
+        few.helpers.retain(|n, _| n.0 == 2);
+        refused(&few, "fewer than 3 engines").await;
+        assert!(m.map.get_prefix("").await.unwrap().is_empty() && m.cluster.steps().is_empty(), "nothing recorded or started");
+        runs(&mut view, Voters::THREE);
+        assert_eq!(create_groups(&m, &view, 1, deadline_in(1)).await, Ok(vec![dc1(2)]));
+        let made = parse_group_value(&m.map.get(&m.keys.group_key(dc1(2))).await.unwrap().unwrap()).unwrap();
+        assert_eq!(made.voters.len(), 3);
     }
 
     #[tokio::test]
@@ -3376,6 +3442,7 @@ pub(crate) mod tests {
             view.peers.insert(e(n), format!("h{n}:1"));
             view.helpers.insert(e(n), format!("h{n}:2"));
         }
+        runs(&mut view, Voters::THREE);
         view
     }
 
@@ -3418,6 +3485,42 @@ pub(crate) mod tests {
     fn change(voters: &[u64], learners: &[u64]) -> Admin {
         let ids = |l: &[u64]| l.iter().map(|n| e(*n)).collect();
         Admin::ChangeMembers { group: dc1(1), voters: ids(voters), learners: ids(learners) }
+    }
+
+    /// A cluster grows from one server to three: group 1 has one voter, and
+    /// gets the others once that one's engine runs with three, on engines that
+    /// do so too. While they differ the operator is told each minute.
+    #[tokio::test]
+    async fn a_group_of_one_voter_gets_its_copies_once_its_engine_runs_with_three() {
+        let (mut d, tx) = dc_of_four(cfg()).await;
+        let one = GroupMembers { voters: vec![e(1)], learners: vec![], restored: None };
+        d.mover.map.put(&d.mover.keys.group_key(dc1(1)), &group_value(&one)).await.unwrap();
+        d.mover.cluster.statuses.insert(e(1), leads(1, &[1], &[]));
+        for n in [2, 3] {
+            d.mover.cluster.statuses.insert(e(n), vec![]);
+        }
+        tx.send_modify(|v| {
+            let v = Arc::make_mut(v);
+            v.groups.insert(dc1(1), one);
+            v.runs_with.extend([(e(1), Voters::ONE), (e(2), Voters::ONE)]);
+        });
+        let told = async |d: &mut Driver<FakeCluster, MemCoord>, at| d.round(at).await.unwrap().iter().filter(|l| l.contains("ALARM") && l.contains("voters = 3")).count();
+        let at = ALARM_EVERY_MS;
+        assert_eq!((told(&mut d, at).await, told(&mut d, at + 1_000).await, told(&mut d, 2 * at).await), (1, 0, 1));
+        assert_eq!(new_steps(&d), vec![], "its engine refuses another member");
+        tx.send_modify(|v| Arc::make_mut(v).runs_with.extend([(e(1), Voters::THREE)]));
+        assert_eq!(told(&mut d, 3 * at).await, 1, "engine 2 still differs");
+        assert_eq!(new_steps(&d), vec![Admin::JoinGroup { group: dc1(1) }, change(&[1], &[3])]);
+        assert_eq!(recorded(&d, &tx).await, (vec![1], vec![3]));
+        d.mover.cluster.statuses.insert(e(1), leads(1, &[1], &[3]));
+        d.mover.cluster.statuses.insert(e(3), vec![status(1, Role::Keeper, 1, 5_000)]);
+        assert_eq!(told(&mut d, 4 * at).await, 1);
+        assert_eq!(new_steps(&d), vec![change(&[1, 3], &[])]);
+        assert_eq!(recorded(&d, &tx).await, (vec![1, 3], vec![]));
+        d.mover.cluster.statuses.insert(e(1), leads(1, &[1, 3], &[]));
+        tx.send_modify(|v| Arc::make_mut(v).runs_with.extend([(e(2), Voters::THREE)]));
+        assert_eq!(told(&mut d, 5 * at).await, 0);
+        assert_eq!(new_steps(&d), vec![Admin::JoinGroup { group: dc1(1) }, change(&[1, 3], &[2])]);
     }
 
     #[tokio::test]
@@ -3542,7 +3645,8 @@ pub(crate) mod tests {
     async fn an_emptied_engine_gives_its_copies_away_and_gets_none() {
         let (mut d, tx) = dc_of_four(cfg()).await;
         d.mover.map.seed(&node_key(d.mover.keys.peers_prefix(), e(1)), "h1:1");
-        set_drained(&d.mover.map, &d.mover.keys, e(1), true, Voters::THREE).await.unwrap();
+        works_on(&d.mover.map, &d.mover.keys, d.me);
+        set_drained(&d.mover.map, &d.mover.keys, e(1), true).await.unwrap();
         let key = node_key(d.mover.keys.drains_prefix(), e(1));
         assert_eq!(d.mover.map.get(&key).await.unwrap(), Some(String::new()));
         tx.send_modify(|v| assert!(Arc::make_mut(v).apply(&EtcdKeys::default(), &key, Some(""))));
@@ -3559,10 +3663,10 @@ pub(crate) mod tests {
         d.round(1_002).await.unwrap();
         assert_eq!(new_steps(&d), vec![change(&[2, 3, 4], &[])]);
         assert_eq!(recorded(&d, &tx).await, (vec![2, 3, 4], vec![]));
-        let made = create_groups(&d.mover, &d.view.borrow().clone(), 1, Voters::THREE, deadline_in(1)).await.unwrap();
+        let made = create_groups(&d.mover, &d.view.borrow().clone(), 1, deadline_in(1)).await.unwrap();
         let text = d.mover.map.get(&d.mover.keys.group_key(made[0])).await.unwrap().unwrap();
         assert!(!parse_group_value(&text).unwrap().voters.contains(&e(1)), "{text}");
-        set_drained(&d.mover.map, &d.mover.keys, e(1), false, Voters::THREE).await.unwrap();
+        set_drained(&d.mover.map, &d.mover.keys, e(1), false).await.unwrap();
         assert_eq!(d.mover.map.get(&key).await.unwrap(), None);
     }
 
@@ -3598,7 +3702,8 @@ pub(crate) mod tests {
         ];
         for voters in [Voters::ONE, Voters::THREE] {
             for (group, restore, says) in &cases {
-                let (mut d, tx) = dc_of_four(PlannerConfig { voters, ..cfg() }).await;
+                let (mut d, tx) = dc_of_four(cfg()).await;
+                tx.send_modify(|v| runs(Arc::make_mut(v), voters));
                 let keys = d.mover.keys.clone();
                 let mut typed = vec![(keys.group_key(dc1(7)), format!("voters={};learners=", e(4).0)), (keys.group_key(dc1(5)), group.clone())];
                 typed.extend(restore.iter().map(|r| (keys.restore_key(dc1(5)), r.clone())));
@@ -3936,24 +4041,88 @@ pub(crate) mod tests {
     async fn an_engine_is_emptied_only_if_it_exists_and_its_copies_can_go() {
         let (map, keys) = (MemCoord::new(), EtcdKeys::default());
         let key = node_key(keys.drains_prefix(), e(4));
-        let why = set_drained(&map, &keys, e(4), true, Voters::THREE).await.unwrap_err();
+        works_on(&map, &keys, e(5));
+        let why = set_drained(&map, &keys, e(4), true).await.unwrap_err();
         assert!(why.contains("no engine"), "{why}");
         map.seed(&node_key(keys.peers_prefix(), e(4)), "h4:1");
         map.seed(&node_key(keys.helpers_prefix(), e(4)), "h4:2");
-        let why = set_drained(&map, &keys, e(4), true, Voters::ONE).await.unwrap_err();
-        assert!(why.contains("move them by hand"), "{why}");
+        map.seed(&node_key(keys.voters_prefix(), e(4)), "1");
+        let why = set_drained(&map, &keys, e(4), true).await.unwrap_err();
+        assert!(why.contains("by hand") && why.contains("voters = 3"), "{why}");
         assert_eq!(map.get(&key).await.unwrap(), None);
-        set_drained(&map, &keys, e(4), true, Voters::THREE).await.unwrap();
+        map.seed(&node_key(keys.voters_prefix(), e(4)), "3");
+        set_drained(&map, &keys, e(4), true).await.unwrap();
         assert_eq!(map.get(&key).await.unwrap(), Some(String::new()));
-        set_drained(&map, &keys, e(4), false, Voters::THREE).await.unwrap();
+        set_drained(&map, &keys, e(4), false).await.unwrap();
         // Of an engine that is gone it is the operator's word that it stays so.
+        map.seed(&node_key(keys.voters_prefix(), e(4)), "1");
         map.delete(&node_key(keys.helpers_prefix(), e(4))).await.unwrap();
-        set_drained(&map, &keys, e(4), true, Voters::ONE).await.unwrap();
+        set_drained(&map, &keys, e(4), true).await.unwrap();
         assert_eq!(map.get(&key).await.unwrap(), Some(String::new()));
         // A mark goes whatever it names.
         map.delete(&node_key(keys.peers_prefix(), e(4))).await.unwrap();
-        set_drained(&map, &keys, e(4), false, Voters::ONE).await.unwrap();
+        set_drained(&map, &keys, e(4), false).await.unwrap();
         assert_eq!(map.get(&key).await.unwrap(), None);
+    }
+
+    /// A drain and a rescue are the planner's work: where none is there the
+    /// operator hears it at once, and no request stays behind.
+    #[tokio::test]
+    async fn a_drain_and_a_rescue_are_refused_where_no_planner_is_at_work() {
+        let (map, keys) = (MemCoord::new(), EtcdKeys::default());
+        map.seed(&node_key(keys.peers_prefix(), e(4)), "h4:1");
+        map.seed(&node_key(keys.helpers_prefix(), e(5)), "h5:2");
+        let (drain, rescue) = (node_key(keys.drains_prefix(), e(4)), keys.rescue_key(dc1(1)));
+        for lock in [None, Some(String::new()), Some(format!("{} 3", e(6).0))] {
+            lock.iter().for_each(|v| map.seed(keys.planner_lock(), v));
+            for refused in [set_drained(&map, &keys, e(4), true).await, set_rescue(&map, &keys, dc1(1), Some(e(5))).await] {
+                assert!(refused.as_ref().is_err_and(|why| why.contains("[planner]")), "{lock:?}: {refused:?}");
+            }
+            assert_eq!((map.get(&drain).await.unwrap(), map.get(&rescue).await.unwrap()), (None, None));
+        }
+        // The helper of engine 5 has the lock, or the admin tool.
+        for holder in [e(5), NodeId(0)] {
+            map.seed(keys.planner_lock(), &format!("{} 3", holder.0));
+            set_drained(&map, &keys, e(4), true).await.unwrap();
+            set_rescue(&map, &keys, dc1(1), Some(e(5))).await.unwrap();
+        }
+        // Nobody has to be there to take them back.
+        map.delete(keys.planner_lock()).await.unwrap();
+        set_drained(&map, &keys, e(4), false).await.unwrap();
+        set_rescue(&map, &keys, dc1(1), None).await.unwrap();
+        assert_eq!((map.get(&drain).await.unwrap(), map.get(&rescue).await.unwrap()), (None, None));
+    }
+
+    /// A helper that held the lock comes back with its planner off: it is not
+    /// taken for one at work.
+    #[tokio::test(start_paused = true)]
+    async fn a_helper_without_a_planner_lets_its_old_lock_go() {
+        let map = Arc::new(MemCoord::new());
+        let keys = EtcdKeys::default();
+        for (holder, kept) in [(e(5), false), (e(6), true)] {
+            let lock = format!("{} 3", holder.0);
+            map.seed(keys.planner_lock(), &lock);
+            let m = Mover { cluster: FakeCluster::default(), map: map.clone(), keys: keys.clone(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+            let d = Driver::new(m, plinth_directory::static_view(ClusterView::default()).1, e(5), cfg());
+            let _ = tokio::time::timeout(Duration::from_secs(5), settle_notes(d)).await;
+            assert_eq!(map.get(keys.planner_lock()).await.unwrap(), Some(if kept { lock } else { String::new() }));
+        }
+    }
+
+    /// Engines that differ in the voters of a group: an operator is on the way
+    /// from one to three, or made a mistake. He hears of it each minute.
+    #[tokio::test]
+    async fn engines_that_differ_in_the_voters_of_a_group_are_an_alarm_each_minute() {
+        let (mut d, tx) = dc_of_four(cfg()).await;
+        tx.send_modify(|v| Arc::make_mut(v).runs_with.extend([(e(4), Voters::ONE)]));
+        let mut alarms = Vec::new();
+        for now in [100_000, 130_000, 160_000] {
+            let lines = d.round(now).await.unwrap();
+            alarms.push(lines.iter().filter(|l| l.starts_with("ALARM") && l.contains(&format!("[{}] run voters = 1", e(4).0))).count());
+        }
+        assert_eq!(alarms, [1, 0, 1]);
+        tx.send_modify(|v| Arc::make_mut(v).runs_with.extend([(e(4), Voters::THREE)]));
+        assert!(!d.round(300_000).await.unwrap().iter().any(|l| l.contains("voters = 1")));
     }
 
     #[test]
