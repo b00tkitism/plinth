@@ -436,7 +436,8 @@ pub struct Core {
     base_verified: BTreeMap<(GroupId, LogIndex), usize>,
     /// Per group and store: the log time of the last `Action::PruneStored`.
     pruned: BTreeMap<(GroupId, usize), LogTime>,
-    /// Groups with a reindex job running or waiting for the engine.
+    /// Groups with a reindex job running, or its merge waiting for the
+    /// engine, or its unused file being removed.
     reindexing: BTreeSet<GroupId>,
     /// Restored bases being stored, (from, to), with who waits for each.
     restore_waiters: Vec<((GroupId, GroupId), oneshot::Sender<AdminReply>)>,
@@ -599,13 +600,15 @@ impl Core {
 
     fn engine_down(&mut self) {
         self.engine_up = false;
-        // Running jobs still report; their answer is then dropped. The
-        // engine asks again after it reconnects.
-        self.reindexing.clear();
         // The next engine numbers its requests afresh: a running fetch
         // never stands for one of them.
         self.fetching.clear();
-        for (_, p) in self.pending.drain(..) {
+        for (admin, p) in self.pending.drain(..) {
+            // Its answer never comes. A job that still runs keeps its group:
+            // a second one would build the same file.
+            if let Admin::IndexMerge { group, .. } = admin {
+                self.reindexing.remove(&group);
+            }
             p.fail("engine disconnected");
         }
         for (_, r) in self.export_waiters.drain(..) {
@@ -687,14 +690,8 @@ impl Core {
         };
         // The job published the block file locally, whatever happens next.
         let mut out = vec![file_changed(merged.key.clone())];
-        if !self.reindexing.contains(&group) {
-            // The engine went away meanwhile; it asks again. Never sent:
-            // the file is no state's.
-            self.reindexing.insert(group);
-            out.push(Action::RemoveOrphan { group, key: merged.key });
-            return out;
-        }
         if let Err(e) = self.can_forward() {
+            // Never sent: the file is no state's. The engine asks again.
             out.push(Action::Log(format!("reindex of group {} not sent: {e}", group.0)));
             out.push(Action::RemoveOrphan { group, key: merged.key });
             return out;
@@ -1896,10 +1893,11 @@ mod tests {
         let failed = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Err("no key built".into()), lost: BTreeSet::new() });
         assert!(matches!(failed.as_slice(), [Action::Log(_)]));
         assert_eq!(c.handle(index_runs(1, &[5])).len(), 1);
-        // The engine goes away: the job's answer is dropped.
+        // The engine is away when the job ends: its answer is dropped.
         c.handle(CoreEvent::EngineDown);
         let orphan = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![])), lost: BTreeSet::new() });
-        assert_eq!(orphan, vec![changed(BLK), Action::RemoveOrphan { group: GroupId(1), key: BLK.into() }], "published, never sent: removed");
+        let removed = Action::RemoveOrphan { group: GroupId(1), key: BLK.into() };
+        assert!(matches!(orphan.as_slice(), [file, Action::Log(_), o] if *file == changed(BLK) && *o == removed), "published, never sent: removed: {orphan:?}");
         c.handle(CoreEvent::OrphanRemoved(GroupId(1)));
         // No AdminDone ever comes (leader moved on): free after the wait.
         c.handle(CoreEvent::EngineUp);
@@ -1911,6 +1909,37 @@ mod tests {
         assert!(c.handle(index_runs(1, &[5])).is_empty(), "still waiting");
         assert!(c.handle(CoreEvent::Tick).is_empty(), "outcome not known: the file is kept");
         assert_eq!(c.handle(index_runs(1, &[5])).len(), 1, "freed by the wait limit");
+    }
+
+    /// The engine's link breaks while a job waits for a store, and the engine
+    /// asks for the same again: a second job would build the same file, and
+    /// remove it as nobody's after the first one's merge made it the state's.
+    #[test]
+    fn a_merged_file_is_not_removed_after_the_link_broke_during_its_job() {
+        let mut c = core();
+        let mut running = c.handle(index_runs(1, &[5])).len();
+        c.handle(CoreEvent::EngineDown);
+        c.handle(CoreEvent::EngineUp);
+        running += c.handle(index_runs(1, &[5])).len();
+        let mut merges = 0;
+        for _ in 0..running {
+            let done = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![key_merge(5, runs(2))])), lost: BTreeSet::new() });
+            assert!(!done.iter().any(|a| matches!(a, Action::RemoveOrphan { .. })), "{done:?}");
+            for a in done {
+                if let Action::ToEngine(ToEngine::Admin(admin)) = a {
+                    merges += 1;
+                    c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin, result: Ok(()) }));
+                }
+            }
+        }
+        assert_eq!(merges, 1, "the job's file is used");
+        assert_eq!(c.handle(index_runs(1, &[5])).len(), 1, "free again");
+        // A break while the merge waits for its answer frees the group: no
+        // answer comes.
+        assert_eq!(c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![key_merge(5, runs(2))])), lost: BTreeSet::new() }).len(), 2);
+        c.handle(CoreEvent::EngineDown);
+        c.handle(CoreEvent::EngineUp);
+        assert_eq!(c.handle(index_runs(1, &[5])).len(), 1);
     }
 
     #[test]
