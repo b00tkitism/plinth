@@ -1077,7 +1077,10 @@ position of an ask is served, in this order:
   only closed segments are in S3, so only landed writes are. A segment
   without a feed record from the consumer's position on is answered with
   the start of the next, as the leader does, so a long stretch written with
-  the feed off is crossed a segment an ask;
+  the feed off is crossed a segment an ask. While S3 fails, or leaves a
+  request unanswered for 5 s, the positions go to the leader instead, but
+  for one read at a time, after 10 ms doubling to 1 s, that tries whether S3
+  answers again;
 - **from the leader**, as the last resort: one position per group at a
   time on its *back* connection, asked at once, and its answer kept for
   every consumer at that position.
@@ -1100,7 +1103,7 @@ the others had 50 ms to join in; a group whose last upstream ask failed is
 not waited for at all. One without an answer is sent back unmoved and not at
 its end, and the consumer's next ask finds what its read brought meanwhile: a
 position is read once for every consumer at it, and a result nobody waits for
-any more is kept in RAM. A position whose read failed (S3 did, or the leader
+any more is kept in RAM. A position whose leader could not read it (it
 said "retry later" or answered it unmoved and not at its end) is read again
 only after a wait of its own, 10 ms doubling to 1 s, and is then asked of the
 leader together with others like it only, so a slow read never delays the

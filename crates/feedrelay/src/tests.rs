@@ -9,7 +9,7 @@
 //! segments read past the restore point, a segment only the leader has
 //! skipped, unlanded bytes read.
 
-use crate::relay::{BACKOFF_MAX_MS, BACKOFF_MIN_MS, INFO_REFRESH_MS, SETTLE_MS, STUCK_MS};
+use crate::relay::{BACKOFF_MAX_MS, BACKOFF_MIN_MS, INFO_REFRESH_MS, S3_WAIT_MS, SETTLE_MS, STUCK_MS};
 use crate::{Answer, Config, GroupView, In, Lane, Out, Relay, Upstream};
 use plinth_core::cmd::{CoreCmd, MoveCmd, Slice};
 use plinth_core::config::Tune;
@@ -1311,32 +1311,105 @@ fn a_slow_read_delays_the_others_a_moment_and_is_kept() {
     assert_eq!(fetches, 1, "read once");
 }
 
-/// S3 fails for one group: the other's records are sent, and a consumer
-/// with nothing else to get hears "retry later". S3 is asked again only
-/// after a pause, however often the consumers ask.
+/// S3 fails for one group, and its leader cannot read the position either:
+/// the other's records are sent, and a consumer with nothing else to get
+/// hears "retry later". Both are asked again only after a pause, however
+/// often the consumers ask. Once the leader can read it (its own disk has
+/// the segment), the records come though S3 still fails.
 #[test]
-fn a_group_s3_fails_for_holds_up_no_other() {
+fn a_group_s3_fails_for_holds_up_no_other_and_is_served_by_the_leader() {
     let mut r = relay(&[(G1, None), (G2, None)]);
     let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
     let start = FeedPos::start(G2);
-    let mut lists = 0;
-    let mut no_s3 = |o: &Out| match o {
-        Out::List { req, .. } => {
-            lists += 1;
-            Some(In::Listed { req: *req, result: Err("away".into()) })
-        }
-        o => l.answer(o),
+    let (mut lists, mut leader_has) = (0, false);
+    let mut run = |r: &mut Relay, now: u64, from: &[FeedPos], has: bool| {
+        leader_has |= has;
+        let out = asks(r, now, 1, from, 5_000);
+        let got = drive(r, now, out, &mut |o| match o {
+            Out::List { req, .. } => {
+                lists += 1;
+                Some(In::Listed { req: *req, result: Err("away".into()) })
+            }
+            Out::Read { ask, from, .. } if from[0].pos == start && !leader_has => Some(In::Read { ask: *ask, result: Err(Upstream::Retry) }),
+            o => l.answer(o),
+        });
+        (got, lists)
     };
     for _ in 0..5 {
-        let out = asks(&mut r, 0, 1, &[p(G1, 5), start], 5_000);
-        let got = drive(&mut r, 0, out, &mut no_s3);
+        let (got, _) = run(&mut r, 0, &[p(G1, 5), start], false);
         assert_eq!(chunks(&got[0].1), [records_to(G1, &[10], 10, true), busy(start)]);
     }
-    let out = asks(&mut r, 0, 1, &[p(G1, 10), start], 5_000);
-    assert_eq!(drive(&mut r, 0, out, &mut no_s3), vec![(1, Answer::Retry)]);
-    let out = asks(&mut r, BACKOFF_MIN_MS, 1, &[start], 5_000);
-    assert_eq!(drive(&mut r, BACKOFF_MIN_MS, out, &mut no_s3), vec![(1, Answer::Retry)]);
-    assert_eq!(lists, 2, "one ask, then one after the pause");
+    assert_eq!(run(&mut r, 0, &[p(G1, 10), start], false), (vec![(1, Answer::Retry)], 1), "S3 asked once");
+    let now = BACKOFF_MIN_MS;
+    assert_eq!(run(&mut r, now, &[start], false), (vec![(1, Answer::Retry)], 2), "once more after the pause");
+    let (got, lists) = run(&mut r, now + BACKOFF_MAX_MS, &[start], true);
+    assert_eq!(chunks(&got[0].1), [records_to(G2, &[10], 10, true)]);
+    assert_eq!(lists, 3);
+}
+
+/// S3 takes a request, a listing or a read, and never answers: the
+/// consumers there are served by the leader after a while, and until S3
+/// answers again everyone is, at once, but for one read at a time that
+/// tries it. An answer that comes after all is nobody's.
+#[test]
+fn a_position_s3_hangs_for_is_served_by_the_leader() {
+    let stored = |o: &Out| match o {
+        Out::Info { ask, groups, .. } => {
+            let info = |g: &GroupId| FeedInfo { stored: LogIndex(9), ..info_of(*g) };
+            Some(In::Info { ask: *ask, result: Ok((groups.iter().map(info).collect(), vec![])) })
+        }
+        _ => None,
+    };
+    for at in [FeedPos::start(G1), p(G1, 3)] {
+        let mut r = relay(&[(G1, None), (G2, None)]);
+        let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+        let mut hung = Vec::new();
+        let mut run = |r: &mut Relay, now: u64, out: Vec<Out>| {
+            let got = drive(r, now, out, &mut |o| match o {
+                // Hangs for the first two, then has no such object.
+                Out::List { req, .. } | Out::Fetch { req, .. } => {
+                    hung.push(*req);
+                    (hung.len() > 2).then_some(In::Fetched { req: *req, result: Ok(None) })
+                }
+                o => stored(o).or_else(|| l.answer(o)),
+            });
+            (got, hung.clone())
+        };
+        let mut out = asks(&mut r, 0, 1, &[at], 0);
+        out.extend(asks(&mut r, 0, 2, &[at], 0));
+        out.extend(tick(&mut r, S3_WAIT_MS - 1));
+        let (got, asked) = run(&mut r, S3_WAIT_MS - 1, out);
+        assert_eq!((got, asked.len()), (vec![], 1), "it may answer yet");
+        // (Asked again within the time of its first ask.)
+        let out = tick(&mut r, 2 * S3_WAIT_MS);
+        let (mut got, asked) = run(&mut r, 2 * S3_WAIT_MS, out);
+        got.sort_by_key(|(conn, _)| *conn);
+        let records = |g| Answer::Feed((vec![records_to(g, &[10], 10, true)], vec![], vec![]));
+        assert_eq!((got, asked.len()), (vec![(1, records(G1)), (2, records(G1))], 1), "from {at:?}");
+        // Another position: the leader's at once.
+        let other = FeedPos { group: G2, ..at };
+        let out = asks(&mut r, 2 * S3_WAIT_MS, 3, &[other], 0);
+        assert_eq!(run(&mut r, 2 * S3_WAIT_MS, out), (vec![(3, records(G2))], asked), "S3 is left alone");
+        // After a pause one read tries S3, and the others do not wait for it.
+        let now = 2 * S3_WAIT_MS + BACKOFF_MIN_MS;
+        let tries = FeedPos { offset: at.offset + 1, seg: LogIndex(5), ..at };
+        let mut out = asks(&mut r, now, 4, &[tries], 0);
+        out.extend(asks(&mut r, now, 5, &[FeedPos { group: G2, ..tries }], 0));
+        let (got, asked) = run(&mut r, now, out);
+        assert_eq!((got, asked.len()), (vec![(5, records(G2))], 2));
+        // It answers, so S3 is asked again, first for the same read (the
+        // leader may have stored more meanwhile); the first request's late
+        // answer changes nothing.
+        let mut out = Vec::new();
+        r.handle(In::Fetched { req: asked[0], result: Ok(None) }, now, &mut out);
+        assert_eq!(out, vec![], "nobody's");
+        r.handle(In::Fetched { req: asked[1], result: Ok(None) }, now, &mut out);
+        let (got, asked) = run(&mut r, now, out);
+        assert_eq!((got, asked.len()), (vec![(4, records(G1))], 3));
+        let out = asks(&mut r, now, 6, &[FeedPos { offset: at.offset + 2, ..tries }], 0);
+        let (got, asked) = run(&mut r, now, out);
+        assert_eq!((got, asked.len()), (vec![(6, records(G1))], 4), "S3 is used again");
+    }
 }
 
 /// The leader cannot read G2's position now: the answers of the groups
