@@ -411,12 +411,11 @@ pub(crate) async fn sweep_files<F: EngineFiles, S: ObjectStore>(
                 }
                 continue;
             }
-            if kind == Kind::Snap && parts_failed.contains(&(i, group, index)) {
+            if kind != Kind::Sec
+                && (parts_failed.contains(&(i, group, index)) || !parts.contains(&(group, index)))
+                && !side_stored(store.as_ref(), data_dir, group, index, now).await
+            {
                 eprintln!("plinth-helper: snapshot {} of group {} not swept to the store of DC {}: its side part is not there", index.0, group.0, store.dc().0);
-                continue;
-            }
-            if kind != Kind::Sec && !parts.contains(&(group, index)) && !side_stored(store.as_ref(), data_dir, group, index, now).await {
-                eprintln!("plinth-helper: snapshot {} of group {} not swept to the store of DC {}: its side part is lost", index.0, group.0, store.dc().0);
                 continue;
             }
             match sweep_one::<F, S>(store.as_ref(), i, data_dir, (group, kind, index), &mut sum, backoff, slots).await {
@@ -473,8 +472,9 @@ async fn sweep_one<F: EngineFiles, S: ObjectStore>(
     let (len, crc) = match *sum {
         Some(v) => v,
         None => {
-            // Gone meanwhile (cleanup, archive): nothing to do.
-            let Ok(v) = file_crc(&path).await else { return Swept::Held };
+            // Gone meanwhile (cleanup, archive): nothing to do, except a side
+            // part whose absence must keep its snapshot and base from going.
+            let Ok(v) = file_crc(&path).await else { return if kind == Kind::Sec { Swept::Failed } else { Swept::Held } };
             *sum = Some(v);
             v
         }
@@ -583,6 +583,9 @@ pub enum FetchFailed {
         /// What is wrong.
         why: String,
     },
+    /// The local file could not be read for lack of descriptors or memory:
+    /// nothing says it is damaged.
+    NotChecked(String),
     /// Anything else.
     Failed(String),
 }
@@ -613,7 +616,7 @@ impl From<String> for FetchFailed {
 
 impl std::fmt::Display for FetchFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (Self::Missing(why) | Self::Damaged { why, .. } | Self::Failed(why)) = self;
+        let (Self::Missing(why) | Self::Damaged { why, .. } | Self::NotChecked(why) | Self::Failed(why)) = self;
         f.write_str(why)
     }
 }
@@ -1580,12 +1583,14 @@ fn file_name(kind: Kind, index: LogIndex) -> String {
 fn scan_snaps(dir: &Path) -> Result<(Vec<LogIndex>, Vec<LogIndex>), String> {
     let mut bases = Vec::new();
     let mut deltas = Vec::new();
+    let failed = |e: std::io::Error| format!("list {}: {e}", dir.display());
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((bases, deltas)),
-        Err(e) => return Err(format!("list {}: {e}", dir.display())),
+        Err(e) => return Err(failed(e)),
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(failed)?;
         match entry.file_name().to_str().and_then(parse_snap_name) {
             Some((Kind::Base, i)) => bases.push(i),
             Some((Kind::Snap, i)) => deltas.push(i),
@@ -1599,18 +1604,19 @@ fn scan_snaps(dir: &Path) -> Result<(Vec<LogIndex>, Vec<LogIndex>), String> {
 
 /// Sorted side part indexes in a snapshot directory.
 fn scan_sides(dir: &Path) -> Result<Vec<LogIndex>, String> {
+    let failed = |e: std::io::Error| format!("list {}: {e}", dir.display());
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("list {}: {e}", dir.display())),
+        Err(e) => return Err(failed(e)),
     };
-    let mut out: Vec<LogIndex> = entries
-        .flatten()
-        .filter_map(|e| match e.file_name().to_str().and_then(parse_snap_name) {
-            Some((Kind::Sec, i)) => Some(i),
-            _ => None,
-        })
-        .collect();
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(failed)?;
+        if let Some((Kind::Sec, i)) = entry.file_name().to_str().and_then(parse_snap_name) {
+            out.push(i);
+        }
+    }
     out.sort();
     Ok(out)
 }
@@ -1737,11 +1743,18 @@ pub fn prune_pass(data_dir: &str, statuses: &[GroupStatus]) -> (Vec<String>, Vec
 ///
 /// Downloads and the engine write segments in index order, so local
 /// in-window segments have no older missing neighbour inside the window.
-fn warm_start(data_dir: &str, group: GroupId, window: Duration, now: SystemTime) -> Option<LogIndex> {
-    let entries = std::fs::read_dir(Path::new(data_dir).join(format!("warm/{}", group.0))).ok()?;
+fn warm_start(data_dir: &str, group: GroupId, window: Duration, now: SystemTime) -> Result<Option<LogIndex>, String> {
+    let dir = format!("warm/{}", group.0);
+    let failed = |e: std::io::Error| format!("{dir}: {e}");
+    let entries = match std::fs::read_dir(Path::new(data_dir).join(&dir)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(failed(e)),
+    };
     let mut young: Option<LogIndex> = None;
     let mut newest: Option<LogIndex> = None;
-    for e in entries.flatten() {
+    for e in entries {
+        let e = e.map_err(failed)?;
         let Some(index) = e.file_name().to_str().and_then(parse_warm_name) else { continue };
         newest = newest.max(Some(index));
         // An unreadable or future mtime counts as young, as in `archive`.
@@ -1750,7 +1763,7 @@ fn warm_start(data_dir: &str, group: GroupId, window: Duration, now: SystemTime)
             young = Some(young.map_or(index, |y| y.min(index)));
         }
     }
-    young.or(newest)
+    Ok(young.or(newest))
 }
 
 /// S3 has this long to answer the listing of a reader's next segment. An
@@ -1826,10 +1839,8 @@ fn first_segment_named(names: impl Iterator<Item = std::io::Result<std::ffi::OsS
 }
 
 /// Key of the group's newest local block file (by `gen`), if any.
-fn newest_block(data_dir: &str, group: GroupId) -> Option<String> {
-    let entries = std::fs::read_dir(Path::new(data_dir).join(format!("runs/{}", group.0))).ok()?;
-    let keys = entries.flatten().filter_map(|e| e.file_name().to_str().map(|name| format!("runs/{}/{name}", group.0)));
-    keys.filter_map(|k| FileId::parse(&k).map(|id| (id.gen, k))).max().map(|(_, k)| k)
+fn newest_block(data_dir: &str, group: GroupId) -> Result<Option<String>, String> {
+    Ok(local_blocks(data_dir, group)?.into_iter().map(|id| (id.gen, id.key())).max().map(|(_, k)| k))
 }
 
 /// Download block file `id` to its path if the store has it. A copy that
@@ -2113,12 +2124,11 @@ async fn drop_blocks<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, files: V
 }
 
 /// The local block files of `group`, sorted: those its members keep and the
-/// others. None if they cannot be listed: nothing is deleted then.
-fn split_blocks(data_dir: &str, group: GroupId, keep: &KeptBlocks) -> (Vec<FileId>, Vec<FileId>) {
-    let files = tokio::task::block_in_place(|| local_blocks(data_dir, group));
-    let mut files = files.inspect_err(|e| eprintln!("plinth-helper: gc: {e}")).unwrap_or_default();
+/// others.
+fn split_blocks(data_dir: &str, group: GroupId, keep: &KeptBlocks) -> Result<(Vec<FileId>, Vec<FileId>), String> {
+    let mut files = tokio::task::block_in_place(|| local_blocks(data_dir, group))?;
     files.sort_unstable();
-    files.into_iter().partition(|id| keep.keeps(id))
+    Ok(files.into_iter().partition(|id| keep.keeps(id)))
 }
 
 /// The leader side of GC, one pass per GC pass
@@ -2219,7 +2229,12 @@ impl Collector {
             c.remove_dead(changed, stores, data_dir, s.group, list).await;
         }
         if let Some(keep) = keep {
-            drop_blocks(stores, data_dir, split_blocks(data_dir, s.group, keep).1, changed).await;
+            match split_blocks(data_dir, s.group, keep) {
+                Ok((_, unkept)) => {
+                    drop_blocks(stores, data_dir, unkept, changed).await;
+                }
+                Err(e) => eprintln!("plinth-helper: gc: {e}"),
+            }
             // In use again.
             c.still_listed.retain(|id| keep.files.binary_search(id).is_err());
         }
@@ -2621,10 +2636,12 @@ impl Keeper {
     pub async fn sync_history<S: ObjectStore>(&mut self, store: &S, data_dir: &str, s: &GroupStatus) -> Result<usize, String> {
         let group = s.group;
         if s.role == Role::Leader {
+            self.cursors.remove(&(group, Kind::Warm));
             self.look(store, data_dir, group).await?;
             return self.fetch_kept(store, data_dir, group).await;
         }
         if s.applies {
+            self.cursors.remove(&(group, Kind::Warm));
             return self.sync_blocks(store, data_dir, group).await;
         }
         // Every warm segment that is not local and not covered by the
@@ -2634,13 +2651,12 @@ impl Keeper {
         // ~130k segments), so a pass costs O(new segments).
         let window = self.window;
         let floor = self.floor(store, data_dir, group).await?;
-        let mut start: Option<Option<LogIndex>> = None;
         let after = match self.cursors.get(&(group, Kind::Warm)) {
             Some(c) => c.clone(),
             None => {
                 // No cursor (first pass or a restart): one directory
                 // scan per group, then the cursor carries on.
-                let s = *start.get_or_insert_with(|| tokio::task::block_in_place(|| warm_start(data_dir, group, window, SystemTime::now())));
+                let s = tokio::task::block_in_place(|| warm_start(data_dir, group, window, SystemTime::now()))?;
                 // Listing is "after a key": start one below, so the
                 // start segment itself is checked (it may be partial).
                 let after = s.and_then(|i| i.0.checked_sub(1)).map(|i| object_key(group, Kind::Warm, LogIndex(i))).unwrap_or_default();
@@ -2730,7 +2746,7 @@ impl Keeper {
             Err(FetchFailed::Damaged { .. }) if self.looks.contains_key(&group) => return Ok(()),
             Err(e) => return Err(e.to_string()),
         };
-        let (here, unkept) = split_blocks(data_dir, group, &keep);
+        let (here, unkept) = split_blocks(data_dir, group, &keep)?;
         let mut missing: Vec<FileId> = keep.files.iter().rev().filter(|id| here.binary_search(id).is_err()).copied().collect();
         if !missing.is_empty() {
             // They died since the leader wrote the list.
@@ -2781,7 +2797,7 @@ impl Keeper {
         if let std::collections::btree_map::Entry::Vacant(e) = self.blocks.entry(group) {
             // No cursor (first pass or a restart): one directory scan,
             // kept even if S3 has nothing newer, so no rescan next pass.
-            let start = tokio::task::block_in_place(|| newest_block(data_dir, group));
+            let start = tokio::task::block_in_place(|| newest_block(data_dir, group))?;
             if let Some(c) = start.as_deref().and_then(BlockCursor::at) {
                 e.insert(c);
             }
@@ -2800,7 +2816,11 @@ impl Keeper {
             if self.blocks.get(&group).is_some_and(|c| c.handled.contains(&key)) {
                 continue;
             }
-            let missing = tokio::fs::metadata(resolve(data_dir, &key)?).await.is_err();
+            let missing = match tokio::fs::metadata(resolve(data_dir, &key)?).await {
+                Ok(_) => false,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(e) => return Err(format!("{key}: {e}")),
+            };
             if missing {
                 let result = download_block(store, data_dir, &id).await;
                 if self.got(group, result)? {
@@ -2872,7 +2892,8 @@ impl Keeper {
                 // have become leader).
                 let local = resolve(data_dir, &rel)?;
                 let need = match tokio::fs::metadata(&local).await {
-                    Err(_) => !have(index),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => !have(index),
+                    Err(e) => return Err(format!("{rel}: {e}")),
                     // A crashed leader may have left this segment open or
                     // partial; S3 holds the closed one (only closed
                     // segments are uploaded): replace it, or a takeover
@@ -3701,14 +3722,14 @@ mod tests {
         assert!(local(&k25).exists());
         // A restarted keeper carries on after its newest local block file
         // (k7, behind it, is still not fetched).
-        assert_eq!(newest_block(&data, GroupId(1)), Some(k25));
+        assert_eq!(newest_block(&data, GroupId(1)), Ok(Some(k25)));
         let k30 = file(30, b"thirty");
         let mut k = Keeper::new(HOUR);
         assert_eq!(k.sync(&s, &data, &statuses).await, Ok(1));
         assert_eq!(k.take_changed(), vec![k30.clone()]);
         assert!(!local(&k7).exists());
-        assert_eq!(newest_block(&data, GroupId(1)), Some(k30.clone()));
-        assert_eq!(newest_block(&data, GroupId(2)), None);
+        assert_eq!(newest_block(&data, GroupId(1)), Ok(Some(k30.clone())));
+        assert_eq!(newest_block(&data, GroupId(2)), Ok(None));
         // A restart with nothing newer in S3 still sets the cursor (no
         // directory scan on every pass).
         let mut k = Keeper::new(HOUR);
@@ -3804,21 +3825,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         let data = d.to_string_lossy().to_string();
         let now = SystemTime::now();
-        assert_eq!(warm_start(&data, GroupId(1), HOUR, now), None, "no directory");
+        assert_eq!(warm_start(&data, GroupId(1), HOUR, now), Ok(None), "no directory");
         for i in [2, 5, 7] {
             put(&data, &format!("warm/1/{i:020}.seg"), b"x");
         }
         put(&data, "warm/1/notes.txt", b"ignored");
         age(&data, &format!("warm/1/{:020}.seg", 2), 7200);
-        assert_eq!(warm_start(&data, GroupId(1), HOUR, now), Some(LogIndex(5)), "lowest young");
+        assert_eq!(warm_start(&data, GroupId(1), HOUR, now), Ok(Some(LogIndex(5))), "lowest young");
         for i in [5, 7] {
             age(&data, &format!("warm/1/{i:020}.seg"), 7200);
         }
-        assert_eq!(warm_start(&data, GroupId(1), HOUR, now), Some(LogIndex(7)), "all old: the newest");
+        assert_eq!(warm_start(&data, GroupId(1), HOUR, now), Ok(Some(LogIndex(7))), "all old: the newest");
         // A future mtime counts as young.
         let f = std::fs::File::options().write(true).open(Path::new(&data).join(format!("warm/1/{:020}.seg", 5))).unwrap();
         f.set_modified(now + HOUR).unwrap();
-        assert_eq!(warm_start(&data, GroupId(1), HOUR, now), Some(LogIndex(5)));
+        assert_eq!(warm_start(&data, GroupId(1), HOUR, now), Ok(Some(LogIndex(5))));
         let _ = std::fs::remove_dir_all(&d);
     }
 

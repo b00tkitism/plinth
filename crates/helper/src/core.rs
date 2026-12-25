@@ -605,6 +605,7 @@ impl Core {
                 self.healing.remove(&path);
                 match result {
                     Ok(()) => vec![file_changed(path)],
+                    Err(FetchFailed::NotChecked(why)) => vec![Action::Log(why)],
                     Err(why) => {
                         let gap = heal::group_of(&path).map(|group| Gap::of(group, &why).unwrap_or(Gap::lost(group)));
                         let ask = gap.and_then(|gap| self.ask_members(gap));

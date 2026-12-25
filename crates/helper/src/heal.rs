@@ -43,7 +43,7 @@ impl Gap {
         match why {
             FetchFailed::Missing(_) => Some(Self::lost(group)),
             FetchFailed::Damaged { key, .. } => Some(Self { group, damaged: Some(key.clone()) }),
-            FetchFailed::Failed(_) => None,
+            FetchFailed::NotChecked(_) | FetchFailed::Failed(_) => None,
         }
     }
 }
@@ -171,7 +171,7 @@ pub async fn heal<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], data_dir: &
     match file.is_whole::<F>(&path).await {
         Ok(true) => return Ok(false),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) if not_of_the_file(&e) => return Err(format!("{rel} not checked: {e}").into()),
+        Err(e) if not_of_the_file(&e) => return Err(FetchFailed::NotChecked(format!("{rel} not checked: {e}"))),
         Ok(false) => eprintln!("plinth-helper: ALARM: {rel} is damaged"),
         Err(e) => eprintln!("plinth-helper: ALARM: {rel} is damaged: {e}"),
     }
@@ -219,6 +219,7 @@ pub(crate) async fn heal_into<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>],
     match heal::<F, S>(stores, data_dir, &rel).await {
         Ok(true) => replaced.push(rel),
         Ok(false) => {}
+        Err(FetchFailed::NotChecked(e)) => eprintln!("plinth-helper: {e}"),
         Err(e) => {
             eprintln!("plinth-helper: {rel} not replaced: {e}");
             return group_of(&rel).map(|group| Gap::of(group, &e).unwrap_or(Gap::lost(group)));
