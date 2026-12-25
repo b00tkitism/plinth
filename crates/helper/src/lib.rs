@@ -74,6 +74,8 @@ use crate::store::{ObjectStore, S3Store};
 use plinth_directory::keys::{node_key, EtcdKeys};
 use plinth_core::control::{GroupStatus, Role, ToEngine};
 use plinth_core::engine::EngineFiles;
+use plinth_core::GroupId;
+use std::collections::BTreeSet;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -205,6 +207,7 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
         left,
         upload_slots,
         move_slots,
+        moving: watch::channel(BTreeSet::new()).0,
         reindex_slots: Arc::new(Semaphore::new(slots)),
         heal_slots: Arc::new(Semaphore::new(HEAL_JOBS_MAX)),
         store_slots,
@@ -214,9 +217,7 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
         files: PhantomData,
     };
     while let Some(ev) = events_rx.recv().await {
-        for action in core.handle(ev) {
-            rt.execute(action);
-        }
+        rt.handle(&mut core, ev);
     }
     Err("event channel closed".into())
 }
@@ -566,9 +567,9 @@ const STORE_JOBS_MAX: usize = 2;
 /// hour is more than a hundred deletes, one after another).
 const PRUNE_JOBS_MAX: usize = 8;
 
-/// Uploads to one store at once that a move waits for, besides the others:
-/// nobody serves what it has frozen, and the snapshots of all groups may be
-/// waiting for a slot.
+/// Upload slots per store that only what a move waits for may take, besides
+/// the others: nobody serves what it has frozen, and the snapshots of all
+/// groups may be waiting for a slot.
 const MOVE_UPLOADS_MAX: usize = 2;
 
 /// How uploads to a failing store are repeated.
@@ -597,8 +598,10 @@ struct Runtime<S, F> {
     /// Upload slots per store (index as `stores`); an upload holds one
     /// while it reads and sends, never while it waits to retry.
     upload_slots: Arc<Vec<Semaphore>>,
-    /// Per store, the slots of what a move waits for (`UploadJob::of_move`).
+    /// Per store, the slots kept for moves (`UploadJob::of_move`).
     move_slots: Arc<Vec<Semaphore>>,
+    /// The groups that moves take from (`Core::moving`).
+    moving: watch::Sender<BTreeSet<GroupId>>,
     /// Reindex jobs running at once (each holds up to
     /// `jobs::REINDEX_BYTES_MAX` of inputs in memory).
     reindex_slots: Arc<Semaphore>,
@@ -617,6 +620,19 @@ struct Runtime<S, F> {
 }
 
 impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
+    /// Carry out what `core` makes of `event`.
+    fn handle(&self, core: &mut Core, event: CoreEvent) {
+        for action in core.handle(event) {
+            self.execute(action);
+        }
+        let now = core.moving();
+        self.moving.send_if_modified(|moving| {
+            let changed = *moving != now;
+            *moving = now;
+            changed
+        });
+    }
+
     fn execute(&self, action: Action) {
         match action {
             Action::ToEngine(m) => {
@@ -629,10 +645,12 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
             }
             Action::Upload(job) => {
                 let Some(store) = self.stores.get(job.store).cloned() else { return };
-                let slots = if job.of_move { &self.move_slots } else { &self.upload_slots };
-                let (cfg, events, slots) = (self.cfg.clone(), self.events.clone(), slots.clone());
+                let (cfg, events, moving) = (self.cfg.clone(), self.events.clone(), self.moving.subscribe());
+                let (all, kept) = (self.upload_slots.clone(), self.move_slots.clone());
                 tokio::spawn(async move {
-                    let Some(slots) = slots.get(job.store) else { return };
+                    let (Some(all), Some(kept)) = (all.get(job.store), kept.get(job.store)) else { return };
+                    let of_moves = job.of_move.then_some(jobs::MoveSlots { slots: kept, group: job.group, moving: &moving });
+                    let slots = jobs::Slots { all, of_moves };
                     let result = jobs::upload(store.as_ref(), &cfg.data_dir, &job, backoff(&cfg), slots).await;
                     let _ = events.send(CoreEvent::UploadDone { job, result }).await;
                 });
@@ -875,6 +893,9 @@ mod tests {
     use crate::coord::MemCoord;
     use crate::fence::Stage;
     use plinth_core::config::Voters;
+    use plinth_core::control::{Admin, AdminError, FromEngine, Uploaded};
+    use plinth_core::MoveUnit;
+    use tokio::sync::oneshot;
 
     #[tokio::test]
     async fn changed_files_go_to_the_core_in_one_event() {
@@ -1017,6 +1038,7 @@ mod tests {
             cfg: Arc::new(cfg),
             upload_slots: Arc::new(stores.iter().map(|_| Semaphore::new(4)).collect()),
             move_slots: Arc::new(stores.iter().map(|_| Semaphore::new(MOVE_UPLOADS_MAX)).collect()),
+            moving: watch::channel(BTreeSet::new()).0,
             stores: Arc::new(stores),
             remote: Arc::new(remote::RemoteStores::new(1)),
             open_remote: |_| Box::pin(async { Err("no other DC".into()) }),
@@ -1095,12 +1117,132 @@ mod tests {
             store: 0,
             of_move,
         };
+        rt.moving.send_replace([GroupId(1)].into());
         rt.execute(Action::Upload(job(false)));
         rt.execute(Action::Upload(job(true)));
         let done = tokio::time::timeout(Duration::from_secs(5), reported.recv()).await;
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(matches!(&done, Ok(Some(CoreEvent::UploadDone { job, result: Ok(_) })) if job.of_move), "it waits with the others");
         assert_eq!(store.keys(), ["move/v4/true"]);
+    }
+
+    /// Group 1 of a helper with one store, whose ordinary upload slots are all
+    /// taken by other groups.
+    struct BusyStore {
+        dir: std::path::PathBuf,
+        rt: Runtime<store::MemStore, plinth_kvtest::Kv>,
+        reported: mpsc::Receiver<CoreEvent>,
+        core: Core,
+    }
+
+    const G: GroupId = GroupId(1);
+
+    impl BusyStore {
+        async fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("plinth-busy-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = Arc::new(store::MemStore::new(plinth_core::DcId(1)));
+            let (rt, reported) = runtime(&dir, vec![store]).await;
+            rt.upload_slots[0].try_acquire_many(4).unwrap().forget();
+            let mut core = Core::new(vec![plinth_core::DcId(1)], 100);
+            core.handle(CoreEvent::EngineUp);
+            Self { dir, rt, reported, core }
+        }
+
+        fn handle(&mut self, event: CoreEvent) {
+            self.rt.handle(&mut self.core, event);
+        }
+
+        /// The engine wrote a file and wants it stored.
+        fn written(&mut self, object: Uploaded, path: &str, bytes: &[u8]) {
+            let file = self.dir.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, bytes).unwrap();
+            let sum = Some((bytes.len() as u64, crc32c::crc32c(bytes)));
+            self.handle(CoreEvent::Engine(FromEngine::Upload { group: G, object, path: path.into(), sum }));
+        }
+
+        /// The engine closed its segment at `index`.
+        fn closed(&mut self, index: u64) {
+            let index = plinth_core::LogIndex(index);
+            self.written(Uploaded::Warm { index }, &files::local_path(G, files::Kind::Warm, index), &files::sealed(b"records"));
+        }
+
+        /// A mover's `step`, which the engine answers with `result`.
+        fn step(&mut self, step: Admin, result: Result<(), AdminError>) {
+            self.handle(CoreEvent::Admin((proto::AdminRequest::Engine(step.clone()), oneshot::channel().0)));
+            self.done(step, result);
+        }
+
+        fn done(&mut self, admin: Admin, result: Result<(), AdminError>) {
+            self.handle(CoreEvent::Engine(FromEngine::AdminDone { admin, result }));
+        }
+
+        /// A mover's export step, not answered yet.
+        fn export(&mut self, step: Admin) -> oneshot::Receiver<proto::AdminReply> {
+            let (reply, answer) = oneshot::channel();
+            self.handle(CoreEvent::Admin((proto::AdminRequest::Export { step, key: "move/1/u5/4".into() }, reply)));
+            answer
+        }
+
+        /// The next upload that ends; the core hears of it.
+        async fn stored(&mut self) -> Uploaded {
+            let event = tokio::time::timeout(Duration::from_secs(5), self.reported.recv()).await.expect("it waits with the others").unwrap();
+            let CoreEvent::UploadDone { job: core::UploadJob { what: core::UploadWhat::Engine(object), .. }, result: Ok(_) } = &event else { panic!("not a stored file") };
+            let object = object.clone();
+            self.handle(event);
+            object
+        }
+
+        /// What is left waits with the other groups' uploads.
+        async fn rest_waits(&mut self) {
+            assert!(tokio::time::timeout(Duration::from_millis(200), self.reported.recv()).await.is_err());
+        }
+    }
+
+    impl Drop for BusyStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn segment(index: u64) -> Uploaded {
+        Uploaded::Warm { index: plinth_core::LogIndex(index) }
+    }
+
+    /// A key's home move freezes it before anything is exported, and its export
+    /// waits for every segment closed until then, also one that waits for a
+    /// slot already.
+    #[tokio::test]
+    async fn a_segment_queued_before_a_freeze_does_not_hold_the_frozen_key() {
+        let mut h = BusyStore::new("freeze").await;
+        let unit = MoveUnit::Key(plinth_core::Key::new(0, 5));
+        h.closed(3);
+        h.rest_waits().await;
+        h.step(Admin::Freeze { group: G, unit, epoch: 4 }, Ok(()));
+        h.closed(6);
+        let export = Admin::Export { group: G, unit, epoch: 4 };
+        let mut answer = h.export(export.clone());
+        let segments = [h.stored().await, h.stored().await];
+        assert!(segments.contains(&segment(3)) && segments.contains(&segment(6)), "{segments:?}");
+        h.done(export, Ok(()));
+        h.written(Uploaded::Export { unit }, "move/u5.exp", b"the key");
+        assert_eq!(h.stored().await, Uploaded::Export { unit });
+        assert!(matches!(answer.try_recv(), Ok(proto::AdminReply::Exported(Ok(_)))));
+        h.step(Admin::Release { group: G, unit, home: plinth_core::DcId(2), epoch: 4 }, Ok(()));
+        h.closed(9);
+        h.rest_waits().await;
+    }
+
+    /// The planner asks whether a key left with a `Freeze` that is refused. The
+    /// group's segments would take the slots of the moves for good.
+    #[tokio::test]
+    async fn a_refused_freeze_is_no_move() {
+        let mut h = BusyStore::new("refused").await;
+        let unit = MoveUnit::Key(plinth_core::Key::new(0, 5));
+        h.step(Admin::Freeze { group: G, unit, epoch: 4 }, Err(AdminError::Refused("WrongDc".into())));
+        h.closed(3);
+        h.rest_waits().await;
     }
 
     /// A file named after another DC that this DC's store has is fetched

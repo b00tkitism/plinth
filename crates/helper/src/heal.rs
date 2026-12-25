@@ -282,7 +282,7 @@ pub async fn store_again<F: EngineFiles, S: ObjectStore>(
                 }
             };
             let key = id.key();
-            match jobs::upload_file(store.as_ref(), data_dir, &key, &key, Some((id.len, id.crc)), PutRule::CreateOnly, backoff, slots).await {
+            match jobs::upload_file(store.as_ref(), data_dir, &key, &key, Some((id.len, id.crc)), PutRule::CreateOnly, backoff, slots.into()).await {
                 Ok(_) => n += 1,
                 Err(e) => eprintln!("plinth-helper: {key} not stored again: {e}"),
             }
@@ -446,7 +446,7 @@ pub async fn store_history<F: EngineFiles, S: ObjectStore>(
                     continue;
                 }
             };
-            jobs::upload_file(store.as_ref(), data_dir, &rel, &key, Some(sum), PutRule::CreateOnly, backoff, slots).await?;
+            jobs::upload_file(store.as_ref(), data_dir, &rel, &key, Some(sum), PutRule::CreateOnly, backoff, slots.into()).await?;
             n += 1;
         }
     }
