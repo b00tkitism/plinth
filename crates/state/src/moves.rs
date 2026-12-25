@@ -43,7 +43,7 @@
 
 use std::collections::VecDeque;
 
-use plinth_core::cmd::{CoreCmdRef, HeldKey, LogCmd, MoveCmd, ObjectRef, Requeue};
+use plinth_core::cmd::{CoreCmdRef, HeldKey, LogCmd, MoveCmd, ObjectRef};
 use plinth_core::{DcId, GroupId, Key, LeftKey, MoveUnit, StreamKey, StreamSeq, VShardId};
 use plinth_wire::DecodeError;
 
@@ -52,7 +52,7 @@ use crate::store::UnitStatus;
 use crate::codec::*;
 use crate::snapshot::{key_record, decode_key_record, end_record, get_bkey, REC_KEY, REC_END, REC_TOMB};
 use crate::store::{bkey, BKey, Unit};
-use crate::streams::{unit_has, Held, Mark, VShard};
+use crate::streams::{unit_has, unit_vshard, Held, Mark, VShard};
 use crate::core_apply::Ctx;
 use crate::{Effects, ImportNeed, MoveEvent, State};
 use plinth_core::engine::{CoreError, CoreReply};
@@ -349,12 +349,14 @@ impl<E: ShellEngine> State<E> {
     }
 
     /// The entries that wait in `v` for the group it, or a key of it, came from
-    /// go on. The vshard's last: a key's held under it are older than those of
-    /// the key's own hold, and stay in front of them that way.
+    /// go on.
     fn end_waits(&mut self, v: VShardId, fx: &mut Effects<E>) {
-        let of_keys = self.sh.outbox.streams.held.keys().filter(|k| matches!(**k, HeldKey::Src(MoveUnit::Key(b)) if b.vshard() == v));
-        let keys = of_keys.copied().chain([HeldKey::Src(MoveUnit::VShard(v))]).map(|k| (k, None)).collect();
-        self.sh.outbox.requeue(&Requeue { keys }, &mut fx.outbox);
+        let of_v = |k: &HeldKey| match *k {
+            HeldKey::Src(u) if unit_vshard(u) == v => Some(u),
+            _ => None,
+        };
+        let units: Vec<MoveUnit> = self.sh.outbox.streams.held.keys().filter_map(of_v).collect();
+        self.sh.outbox.let_go(&units, &mut fx.outbox);
     }
 
     /// Note what `unit`, gone or going with the move to `epoch`, has in flight.

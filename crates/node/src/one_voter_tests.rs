@@ -2365,6 +2365,8 @@ fn what_a_delivery_sends_on_goes_to_the_group_in_the_map() {
         c.wait_serving(i, g, 5_000);
         assert_eq!(c.step(i, Admin::Activate { group: g, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
     }
+    members(&mut c, G1, &[1]);
+    members(&mut c, G2, &[2]);
     c.map = vec![(sender.vshard(), G1, MapEpoch(1)), (nobody.vshard(), G2, MapEpoch(1))];
     c.epoch = MapEpoch(c.epoch.0 + 1);
     for h in c.helpers.clone() {
@@ -2374,12 +2376,15 @@ fn what_a_delivery_sends_on_goes_to_the_group_in_the_map() {
     let before = balance(&mut c, 0, 2, sender);
     let p = c.w.connect_test(1, Listener::Peer);
     c.w.send_test(p, &to_bytes(&PeerMsg::Hello { node: nid(9), addr: String::new() }));
-    // The credit's group is gone: only the map names the sender's group.
-    let stream = StreamKey { src_dc: DcId(1), src_group: GroupId(77), dst_dc: DcId(1), dst_group: G2 };
+    // The sender's key moved home since it sent the credit from another DC:
+    // only the map names the group that has it now.
+    let there = DcId(2);
+    let stream = StreamKey { src_dc: there, src_group: GroupId::in_dc(there, 1).unwrap(), dst_dc: DcId(1), dst_group: G2 };
     let item = plinth_kvtest::KvItem::Credit { from: KeyAt { key: sender, dc: DcId(1) }, amount: 5 };
     let entries = vec![StreamEntry { seq: StreamSeq(1), key: nobody, item, unblocks: false }];
     c.w.send_test(p, &to_bytes(&PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries, skipped: Vec::new(), restores: Vec::new() }));
     c.run_until(500, |_, _| false);
+    assert!(c.w.nodes[1].leader_state(G2).expect("leads").has_inbound(stream), "the credit was taken");
     assert_eq!(balance(&mut c, 0, 3, sender), before + 5, "{}", c.w.describe());
 }
 

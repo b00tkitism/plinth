@@ -2,7 +2,7 @@
 //! moves, cursors, group settings and the outbox's requeue and forget.
 //! Slices are in `warm`, moves in `moves`.
 
-use plinth_core::cmd::{CoreCmdRef, CursorCmd, ForgetStreams, HeldKey, LogCmd, Requeue, StreamEpoch};
+use plinth_core::cmd::{CoreCmdRef, CursorCmd, ForgetStreams, LogCmd, Requeue, StreamEpoch};
 use plinth_core::config::GroupTune;
 use plinth_core::engine::{CoreError, CoreReply};
 use plinth_core::limits::CURSOR_NAME_MAX;
@@ -115,14 +115,8 @@ impl<E: ShellEngine> State<E> {
         // The old group could let a key go only once its last home was
         // drained, so nothing of it waits for that any more. Behind the bases
         // just set, or its destinations would take the entries for old ones.
-        let keys: Vec<_> = left.iter().map(|l| (HeldKey::Src(MoveUnit::Key(l.key)), None)).collect();
-        for (key, _) in &keys {
-            // What does not go now goes with the leader's next `Requeue`.
-            if let Some(h) = self.sh.outbox.streams.held.get_mut(key) {
-                h.begun = true;
-            }
-        }
-        self.sh.outbox.requeue(&keys, Vec::new(), &[], &mut fx.outbox);
+        let units: Vec<_> = left.iter().map(|l| MoveUnit::Key(l.key)).collect();
+        self.sh.outbox.let_go(&units, &mut fx.outbox);
         if to == self.sh.group {
             self.sh.left = Vec::new();
         }

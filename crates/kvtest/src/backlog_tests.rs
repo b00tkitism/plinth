@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use plinth_core::cmd::{CoreCmd, DeliveryAck, HeldKey, Requeue, Slice};
+use plinth_core::cmd::{CoreCmd, DeliveryAck, HeldKey, MoveCmd, Requeue, Slice};
 use plinth_core::engine::StreamEntry;
 use plinth_core::peer::MovedUnit;
 use plinth_core::{DcId, GroupId, KeyAt, LogIndex, LogTime, MoveUnit, StreamKey, StreamSeq, VShardId};
@@ -397,6 +397,36 @@ fn entries_of_a_unit_that_moved_here_come_back_from_disk() {
     assert_eq!(h.s.held_keys(), vec![(HeldKey::Src(unit), None)], "and not again");
     h.let_go(|_| ());
     check_order(&h.sent(), 40_000);
+}
+
+/// A restored group is frozen in a vshard that went to another group since.
+/// Entries of it waited for its last move, and later ones of a key for the
+/// key's own; most are on disk. No answer is needed for any: they all go, in
+/// order, and the vshard is drained once they are delivered, not before.
+#[test]
+fn a_stray_vshards_entries_all_come_back_from_disk() {
+    let v = MoveUnit::VShard(key(1).vshard());
+    let mut h = H::new();
+    let vshard = plinth_state::streams::VShard::new(plinth_state::store::UnitStatus::Active, 1);
+    h.s.sh.vshards.insert(key(1).vshard(), vshard);
+    for (unit, made) in [(v, 0..20_000), (MoveUnit::Key(key(1)), 20_000..40_000)] {
+        let held = plinth_state::streams::Held { from: Some(GroupId(7)), ..Default::default() };
+        h.s.sh.outbox.streams.held.insert(HeldKey::Src(unit), held);
+        for n in made {
+            enqueue(&mut h, key(1_000 + n % KEYS), FAR, n);
+        }
+    }
+    h.slices();
+    let all = |_, v: VShardId| Some(group_of(v));
+    assert!(h.s.requeue_due(all, &[], 16).is_none() && h.s.requeue_read(None, all).is_none(), "the old groups did not answer");
+
+    let sent = h.one(KvCmd::Core(CoreCmd::Move(MoveCmd::FreezeStray { vshard: key(1).vshard(), epoch: 2 }))).outbox.len();
+    assert!(sent <= 4_096, "{sent} in one step");
+    let mut h = h.restored();
+    h.let_go(|h| assert!(!h.s.drained(v), "they are on their way"));
+    check_order(&h.sent(), 40_000);
+    h.deliver(key(9), DC);
+    assert!(h.s.drained(v));
 }
 
 /// Entry `n` for `to` at DC `dc`, to the group that serves it.
