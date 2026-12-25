@@ -197,7 +197,8 @@ A leader keeps the newest entries in RAM within `log_ram_bytes`, for members
 that lag; other members keep an eighth of that (`RaftLog::short_tail`), but
 one that applies in spare time as much as a leader. So a member that takes
 the lead reads part of what it has to replay from disk, the next chunk while
-it applies the one before.
+it applies the one before. A batch that waits, for a unit out of RAM say,
+leaves the rest of its chunk in RAM: each chunk is read once.
 
 Raft snapshots between members carry only a marker; the state itself is a set
 of files the helpers move through S3. A log prefix is trimmed only below a
