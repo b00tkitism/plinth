@@ -98,6 +98,8 @@ struct OutStream<I> {
     /// Highest sequence that may be sent (`Outbox::gate`; `u64::MAX`
     /// syncing on commit).
     open: u64,
+    /// Gated: the recorded mark its frames name (`Outbox::named_mark`).
+    mark: u64,
     /// Highest sequence the destination applied (as far as we know).
     acked: u64,
     /// When the last frame was sent.
@@ -265,18 +267,28 @@ pub struct Outbox<I> {
     newest: FastMap<(Key, u64), u64>,
     /// Periodic sync: entries wait until a quorum of the voters holds the
     /// batch that sequenced them on disk (`Outbox::durable`), so no
-    /// destination applies an entry a lost sync window takes back.
-    /// `None` syncing on commit: an applied entry is durable.
+    /// destination applies an entry a lost sync window takes back; and a
+    /// recorded mark waits for its record, so no destination drops a
+    /// bounced entry whose record such a loss takes back.
+    /// `None` syncing on commit: what applied is durable.
     gate: Option<Gate>,
 }
 
-/// Periodic sync: entries sequenced, waiting for the quorum-durable index.
+/// Periodic sync: what waits for the quorum-durable index.
 #[derive(Default)]
 struct Gate {
-    /// `(log index, stream, sequence)`: once the quorum-durable index
-    /// reaches the log index, the stream may send up to the sequence.
     /// Ascending by log index (batches apply in order).
-    waiting: VecDeque<(u64, StreamKey, u64)>,
+    waiting: VecDeque<Wait>,
+}
+
+/// Once the quorum-durable index reaches `index`, `stream` may send up to
+/// sequence `last`, and its frames may name the recorded mark `mark`.
+#[derive(Clone, Copy)]
+struct Wait {
+    index: u64,
+    stream: StreamKey,
+    last: u64,
+    mark: u64,
 }
 
 /// How many entries `s` may send now: the in-flight window's room (one
@@ -385,11 +397,14 @@ impl<I: Item> Outbox<I> {
 
     /// Track `stream` (new outbox entries, or every pending stream when the
     /// leader starts). A new stream starts at its oldest retained entry.
-    pub fn track(&mut self, stream: StreamKey) {
+    /// Returns true if it was not tracked.
+    pub fn track(&mut self, stream: StreamKey) -> bool {
         let open = if self.gate.is_some() { 0 } else { u64::MAX };
+        let tracked = self.streams.len();
         let s = self.streams.entry(stream).or_insert(OutStream {
             next: 1,
             open,
+            mark: 0,
             acked: 0,
             sent_at: Mono(0),
             paused_until: Mono(0),
@@ -405,51 +420,69 @@ impl<I: Item> Outbox<I> {
             counts: OutCounts::default(),
         });
         mark_ready(&mut self.ready, s, stream);
+        self.streams.len() > tracked
     }
 
     /// Track the streams of the new outbox entries of the batch at log
     /// `index` (`track`), once per run of entries of the same stream;
-    /// gated, they wait for `index` to be durable.
-    pub fn track_new(&mut self, entries: &[(StreamKey, StreamSeq)], index: u64) {
+    /// gated, they wait for `index` to be durable, and with them the
+    /// `recorded` mark of a stream not tracked before.
+    pub fn track_new(&mut self, entries: &[(StreamKey, StreamSeq)], index: u64, recorded: impl Fn(StreamKey) -> StreamSeq) {
         let mut last = None;
         for &(stream, seq) in entries {
+            let mut mark = StreamSeq(0);
             if last != Some(stream) {
-                self.track(stream);
+                if self.track(stream) && self.gate.is_some() {
+                    mark = recorded(stream);
+                }
                 last = Some(stream);
             }
-            self.wait_durable(stream, seq, index);
+            self.wait_durable(stream, seq, mark, index);
         }
     }
 
-    /// Gated: `stream`'s entries up to `seq` wait for log `index` to be
-    /// durable (a leader starting gates what earlier terms sequenced at its
-    /// applied index). One wait per stream and index.
-    pub fn wait_durable(&mut self, stream: StreamKey, seq: StreamSeq, index: u64) {
+    /// Gated: `stream`'s entries up to `last` and its recorded mark `mark`
+    /// wait for log `index` to be durable (a leader starting gates what
+    /// earlier terms sequenced and recorded at its applied index). One wait
+    /// per stream and index.
+    pub fn wait_durable(&mut self, stream: StreamKey, last: StreamSeq, mark: StreamSeq, index: u64) {
         let Some(gate) = self.gate.as_mut() else { return };
         match gate.waiting.back_mut() {
-            Some(w) if w.0 == index && w.1 == stream => w.2 = w.2.max(seq.0),
-            _ => gate.waiting.push_back((index, stream, seq.0)),
+            Some(w) if w.index == index && w.stream == stream => {
+                w.last = w.last.max(last.0);
+                w.mark = w.mark.max(mark.0);
+            }
+            _ => gate.waiting.push_back(Wait { index, stream, last: last.0, mark: mark.0 }),
         }
     }
 
     /// Gated: a quorum of the voters holds the log up to `index` on disk.
-    /// The entries it covers may be sent: their streams are ready. Returns
-    /// true if any opened. O(waits passed).
+    /// The marks it covers may be named, and the entries sent: their
+    /// streams are ready. Returns true if any opened. O(waits passed).
     pub fn durable(&mut self, index: u64) -> bool {
         let Some(gate) = self.gate.as_mut() else { return false };
         let mut opened = false;
-        while let Some((_, stream, seq)) = gate.waiting.front().copied().filter(|w| w.0 <= index) {
+        while let Some(w) = gate.waiting.front().copied().filter(|w| w.index <= index) {
             gate.waiting.pop_front();
-            if let Some(s) = self.streams.get_mut(&stream).filter(|s| s.open < seq) {
-                s.open = seq;
-                mark_ready(&mut self.ready, s, stream);
+            let Some(s) = self.streams.get_mut(&w.stream) else { continue };
+            s.mark = s.mark.max(w.mark);
+            if s.open < w.last {
+                s.open = w.last;
+                mark_ready(&mut self.ready, s, w.stream);
                 opened = true;
             }
         }
         opened
     }
 
-    /// Gated, and some entry waits for its batch to be durable.
+    /// Gated: the recorded mark `stream`'s frames name, one a quorum holds
+    /// on disk (0 if not tracked). `None` syncing on commit: the state's.
+    pub fn named_mark(&self, stream: StreamKey) -> Option<StreamSeq> {
+        self.gate.as_ref()?;
+        Some(StreamSeq(self.streams.get(&stream).map_or(0, |s| s.mark)))
+    }
+
+    /// Gated, and some entry or mark waits for its batch to be durable.
     pub fn waits_durable(&self) -> bool {
         self.gate.as_ref().is_some_and(|g| !g.waiting.is_empty())
     }
@@ -1727,6 +1760,11 @@ mod tests {
         frames.iter().flat_map(|(_, e)| e.iter().map(|x| x.seq.0)).collect()
     }
 
+    /// For `Outbox::track_new`: nothing is recorded.
+    fn no_mark(_: StreamKey) -> StreamSeq {
+        StreamSeq(0)
+    }
+
     #[test]
     fn spilled_entries_are_read_then_sent_in_order() {
         let mut o = Outbox::new();
@@ -1776,8 +1814,8 @@ mod tests {
     fn a_gated_stream_sends_only_what_a_quorum_holds_on_disk() {
         let mut o = Outbox::gated();
         let ram = src(1..=3);
-        o.track_new(&[(SK, StreamSeq(1)), (SK, StreamSeq(2))], 10);
-        o.track_new(&[(SK, StreamSeq(3))], 11);
+        o.track_new(&[(SK, StreamSeq(1)), (SK, StreamSeq(2))], 10, no_mark);
+        o.track_new(&[(SK, StreamSeq(3))], 11, no_mark);
         assert!(o.waits_durable());
         assert!(o.pump(&ram, Mono(0)).is_empty(), "nothing is durable yet");
         assert!(!o.durable(9) && !o.has_ready(), "below both batches");
@@ -1792,13 +1830,39 @@ mod tests {
         assert_eq!(seqs(&o.pump(&ram, Mono(0).plus_ms(RESEND_AFTER_MS))), vec![1, 2, 3]);
     }
 
+    /// Periodic sync: frames name a recorded mark only once a quorum holds
+    /// its record on disk. A stream not tracked before takes the mark the
+    /// state has with its first entry; one tracked learns each record by
+    /// itself, and never asks the state again.
+    #[test]
+    fn a_gated_stream_names_only_a_mark_a_quorum_holds_on_disk() {
+        let mut o = Outbox::gated();
+        let ram = src(5..=6);
+        o.track_new(&[(SK, StreamSeq(5))], 10, |_| StreamSeq(4));
+        assert_eq!(o.named_mark(SK), Some(StreamSeq(0)));
+        assert!(o.durable(10));
+        assert_eq!(o.named_mark(SK), Some(StreamSeq(4)));
+        o.track_new(&[(SK, StreamSeq(6))], 11, |_| panic!("tracked already"));
+        o.wait_durable(SK, StreamSeq(0), StreamSeq(5), 11);
+        assert!(o.durable(11));
+        assert_eq!((o.named_mark(SK), seqs(&o.pump(&ram, Mono(0)))), (Some(StreamSeq(5)), vec![5, 6]));
+        // A record opens no entry, and the gate waits for it alone.
+        o.wait_durable(SK, StreamSeq(0), StreamSeq(6), 12);
+        assert!(o.waits_durable() && !o.durable(11));
+        assert_eq!(o.named_mark(SK), Some(StreamSeq(5)));
+        assert!(!o.durable(12) && !o.has_ready());
+        assert_eq!((o.named_mark(SK), o.waits_durable()), (Some(StreamSeq(6)), false));
+        assert_eq!(o.named_mark(StreamKey { dst_group: GroupId(77), ..SK }), Some(StreamSeq(0)), "not tracked");
+    }
+
     /// Syncing on commit nothing waits: an applied entry is durable.
     #[test]
     fn an_ungated_stream_sends_at_once() {
         let mut o = Outbox::new();
-        o.track_new(&[(SK, StreamSeq(1))], 10);
-        o.wait_durable(SK, StreamSeq(1), 10);
+        o.track_new(&[(SK, StreamSeq(1))], 10, no_mark);
+        o.wait_durable(SK, StreamSeq(1), StreamSeq(0), 10);
         assert!(!o.waits_durable() && !o.durable(10));
+        assert_eq!(o.named_mark(SK), None, "the state's");
         assert_eq!(seqs(&o.pump(&src(1..=1), Mono(0))), vec![1]);
     }
 
@@ -1810,9 +1874,9 @@ mod tests {
         let mut o = Outbox::gated();
         let other = StreamKey { dst_group: GroupId(77), ..SK };
         o.track(SK);
-        o.wait_durable(SK, StreamSeq(2), 20);
-        o.wait_durable(SK, StreamSeq(4), 20);
-        o.wait_durable(other, StreamSeq(1), 20);
+        o.wait_durable(SK, StreamSeq(2), StreamSeq(0), 20);
+        o.wait_durable(SK, StreamSeq(4), StreamSeq(0), 20);
+        o.wait_durable(other, StreamSeq(1), StreamSeq(0), 20);
         assert_eq!(o.gate.as_ref().map(|g| g.waiting.len()), Some(2));
         assert!(o.pump(&src(1..=4), Mono(0)).is_empty());
         assert!(o.durable(20), "SK opened; `other` is not tracked");
@@ -1826,8 +1890,8 @@ mod tests {
     fn a_new_leader_sends_no_entry_that_is_not_durable() {
         let mut o = Outbox::gated();
         o.track(SK);
-        o.wait_durable(SK, StreamSeq(5), 20);
-        o.track_new(&[(SK, StreamSeq(6))], 21);
+        o.wait_durable(SK, StreamSeq(5), StreamSeq(0), 20);
+        o.track_new(&[(SK, StreamSeq(6))], 21, no_mark);
         assert!(o.durable(20));
         // 1 and 2 were acknowledged under earlier leaders.
         let held = src(3..=6);
@@ -1842,8 +1906,8 @@ mod tests {
     fn a_spilled_record_sends_only_what_is_open() {
         let mut o = Outbox::gated();
         let src = Spilled { disk: 5, last: 5 };
-        o.track_new(&[(SK, StreamSeq(3))], 7);
-        o.track_new(&[(SK, StreamSeq(5))], 8);
+        o.track_new(&[(SK, StreamSeq(3))], 7, no_mark);
+        o.track_new(&[(SK, StreamSeq(5))], 8, no_mark);
         assert!(o.durable(7));
         assert!(o.pump(&src, Mono(0)).is_empty());
         assert_eq!(o.take_reads().len(), 1);
@@ -2050,7 +2114,7 @@ mod tests {
         let mut o = Outbox::new();
         let keys: Vec<StreamKey> = (1..=100u64).map(|v| StreamKey { src_group: GroupId(v), ..SK }).collect();
         let all = src(1..=5);
-        keys.iter().for_each(|k| o.track(*k));
+        keys.iter().for_each(|k| _ = o.track(*k));
         assert_eq!(o.pump(&all, Mono(0)).len(), 100);
         for k in &keys[..90] {
             assert!(o.on_ack::<Command>(*k, 0, 0, StreamSeq(5), vec![], vec![]).is_some());
@@ -2197,7 +2261,7 @@ mod tests {
     fn pump_goes_round_the_ready_streams() {
         let mut o = Outbox::new();
         let keys: Vec<StreamKey> = (0..=PUMP_STREAMS_MAX as u64).map(|v| StreamKey { src_group: GroupId(v), ..SK }).collect();
-        keys.iter().for_each(|k| o.track(*k));
+        keys.iter().for_each(|k| _ = o.track(*k));
         let all = src(1..=1_000);
         let first: Vec<StreamKey> = o.pump(&all, Mono(0)).into_iter().map(|(k, _)| k).collect();
         assert_eq!(first, keys[..PUMP_STREAMS_MAX].to_vec(), "each once");
@@ -2251,7 +2315,7 @@ mod tests {
     fn new_entries_track_each_run_of_a_stream_once() {
         let mut o = Outbox::<KvItem>::new();
         let other = StreamKey { dst_group: GroupId(3), ..SK };
-        o.track_new(&[(SK, StreamSeq(1)), (SK, StreamSeq(2)), (other, StreamSeq(1)), (SK, StreamSeq(3))], 1);
+        o.track_new(&[(SK, StreamSeq(1)), (SK, StreamSeq(2)), (other, StreamSeq(1)), (SK, StreamSeq(3))], 1, no_mark);
         assert_eq!(o.streams.len(), 2);
         assert_eq!(o.ready.iter().copied().collect::<Vec<_>>(), vec![SK, other]);
     }
@@ -2326,7 +2390,7 @@ mod tests {
 
         // Refusals: all three go to node 6, a follower, which says NotHere.
         let mut o = Outbox::new();
-        streams.iter().for_each(|s| o.track(*s));
+        streams.iter().for_each(|s| _ = o.track(*s));
         assert_eq!(send_all(&mut o, &r, Mono(0), &all), vec![Some(NodeId(6)); 3]);
         for s in &streams {
             o.on_not_here(*s, Mono(0));

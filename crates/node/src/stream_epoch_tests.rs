@@ -137,3 +137,57 @@ fn an_ack_of_the_epoch_before_the_leaders_own_is_not_taken() {
     ack(&mut w, own);
     assert!(w.run_until(1_000, |w| recorded(w) == Some(1)), "the ack of its own epoch is not recorded: {}", w.describe());
 }
+
+/// Periodic sync: the mark a frame names lets the destination drop the
+/// entries it bounced up to it. The source names a mark it recorded only
+/// once a quorum holds the record on disk: a power loss before takes the
+/// record back, and the bounced entry the destination kept is the only one.
+#[test]
+fn a_recorded_mark_is_named_only_once_a_quorum_holds_it_on_disk() {
+    let stream = StreamKey { src_dc: DcId(1), src_group: GROUP, dst_dc: DcId(1), dst_group: FAR };
+    let (mut w, _, l) = world(false);
+    let client = w.connect_test(l, Listener::Client);
+    assert!(matches!(ask(&mut w, client, 1, KvRequest::Put { key: here(), value: 1, if_version: None }), KvReply::Done { .. }));
+    for id in 2..=3 {
+        let transfer = KvRequest::Transfer { from: here(), to: KeyAt { key: there(), dc: DcId(1) }, amount: 1 };
+        assert!(matches!(ask(&mut w, client, id, transfer), KvReply::Done { .. }));
+    }
+    // The frames with entries since the last call: the marks they name, and
+    // the entries.
+    let frames = |w: &mut World| {
+        let (mut marks, mut all) = (Vec::new(), Vec::new());
+        for m in received(w) {
+            if let PeerMsg::Deliveries { acked, entries, .. } = m {
+                marks.push(acked.0);
+                all.extend(entries);
+            }
+        }
+        (marks, all)
+    };
+    let mut sent = Vec::new();
+    let both = w.run_until(5_000, |w| {
+        sent.extend(frames(w).1);
+        sent.iter().any(|e| e.seq.0 == 2)
+    });
+    assert!(both, "nothing sent: {}", w.describe());
+    let first = sent.iter().find(|e| e.seq.0 == 1).expect("the first entry").clone();
+
+    // The first bounces. Its record applies, and is on no disk.
+    w.hold_syncfs = vec![0, 1, 2];
+    let recorded = |w: &World| w.nodes[l].leader_state(GROUP).map(|st| (st.outbox_epoch(), st.outbox_acked(stream).0));
+    let (epoch, _) = recorded(&w).expect("it leads");
+    let destination = connect(&mut w, l);
+    let ack = PeerMsg::Ack { stream, applied: StreamSeq(1), epoch, bounced: vec![first], moved: vec![], owners: vec![], restores: vec![] };
+    w.send_test(destination, &to_bytes(&ack));
+    assert!(w.run_until(1_000, |w| recorded(w) == Some((epoch, 1))), "not recorded: {}", w.describe());
+    frames(&mut w);
+    // The second is sent again every second.
+    w.run_until(2_500, |_| false);
+    let (marks, _) = frames(&mut w);
+    assert!(!marks.is_empty() && marks.iter().all(|m| *m == 0), "a mark on no disk was named: {marks:?}");
+
+    w.land_held_syncfs();
+    w.run_until(2_500, |_| false);
+    let (marks, _) = frames(&mut w);
+    assert_eq!(marks.last(), Some(&1), "the mark was never named: {marks:?}");
+}

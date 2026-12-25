@@ -1148,8 +1148,9 @@ acknowledges a mark only once a quorum holds on disk the log up to where
 the state was when the acknowledgement was asked for, with the mark the
 stream had there (an acknowledgement of an epoch the stream left since is
 dropped). So the source still holds every entry of a lost window, sends it
-again, and each applies once. A destination whose mark is still below the
-source's recorded mark, which every frame carries (a restored one, below),
+again, and each applies once. Every frame carries the source's recorded mark
+(in periodic mode the newest whose `DeliveryAck` a quorum of the source holds
+on disk). A destination whose mark is still below it (a restored one, below)
 proposes `StreamEpoch::Raise` to that mark before taking anything, then
 asks the source to resume there: the entries up to the source's mark were
 applied before and the source cannot send them again.
@@ -1166,8 +1167,10 @@ one it did not drop. A restored group is such a destination (below).
 
 **Bounces.** A destination consumes a sequence without applying it when the
 key is not served there, its unit is frozen, or the entry was prepared while
-the key was not served. Bounced sequences go back in every acknowledgement
-until the source has moved past them, so a lost ack loses nothing. The key is
+the key was not served. Bounced entries go back in every acknowledgement
+until a frame names a recorded mark past them, so a lost ack loses nothing,
+and neither does a source that loses the record with its sync window: it
+names a mark only once that cannot happen. The key is
 then blocked on that stream: every later entry for it bounces too, until one
 marked `unblocks` arrives. No entry overtakes one that bounced.
 

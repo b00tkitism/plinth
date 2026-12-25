@@ -1545,12 +1545,12 @@ impl<E: NodeEngine> Leader<E> {
             "entries" => self.next_apply.saturating_sub(self.last_snapshot_index.0 + 1), "log_reads" => reads);
         // Pushed from now on: a led subscription hears it first.
         env.subs.started(self.group);
-        // Periodic sync: what earlier terms sequenced waits until a quorum
-        // holds this leader's log up to here on disk.
+        // Periodic sync: what earlier terms sequenced and recorded waits
+        // until a quorum holds this leader's log up to here on disk.
         let applied = self.state.applied().0;
         for stream in self.state.pending_streams() {
             self.outbox.track(stream);
-            self.outbox.wait_durable(stream, self.state.outbox_last(stream), applied);
+            self.outbox.wait_durable(stream, self.state.outbox_last(stream), self.state.outbox_acked(stream), applied);
         }
         self.last_snapshot_at = sink.now;
         sink.wake = true;
@@ -1664,6 +1664,10 @@ impl<E: NodeEngine> Leader<E> {
                     sink.peer.push((to, PeerMsg::Resume { stream, applied, epoch }));
                 }
             }
+            Waiter::Recorded(stream) => {
+                let mark = self.state.outbox_acked(stream);
+                self.outbox.wait_durable(stream, StreamSeq(0), mark, self.state.applied().0);
+            }
             Waiter::Nobody => {}
         }
     }
@@ -1694,7 +1698,7 @@ impl<E: NodeEngine> Leader<E> {
 
     /// Act on what applying a batch produced (besides results).
     fn effects(&mut self, fx: &mut Effects<E>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        self.outbox.track_new(&fx.outbox, self.state.applied().0);
+        self.outbox.track_new(&fx.outbox, self.state.applied().0, |stream| self.state.outbox_acked(stream));
         for mut f in fx.files.drain(..) {
             if let Some(tail) = f.tail.take() {
                 self.feed_tail_written(tail);
@@ -1896,11 +1900,11 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
-    /// Add a command nobody waits for to the open batch. Alone it starts
-    /// no raft round: it leaves with the next command somebody waits for,
-    /// or after `COMPANY_US`.
-    fn propose_idle(&mut self, cmd: E::Cmd, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        match self.batcher.push_idle(cmd) {
+    /// Add a command nobody waits for to the open batch (`waiter`: what
+    /// follows once it applied). Alone it starts no raft round: it leaves
+    /// with the next command somebody waits for, or after `COMPANY_US`.
+    fn propose_idle(&mut self, cmd: E::Cmd, waiter: Waiter, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        match self.batcher.push_idle(cmd, waiter) {
             Push::Kept => self.close_batch_at(sink.now.plus_us(COMPANY_US), sink),
             Push::Added | Push::Opened => {}
             Push::Full => self.close_batch(Close::Full, raw, env, sink),
@@ -2333,10 +2337,11 @@ impl<E: NodeEngine> Leader<E> {
                 // Bounced entries wait to be sent again.
                 let awaited = !bounced.is_empty() || !moved.is_empty();
                 if let Some(cmd) = self.outbox.on_ack(stream, epoch, current, applied, bounced, moved) {
+                    let waiter = if env.cfg.sync_on_commit { Waiter::Nobody } else { Waiter::Recorded(stream) };
                     if awaited {
-                        self.propose(cmd, Waiter::Nobody, raw, env, sink);
+                        self.propose(cmd, waiter, raw, env, sink);
                     } else {
-                        self.propose_idle(cmd, raw, env, sink);
+                        self.propose_idle(cmd, waiter, raw, env, sink);
                     }
                 }
                 self.pump(env, sink);
@@ -2678,7 +2683,8 @@ impl<E: NodeEngine> Leader<E> {
             // skipped sequences (`Item::merge_key`).
             let skipped = self.outbox.merge(&mut entries);
             self.stats.skipped += skipped.len() as u64;
-            let (acked, epoch, bases) = (self.state.outbox_acked(stream), self.state.outbox_epoch(), self.state.outbox_bases(stream));
+            let acked = self.outbox.named_mark(stream).unwrap_or_else(|| self.state.outbox_acked(stream));
+            let (epoch, bases) = (self.state.outbox_epoch(), self.state.outbox_bases(stream));
             // To another DC a restored group names what it replaces
             // (none of this DC's groups restored: no allocation).
             let restores = if stream.dst_dc == env.routing.my_dc() { Vec::new() } else { env.routing.restores_into(&[self.group]) };

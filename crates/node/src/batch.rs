@@ -95,10 +95,10 @@ impl<E: LeaderEngine> Batcher<E> {
         self.add(cmd, waiter, if first { Push::Opened } else { Push::Added })
     }
 
-    /// Add one command nobody waits for.
-    pub fn push_idle(&mut self, cmd: E::Cmd) -> Push {
+    /// Add one command nobody waits for; `waiter` acts once it applied.
+    pub fn push_idle(&mut self, cmd: E::Cmd, waiter: Waiter) -> Push {
         let first = self.cmds.is_empty();
-        self.add(cmd, Waiter::Nobody, if first { Push::Kept } else { Push::Added })
+        self.add(cmd, waiter, if first { Push::Kept } else { Push::Added })
     }
 
     /// Add one command; `Push::Full` or `did`.
@@ -294,11 +294,11 @@ mod tests {
     fn commands_nobody_waits_for_stay_until_an_awaited_one_opens_the_batch() {
         let mut b = Batcher::new(1 << 20, LogTime(0));
         for _ in 0..2 {
-            assert_eq!(b.push_idle(slice()), Push::Kept);
-            assert_eq!(b.push_idle(slice()), Push::Added);
+            assert_eq!(b.push_idle(slice(), Waiter::Nobody), Push::Kept);
+            assert_eq!(b.push_idle(slice(), Waiter::Nobody), Push::Added);
             assert_eq!(b.push(slice(), Waiter::Nobody), Push::Opened);
             assert_eq!(b.push(slice(), Waiter::Nobody), Push::Added);
-            assert_eq!(b.push_idle(slice()), Push::Added);
+            assert_eq!(b.push_idle(slice(), Waiter::Nobody), Push::Added);
             assert_eq!(b.take(10).expect("batch").0.cmds.len(), 5);
         }
         assert_eq!(b.push(slice(), Waiter::Nobody), Push::Opened);
@@ -309,7 +309,7 @@ mod tests {
     #[test]
     fn commands_nobody_waits_for_fill_a_batch_too() {
         let mut b = Batcher::new(2 * Kv::cmd_bytes(&slice()), LogTime(0));
-        assert_eq!(b.push_idle(slice()), Push::Kept);
-        assert_eq!(b.push_idle(slice()), Push::Full);
+        assert_eq!(b.push_idle(slice(), Waiter::Nobody), Push::Kept);
+        assert_eq!(b.push_idle(slice(), Waiter::Nobody), Push::Full);
     }
 }

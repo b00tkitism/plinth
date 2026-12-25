@@ -75,7 +75,10 @@ pub(crate) enum Waiter {
     Rebase(StreamKey),
     /// A `StreamEpoch::Raise` of an inbound stream (`Inbound::raised`).
     Raise(StreamKey),
-    /// Nobody waits (delivery acks).
+    /// Periodic sync: a `DeliveryAck` of an outbox stream, whose mark is
+    /// named once its record is durable (`Outbox::wait_durable`).
+    Recorded(StreamKey),
+    /// Nobody waits (syncing on commit: delivery acks).
     Nobody,
 }
 
