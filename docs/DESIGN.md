@@ -234,7 +234,14 @@ leaves the rest of its chunk in RAM: each chunk is read once.
 Raft snapshots between members carry only a marker; the state itself is a set
 of files the helpers move through S3. A log prefix is trimmed only below a
 snapshot that is verified in S3, with every warm segment up to it verified
-too, and only as far as learners and change-stream cursors allow.
+too, and only as far as the group's copies in other DCs (learners there) and
+change-stream cursors allow. None of them holds it back for ever: a cursor that
+does not move for `cursor_cap_ms` (7 days) ends, and such a copy that lacks
+entries and takes none for as long is let go with an `ALARM` that names it. The
+trims then need no copy of the files in another DC's store, and the learner gets
+a snapshot once it is back. If the disk of one of the voters is `Low` the log is
+kept for it for a minute only: the group's writes come first. A new leader
+counts from its start.
 
 A member that does not lead trims once its own helper has copied that snapshot
 and its side part (`ToEngine::FileChanged`): it can then take over from its own
@@ -1886,9 +1893,9 @@ up to 2 min), as the helper refuses an upload while its
 queue is full, a failed job ends without an answer and an answer is dropped
 when the link's backlog is full; the helper skips one already queued or
 running for the same store and key. Either way at most 256 go out a tick: what
-piles up in a long outage of S3 is more than a connection may have unsent. A leader with learners keeps sending an
-upload verified in its DC until another DC verified it too, while its trims
-wait for that copy. Fetches and segment lookups are asked again the same
+piles up in a long outage of S3 is more than a connection may have unsent. A leader with learners in another DC keeps sending an
+upload verified in its DC until another DC verified it too, or until the log is
+trimmed past it. Fetches and segment lookups are asked again the same
 way; the helper runs one request at a time. Pending uploads live in
 RAM, so a leader that restored from its own snapshot S announces again
 every closed local segment from its log's first index up to S before it

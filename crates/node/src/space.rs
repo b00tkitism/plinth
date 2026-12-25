@@ -39,6 +39,11 @@ impl Disks {
         self.level(node) == DiskSpace::Stop
     }
 
+    /// Whether the disk of one of the `voters` of `group` fills up.
+    pub fn one_short(&self, group: GroupId, voters: &ProgressTracker) -> bool {
+        !self.short.is_empty() && voters.conf().voters().ids().iter().any(|id| self.level(from_raft(group, id)) != DiskSpace::Ok)
+    }
+
     /// Whether `group` takes no new writes: its voters with a disk below
     /// `Stop` are too few to commit them. Every write would go to the full
     /// disks too, until the engines on them end.

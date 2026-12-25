@@ -19,6 +19,7 @@ use crate::clock::GroupTimes;
 use crate::durable::DurableReports;
 use crate::env::{Env, HeldAnswers, Raw};
 use crate::fds::{Lane, READ_QUEUE_WAIT_MS};
+use crate::group::standbys;
 use crate::handed::Handed;
 use crate::learned::LocateNow;
 use crate::files::{self, WriteLane, FeedEvent, FileFeed, ReadDone, ReadFail, Reads, Round, WriteFailed, WriteKind, Written};
@@ -26,7 +27,7 @@ use crate::outbox::{self, InAction, Inbound, Outbox};
 use crate::sink::{ClientRef, Sink, Waiter};
 use crate::stats::{GroupStats, RamReport, Refusal};
 use crate::sweep::SegSweep;
-use crate::trim::{trim_point, TrimTracker};
+use crate::trim::{trim_point, Standbys, TrimTracker};
 use plinth_core::cmd::{CursorCmd, HeldKey, IndexMerge, MoveCmd, ObjectRef, RunFile, RunRef, Slice};
 use plinth_core::cmd::{Batch, CoreCmd, CoreCmdRef, EntryData, LogCmd, StreamEpoch};
 use plinth_core::control::{Admin, FromEngine, GroupStatus, Uploaded};
@@ -123,6 +124,10 @@ const SNAPSHOT_VERIFY_WAIT_MAX_MS: u64 = 3_600_000;
 /// How long a load waits for an answer of the stores before another voter
 /// may lead instead (`crate::handover`). A failed fetch does not wait.
 const STORES_LATE_MS: u64 = 60_000;
+
+/// How long the log is kept for a standby that takes nothing while the disk of
+/// a voter fills up. Else it is `Tune::cursor_cap_ms`.
+const STANDBY_WAIT_SHORT_MS: u64 = 60_000;
 
 /// Longest time a live move's base holds snapshots back (item 38): from
 /// the base's start to its delta. Past it snapshots go on and the delta is
@@ -618,6 +623,7 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// snapshot starts (`snapshot_held`).
     precopy: Option<Precopy>,
     trim: TrimTracker,
+    standbys: Standbys,
     last_snapshot_at: Mono,
     /// After a failed snapshot write: when to try again, and the wait used
     /// (doubled on the next failure, cleared by a written snapshot).
@@ -838,6 +844,7 @@ impl<E: NodeEngine> Leader<E> {
             export_also: Vec::new(),
             precopy: None,
             trim: TrimTracker::new(),
+            standbys: Standbys::default(),
             last_snapshot_at: sink.now,
             snapshot_retry: None,
             snapshot_past: None,
@@ -3722,7 +3729,7 @@ impl<E: NodeEngine> Leader<E> {
         let soon = self.snapshot_past.is_some_and(|p| self.state.applied().0 >= p) && self.snapshot_retry.is_none();
         let due = due || soon;
         if due && !self.snapshot_wanted && !self.writer.has_snapshot() && self.state.applied() > self.last_snapshot_index {
-            let backup = crate::group::learner_match(raw, self.group, env.cfg.node.dc()).is_some();
+            let backup = self.standby_match(raw, env).is_some();
             let verified = self.trim.snapshot_verified(self.last_snapshot_index, env.cfg.dc, backup);
             // Our own previous snapshot still uploading: its delta follows
             // once it is stored, rather than a whole one now.
@@ -3766,7 +3773,7 @@ impl<E: NodeEngine> Leader<E> {
         if raw.raft.prs().conf().voters().ids().iter().count() > 1 {
             return Ok(());
         }
-        let backup = crate::group::learner_match(raw, self.group, env.cfg.node.dc()).is_some();
+        let backup = self.standby_match(raw, env).is_some();
         let stored = self.trim.safe_snapshot(env.cfg.dc, backup).map_or(0, |i| i.0);
         let asked = (unit, epoch);
         let past = match self.kept_past.get(&asked).copied() {
@@ -3797,8 +3804,35 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
+    /// The lowest entry that a standby the log is kept for still needs is the
+    /// one after this. Standbys are the group's copies in other DCs; a read
+    /// replica holds nothing back, one behind the trim gets a snapshot.
+    fn standby_match(&self, raw: &Raw, env: &Env<'_, E>) -> Option<LogIndex> {
+        let all = standbys(raw, self.group, env.cfg.node.dc());
+        all.into_iter().filter(|(node, _)| self.standbys.holds(*node)).map(|(_, matched)| matched).min()
+    }
+
+    /// Let go of standbys that took nothing for too long: they get a snapshot
+    /// once they are back.
+    fn watch_standbys(&mut self, raw: &Raw, env: &Env<'_, E>, sink: &Sink<E>) {
+        let cap_ms = env.cfg.tune.cursor_cap_ms;
+        let short = env.disks.one_short(self.group, raw.raft.prs());
+        let wait_ms = if short { cap_ms.min(STANDBY_WAIT_SHORT_MS) } else { cap_ms };
+        let all = standbys(raw, self.group, env.cfg.node.dc());
+        let last = LogIndex(raw.raft.raft_log.last_index());
+        for (node, held) in self.standbys.look(&all, last, wait_ms, sink.now) {
+            if held {
+                info!(self.log, "a copy in another DC takes entries again: the log is kept for it"; "group" => self.group.0, "node" => node.0);
+            } else {
+                warn!(self.log, "ALARM: a copy in another DC takes no entries: the log is no longer kept for it, and it gets a snapshot once it is back";
+                    "group" => self.group.0, "node" => node.0, "disk_fills_up" => short);
+            }
+        }
+    }
+
     fn trim_check(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        let learners = crate::group::learner_match(raw, self.group, env.cfg.node.dc());
+        self.watch_standbys(raw, env, sink);
+        let learners = self.standby_match(raw, env);
         let Some(snapshot) = self.trim.safe_snapshot(env.cfg.dc, learners.is_some()) else { return };
         let now = self.batcher.stamp(sink.wall_ms);
         let cap = now.minus_ms(env.cfg.tune.cursor_cap_ms);

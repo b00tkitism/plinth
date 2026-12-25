@@ -242,18 +242,23 @@ impl TransferView {
     }
 }
 
-/// Lowest match index among the group's learners in other DCs than
-/// `home` (the leader's: standby copies, the log is kept for them), on the
-/// leader only. Read replicas (learners in the leader's DC) hold nothing
-/// back: one behind the trim gets a snapshot.
-pub(crate) fn learner_match(raw: &Raw, group: GroupId, home: Option<DcId>) -> Option<LogIndex> {
+/// The standbys of the group, on the leader only: its learners in other DCs
+/// than `home` (the leader's), each with the last entry it is known to hold,
+/// lowest id first. Read replicas (learners in the leader's DC) are none.
+pub(crate) fn standbys(raw: &Raw, group: GroupId, home: Option<DcId>) -> Vec<(NodeId, LogIndex)> {
     if raw.raft.state != StateRole::Leader {
-        return None;
+        return Vec::new();
     }
     let prs = raw.raft.prs();
-    let mut ids: Vec<u64> = prs.conf().learners().iter().copied().filter(|id| from_raft(group, *id).dc() != home).collect();
-    ids.sort_unstable();
-    ids.iter().filter_map(|id| prs.get(*id)).map(|p| LogIndex(p.matched)).min()
+    let far = prs.conf().learners().iter().map(|id| (*id, from_raft(group, *id))).filter(|(_, node)| node.dc() != home);
+    let mut all: Vec<(NodeId, LogIndex)> = far.filter_map(|(id, node)| Some((node, LogIndex(prs.get(id)?.matched)))).collect();
+    all.sort_unstable();
+    all
+}
+
+/// Lowest match index among the standbys.
+fn learner_match(raw: &Raw, group: GroupId, home: Option<DcId>) -> Option<LogIndex> {
+    standbys(raw, group, home).into_iter().map(|(_, matched)| matched).min()
 }
 
 /// True if `from` may ask the leader (in DC `home`) of `group` for a read

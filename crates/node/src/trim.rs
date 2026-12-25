@@ -7,7 +7,7 @@
 //! far as learners and cursors allow.
 
 use plinth_core::control::Uploaded;
-use plinth_core::{DcId, LogIndex};
+use plinth_core::{DcId, LogIndex, Mono, NodeId};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Most files tracked. Trims forget older entries, so this is only reached
@@ -137,6 +137,56 @@ fn stored(dcs: &BTreeSet<DcId>, home: DcId, need_backup: bool) -> bool {
     dcs.contains(&home) && (!need_backup || dcs.iter().any(|d| *d != home))
 }
 
+/// The standbys that lack entries of the leader, and whether its log is still
+/// kept for them.
+#[derive(Default)]
+pub(crate) struct Standbys {
+    behind: Vec<Behind>,
+}
+
+struct Behind {
+    node: NodeId,
+    /// The last entry it took, and since when that is so.
+    matched: LogIndex,
+    since: Mono,
+    let_go: bool,
+}
+
+impl Standbys {
+    /// Look at `all` standbys, each with the last entry it holds, again; the
+    /// leader's log ends at `last`. One that lacks entries and took none for
+    /// `wait_ms` is let go, until it takes one. Returns those whose state
+    /// changed, and whether the log is kept for them now.
+    pub fn look(&mut self, all: &[(NodeId, LogIndex)], last: LogIndex, wait_ms: u64, now: Mono) -> Vec<(NodeId, bool)> {
+        let mut changed = Vec::new();
+        self.behind.retain(|b| {
+            let holds = all.iter().find(|(node, _)| *node == b.node).map(|(_, matched)| *matched);
+            let stays = holds == Some(b.matched) && b.matched < last;
+            if !stays && b.let_go && holds.is_some() {
+                changed.push((b.node, true));
+            }
+            stays
+        });
+        for (node, matched) in all.iter().copied().filter(|(_, m)| *m < last) {
+            let at = self.behind.iter().position(|b| b.node == node).unwrap_or_else(|| {
+                self.behind.push(Behind { node, matched, since: now, let_go: false });
+                self.behind.len() - 1
+            });
+            let b = &mut self.behind[at];
+            if !b.let_go && now >= b.since.plus_ms(wait_ms) {
+                b.let_go = true;
+                changed.push((node, false));
+            }
+        }
+        changed
+    }
+
+    /// Whether the log is kept for standby `node`.
+    pub fn holds(&self, node: NodeId) -> bool {
+        !self.behind.iter().any(|b| b.node == node && b.let_go)
+    }
+}
+
 /// Where to trim, or `None` if nothing new may be dropped.
 ///
 /// `below` is the first index kept: at most one past the snapshot, and no
@@ -190,6 +240,33 @@ mod tests {
         assert_eq!(t.safe_snapshot(HOME, true), Some(LogIndex(10)));
         t.proposed(LogIndex(11));
         assert_eq!(t.safe_snapshot(HOME, false), Some(LogIndex(10)), "the part is kept with its snapshot");
+    }
+
+    #[test]
+    fn a_standby_that_takes_nothing_is_let_go_until_it_takes_an_entry() {
+        const WAIT: u64 = 1_000;
+        let (a, b) = (NodeId(7), NodeId(8));
+        let ms = |n: u64| Mono(n * 1_000_000);
+        let mut s = Standbys::default();
+        let look = |s: &mut Standbys, at: u64, a_has: u64, b_has: u64, last: u64| {
+            let changed = s.look(&[(a, LogIndex(a_has)), (b, LogIndex(b_has))], LogIndex(last), WAIT, ms(at));
+            (changed, s.holds(a), s.holds(b))
+        };
+        assert_eq!(look(&mut s, 0, 5, 5, 5), (vec![], true, true));
+        // No write for long: `a` is dark, and lacks nothing.
+        assert_eq!(look(&mut s, 9_000, 5, 5, 5), (vec![], true, true));
+        assert_eq!(look(&mut s, 9_001, 5, 5, 6), (vec![], true, true));
+        // `b` is slow, not dark.
+        assert_eq!(look(&mut s, 10_000, 5, 6, 9), (vec![], true, true));
+        assert_eq!(look(&mut s, 10_001, 5, 6, 9), (vec![(a, false)], false, true));
+        assert_eq!(look(&mut s, 10_999, 5, 8, 9), (vec![], false, true));
+        // It takes a snapshot, and is dark again.
+        assert_eq!(look(&mut s, 11_000, 8, 9, 9), (vec![(a, true)], true, true));
+        assert_eq!(look(&mut s, 11_999, 8, 9, 9), (vec![], true, true));
+        assert_eq!(look(&mut s, 12_000, 8, 9, 9), (vec![(a, false)], false, true));
+        // Removed from the group, and added again later.
+        assert_eq!(s.look(&[], LogIndex(9), WAIT, ms(12_001)), vec![]);
+        assert!(s.holds(a));
     }
 
     #[test]

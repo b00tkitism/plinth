@@ -262,7 +262,8 @@ pub struct Tune {
     // are folded into blocks.
     /// Warm window on local disk.
     pub warm_window_ms: u64,
-    /// Change-stream cursor cap.
+    /// How long a change-stream cursor that does not move, or a copy in another
+    /// DC that takes no entries, holds back the trimming of the log.
     pub cursor_cap_ms: u64,
     /// Admission budget (predicted queue wait).
     pub admission_budget_ms: u64,
