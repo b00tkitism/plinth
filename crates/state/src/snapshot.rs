@@ -36,7 +36,7 @@
 use std::io::{Read, Write};
 
 use plinth_core::config::{FollowerApply, GroupTune};
-use plinth_core::{GroupId, Key, LogIndex, VShardId};
+use plinth_core::{DcId, DirEpoch, GroupId, Key, LeftKey, LogIndex, VShardId};
 use plinth_wire::DecodeError;
 
 use crate::cache::{Evict, SnapFileId};
@@ -62,7 +62,8 @@ const KIND_DELTA: u8 = 0;
 /// Written by `merge_files`: every key.
 const KIND_BASE: u8 = 1;
 /// Written by `regroup_file`: every key, of a group restored from another
-/// group's chain; the header ends with that group.
+/// group's chain; the header ends with that group and the keys it let go
+/// since (`Origin`).
 const KIND_RESTORED: u8 = 2;
 
 // ----- record payloads -------------------------------------------------------
@@ -179,7 +180,13 @@ fn header_record(kind: u8, h: Header) -> Vec<u8> {
     put_index(&mut out, h.index);
     put_u64(&mut out, h.term);
     if let Some(from) = h.from {
-        put_u64(&mut out, from.0);
+        put_u64(&mut out, from.group.0);
+        put_len(&mut out, from.left.len());
+        for l in &from.left {
+            put_key(&mut out, l.key);
+            put_u16(&mut out, l.dc.0);
+            put_u64(&mut out, l.epoch.0);
+        }
     }
     out
 }
@@ -190,8 +197,18 @@ fn base_header_record(h: Header) -> Vec<u8> {
     header_record(if h.from.is_some() { KIND_RESTORED } else { KIND_BASE }, Header { since: LogIndex(0), ..h })
 }
 
+/// The group a restored base was made from.
+#[derive(Clone)]
+pub struct Origin {
+    /// That group. It wrote the side part at the base's index.
+    pub group: GroupId,
+    /// Keys that moved home to another DC. It may have let them go after the
+    /// base's index: then the restored group does (`State::adopt`).
+    pub left: Vec<LeftKey>,
+}
+
 /// What a header names: the group, and the file's changes `(since, index]`.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Header {
     group: GroupId,
     since: LogIndex,
@@ -199,15 +216,14 @@ struct Header {
     /// The term of the log's entry at `index`: a log with it there holds
     /// the same entries up to there.
     term: u64,
-    /// A restored base: the group whose chain it was made from (it wrote
-    /// the side part at `index`).
-    from: Option<GroupId>,
+    /// A restored base: what it was made from.
+    from: Option<Origin>,
 }
 
 /// Refuse a file that would not continue a chain covering every change:
 /// the first must start at 0, a later one at or below the index `last`
 /// the files before it cover (see the module doc).
-fn chain_check(last: Option<LogIndex>, h: Header) -> Result<(), DecodeError> {
+fn chain_check(last: Option<LogIndex>, h: &Header) -> Result<(), DecodeError> {
     match last {
         None if h.since != LogIndex(0) => Err(DecodeError::Invalid("snapshot chain does not start with a whole state")),
         Some(last) if h.index < last => Err(DecodeError::Invalid("snapshot older than the previous one")),
@@ -233,7 +249,7 @@ fn parse_header(d: &mut Dec<'_>) -> Result<Header, DecodeError> {
     }
     let mut h = Header { group: GroupId(d.u64()?), since: get_index(d)?, index: get_index(d)?, term: d.u64()?, from: None };
     if kind == KIND_RESTORED {
-        h.from = Some(GroupId(d.u64()?));
+        h.from = Some(parse_origin(d)?);
         if h.since != LogIndex(0) {
             return Err(DecodeError::Invalid("a restored base must hold every key"));
         }
@@ -242,6 +258,13 @@ fn parse_header(d: &mut Dec<'_>) -> Result<Header, DecodeError> {
         return Err(DecodeError::Invalid("snapshot starts after its index"));
     }
     Ok(h)
+}
+
+fn parse_origin(d: &mut Dec<'_>) -> Result<Origin, DecodeError> {
+    let group = GroupId(d.u64()?);
+    let n = d.len("keys let go", 19)?;
+    let left = (0..n).map(|_| Ok(LeftKey { key: get_key(d)?, dc: DcId(d.u16()?), epoch: DirEpoch(d.u64()?) })).collect::<Result<_, DecodeError>>()?;
+    Ok(Origin { group, left })
 }
 
 // ----- engine side -------------------------------------------------------------
@@ -281,7 +304,7 @@ pub struct RestoreRun {
     pub side_seen: bool,
     /// The group the last file read was restored from: the side part
     /// after it is that group's.
-    pub side_from: Option<GroupId>,
+    pub side_from: Option<Origin>,
     /// `Unit::EVICT` on: files come newest first (`restore_open`).
     newest_first: NewestFirst,
 }
@@ -602,7 +625,7 @@ impl<E: ShellEngine> State<E> {
                     return Err(DecodeError::Invalid("side part out of place"));
                 }
                 let (group, index) = E::side_header(d)?;
-                let ours = group == self.sh.group || Some(group) == r.side_from;
+                let ours = group == self.sh.group || r.side_from.as_ref().is_some_and(|o| o.group == group);
                 if !ours || Some(index) != r.last_end {
                     return Err(DecodeError::Invalid("side part of another snapshot"));
                 }
@@ -651,7 +674,7 @@ impl<E: ShellEngine> State<E> {
                     if h.group != self.sh.group {
                         return Err(DecodeError::Invalid("snapshot of another group"));
                     }
-                    chain_check(self.sh.restore.last_end, h)?;
+                    chain_check(self.sh.restore.last_end, &h)?;
                     if h.since == LogIndex(0) && self.sh.restore.last_end.is_some() {
                         // A file holding every key replaces the files before
                         // it: it has no tombstone for a key removed in between.
@@ -702,11 +725,12 @@ impl<E: ShellEngine> State<E> {
             return Err(format!("snapshot covers {:?}, expected {}", self.sh.restore.last_end, index.0));
         }
         self.sh.applied = index;
-        if let Some(from) = self.sh.restore.side_from.filter(|g| *g != self.sh.group) {
+        if let Some(from) = self.sh.restore.side_from.take().filter(|o| o.group != self.sh.group) {
             // A restored base: its history is the old group's up to here,
-            // and its streams until `StreamEpoch::Adopt`.
-            self.sh.feed_history.restored_from(from, index);
-            self.sh.outbox.me.1 = from;
+            // and its streams and keys until `StreamEpoch::Adopt`.
+            self.sh.feed_history.restored_from(from.group, index);
+            self.sh.outbox.me.1 = from.group;
+            self.sh.left = from.left;
         }
         self.eng.restored(&mut self.sh);
         self.sh.outbox.recount(self.sh.group_tune.outbox_cap_per_dst as usize);
@@ -859,7 +883,7 @@ fn walk_newest(base: &mut dyn Read, deltas: &mut [&mut dyn Read], each: &mut dyn
             return Err(invalid("snapshots of different groups"));
         }
         // A base holds every key: the chain must cover every change.
-        chain_check(group.map(|_| index), h).map_err(bad)?;
+        chain_check(group.map(|_| index), &h).map_err(bad)?;
         if h.since == LogIndex(0) {
             start = i;
         }
@@ -909,13 +933,14 @@ fn pick<'a>(deltas: &'a mut [&mut dyn Read], i: usize) -> std::io::Result<&'a mu
 /// 1-voter group restored from G's chain: the same records under a header
 /// naming `to` and G (or the group G itself was restored from, if G has
 /// written no snapshot since: the side part at that index is still that
-/// group's). Refused for a delta. Checks every record on the way.
-pub(crate) fn regroup_file(base: &mut dyn Read, to: GroupId, out: &mut dyn Write) -> std::io::Result<()> {
+/// group's), and `left`, the keys that moved home to other DCs. Refused for a
+/// delta. Checks every record on the way.
+pub(crate) fn regroup_file(base: &mut dyn Read, to: GroupId, left: &[LeftKey], out: &mut dyn Write) -> std::io::Result<()> {
     let h = read_header(base)?;
     if h.since != LogIndex(0) {
         return Err(invalid("only a whole state can be restored under another group"));
     }
-    let from = h.from.unwrap_or(h.group);
+    let from = Origin { group: h.from.as_ref().map_or(h.group, |o| o.group), left: left.to_vec() };
     let mut buf = Vec::new();
     put_record(&mut buf, &base_header_record(Header { group: to, from: Some(from), ..h }));
     out.write_all(&buf)?;
@@ -992,12 +1017,24 @@ mod tests {
     }
 
     #[test]
+    fn a_restored_bases_header_names_its_origin() {
+        let left = vec![LeftKey { key: Key { kind: 1, id: u64::MAX }, dc: DcId::MAX, epoch: DirEpoch(4) }, LeftKey { key: Key::new(0, 2), dc: DcId(2), epoch: DirEpoch(1) }];
+        let from = Some(Origin { group: GroupId(7), left: left.clone() });
+        let rec = base_header_record(Header { from, ..header(0, 9) });
+        let mut d = Dec::new(&rec[1..]);
+        let h = parse_header(&mut d).unwrap();
+        d.finish().unwrap();
+        assert!(h.from.is_some_and(|o| o.group == GroupId(7) && o.left == left));
+        assert!(parse_header(&mut Dec::new(&rec[1..rec.len() - 1])).is_err());
+    }
+
+    #[test]
     fn a_chain_starts_whole_and_has_no_gap() {
-        assert!(chain_check(None, header(0, 5)).is_ok());
-        assert!(chain_check(None, header(3, 5)).is_err(), "a delta first");
-        assert!(chain_check(Some(LogIndex(5)), header(5, 8)).is_ok());
-        assert!(chain_check(Some(LogIndex(5)), header(2, 8)).is_ok(), "overlapping lineages");
-        assert!(chain_check(Some(LogIndex(5)), header(6, 8)).is_err(), "a gap");
-        assert!(chain_check(Some(LogIndex(5)), header(0, 4)).is_err(), "older");
+        assert!(chain_check(None, &header(0, 5)).is_ok());
+        assert!(chain_check(None, &header(3, 5)).is_err(), "a delta first");
+        assert!(chain_check(Some(LogIndex(5)), &header(5, 8)).is_ok());
+        assert!(chain_check(Some(LogIndex(5)), &header(2, 8)).is_ok(), "overlapping lineages");
+        assert!(chain_check(Some(LogIndex(5)), &header(6, 8)).is_err(), "a gap");
+        assert!(chain_check(Some(LogIndex(5)), &header(0, 4)).is_err(), "older");
     }
 }

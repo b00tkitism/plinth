@@ -24,7 +24,7 @@ use plinth_core::control::{Admin, AdminError, BlockLimits, FromEngine, GroupStat
 use plinth_core::io::{Input, Listener};
 use plinth_core::limits::CLIENT_FRAME_MAX;
 use crate::crash::Point;
-use plinth_core::{Key, DcId, DirEpoch, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, NodeId};
+use plinth_core::{Key, DcId, DirEpoch, GroupId, LeftKey, LogIndex, LogTime, MapEpoch, MoveUnit, NodeId};
 use plinth_core::cold::FileId;
 use plinth_wire::{frame_into, FrameReader};
 use rand::Rng;
@@ -427,8 +427,10 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 }
                 // As `Action::FindMove`.
                 for (group, (unit, epoch)) in list.iter().flat_map(|s| s.frozen.iter().map(move |f| (s.group, *f))) {
-                    if self.moving.as_ref().is_none_or(|m| m.unit != unit) {
-                        self.note(format!("{unit:?} is frozen in group {} for a move that is over: served again", group.0));
+                    let dc = self.node_dc(i);
+                    let left = matches!(unit, MoveUnit::Key(key) if self.left.contains_key(&(dc, key)));
+                    if !left && self.moving.as_ref().is_none_or(|m| m.unit != unit) {
+                        self.note(format!("{unit:?} is frozen in group {} for a move that was undone: served again", group.0));
                         self.helper_send(i, &ToEngine::Admin(Admin::Unfreeze { group, unit, epoch }));
                     }
                 }
@@ -1827,6 +1829,12 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 }
             }
             Stage::Release => {
+                if let MoveUnit::Key(key) = unit {
+                    // As `HomeMover::note_left`. The note of a key that came
+                    // home is dropped by the planner.
+                    self.left.insert((src_dc, key), LeftKey { key, dc: dst_dc, epoch: DirEpoch(epoch + 1) });
+                    self.left.remove(&(dst_dc, key));
+                }
                 // As `HomeMover::release`: a restored source may serve the key.
                 let heir = self.restored_as(from);
                 let again = heir != from && matches!(unit, MoveUnit::Key(_));
@@ -1939,6 +1947,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         m.epoch += 1;
         let (unit, dc, epoch) = (m.unit, m.src_dc, m.epoch + 1);
         if let MoveUnit::Key(b) = unit {
+            self.left.remove(&(dc, b));
             self.homes.insert(b, (dc, DirEpoch(epoch)));
             self.note(format!("directory {b:?} back to DC{} epoch {epoch} (its group was lost)", dc.0));
         }
@@ -2215,8 +2224,10 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let newest = self.newest_snapshot(from).ok_or_else(|| format!("group {} has no snapshot: nothing to restore from", from.0))?;
         let (index, merged) = self.base_at(from, newest)?;
         let end = plinth_state::snapfile::end(&mut merged.as_slice()).map_err(|e| format!("group {}'s snapshot at {}: {e}", from.0, index.0))?;
+        let home = self.group_dc.get(&from).copied().unwrap_or(DcId(1));
+        let left: Vec<LeftKey> = self.left.iter().filter(|((dc, _), _)| *dc == home).map(|(_, l)| *l).collect();
         let mut base = Vec::new();
-        plinth_state::snapfile::regroup(&mut merged.as_slice(), to, &mut base).map_err(|e| format!("regroup of group {}'s snapshot at {}: {e}", from.0, index.0))?;
+        plinth_state::snapfile::regroup(&mut merged.as_slice(), to, &left, &mut base).map_err(|e| format!("regroup of group {}'s snapshot at {}: {e}", from.0, index.0))?;
         self.s3.insert(object_key::<E>(to, &Uploaded::Snapshot { index }, 0), base);
         let side = side_prefix(from, index);
         let part = self.s3.range(side.clone()..).next().filter(|(k, _)| k.starts_with(&side)).map(|(k, v)| (k[side.len()..].to_string(), v.clone()));

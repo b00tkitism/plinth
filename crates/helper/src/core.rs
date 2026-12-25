@@ -124,8 +124,8 @@ pub enum CoreEvent {
         /// The groups of files it lacked that S3 lost (`jobs::Unread`).
         lost: BTreeSet<GroupId>,
     },
-    /// The move `epoch` a key is frozen for is over (`Action::FindMove`).
-    MoveOver {
+    /// The move `epoch` a key is frozen for was undone (`Action::FindMove`).
+    MoveUndone {
         /// Group.
         group: GroupId,
         /// The key.
@@ -217,9 +217,9 @@ pub struct FetchJob {
 pub enum Action {
     /// Send to the engine.
     ToEngine(ToEngine),
-    /// Look whether the move a key is frozen for is recorded still
-    /// (`moves/`): `CoreEvent::MoveOver` if not. A move is recorded before it
-    /// freezes the key, and until its last step is done.
+    /// Look whether the move a key is frozen for was undone: then
+    /// `CoreEvent::MoveUndone` (`homemove::was_undone`). A move is recorded
+    /// before it freezes the key, and until its last step is done.
     FindMove {
         /// Group.
         group: GroupId,
@@ -541,10 +541,10 @@ impl Core {
             // The step that ended the move is among the writes a restore
             // lost. One of a later move freezes at a later epoch, and refuses
             // this one.
-            CoreEvent::MoveOver { group, unit, epoch } => {
+            CoreEvent::MoveUndone { group, unit, epoch } => {
                 let unfreeze = Admin::Unfreeze { group, unit, epoch };
                 vec![
-                    Action::Log(format!("ALARM: {} was frozen in group {} for a move that is over; served again", unit_name(unit), group.0)),
+                    Action::Log(format!("ALARM: {} was frozen in group {} for a move that was undone; served again", unit_name(unit), group.0)),
                     Action::ToEngine(ToEngine::Admin(unfreeze)),
                 ]
             }
@@ -1628,16 +1628,16 @@ mod tests {
         assert_eq!(k, "move/1/v4/x-10-11");
     }
 
-    /// A key frozen for a move whose record is gone is served again. While it
-    /// is there, the mover ends the move.
+    /// A key frozen for a move that was undone is served again. While the move
+    /// is recorded, the mover ends it.
     #[test]
-    fn a_key_whose_move_is_over_is_served_again() {
+    fn a_key_whose_move_was_undone_is_served_again() {
         let mut c = core();
         let (group, unit) = (GroupId(1), MoveUnit::Key(Key::new(0, 7)));
         let status = GroupStatus { role: Role::Leader, frozen: vec![(unit, 3)], ..keeper_status() };
         let out = c.handle(CoreEvent::Engine(FromEngine::Status(vec![status.clone()])));
         assert_eq!(out, vec![Action::FindMove { group: status.group, unit, epoch: 3 }, Action::Statuses(vec![status])]);
-        let out = c.handle(CoreEvent::MoveOver { group, unit, epoch: 3 });
+        let out = c.handle(CoreEvent::MoveUndone { group, unit, epoch: 3 });
         assert_eq!(out.last(), Some(&Action::ToEngine(ToEngine::Admin(Admin::Unfreeze { group, unit, epoch: 3 }))));
     }
 

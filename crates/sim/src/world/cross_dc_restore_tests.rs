@@ -243,6 +243,46 @@ fn held_at_the_snapshot() {
     assert_eq!((left, right), (start / 2 - 3, start / 2 + 3 + 3), "lost\n{tail}");
 }
 
+/// Key `a` moves home from G to D after G's snapshot S, and G is lost. What
+/// still comes for it to its old home, G2 now, goes on to D: G2 has a copy of
+/// it from S, which must take nothing. So does a transfer that waited for G
+/// since before the restore.
+#[test]
+fn a_restored_group_takes_nothing_for_a_key_that_left_it() {
+    let mut s = Script::new();
+    let old = (0..2).find(|i| s.until(10_000, |w| serves(w, *i, G))).expect("G serves on DC 1");
+    let new = 1 - old;
+    assert!(s.until(10_000, |w| serves(w, 2, D) || serves(w, 3, D)), "D serves");
+    let keys = s.w.keys();
+    let a = *keys.iter().find(|k| s.w.home_of(**k) == DcId(1)).expect("a key of DC 1");
+    let b = *keys.iter().find(|k| s.w.home_of(**k) == DcId(2)).expect("a key of DC 2");
+    let to_old_home = KvRequest::Transfer { from: b, to: KeyAt { key: a, dc: DcId(1) }, amount: 1 };
+    s.done(KvRequest::Put { key: a, value: 1, if_version: None });
+    s.done(KvRequest::Put { key: b, value: 1, if_version: None });
+    s.done(to_old_home.clone());
+    s.run_ms(2_000);
+    let at = applied(&s.w, old);
+    assert!(s.until(2 * SNAPSHOT_MS, |w| w.newest_snapshot(G).is_some_and(|i| i.0 >= at)), "no snapshot S");
+    let snap = s.w.newest_snapshot(G).unwrap();
+
+    // The mover gives some moves up on purpose.
+    while s.w.home_of(a) == DcId(1) {
+        let epoch = s.w.homes[&a].1 .0;
+        s.w.begin_move(MoveUnit::Key(a), (DcId(1), DcId(2)), (G, D), epoch, false);
+        assert!(s.until(6_000, |w| w.moving.is_none()), "the move did not end");
+    }
+    assert_eq!(s.balance(a), 101, "at its new home");
+    assert_eq!(s.w.newest_snapshot(G), Some(snap), "a newer snapshot landed: S would know that the key left");
+    s.w.crash(old, false);
+    s.w.queue.retain(|Reverse(e)| !matches!(e.event, Event::Restart { node } if node == old));
+    s.done(to_old_home.clone());
+    let g2 = s.w.restore_group(G, new).expect("no other restore");
+    assert!(s.until(120_000, |w| w.restoring.is_none() && serves(w, new, g2)), "the restore did not end");
+    s.done(to_old_home);
+    s.run_ms(15_000);
+    assert_eq!(s.balance(a), 103, "both transfers went on to the key's home");
+}
+
 /// G opens its first stream to D after its snapshot S, and D applies three
 /// entries of it. G2, restored from S, knows no such stream and numbers its
 /// own first entries from 1 too: D takes them as new ones, not as the three

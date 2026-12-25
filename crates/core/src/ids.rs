@@ -188,6 +188,18 @@ pub struct KeyAt {
     pub dc: DcId,
 }
 
+/// A key whose home moved from this DC to another. A group restored from
+/// before it let the key go has to let it go again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeftKey {
+    /// The key.
+    pub key: Key,
+    /// The DC it moved to.
+    pub dc: DcId,
+    /// The directory epoch of that move.
+    pub epoch: DirEpoch,
+}
+
 /// A unit that can be frozen, moved and activated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum MoveUnit {

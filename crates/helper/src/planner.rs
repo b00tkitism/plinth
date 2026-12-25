@@ -13,6 +13,9 @@
 //! cluster and carries them out with the existing steps: `TransferLeader`
 //! and the vshard [`Mover`].
 //!
+//! It also drops the notes of keys whose home left the DC, once no restore
+//! can bring one back (`Driver::settle_left`).
+//!
 //! One planner runs per DC: helpers with `[planner] enabled` compete for a
 //! lock in etcd (`<root>planner`) holding the holder and an expiry, renewed
 //! every round and before each action of a round (`Coord` has no leases).
@@ -25,14 +28,15 @@
 use crate::cluster::{self, each_within, Cluster, STATUS_WAIT};
 use crate::config::PlannerConfig;
 use crate::coord::Coord;
+use crate::homemove::{left_keys, LET_GO, SERVED_AGAIN};
 use crate::mover::{Mover, Outcome};
 use crate::restore::{self, Detector, Lost};
-use plinth_directory::keys::{group_value, node_key, parse_group_value, parse_rescue_value, parse_restore_value, rescue_value, EtcdKeys, GroupMembers, MoveIntent, Rescue};
+use plinth_directory::keys::{group_value, left_value, node_key, parse_group_value, parse_rescue_value, parse_restore_value, rescue_value, unit_name, EtcdKeys, GroupMembers, MoveIntent, Rescue};
 use plinth_directory::ClusterView;
 use plinth_core::config::Voters;
 use plinth_core::control::{Admin, GroupStatus, Members, Role};
 use plinth_core::copies::{self, add_pairs, Copies, CopyStep, EngineView, Placement, Presence};
-use plinth_core::{DcId, GroupId, LogIndex, MoveUnit, NodeId, VShardId};
+use plinth_core::{DcId, GroupId, Key, LeftKey, LogIndex, MoveUnit, NodeId, VShardId};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
@@ -815,11 +819,11 @@ pub async fn change_members<C: Cluster, K: Coord>(mover: &Mover<C, K>, g: GroupI
 
 /// B5: move `v` into a group of its own. A group of the view that owns no
 /// vshard (left by an earlier attempt) is started again and reused if every
-/// voter's helper is registered and the start works; otherwise a new group
-/// is created on the emptiest engines. An empty group that cannot start (a
-/// voter is gone) is skipped, so it never blocks B5. Group ids are
-/// recorded before their start (`create_groups`) so an id is never given
-/// twice: an engine answers `CreateGroup` of a group it has as done.
+/// voter's helper is registered, its engine takes new groups and the start
+/// works; otherwise a new group is created on the emptiest engines. An empty
+/// group that cannot start (a voter is gone) is skipped, so it never blocks
+/// B5. Group ids are recorded before their start (`create_groups`) so an id is
+/// never given twice: an engine answers `CreateGroup` of a group it has as done.
 pub async fn dedicate<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, v: VShardId, voters: Voters, deadline: Instant) -> Result<GroupId, String> {
     let from = view.group_of(v).ok_or_else(|| format!("vshard {} is not assigned", v.0))?;
     let mut owned: BTreeMap<GroupId, usize> = BTreeMap::new();
@@ -829,9 +833,12 @@ pub async fn dedicate<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterV
     if owned.get(&from).copied().unwrap_or(0) < 2 {
         return Err(format!("vshard {} is already alone in group {}", v.0, from.0));
     }
-    let live = |m: &GroupMembers| !m.voters.is_empty() && m.voters.iter().all(|n| view.helpers.contains_key(n));
+    // A restore under way starts its new group itself, from a snapshot.
+    let restoring: BTreeSet<GroupId> = view.restores.values().filter(|r| !r.done).map(|r| r.to).collect();
+    let open = |n: &NodeId| view.helpers.contains_key(n) && !view.closed(*n);
+    let live = |m: &GroupMembers| !m.voters.is_empty() && m.voters.iter().all(open);
     let mut to = None;
-    for (g, m) in view.groups.iter().filter(|(g, m)| !owned.contains_key(*g) && live(m)) {
+    for (g, m) in view.groups.iter().filter(|(g, m)| !owned.contains_key(*g) && !restoring.contains(*g) && live(m)) {
         match start_group(mover, *g, m, deadline).await {
             Ok(()) => {
                 to = Some(*g);
@@ -848,6 +855,17 @@ pub async fn dedicate<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterV
         Outcome::Moved(_) => Ok(to),
         Outcome::Aborted(_) => Err(format!("move of vshard {} to group {} aborted; the empty group is reused next time", v.0, to.0)),
     }
+}
+
+/// What a planner found out about a key whose home left the DC
+/// ([`Driver::settle_left`]).
+struct Left {
+    note: LeftKey,
+    /// The group that let it go. A restore, or a move of its vshard, makes it
+    /// another's.
+    group: GroupId,
+    /// A place in that group's log after that, once it is known.
+    by: Option<LogIndex>,
 }
 
 /// Reads the cluster, plans and acts; one per DC holds the lock.
@@ -880,13 +898,15 @@ pub struct Driver<C, K> {
     /// Vshards whose move is still recorded because a step failed: tried
     /// again every round.
     unfinished: BTreeSet<VShardId>,
+    /// The keys noted as gone from this DC, as far as this driver knows.
+    left: BTreeMap<Key, Left>,
 }
 
 impl<C: Cluster, K: Coord> Driver<C, K> {
     /// A driver that has not taken the lock yet.
     pub fn new(mover: Mover<C, K>, view: watch::Receiver<Arc<ClusterView>>, me: NodeId, cfg: PlannerConfig) -> Self {
         let planner = Planner::new(cfg.clone(), 0);
-        Self { mover, view, me, wait_on_takeover: true, clock: steady_ms, restored: 0, cfg, planner, detector: Detector::default(), silent: Silent::default(), alarmed_at: 0, held: false, lock_seen: None, unfinished: BTreeSet::new() }
+        Self { mover, view, me, wait_on_takeover: true, clock: steady_ms, restored: 0, cfg, planner, detector: Detector::default(), silent: Silent::default(), alarmed_at: 0, held: false, lock_seen: None, unfinished: BTreeSet::new(), left: BTreeMap::new() }
     }
 
     /// Take or renew the planner lock. False if another planner holds it;
@@ -928,7 +948,9 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     /// nothing when another planner holds the lock.
     pub async fn round(&mut self, now_ms: u64) -> Result<Vec<String>, String> {
         let mut log = Vec::new();
-        if !self.hold_lock(now_ms).await? {
+        // Etcd's view is not read yet (this node is in it once it is): nothing
+        // is known of the groups, nor which were restored as others.
+        if self.view.borrow().helpers.is_empty() || !self.hold_lock(now_ms).await? {
             return Ok(log);
         }
         if !self.held {
@@ -951,6 +973,9 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         let nodes = self.mover.cluster.nodes();
         let answers = each_within(STATUS_WAIT, nodes.iter().map(|n| self.mover.cluster.status_of(*n))).await;
         let statuses: Vec<_> = nodes.into_iter().zip(answers).filter_map(|(n, a)| Some((n, a?.ok()?))).collect();
+        if let Err(e) = self.settle_left(&view, &statuses, &mut log).await {
+            log.push(format!("the keys that left this DC: {e}"));
+        }
         let mut busy = self.moving().await?;
         if self.cfg.voters == Voters::THREE {
             let unrecorded = unrecorded(&view, &statuses);
@@ -1097,6 +1122,59 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         Ok(())
     }
 
+    /// See to the keys whose home left this DC (`HomeMover::note_left`). A
+    /// group restored from an older copy may have one again: it lets the key
+    /// go. The note goes once no such copy can come back: a restore starts
+    /// from the newest stored snapshot, and a leader's log begins after one.
+    async fn settle_left(&mut self, view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)], log: &mut Vec<String>) -> Result<(), String> {
+        let notes = left_keys(&self.mover.map, &self.mover.keys).await.map_err(|e| e.to_string())?;
+        let mut known = std::mem::take(&mut self.left);
+        if notes.is_empty() {
+            return Ok(());
+        }
+        // Whoever moves one now ends that first.
+        let moving: BTreeSet<MoveUnit> = self.intents().await?.iter().map(|i| i.unit).collect();
+        for note in notes {
+            let Some((group, _)) = view.map.get(&note.key.vshard()).copied() else { continue };
+            if moving.contains(&MoveUnit::Key(note.key)) {
+                continue;
+            }
+            let (by, over) = match known.remove(&note.key).filter(|l| (l.note, l.group) == (note, group)) {
+                None => match self.let_go(&note, group, log).await {
+                    Ok(gone) => (None, !gone),
+                    Err(e) => {
+                        log.push(format!("{} left for DC {}, and group {} did not let it go yet: {e}", unit_name(MoveUnit::Key(note.key)), note.dc.0, group.0));
+                        continue;
+                    }
+                },
+                Some(Left { by: None, .. }) => (log_end(statuses, group), false),
+                Some(Left { by: Some(by), .. }) => (Some(by), log_start(statuses, group).is_some_and(|first| first > by)),
+            };
+            if over {
+                self.mover.map.delete_if(&self.mover.keys.left_key(note.key), &left_value(&note)).await.map_err(|e| e.to_string())?;
+            } else {
+                self.left.insert(note.key, Left { note, group, by });
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `group` has let the key of `note` go; it does now if it had
+    /// not. False if the key is home again since.
+    async fn let_go(&self, note: &LeftKey, group: GroupId, log: &mut Vec<String>) -> Result<bool, String> {
+        let (c, unit, epoch) = (&self.mover.cluster, MoveUnit::Key(note.key), note.epoch.0);
+        let freeze = Admin::Freeze { group, unit, epoch };
+        match cluster::ask(c, &c.voters(group), &freeze, &[LET_GO, SERVED_AGAIN], Instant::now()).await? {
+            Some(0) => Ok(true),
+            Some(_) => Ok(false),
+            None => {
+                cluster::step(c, group, &Admin::Release { group, unit, home: note.dc, epoch }, Instant::now()).await?;
+                log.push(format!("{} left for DC {}, but group {} had it from before that: let go again", unit_name(unit), note.dc.0, group.0));
+                Ok(true)
+            }
+        }
+    }
+
     /// Start the groups again whose voters are gone (`restore`): 1-voter
     /// groups the detector finds due, those an operator asked to rescue, and
     /// those a restore record claims but does not mark done (a planner
@@ -1205,6 +1283,22 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     }
 }
 
+/// The end of `group`'s log, as far as any copy that answered knows; `None`
+/// if no leader did.
+fn log_end(statuses: &[(NodeId, Vec<GroupStatus>)], group: GroupId) -> Option<LogIndex> {
+    log_start(statuses, group)?;
+    copies_in(statuses, group).map(|s| s.commit).max()
+}
+
+/// Where the log of `group`'s leader begins: a stored snapshot has all before.
+fn log_start(statuses: &[(NodeId, Vec<GroupStatus>)], group: GroupId) -> Option<LogIndex> {
+    copies_in(statuses, group).filter(|s| s.role == Role::Leader && !s.loading).max_by_key(|s| s.term).map(|s| s.first_index)
+}
+
+fn copies_in(statuses: &[(NodeId, Vec<GroupStatus>)], group: GroupId) -> impl Iterator<Item = &GroupStatus> {
+    statuses.iter().flat_map(|(_, copies)| copies).filter(move |s| s.group == group)
+}
+
 /// The vshard of a vshard move (`homemove` resolves the moves of homes).
 fn vshard_of(i: &MoveIntent) -> Option<VShardId> {
     match i.unit {
@@ -1285,7 +1379,7 @@ pub(crate) mod tests {
     use crate::cluster::fake::FakeCluster;
     use crate::coord::MemCoord;
     use crate::store::lock;
-    use plinth_directory::keys::{intent_value, map_value, parse_group_value, EtcdKeys};
+    use plinth_directory::keys::{intent_value, map_value, parse_group_value, EtcdKeys, RestoreRecord};
     use plinth_core::{DcId, MapEpoch};
 
     fn cfg() -> PlannerConfig {
@@ -2003,6 +2097,36 @@ pub(crate) mod tests {
         assert_eq!(m.map.get(&m.keys.group_key(dc1(6))).await.unwrap(), None, "no new group");
     }
 
+    /// A group the view shows empty is not always free: a restore under way
+    /// fills the one its record names, and nothing new goes to an engine that
+    /// is emptied or whose disk fills up.
+    #[tokio::test]
+    async fn dedicate_leaves_a_group_of_a_restore_and_of_a_closed_engine_alone() {
+        let one_voter = || {
+            let mut c = fake();
+            c.voters.extend([(dc1(1), vec![NodeId(1)]), (dc1(5), vec![NodeId(3)])]);
+            c
+        };
+        let c = one_voter();
+        let (mut restoring, mut restored, mut emptied, mut filling) = (view_for(&c), view_for(&c), view_for(&c), view_for(&c));
+        let mut record = RestoreRecord { to: dc1(5), node: NodeId(3), gone: vec![NodeId(9)], at_ms: 1, end: None, done: false, replaces: None };
+        restoring.restores.insert(dc1(9), record.clone());
+        record.done = true;
+        restored.restores.insert(dc1(9), record);
+        emptied.drains.insert(NodeId(3), String::new());
+        filling.space.insert(NodeId(3), "low".into());
+        for (name, view, to) in [("restoring", restoring, 6), ("restored", restored, 5), ("emptied", emptied, 6), ("filling", filling, 6)] {
+            let mut c = one_voter();
+            c.voters.insert(dc1(6), vec![NodeId(4)]);
+            lock(&c.leader).extend([(dc1(5), NodeId(3)), (dc1(6), NodeId(4))]);
+            let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+            put_map(&m, &[(2, 1, 1)]).await;
+            assert_eq!(dedicate(&m, &view, VShardId(2), Voters::ONE, deadline_in(1)).await, Ok(dc1(to)), "{name}");
+            let started: Vec<GroupId> = m.cluster.steps().iter().filter(|a| matches!(a, Admin::CreateGroup { .. })).map(Admin::group).collect();
+            assert_eq!(started, [dc1(to)], "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn change_members_raft_first_then_etcd_and_says_when_they_differ() {
         let mut c = fake();
@@ -2238,6 +2362,124 @@ pub(crate) mod tests {
         d.round(4_000).await.unwrap();
         assert_eq!(d.mover.cluster.steps(), vec![unfreeze, Admin::DropImport { group: dc1(2), unit, epoch: 2 }]);
         assert_eq!(d.mover.map.get(&d.mover.keys.move_key(unit)).await.unwrap(), None, "finished");
+    }
+
+    const GONE: LeftKey = LeftKey { key: Key::new(0, 42), dc: DcId(2), epoch: plinth_core::DirEpoch(4) };
+
+    /// A driver whose etcd notes that key [`GONE`] of group 1 left the DC.
+    async fn with_a_key_gone(c: FakeCluster) -> (watch::Sender<Arc<ClusterView>>, Driver<FakeCluster, MemCoord>) {
+        let mut view = view_for(&c);
+        view.map.insert(GONE.key.vshard(), (dc1(1), MapEpoch(1)));
+        let (tx, rx) = plinth_directory::static_view(view);
+        let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        m.map.put(&m.keys.left_key(GONE.key), &left_value(&GONE)).await.unwrap();
+        (tx, Driver { clock: || 1_000, ..Driver::new(m, rx, NodeId(7), cfg()) })
+    }
+
+    async fn noted(d: &Driver<FakeCluster, MemCoord>) -> bool {
+        !left_keys(&d.mover.map, &d.mover.keys).await.unwrap().is_empty()
+    }
+
+    /// One round with `group`'s log reaching from `first` to `end`.
+    async fn round_at(d: &mut Driver<FakeCluster, MemCoord>, group: u64, first: u64, end: u64) -> Vec<String> {
+        for (n, role) in [(1, Role::Leader), (2, Role::Keeper), (3, Role::Keeper)] {
+            d.mover.cluster.statuses.insert(NodeId(n), vec![GroupStatus { first_index: LogIndex(first), ..status(group, role, 1, end) }]);
+        }
+        d.round(1_000).await.unwrap()
+    }
+
+    fn let_go(group: u64) -> Vec<Admin> {
+        let (group, unit, epoch) = (dc1(group), MoveUnit::Key(GONE.key), 4);
+        vec![Admin::Freeze { group, unit, epoch }, Admin::Release { group, unit, home: DcId(2), epoch }]
+    }
+
+    /// A group restored from an older copy lets a key go whose home left the
+    /// DC. That is noted until a stored snapshot is from after it, whichever
+    /// group has the key's vshard by then.
+    #[tokio::test]
+    async fn a_key_that_left_is_let_go_again_until_no_older_copy_can_come_back() {
+        let mut c = fake();
+        c.voters.insert(dc1(2), vec![NodeId(1), NodeId(2), NodeId(3)]);
+        lock(&c.leader).insert(dc1(2), NodeId(1));
+        let (tx, mut d) = with_a_key_gone(c).await;
+        let intent = MoveIntent { unit: MoveUnit::Key(GONE.key), from: dc1(1), to: GroupId(9), epoch: 3, dcs: Some((DcId(1), DcId(2))), object: None };
+        let record = d.mover.keys.move_key(intent.unit);
+        d.mover.map.put(&record, &intent_value(&intent)).await.unwrap();
+        round_at(&mut d, 1, 1, 100).await;
+        assert!(d.mover.cluster.steps().is_empty(), "its mover is not done with it");
+        d.mover.map.delete(&record).await.unwrap();
+
+        let log = round_at(&mut d, 1, 1, 100).await;
+        assert_eq!(d.mover.cluster.steps(), let_go(1));
+        assert!(log.iter().any(|l| l.starts_with("u42 left for DC 2")), "{log:?}");
+        // Known to be gone at 120: a snapshot up to there has it.
+        for (first, end) in [(110, 120), (120, 130)] {
+            round_at(&mut d, 1, first, end).await;
+            assert!(noted(&d).await, "the log still begins at {first}");
+        }
+        // The vshard goes to another group, whose snapshots do not have it yet.
+        tx.send_modify(|v| {
+            Arc::make_mut(v).map.insert(GONE.key.vshard(), (dc1(2), MapEpoch(2)));
+        });
+        round_at(&mut d, 2, 121, 150).await;
+        round_at(&mut d, 2, 121, 150).await;
+        assert_eq!(d.mover.cluster.steps(), [let_go(1), let_go(2)].concat(), "asked once each");
+        assert!(noted(&d).await);
+        round_at(&mut d, 2, 151, 160).await;
+        assert!(!noted(&d).await);
+        round_at(&mut d, 2, 151, 160).await;
+        assert!(d.left.is_empty());
+    }
+
+    /// A key its group let go already gets no second `Release`, one that came
+    /// home again is noted no more, and one its group cannot let go now is
+    /// tried again.
+    #[tokio::test]
+    async fn what_a_group_says_of_a_key_that_left() {
+        let freeze = let_go(1).remove(0);
+        for (says, noted_after) in [("WrongDc", true), ("Invalid(\"stale freeze: the unit has the move's epoch already\")", false), ("not leader", true)] {
+            let mut c = fake();
+            c.says.push((freeze.clone(), says.into()));
+            let (_tx, mut d) = with_a_key_gone(c).await;
+            let log = round_at(&mut d, 1, 1, 100).await;
+            assert_eq!((d.mover.cluster.steps(), noted(&d).await), (vec![], noted_after), "{says}");
+            let retried = says == "not leader";
+            assert_eq!(log.iter().any(|l| l.contains("did not let it go yet")), retried, "{log:?}");
+            d.mover.cluster.says.clear();
+            round_at(&mut d, 1, 1, 100).await;
+            assert_eq!(d.mover.cluster.steps(), if retried { let_go(1) } else { vec![] }, "{says}");
+        }
+    }
+
+    /// Without its leader's word nobody knows where a group's log ends or
+    /// begins.
+    #[test]
+    fn a_groups_log_is_known_from_its_leader() {
+        let at = |role, term, first, end| GroupStatus { first_index: LogIndex(first), ..status(1, role, term, end) };
+        let all = |copies: &[GroupStatus]| copies.iter().map(|s| (NodeId(1), vec![s.clone()])).collect::<Vec<_>>();
+        let old = all(&[at(Role::Leader, 1, 5, 10), at(Role::Leader, 2, 7, 11), at(Role::Keeper, 2, 9, 12)]);
+        assert_eq!((log_start(&old, dc1(1)), log_end(&old, dc1(1))), (Some(LogIndex(7)), Some(LogIndex(12))));
+        let none = all(&[at(Role::Keeper, 2, 9, 12), GroupStatus { loading: true, ..at(Role::Leader, 2, 9, 12) }]);
+        assert_eq!((log_start(&none, dc1(1)), log_end(&none, dc1(1))), (None, None));
+        assert_eq!(log_end(&old, dc1(2)), None);
+    }
+
+    /// A planner that starts holds the lock its helper had before, and knows
+    /// nothing of the cluster until etcd's view is read: until then it decides
+    /// nothing, also about a move left unfinished.
+    #[tokio::test]
+    async fn a_planner_without_a_view_waits() {
+        let (tx, rx) = plinth_directory::static_view(ClusterView::default());
+        let m = Mover { cluster: fake(), map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        m.map.put(m.keys.planner_lock(), "7 1").await.unwrap();
+        put_map(&m, &[(1, 1, 1)]).await;
+        let left = MoveIntent { unit: MoveUnit::VShard(VShardId(1)), from: dc1(1), to: dc1(2), epoch: 1, dcs: None, object: None };
+        m.map.put(&m.keys.move_key(left.unit), &intent_value(&left)).await.unwrap();
+        let mut d = Driver::new(m, rx, NodeId(7), cfg());
+        assert_eq!(d.round(1_000).await, Ok(vec![]));
+        assert_eq!((d.mover.cluster.steps(), d.mover.read_table().await.unwrap()[&VShardId(1)]), (vec![], (dc1(1), MapEpoch(1))));
+        tx.send_replace(Arc::new(view_for(&d.mover.cluster)));
+        assert!(d.round(2_000).await.unwrap()[0].starts_with("recovered vshard 1"));
     }
 
     /// The lock is renewed before each action; a round whose renewal

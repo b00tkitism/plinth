@@ -382,7 +382,7 @@ fn a_restored_group_keeps_its_old_groups_history() {
     let (base, side) = snapshot(&mut h);
     let at = h.s.applied();
     let mut moved = Vec::new();
-    plinth_state::snapfile::regroup(&mut &base[..], NEW, &mut moved).unwrap();
+    plinth_state::snapfile::regroup(&mut &base[..], NEW, &[], &mut moved).unwrap();
     let mut s = State::new(NEW, DC, &Tune::default());
     s.restore_chunk(&moved).unwrap();
     s.restore_chunk(&side).unwrap();
@@ -450,7 +450,7 @@ fn a_segment_tells_of_the_one_before_it() {
     // A group restored from it.
     let (base, side) = snapshot(&mut h);
     let mut moved = Vec::new();
-    plinth_state::snapfile::regroup(&mut &base[..], NEW, &mut moved).unwrap();
+    plinth_state::snapfile::regroup(&mut &base[..], NEW, &[], &mut moved).unwrap();
     let mut s = State::new(NEW, DC, &Tune::default());
     s.restore_chunk(&moved).unwrap();
     s.restore_chunk(&side).unwrap();

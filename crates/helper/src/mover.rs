@@ -15,7 +15,7 @@ use crate::cluster::{self, Cluster};
 use crate::coord::{Coord, CoordError};
 use crate::files::export_key;
 use crate::restore::{self, Has, NOT_HELD};
-use plinth_directory::keys::{intent_value, map_value, parse_map_value, EtcdKeys, MoveIntent, MAP_TXN_OPS, unit_name};
+use plinth_directory::keys::{intent_value, map_value, parse_group_value, parse_map_value, EtcdKeys, MoveIntent, MAP_TXN_OPS, unit_name};
 use std::collections::BTreeMap;
 use plinth_core::control::Admin;
 use plinth_core::{DcId, GroupId, MapEpoch, MoveUnit, VShardId};
@@ -232,7 +232,7 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
         // the move committed to it: the group it is restored as takes its
         // place at the next epoch, as `restore::take_vshards` does (which may
         // be over: the swap of a slow mover comes at any time).
-        let (source, heir) = (self.cluster.restored_as(from), self.cluster.restored_as(to));
+        let (source, heir) = (self.restored_as(from).await?, self.restored_as(to).await?);
         if heir != to && now == Some((to, next)) {
             let later = (heir, MapEpoch(next.0 + 1));
             now = if self.swap(v, (to, next), later).await? { Some(later) } else { self.read_map(v).await? };
@@ -245,7 +245,7 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
             }
             // Undone; at a later epoch than the move's, its source was restored.
             Some((g, ep)) if (g == from && ep == next) || (g == source && ep > next && (source != from || heir != to)) => {
-                self.undone(intent, ep).await?
+                self.undone(intent, source, ep).await?
             }
             // Its target was.
             Some((g, ep)) if g == heir && heir != to => {
@@ -259,7 +259,7 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
                         if !self.swap(v, (g, ep), (source, back)).await? {
                             return Err(format!("vshard {} changed while its move was resolved", v.0));
                         }
-                        self.undone(intent, back).await?
+                        self.undone(intent, source, back).await?
                     }
                     Restored::Gone => return Err(self.in_no_group(intent).await),
                 }
@@ -275,10 +275,24 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
         Ok(outcome)
     }
 
-    /// The source, or the group restored from it, serves the vshard of an
-    /// undone move again, at `epoch`. A restored one may never have had it.
-    async fn undone(&self, intent: &MoveIntent, epoch: MapEpoch) -> Result<Outcome, String> {
-        let (unit, source) = (intent.unit, self.cluster.restored_as(intent.from));
+    /// The group that is `g` now. The cluster's view may be behind the map
+    /// just read, which names the groups restored since: etcd's group records
+    /// tell the rest.
+    async fn restored_as(&self, g: GroupId) -> Result<GroupId, String> {
+        let mut now = self.cluster.restored_as(g);
+        loop {
+            let record = self.map.get(&self.keys.group_key(now)).await.map_err(|e| e.to_string())?;
+            match record.as_deref().and_then(parse_group_value).and_then(|m| m.restored) {
+                Some(to) => now = to,
+                None => return Ok(now),
+            }
+        }
+    }
+
+    /// `source`, the move's or the group restored from it, serves the vshard of
+    /// an undone move again, at `epoch`. A restored one may never have had it.
+    async fn undone(&self, intent: &MoveIntent, source: GroupId, epoch: MapEpoch) -> Result<Outcome, String> {
+        let unit = intent.unit;
         let unfreeze = Admin::Unfreeze { group: source, unit, epoch: epoch.0 };
         let lost = cluster::ask(&self.cluster, &self.cluster.voters(source), &unfreeze, &[NOT_HELD], self.deadline()).await?.is_some();
         cluster::drop_import(&self.cluster, intent.to, unit, self.dc, epoch.0, self.deadline()).await?;
@@ -344,6 +358,7 @@ mod tests {
     use crate::store::lock;
     use plinth_core::cmd::ObjectRef;
     use plinth_core::NodeId;
+    use plinth_directory::keys::{group_value, GroupMembers};
 
     const V: VShardId = VShardId(7);
     const U: MoveUnit = MoveUnit::VShard(V);
@@ -716,6 +731,30 @@ mod tests {
         assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Moved(MapEpoch(7))))]);
         let release = Admin::Release { group: A, unit: U, home: DcId(1), epoch: 7 };
         assert_eq!(m.cluster.steps(), vec![Admin::Activate { group: C, unit: U, epoch: 7 }, release]);
+    }
+
+    /// A mover whose view of the cluster is behind (its helper just started,
+    /// or knows only the first of two restores) keeps the move of a lost
+    /// target: it ends once the view shows the group that has the vshard.
+    #[tokio::test]
+    async fn a_move_to_a_lost_group_waits_for_a_view_that_is_behind() {
+        let first = GroupId(4);
+        for known in [None, Some(first)] {
+            let mut m = mover();
+            for (old, new) in [(B, first), (first, C)] {
+                let lost = GroupMembers { voters: vec![], learners: vec![], restored: Some(new) };
+                m.map.put(&m.keys.group_key(old), &group_value(&lost)).await.unwrap();
+            }
+            m.cluster.voters.clear();
+            m.cluster.restored.extend(known.map(|g| (B, g)));
+            crashed_at(&m, (3, 8)).await;
+            assert!(m.recover().await[0].1.is_err());
+            assert!(m.map.get(&m.keys.move_key(U)).await.unwrap().is_some(), "kept; known {known:?}");
+            assert_eq!((m.cluster.steps(), map_of(&m).await), (vec![], entry(C, 8)));
+            m.cluster = restored(B).cluster;
+            assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Moved(MapEpoch(8))))]);
+            assert_eq!(m.cluster.steps(), vec![unfreeze(C, 8), release(A, 8)]);
+        }
     }
 
     /// Only the steps that end a move reach a restored group: a move does

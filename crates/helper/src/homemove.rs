@@ -8,22 +8,24 @@
 //! 4. directory CAS `(dc1, e) -> (dc2, e+1)` (abort: `(dc1, e) -> (dc1, e+1)`);
 //! 5. target: `Activate`; source: `Release` (its log records the new home:
 //!    deliveries that still reach the source bounce back naming it, and
-//!    requests get `WrongDc`, on every voter and after restarts).
+//!    requests get `WrongDc`, on every voter and after restarts). Before the
+//!    `Release`, `left/<key>` notes in the source DC's etcd that the key left:
+//!    a group restored from before that step lets it go too.
 //!
 //! The invoker (the application or an operator) keeps the key quiet
 //! around this.
 
 use crate::cluster::{self, Cluster};
-use crate::coord::Coord;
+use crate::coord::{Coord, CoordError};
 use crate::files::{closed_segment, export_key, export_prefix, object_key, tmp_path, Kind};
 use crate::mover::forget_intent;
 use crate::restore::NOT_HELD;
 use crate::store::{verifies, ObjectStore};
-use plinth_directory::keys::{intent_value, unit_name, EtcdKeys, MoveIntent};
+use plinth_directory::keys::{intent_value, left_value, unit_name, EtcdKeys, MoveIntent};
 use plinth_directory::Directory;
 use plinth_core::cmd::ObjectRef;
 use plinth_core::control::Admin;
-use plinth_core::{Key, DcId, DirEpoch, GroupId, LogIndex, MoveUnit};
+use plinth_core::{Key, DcId, DirEpoch, GroupId, LeftKey, LogIndex, MoveUnit};
 use plinth_core::cold::FileId;
 use plinth_core::engine::{EngineFiles, UnitFiles};
 use std::collections::BTreeSet;
@@ -63,11 +65,27 @@ const NOT_IMPORTED: &str = "activate needs an imported key";
 
 /// How it refuses `Freeze` of a key it let go (`CoreError::WrongDc`), or whose
 /// vshard it does not serve (`CoreError::Moved`).
-const NOT_HERE: &[&str] = &["WrongDc", "Moved {"];
+const NOT_HERE: &[&str] = &[LET_GO, "Moved {"];
+pub(crate) const LET_GO: &str = "WrongDc";
 
 /// How it refuses `Freeze` at a move's epoch of a key that move left with it:
 /// a restored group serves it again already (or its vshard went on).
-const STILL_HERE: &[&str] = &["stale freeze", "Moved {"];
+const STILL_HERE: &[&str] = &[SERVED_AGAIN, "Moved {"];
+pub(crate) const SERVED_AGAIN: &str = "stale freeze";
+
+/// The keys noted as gone from the DC `map` is of ([`HomeMover::resolve`]).
+pub async fn left_keys<K: Coord>(map: &K, keys: &EtcdKeys) -> Result<Vec<LeftKey>, CoordError> {
+    let notes = map.get_prefix(keys.left_prefix()).await?;
+    Ok(notes.iter().filter_map(|(k, v)| keys.parse_left(k, v)).collect())
+}
+
+/// Whether the move that froze `unit` was undone: it is not recorded any more,
+/// and nothing says that the key left. (The record goes only after that note
+/// is written: it is looked for first.)
+pub async fn was_undone<K: Coord>(map: &K, keys: &EtcdKeys, unit: MoveUnit) -> Result<bool, CoordError> {
+    let MoveUnit::Key(key) = unit else { return Ok(false) };
+    Ok(map.get(&keys.move_key(unit)).await?.is_none() && map.get(&keys.left_key(key)).await?.is_none())
+}
 
 /// The S3 object of a block file, as its name states it.
 fn object_of(id: &FileId) -> ObjectRef {
@@ -276,11 +294,13 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
                 self.dir.set_moving(key, false).await.map_err(|e| e.to_string())?;
                 return Err(self.in_no_group(intent).await);
             }
+            self.forget_left(key, next).await?;
             self.dir.cas_home(key, (self.dst_dc, next), (self.src_dc, back)).await.map_err(|err| format!("swap back: {err}"))?;
             home = self.dir.home(key).await.map_err(|e| e.to_string())?;
         }
         let undone = home.dc == self.src_dc && (home.epoch == next || (heir != to && home.epoch == back));
         let outcome = if moved {
+            self.note_left(key, next).await?;
             self.release(from, unit, next).await?;
             Outcome::Moved(next)
         } else if undone {
@@ -301,6 +321,22 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
         Ok(outcome)
     }
 
+    /// Note that the key left at the move's `epoch`, before its group hears
+    /// of it: a group restored in that one's place from an older copy lets
+    /// the key go too. The planner drops the note once no older copy can come
+    /// back (`Driver::settle_left`).
+    async fn note_left(&self, key: Key, epoch: DirEpoch) -> Result<(), String> {
+        let note = left_value(&LeftKey { key, dc: self.dst_dc, epoch });
+        self.intents.put(&self.keys.left_key(key), &note).await.map_err(|e| e.to_string())
+    }
+
+    /// The source, which still has the key, is to serve it again: a mover that
+    /// stopped before the source let it go may have noted it as gone.
+    async fn forget_left(&self, key: Key, epoch: DirEpoch) -> Result<(), String> {
+        let note = left_value(&LeftKey { key, dc: self.dst_dc, epoch });
+        self.intents.delete_if(&self.keys.left_key(key), &note).await.map(|_| ()).map_err(|e| e.to_string())
+    }
+
     /// The move ends without a group that has the key.
     async fn in_no_group(&self, intent: &MoveIntent) -> String {
         let _ = forget_intent(&self.intents, &self.keys, intent.unit, intent.epoch).await;
@@ -315,7 +351,7 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
     /// key for the move already: this only asks.
     async fn let_go(&self, from: GroupId, unit: MoveUnit, epoch: DirEpoch) -> Result<bool, String> {
         let group = self.src.restored_as(from);
-        let refusals = [&["WrongDc"], STILL_HERE].concat();
+        let refusals = [&[LET_GO], STILL_HERE].concat();
         let freeze = Admin::Freeze { group, unit, epoch: epoch.0 };
         Ok(cluster::ask(&self.src, &self.src.voters(group), &freeze, &refusals, self.deadline()).await? == Some(0))
     }
@@ -584,6 +620,41 @@ mod tests {
         assert_eq!((h.dc, h.epoch, h.moving), (DcId(2), DirEpoch(4), false));
         assert_eq!((m.src.steps(), m.dst.steps()), (vec![], vec![]));
         assert_eq!(m.intents.get(&m.keys.move_key(U)).await.unwrap(), None);
+    }
+
+    /// That the key left is noted before its group lets it go, and stays noted
+    /// when the move is over: a group restored in that one's place from an older
+    /// copy must not serve the key again. A move given back to the source takes
+    /// the note away.
+    #[tokio::test]
+    async fn a_key_that_left_is_noted_before_its_group_lets_it_go() {
+        let m = mover("noted");
+        let release = Admin::Release { group: A, unit: U, home: DcId(2), epoch: 4 };
+        lock(&m.src.refuse).push(release.clone());
+        crashed(&m, 2, 4).await;
+        assert!(m.recover().await[0].1.is_err(), "the source does not answer");
+        let gone = LeftKey { key: KEY, dc: DcId(2), epoch: DirEpoch(4) };
+        assert_eq!(left_keys(&m.intents, &m.keys).await, Ok(vec![gone]));
+        lock(&m.src.refuse).clear();
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Moved(DirEpoch(4))))]);
+        assert_eq!(left_keys(&m.intents, &m.keys).await, Ok(vec![gone]));
+        assert_eq!(was_undone(&m.intents, &m.keys, U).await, Ok(false), "over, but not undone");
+
+        // The mover stopped after the note, and the target was lost then.
+        const C: GroupId = GroupId(11);
+        let mut m = mover("noted-back");
+        m.dst.restored.insert(B, C);
+        m.dst.voters.insert(C, vec![NodeId(5)]);
+        lock(&m.dst.leader).insert(C, NodeId(5));
+        m.dst.says.push((Admin::Activate { group: C, unit: U, epoch: 4 }, "Invalid(\"activate needs an imported key and a higher epoch\")".into()));
+        crashed(&m, 2, 4).await;
+        m.intents.put(&m.keys.left_key(KEY), &left_value(&gone)).await.unwrap();
+        assert_eq!(was_undone(&m.intents, &m.keys, U).await, Ok(false), "still recorded");
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(DirEpoch(5))))]);
+        assert_eq!(left_keys(&m.intents, &m.keys).await, Ok(vec![]));
+        assert_eq!(was_undone(&m.intents, &m.keys, U).await, Ok(true));
+        m.intents.set_down(true);
+        assert!(was_undone(&m.intents, &m.keys, U).await.is_err(), "not known");
     }
 
     /// The source was restored from a copy that had let the key go once: it

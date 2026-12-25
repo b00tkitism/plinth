@@ -96,17 +96,20 @@ const PUBLISH_EVERY: Duration = Duration::from_secs(10);
 
 /// Keep this DC's discovery entry current: its front doors from its own
 /// view, its S3 and feed relay. Every helper of the DC does it, by
-/// compare-and-swap, so a lost race is simply retried next round.
-async fn publish_entry(found: Arc<discovery::Discovery<EtcdCoord>>, cfg: HelperConfig, mut view: watch::Receiver<Arc<plinth_directory::ClusterView>>) {
+/// compare-and-swap, so a lost race is simply retried next round. A view not
+/// read from etcd yet does not name this helper, and would show no door.
+async fn publish_entry<C: Coord>(found: Arc<discovery::Discovery<C>>, cfg: HelperConfig, mut view: watch::Receiver<Arc<plinth_directory::ClusterView>>) {
     let Some(d) = cfg.discovery.clone() else { return };
     let key = discovery::dc_key(&found.root, cfg.dc);
     loop {
         let v = view.borrow_and_update().clone();
-        let entry = discovery::DcEntry { claim: d.claim.clone(), doors: discovery::doors_of(&v.peers, &v.helpers), s3: Some(cfg.home_s3.clone()), feed_relay: d.feed_relay.clone() };
-        match discovery::publish(&found.coord, &key, &entry).await {
-            Ok(discovery::Published::Claimed(other)) => eprintln!("plinth-helper: DC {} is claimed by {other:?} in discovery: not published", cfg.dc.0),
-            Ok(_) => {}
-            Err(e) => eprintln!("plinth-helper: discovery publish: {e}"),
+        if v.helpers.contains_key(&cfg.node) {
+            let entry = discovery::DcEntry { claim: d.claim.clone(), doors: discovery::doors_of(&v.peers, &v.helpers), s3: Some(cfg.home_s3.clone()), feed_relay: d.feed_relay.clone() };
+            match discovery::publish(&found.coord, &key, &entry).await {
+                Ok(discovery::Published::Claimed(other)) => eprintln!("plinth-helper: DC {} is claimed by {other:?} in discovery: not published", cfg.dc.0),
+                Ok(_) => {}
+                Err(e) => eprintln!("plinth-helper: discovery publish: {e}"),
+            }
         }
         let _ = tokio::time::timeout(PUBLISH_EVERY, view.changed()).await;
     }
@@ -550,8 +553,12 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
             }
             Action::RestoreBase { from, to, replaces } => {
                 let (cfg, events, stores) = (self.cfg.clone(), self.events.clone(), self.stores.clone());
+                let (etcd, keys) = self.moves.clone();
                 tokio::spawn(async move {
-                    let result = restore::store_base(&stores, &cfg.data_dir, from, to, replaces).await;
+                    let result = match homemove::left_keys(&etcd, &keys).await {
+                        Ok(left) => restore::store_base(&stores, &cfg.data_dir, from, to, replaces, &left).await,
+                        Err(e) => Err(format!("the keys that left this DC: {e}")),
+                    };
                     let _ = events.send(CoreEvent::RestoreBaseDone { from, to, result }).await;
                 });
             }
@@ -585,9 +592,9 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                 let ((etcd, keys), events) = (self.moves.clone(), self.events.clone());
                 tokio::spawn(async move {
                     // On an error the next status asks again.
-                    let found = tokio::time::timeout(FIND_MOVE_MAX, etcd.get(&keys.move_key(unit))).await;
-                    if let Ok(Ok(None)) = found {
-                        let _ = events.send(CoreEvent::MoveOver { group, unit, epoch }).await;
+                    let undone = tokio::time::timeout(FIND_MOVE_MAX, homemove::was_undone(&etcd, &keys, unit)).await;
+                    if let Ok(Ok(true)) = undone {
+                        let _ = events.send(CoreEvent::MoveUndone { group, unit, epoch }).await;
                     }
                 });
             }
@@ -799,6 +806,27 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(matches!(&healed, Ok(Some(CoreEvent::HealDone { path, result: Ok(()) })) if *path == damaged), "not repaired in time");
         assert_eq!(now, b"whole");
+    }
+
+    /// A helper that starts has not read its DC's view yet: the entry the
+    /// others wrote keeps its front doors until it has.
+    #[tokio::test]
+    async fn a_dcs_entry_keeps_its_doors_while_a_helper_starts() {
+        let mut cfg = test_config();
+        cfg.discovery = Some(config::DiscoveryConfig { etcd: vec![], root: "root".into(), claim: "a".into(), memory_mib: 1, feed_relay: None });
+        let found = Arc::new(discovery::Discovery::new(MemCoord::new(), "root".into(), 1));
+        let held = discovery::DcEntry { claim: "a".into(), doors: vec![(9, "p:9".into())], s3: Some(cfg.home_s3.clone()), feed_relay: None };
+        discovery::publish(&found.coord, &discovery::dc_key("root", cfg.dc), &held).await.unwrap();
+        let (view, own) = watch::channel(Arc::new(plinth_directory::ClusterView::default()));
+        tokio::spawn(publish_entry(found.clone(), cfg.clone(), own));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(found.lookup(cfg.dc, true).await.map(|e| e.doors), Some(held.doors));
+        let mut read = plinth_directory::ClusterView::default();
+        read.helpers.insert(cfg.node, "a:1".into());
+        read.peers.insert(cfg.node, "p:1".into());
+        view.send_replace(Arc::new(read));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(found.lookup(cfg.dc, true).await.map(|e| e.doors), Some(vec![(4, "p:1".to_string())]));
     }
 
     #[tokio::test]
