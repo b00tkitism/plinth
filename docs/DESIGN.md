@@ -2174,7 +2174,12 @@ that group, and for any copy on an engine whose member got no further) and asks
 others first. If none is left for a group, it is asked again, but after the
 groups that others can take. To even out copies or leaders it is not asked at
 all meanwhile. A planner that takes over begins with an empty memory, which
-costs one more refusal.
+costs one more refusal. An engine may also take a leadership and lose it: its
+helper does not reach S3, so it cannot load the group, or it ends again and
+again. Each time the group serves nothing for a while. If another engine leads a
+group within 10 minutes after the planner gave it away, the engine that lost it is
+given no other for 6 rounds, for twice as long each time that goes on, up to half
+an hour, and an alarm names it.
 
 One damaged log and one engine gone for good at the same time leave a single
 good copy. The group then waits `Tune::lost_tail_alone_ms` (10 min) for the
@@ -2210,7 +2215,10 @@ going up at each renewal, with no server's clock in it: one that ran ahead
 would hold it long after its end. Another planner takes it over once the
 holder's helper is not registered any more, or once it saw the same value for
 `lock_ttl_ms`. A planner measures time with its monotonic clock only, and
-counts every silence anew when it takes over.
+counts every silence anew when it takes over. One that reaches etcd but, for a
+minute, fewer than half of the engines with a helper there is cut off itself: it
+says so and lets the lock go, for a minute, and at most once an hour, as the
+others may hear no more.
 
 A round logs its lines, one a step, when it ends, also if it ends early because
 etcd does not answer. No later round comes back to a step that is done: that a

@@ -72,6 +72,10 @@ pub struct GroupView {
 /// Rounds in which others are asked first to lead, after an engine refused to:
 /// with one every ten seconds, as long as a disk counts as slow.
 const LEAD_ROUNDS: u32 = 6;
+/// Each leadership that did not stay doubles that, up to so many rounds, if it
+/// comes within `LOST_KNOWN` rounds after the last wait.
+const LEAD_ROUNDS_MAX: u32 = 180;
+const LOST_KNOWN: u32 = 60;
 /// The same for a new copy of a group: an engine takes none while it has files
 /// of an earlier member, which may last.
 const COPY_ROUNDS: u32 = 60;
@@ -84,6 +88,9 @@ const RESTORE_ROUNDS: u32 = 6;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Refused {
     lead: BTreeMap<NodeId, u32>,
+    /// Those that lost a leadership they were given: for how long the last one
+    /// was held against them, and for how long that is known.
+    lost: BTreeMap<NodeId, (u32, u32)>,
     copy: BTreeMap<(GroupId, NodeId), u32>,
     stuck: BTreeMap<NodeId, u32>,
     restore: BTreeMap<NodeId, u32>,
@@ -93,6 +100,20 @@ impl Refused {
     /// `node` was not fit to lead a group.
     pub fn did_not_lead(&mut self, node: NodeId) {
         self.lead.insert(node, LEAD_ROUNDS);
+    }
+
+    /// `node` led a group that it was given, but not for long: it cannot load it,
+    /// or ends again and again, and each time the group serves nothing for a
+    /// while. Returns whether that happens over and over.
+    pub fn did_not_keep(&mut self, node: NodeId) -> bool {
+        // Of several groups given at once, one counts.
+        if self.lead.contains_key(&node) {
+            return false;
+        }
+        let wait = self.lost.get(&node).map_or(LEAD_ROUNDS, |(last, _)| (last * 2).min(LEAD_ROUNDS_MAX));
+        self.lost.insert(node, (wait, wait + LOST_KNOWN));
+        self.lead.insert(node, wait);
+        wait > 2 * LEAD_ROUNDS
     }
 
     /// `node` did not start a copy of `group`.
@@ -118,6 +139,7 @@ impl Refused {
             lasts
         };
         self.lead.retain(|_, left| lasts(left));
+        self.lost.retain(|_, (_, left)| lasts(left));
         self.copy.retain(|_, left| lasts(left));
         self.stuck.retain(|_, left| lasts(left));
         self.restore.retain(|_, left| lasts(left));

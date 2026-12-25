@@ -355,6 +355,30 @@ fn a_copy_that_cannot_take_the_lost_voters_place_is_given_up() {
     assert_eq!(plan(&c, true).steps, vec![CopyStep::Add { group: g(1), node: n(4) }]);
 }
 
+/// Whoever loses what it is given waits twice as long each time, up to half an
+/// hour at a round every ten seconds, and is forgiven once it went well.
+#[test]
+fn an_engine_that_loses_its_leaderships_waits_longer_each_time() {
+    let mut r = Refused::default();
+    let waits = |r: &mut Refused| {
+        assert!(r.to_lead(n(2)) && !r.did_not_keep(n(2)), "a second group of the same round");
+        let mut rounds = 0;
+        while r.to_lead(n(2)) {
+            r.next_round();
+            rounds += 1;
+        }
+        rounds - 1
+    };
+    for (wait, over_and_over) in [(6, false), (12, false), (24, true), (48, true), (96, true), (180, true), (180, true)] {
+        assert_eq!(r.did_not_keep(n(2)), over_and_over, "{wait}");
+        assert_eq!(waits(&mut r), wait);
+        (1..LOST_KNOWN).for_each(|_| r.next_round());
+    }
+    r.next_round();
+    assert!(!r.did_not_keep(n(2)));
+    assert_eq!(waits(&mut r), LEAD_ROUNDS, "long ago");
+}
+
 /// Whoever refused to lead is asked again only if the others did too.
 #[test]
 fn an_engine_that_refused_to_lead_is_asked_last() {

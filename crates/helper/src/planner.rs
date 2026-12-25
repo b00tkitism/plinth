@@ -199,6 +199,19 @@ const WRONG_LISTED: usize = 10;
 /// takes seconds, and the servers of a power cut some minutes to boot.
 const LEADERLESS_MS: u64 = 5 * 60_000;
 
+/// A leadership the planner gave stayed if it is still there after so long.
+const GIVEN_MS: u64 = 10 * 60_000;
+/// The statuses that show who leads are a second old at most.
+const GIVEN_SEEN_MS: u64 = 5_000;
+
+/// A planner that hears fewer than half of the engines with a helper in etcd
+/// for so long is cut off itself: it lets the lock go, and leaves it to the
+/// others for as long.
+const DEAF_MS: u64 = 60_000;
+/// Not again for so long. If the others hear no more, the planners would take
+/// turns, and none would count to the end of any wait.
+const DEAF_AGAIN_MS: u64 = 60 * 60_000;
+
 /// What may wait for an operator, for as long as he takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Waits {
@@ -214,6 +227,8 @@ enum Waits {
     Stuck,
     /// Groups without a leader.
     Leaders,
+    /// Engines that keep no leadership.
+    Leaderships,
     /// Read replicas.
     Replicas,
     /// Groups of one voter that lost it.
@@ -1011,8 +1026,9 @@ pub async fn create_groups<C: Cluster, K: Coord>(
             format!("fewer than {n} servers with an engine that has a helper and room on its disk: with fewer than three servers the engines run voters = 1, and 3 from then on")
         })?;
         let mut g = next.ok_or_else(|| format!("DC {}'s group ids are exhausted", mover.dc.0))?;
-        if let (true, Some(node)) = (made.is_empty(), chosen.first()) {
-            g = mover.cluster.free_group_on(*node, FreeId { from: g, restored: false }).await?;
+        if made.is_empty() {
+            let others = servers.keys().copied().filter(|n| !chosen.contains(n));
+            g = free_group(mover, chosen.iter().copied().chain(others), g).await?;
         }
         next = GroupId::in_dc(mover.dc, g.number() + 1);
         let m = GroupMembers { voters: chosen, learners: vec![], restored: None };
@@ -1023,6 +1039,22 @@ pub async fn create_groups<C: Cluster, K: Coord>(
         made.push(g);
     }
     Ok(made)
+}
+
+/// Engines asked for a free group id: one may have no way to S3 for long, and
+/// it may be the one with the fewest groups, a new one that was set up wrong.
+const FREE_ID_TRIES: usize = 3;
+
+/// The first free group id from `from` on. Any helper can tell it.
+async fn free_group<C: Cluster, K: Coord>(mover: &Mover<C, K>, engines: impl Iterator<Item = NodeId>, from: GroupId) -> Result<GroupId, String> {
+    let mut failed = Vec::new();
+    for node in engines.take(FREE_ID_TRIES) {
+        match mover.cluster.free_group_on(node, FreeId { from, restored: false }).await {
+            Ok(g) => return Ok(g),
+            Err(e) => failed.push(format!("engine {}: {e}", node.0)),
+        }
+    }
+    Err(format!("no free group id: {}", failed.join("; ")))
 }
 
 /// What every engine says of its groups. One that does not answer is left out.
@@ -1284,6 +1316,12 @@ pub struct Driver<C, K> {
     behind: copies::Behind,
     leaderless: Leaderless,
     refused: Refused,
+    /// The leaderships given lately, each with its engine and when.
+    given: BTreeMap<GroupId, (NodeId, u64)>,
+    /// Since when this planner hears too few engines (`DEAF_MS`).
+    deaf_since: Option<u64>,
+    /// When it let the lock go for that.
+    let_go_at: Option<u64>,
     /// When a line about each thing that waits for an operator was last logged.
     alarmed_at: BTreeMap<Waits, u64>,
     held: bool,
@@ -1304,7 +1342,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     /// A driver that has not taken the lock yet.
     pub fn new(mover: Mover<C, K>, view: watch::Receiver<Arc<ClusterView>>, me: NodeId, cfg: PlannerConfig) -> Self {
         let planner = Planner::new(cfg.clone(), 0);
-        Self { mover, view, me, wait_on_takeover: true, clock: steady_ms, restored: 0, cfg, planner, detector: Detector::default(), silent: Silent::default(), leaderless: Leaderless::default(), behind: copies::Behind::default(), refused: Refused::default(), alarmed_at: BTreeMap::new(), held: false, lock_seen: None, unfinished: BTreeSet::new(), foreign: BTreeMap::new(), left: BTreeMap::new(), unknown: BTreeMap::new() }
+        Self { mover, view, me, wait_on_takeover: true, clock: steady_ms, restored: 0, cfg, planner, detector: Detector::default(), silent: Silent::default(), leaderless: Leaderless::default(), behind: copies::Behind::default(), refused: Refused::default(), given: BTreeMap::new(), deaf_since: None, let_go_at: None, alarmed_at: BTreeMap::new(), held: false, lock_seen: None, unfinished: BTreeSet::new(), foreign: BTreeMap::new(), left: BTreeMap::new(), unknown: BTreeMap::new() }
     }
 
     /// Take or renew the planner lock. False if another planner holds it;
@@ -1357,7 +1395,8 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         self.detector.round_begins();
         // Etcd's view is not read yet (this node is in it once it is): nothing
         // is known of the groups, nor which were restored as others.
-        if self.view.borrow().helpers.is_empty() || !self.hold_lock(now_ms).await? {
+        let rests = self.let_go_at.is_some_and(|at| now_ms.saturating_sub(at) < DEAF_MS);
+        if self.view.borrow().helpers.is_empty() || rests || !self.hold_lock(now_ms).await? {
             return Ok(());
         }
         if !self.held {
@@ -1369,12 +1408,18 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             self.silent = Silent::default();
             self.behind = copies::Behind::default();
             self.leaderless = Leaderless::default();
+            self.deaf_since = None;
+            self.given.clear();
             self.foreign.clear();
             self.detector = Detector::default();
             self.planner = Planner::new(self.cfg.clone(), if self.wait_on_takeover { now_ms } else { 0 });
         }
         let statuses = statuses_of(&self.mover.cluster).await;
         let view = self.view.borrow().clone();
+        if self.is_cut_off(statuses.len(), view.helpers.len(), now_ms) {
+            log.push(format!("ALARM: engine {} reaches etcd, but only {} of the {} engines with a helper there: another helper is to plan", self.me.0, statuses.len(), view.helpers.len()));
+            return self.release_lock().await;
+        }
         self.name_wrong_records(&view, now_ms, log);
         if let Some(why) = one_address(&view) {
             if self.may_alarm(Waits::Addresses, now_ms) {
@@ -1432,10 +1477,14 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
                 return Ok(());
             }
             let r = self.copy_step(step, &copies, &view).await;
+            if let (CopyStep::Lead { group, to }, true) = (*step, r.is_ok()) {
+                self.given.insert(group, (to, now_ms));
+            }
             log.push(format!("{step:?}: {}", r.map_or_else(|e| format!("not done: {e}"), |()| "done".into())));
         }
         let mut snap = snapshot(&view, &statuses, busy, of_keys.collect());
         (snap.gone, snap.stuck) = self.gone_readers(&view, now_ms, log);
+        self.see_given(&snap, now_ms, log);
         snap.refused = self.refused.clone();
         let (transfers, moves): (Vec<Decision>, Vec<Decision>) =
             self.planner.round(&snap, now_ms).into_iter().partition(|d| matches!(d, Decision::Transfer { .. }));
@@ -1445,8 +1494,10 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
                 break;
             }
             let r = self.carry_out(&d, &view).await;
-            if r.is_err() {
-                self.planner.did_not_go(&d);
+            match &d {
+                Decision::Transfer { group, to } if r.is_ok() => drop(self.given.insert(*group, (*to, now_ms))),
+                _ if r.is_err() => self.planner.did_not_go(&d),
+                _ => {}
             }
             log.push(format!("{d:?}: {}", r.unwrap_or_else(|e| format!("failed: {e}"))));
         }
@@ -1543,6 +1594,41 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         }));
         if let more @ 1.. = engines.len().saturating_sub(WRONG_LISTED) {
             log.push(format!("ALARM: so on {more} more engines"));
+        }
+    }
+
+    /// Whether this planner is the one cut off, as it hears `heard` of the
+    /// `helpers` engines that have a helper in etcd: the others may hear more.
+    fn is_cut_off(&mut self, heard: usize, helpers: usize, now_ms: u64) -> bool {
+        if heard * 2 >= helpers {
+            self.deaf_since = None;
+            return false;
+        }
+        let since = *self.deaf_since.get_or_insert(now_ms);
+        let lately = self.let_go_at.is_some_and(|at| now_ms.saturating_sub(at) < DEAF_AGAIN_MS);
+        let is_cut_off = !lately && now_ms.saturating_sub(since) >= DEAF_MS;
+        if is_cut_off {
+            self.let_go_at = Some(now_ms);
+        }
+        is_cut_off
+    }
+
+    /// Whether the leaderships given lately stayed. An engine that lost one is
+    /// given no other for a while, longer each time, and named if that goes on.
+    fn see_given(&mut self, snap: &Snapshot, now_ms: u64, log: &mut Vec<String>) {
+        let mut lost: BTreeSet<NodeId> = BTreeSet::new();
+        self.given.retain(|group, (to, at)| {
+            let ago = now_ms.saturating_sub(*at);
+            let elsewhere = snap.groups.get(group).and_then(|g| g.leader).is_some_and(|l| l != *to);
+            if elsewhere && ago >= GIVEN_SEEN_MS {
+                lost.insert(*to);
+            }
+            ago < GIVEN_SEEN_MS || (!elsewhere && ago < GIVEN_MS)
+        });
+        for node in lost {
+            if self.refused.did_not_keep(node) && self.may_alarm(Waits::Leaderships, now_ms) {
+                log.push(format!("ALARM: engine {} loses each leadership it is given: does its helper reach S3, and does the engine run without ending?", node.0));
+            }
         }
     }
 
@@ -3462,13 +3548,20 @@ pub(crate) mod tests {
             c.voters.insert(dc1(g), vec![]);
         }
         let view = view_for(&fake());
-        let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        let mut m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
         let deadline = Instant::now() + Duration::from_secs(1);
         assert_eq!(create_groups(&m, &view, 2, deadline).await, Ok(vec![dc1(2), dc1(3)]));
         let g2 = parse_group_value(&m.map.get(&m.keys.group_key(dc1(2))).await.unwrap().unwrap()).unwrap();
         let g3 = parse_group_value(&m.map.get(&m.keys.group_key(dc1(3))).await.unwrap().unwrap()).unwrap();
         assert_eq!(g2.voters[0], NodeId(4), "engine 4 had no voter");
         assert_ne!(g2.voters, g3.voters, "slots counted between groups");
+        // Engine 4 has no way to S3: another tells the free id.
+        m.cluster.gone = vec![NodeId(4)];
+        assert!(create_groups(&m, &view, 1, deadline).await.unwrap_err().contains("meanwhile"), "an id was found");
+        m.cluster.gone = (1..=4).map(NodeId).collect();
+        let e = create_groups(&m, &view, 1, deadline).await.unwrap_err();
+        assert!(e.contains("no free group id") && e.matches("no helper registered").count() == FREE_ID_TRIES, "{e}");
+        m.cluster.gone.clear();
         // Ids recorded meanwhile are refused, not overwritten.
         assert!(create_groups(&m, &view, 1, deadline).await.unwrap_err().contains("meanwhile"));
         let mut small = view.clone();
@@ -3715,6 +3808,7 @@ pub(crate) mod tests {
         c.voters.insert(dc1(2), vec![NodeId(1), NodeId(2), NodeId(3)]);
         lock(&c.leader).insert(dc1(2), NodeId(2));
         let mut view = view_for(&c);
+        c.statuses.extend(view.helpers.keys().map(|n| (*n, vec![])));
         view.map.insert(V, (dc1(1), MapEpoch(4)));
         let (tx, rx) = tokio::sync::watch::channel(Arc::new(view.clone()));
         let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::ZERO };
@@ -4534,6 +4628,79 @@ pub(crate) mod tests {
         assert_eq!(new_steps(&d), vec![to(2)]);
     }
 
+    /// Engine 2 takes what it is given and loses it each time: it cannot load, or
+    /// ends again and again. It gets less and less, and the operator is told.
+    #[tokio::test]
+    async fn an_engine_that_keeps_no_leadership_is_given_fewer() {
+        let (mut d, tx) = dc_of_four(PlannerConfig { transfers_per_round: 1, even_copies: false, ..cfg() }).await;
+        d.wait_on_takeover = false;
+        let one = GroupMembers { voters: vec![e(1), e(2), e(3)], learners: vec![], restored: None };
+        tx.send_modify(|v| {
+            let v = Arc::make_mut(v);
+            v.groups.extend([1, 2].map(|g| (dc1(g), one.clone())));
+            // Engine 3 takes none: its disk fills up.
+            v.space.insert(e(3), plinth_directory::view::SPACE_LOW.into());
+        });
+        for g in [1, 2] {
+            lock(&d.mover.cluster.leader).insert(dc1(g), e(1));
+            d.mover.cluster.voters.insert(dc1(g), one.voters.clone());
+        }
+        // Both are engine 1's again at each look.
+        d.mover.cluster.statuses.insert(e(1), [1, 2].map(|g| GroupStatus { group: dc1(g), ..leads(1, &[1, 2, 3], &[]).remove(0) }).to_vec());
+        for n in [2, 3] {
+            d.mover.cluster.statuses.insert(e(n), [1, 2].map(|g| status(g, Role::Keeper, 1, 5_000)).to_vec());
+        }
+        let mut given = Vec::new();
+        let mut alarms = 0;
+        for round in 0..400_u64 {
+            let lines = d.round(1_000_000 + round * 10_000).await.unwrap();
+            alarms += lines.iter().filter(|l| l.contains("engine 2 loses") || l.contains(&format!("engine {} loses", e(2).0))).count();
+            given.extend(new_steps(&d).iter().any(|s| matches!(s, Admin::TransferLeader { to, .. } if *to == e(2))).then_some(round));
+        }
+        let gaps: Vec<u64> = given.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(given.len() < 9 && gaps.windows(2).all(|w| w[0] < w[1] || w[1] >= 180), "{given:?}");
+        assert!(alarms >= 3, "{alarms} in {given:?}");
+        // It keeps one now: that is no reason to wait.
+        let kept = BTreeMap::from([(dc1(1), (e(1), 0)), (dc1(2), (e(1), 4_990_000))]);
+        d.given = kept;
+        d.round(5_000_000).await.unwrap();
+        assert!(!d.refused.to_lead(e(1)) && d.given.keys().copied().collect::<Vec<_>>() == [dc1(2)], "{:?}", d.given);
+    }
+
+    /// Engine 1 holds the planner's lock and reaches etcd, but no other engine.
+    /// Another helper plans soon. If nobody does, engine 1 goes on.
+    #[tokio::test]
+    async fn a_planner_that_is_cut_off_lets_the_lock_go() {
+        let (mut d, _tx) = dc_of_four(cfg()).await;
+        let holder = async |d: &Driver<FakeCluster, MemCoord>| d.mover.map.get(d.mover.keys.planner_lock()).await.unwrap().and_then(|v| parse_lock(&v)).map(|(n, _)| n);
+        let all = d.mover.cluster.statuses.clone();
+        d.mover.cluster.statuses.retain(|n, _| [e(1), e(2)].contains(n));
+        for at in 0..30 {
+            d.round(1_000 + at * 10_000).await.unwrap();
+            assert_eq!(holder(&d).await, Some(e(1)), "it hears half of them");
+        }
+        d.mover.cluster.statuses.retain(|n, _| *n == e(1));
+        let mut lines = Vec::new();
+        for at in 0..6 {
+            lines.extend(d.round(400_000 + at * 10_000).await.unwrap());
+            assert_eq!(holder(&d).await, Some(e(1)), "it may be over soon");
+        }
+        assert!(!lines.iter().any(|l| l.contains("is to plan")), "{lines:?}");
+        let lines = d.round(460_000).await.unwrap();
+        assert!(lines.iter().any(|l| l.contains("only 1 of the 4 engines")), "{lines:?}");
+        assert_eq!(holder(&d).await, None);
+        d.round(510_000).await.unwrap();
+        assert_eq!(holder(&d).await, None, "the others come first");
+        // They heard no more, and let it go in turn.
+        for at in 0..350 {
+            d.round(520_000 + at * 10_000).await.unwrap();
+            assert_eq!(holder(&d).await, Some(e(1)), "round {at}: one of them has to plan");
+        }
+        d.mover.cluster.statuses = all;
+        d.round(5_000_000).await.unwrap();
+        assert_eq!((holder(&d).await, d.deaf_since), (Some(e(1)), None));
+    }
+
     /// Engine 1 leads all, and engine 2 takes none: some go to engine 3.
     #[tokio::test]
     async fn leaders_spread_past_an_engine_that_takes_none() {
@@ -4816,7 +4983,8 @@ pub(crate) mod tests {
         assert!(told.len() == 1 && told[0].contains("1 groups") && told[0].contains(&format!("group {} is one", dc1(2).0)), "{told:?}");
         d.mover.cluster.statuses.insert(e(1), leads);
         round(&mut d, 60_000).await;
-        d.mover.cluster.statuses.retain(|n, _| *n == e(3));
+        d.mover.cluster.statuses.insert(e(1), vec![]);
+        d.mover.cluster.statuses.remove(&e(2));
         assert!(round(&mut d, LEADERLESS_MS).await.iter().all(|l| l.contains("1 groups")), "group 1 had one until now");
         let told = round(&mut d, 120_000).await;
         assert!(told.len() == 2 && told.iter().all(|l| l.contains("ALARM: 2 groups")), "{told:?}");

@@ -513,7 +513,9 @@ pub struct Core {
     reindexing: BTreeMap<GroupId, LogIndex>,
     /// Lists of block files to keep whose parts are still coming.
     kept: BTreeMap<GroupId, KeptBlocks>,
-    /// Restored bases being stored, (from, to), with who waits for each.
+    /// Restored bases being stored, (from, to).
+    restoring: BTreeSet<(GroupId, GroupId)>,
+    /// Who waits for each: whoever asked may have left, and the job goes on.
     restore_waiters: Vec<((GroupId, GroupId), oneshot::Sender<AdminReply>)>,
     /// Requests waiting for a free group id, by the id asked from.
     free_waiters: Vec<(FreeId, oneshot::Sender<AdminReply>)>,
@@ -557,6 +559,7 @@ impl Core {
             pruned: BTreeMap::new(),
             reindexing: BTreeMap::new(),
             kept: BTreeMap::new(),
+            restoring: BTreeSet::new(),
             restore_waiters: Vec::new(),
             free_waiters: Vec::new(),
             drain_scans: BTreeSet::new(),
@@ -658,6 +661,7 @@ impl Core {
                 vec![]
             }
             CoreEvent::RestoreBaseDone { from, to, result } => {
+                self.restoring.remove(&(from, to));
                 let (done, waiting) = std::mem::take(&mut self.restore_waiters).into_iter().partition(|(job, _)| *job == (from, to));
                 self.restore_waiters = waiting;
                 for (_, reply) in done {
@@ -1102,13 +1106,11 @@ impl Core {
             }
             // One job per restore; a repeat while it runs waits for it.
             AdminRequest::RestoreBase { from, to, replaces } => {
-                let running = self.restore_waiters.iter().any(|(job, _)| *job == (from, to));
                 self.restore_waiters.retain(|(_, r)| !r.is_closed());
                 self.restore_waiters.push(((from, to), reply));
-                if running {
-                    vec![]
-                } else {
-                    vec![Action::RestoreBase { from, to, replaces }]
+                match self.restoring.insert((from, to)) {
+                    true => vec![Action::RestoreBase { from, to, replaces }],
+                    false => vec![],
                 }
             }
         }
@@ -1334,6 +1336,22 @@ mod tests {
         assert!(other.try_recv().is_err(), "still running");
         c.handle(CoreEvent::RestoreBaseDone { from: GroupId(2), to: GroupId(4), result: Err("no snapshot".into()) });
         assert_eq!(other.try_recv(), Ok(AdminReply::Restored(Err("no snapshot".into()))));
+    }
+
+    /// The store is slow: whoever asked for a base gave up, asks for that of
+    /// another group, and then for the first again. The first job still runs.
+    #[test]
+    fn a_base_nobody_waits_for_is_not_made_twice() {
+        let mut c = core();
+        let ask = |from| AdminRequest::RestoreBase { from: GroupId(from), to: GroupId(from + 2), replaces: None };
+        for from in [1, 2] {
+            assert_eq!(call(&mut c, ask(from)).0.len(), 1);
+        }
+        let (a, mut first) = call(&mut c, ask(1));
+        assert_eq!(a, vec![], "it runs");
+        c.handle(CoreEvent::RestoreBaseDone { from: GroupId(1), to: GroupId(3), result: Ok((LogIndex(40), 4)) });
+        assert_eq!(first.try_recv(), Ok(AdminReply::Restored(Ok((LogIndex(40), 4)))));
+        assert_eq!(call(&mut c, ask(1)).0.len(), 1, "a new one");
     }
 
     /// Everyone who asked from the same id gets the answer.
