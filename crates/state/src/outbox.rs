@@ -1369,4 +1369,363 @@ mod tests {
             "only the first entry must carry unblocks",
         );
     }
+
+    /// A key that moved home while its `HeldKey::Dst` list holds multiple
+    /// spilled records (in `bounced_disk` and `disk`) must rehome cleanly to
+    /// the new DC without bouncing its first chunk back to the old DC forever,
+    /// round-tripping across snapshots and delivering in exact FIFO order.
+    #[test]
+    fn moved_key_with_spilled_held_entries_rehomes_without_livelock() {
+        use std::collections::BTreeMap;
+        use plinth_core::cmd::{CoreCmd, Slice};
+        use plinth_core::config::Tune;
+        use plinth_core::LogIndex;
+        use crate::tiny::{TinyCmd, TinyEngine};
+        use crate::{Effects, HeldTurns, OutboxNext, State};
+
+        let mut state = State::<TinyEngine<0>>::new(GroupId(1), DcId(1), &Tune::default());
+        let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut index = 0u64;
+
+        let apply_one = |s: &mut State<TinyEngine<0>>, files: &mut BTreeMap<String, Vec<u8>>, index: &mut u64, cmd: TinyCmd| {
+            *index += 1;
+            let mut fx = Effects::default();
+            s.apply(LogIndex(*index), 1, LogTime(*index * 1_000), &[cmd], &mut fx);
+            for f in fx.files.drain(..) {
+                let file = files.entry(f.path).or_default();
+                assert_eq!(file.len() as u64, f.offset);
+                file.extend_from_slice(&f.bytes);
+            }
+            fx
+        };
+        let run_slices = |s: &mut State<TinyEngine<0>>, files: &mut BTreeMap<String, Vec<u8>>, index: &mut u64| {
+            while let Some(cmd) = s.due_slice(LogTime((*index + 1) * 1_000), false) {
+                apply_one(s, files, index, cmd);
+            }
+        };
+        let read_from = |s: &State<TinyEngine<0>>, files: &BTreeMap<String, Vec<u8>>, stream: StreamKey, start: StreamSeq, limit: usize| -> Vec<StreamEntry<Note>> {
+            let mut out: Vec<StreamEntry<Note>> = Vec::new();
+            let mut from = start;
+            while out.len() < limit {
+                let want = limit - out.len();
+                match s.outbox_next(stream, from, want) {
+                    OutboxNext::Read(r) => {
+                        let bytes = &files[&r.path][r.offset as usize..r.offset as usize + r.len as usize];
+                        let got = s.outbox_spilled(stream, from, want, bytes).expect("spilled stream record");
+                        if got.is_empty() {
+                            break;
+                        }
+                        from = StreamSeq(got.last().unwrap().seq.0 + 1);
+                        out.extend(got);
+                    }
+                    OutboxNext::Entries(ram) => {
+                        out.extend(ram);
+                        break;
+                    }
+                }
+            }
+            out
+        };
+
+        apply_one(
+            &mut state,
+            &mut files,
+            &mut index,
+            TinyCmd::from(CoreCmd::SetGroupTune(GroupTune { outbox_ram_cap: 64, ..GroupTune::default() })),
+        );
+
+        let (src, k) = (Key::new(0, 1), Key::new(0, 7));
+        let old_to = KeyAt { key: k, dc: DcId(1) };
+        let mut new = Vec::new();
+        const SENT: u32 = 9_000;
+        const LATER: u32 = 1_000;
+        for n in 0..SENT {
+            state.sh.outbox.enqueue(src, old_to, Some(GroupId(2)), Note(n), &mut new);
+            if n % 4_096 == 4_095 {
+                run_slices(&mut state, &mut files, &mut index);
+            }
+        }
+        run_slices(&mut state, &mut files, &mut index);
+        let old_stream = new[0].0;
+
+        // Bounce all SENT entries while the key is frozen in DC 1 (before
+        // Release reports the new home), spilling multiple records into
+        // `bounced_disk` and `disk`.
+        let all_sent = read_from(&state, &files, old_stream, StreamSeq(1), usize::MAX);
+        assert_eq!(all_sent.len(), SENT as usize);
+        for chunk in all_sent.chunks(4_500) {
+            let applied = chunk.last().unwrap().seq;
+            state.sh.outbox.ack(old_stream, 0, applied, chunk, |_| None).unwrap();
+            run_slices(&mut state, &mut files, &mut index);
+        }
+        for n in SENT..SENT + LATER {
+            state.sh.outbox.enqueue(src, old_to, Some(GroupId(2)), Note(n), &mut new);
+        }
+        run_slices(&mut state, &mut files, &mut index);
+        assert!(state.sh.outbox.streams.held[&HeldKey::Dst(DcId(1), MoveUnit::Key(k))].has_disk());
+
+        // Key finishes Release(home = DC 2): future deliveries to DC 1 bounce
+        // naming DC 2, delivered in 64-entry frames as the real outbox does.
+        let group_of = |dc: DcId, _| Some(if dc == DcId(1) { GroupId(2) } else { GroupId(9) });
+        let new_stream = stream_key((DcId(1), GroupId(1)), DcId(2), GroupId(9));
+        let mut turns = HeldTurns::default();
+        let mut snap_checked = false;
+        let mut steps = 0;
+        while state.has_held() || state.outbox_acked(old_stream) < state.outbox_last(old_stream) {
+            steps += 1;
+            assert!(
+                steps < 400,
+                "livelock: {} held ({:?}), old_stream acked={}/{}",
+                state.sh.outbox.tally.held_total(),
+                state.sh.outbox.streams.held.keys().collect::<Vec<_>>(),
+                state.outbox_acked(old_stream).0,
+                state.outbox_last(old_stream).0,
+            );
+            // Deliver one 64-entry frame on old_stream and bounce it with home = DC 2.
+            let acked = state.outbox_acked(old_stream);
+            if acked < state.outbox_last(old_stream) {
+                let frame = read_from(&state, &files, old_stream, StreamSeq(acked.0 + 1), 64);
+                let applied = frame.last().unwrap().seq;
+                state.sh.outbox.ack(old_stream, 0, applied, &frame, |_| Some(DcId(2))).unwrap();
+                run_slices(&mut state, &mut files, &mut index);
+                // Verify snapshot + recount right after rehome while disk records
+                // are still under `HeldKey::Dst(DC 2, Key(k))`.
+                if !snap_checked
+                    && state
+                        .sh
+                        .outbox
+                        .streams
+                        .held
+                        .get(&HeldKey::Dst(DcId(2), MoveUnit::Key(k)))
+                        .is_some_and(Held::has_disk)
+                {
+                    snap_checked = true;
+                    let live = (state.sh.outbox.tally.clone(), state.sh.outbox.bytes, state.sh.outbox.slack);
+                    state.sh.outbox.recount(64);
+                    assert_eq!((state.sh.outbox.tally.clone(), state.sh.outbox.bytes, state.sh.outbox.slack), live);
+                    apply_one(&mut state, &mut files, &mut index, TinyCmd::from(CoreCmd::Slice(Slice { close: true })));
+                    state.snapshot_whole();
+                    state.snapshot_begin().unwrap();
+                    let snap: Vec<u8> = std::iter::from_fn(|| state.snapshot_next(1 << 20)).flatten().collect();
+                    let mut restored = State::<TinyEngine<0>>::new(GroupId(1), DcId(1), &Tune::default());
+                    restored.restore_chunk(&snap).unwrap();
+                    restored.restore_finish(state.applied()).unwrap();
+                    assert_eq!(restored.sh.outbox.streams, state.sh.outbox.streams);
+                    assert_eq!(restored.sh.outbox.tally, state.sh.outbox.tally);
+                    state = restored;
+                }
+            }
+            let due = state.requeue_due(group_of, &[], 64);
+            let read = state.requeue_read(&mut turns, group_of).map(|r| {
+                let bytes: Vec<Vec<u8>> =
+                    r.reads().iter().map(|f| files[&f.path][f.offset as usize..f.offset as usize + f.len as usize].to_vec()).collect();
+                state.requeue_records(&mut turns, r, Some(bytes), group_of).expect("whole held records")
+            });
+            for cmd in due.into_iter().chain(read) {
+                apply_one(&mut state, &mut files, &mut index, cmd);
+            }
+            run_slices(&mut state, &mut files, &mut index);
+        }
+
+        assert!(snap_checked, "expected spilled held entries to rehome to DC 2 while still on disk");
+        let delivered = read_from(&state, &files, new_stream, StreamSeq(1), usize::MAX);
+        assert_eq!(delivered.len(), (SENT + LATER) as usize);
+        assert!(delivered.iter().map(|e| e.item.0).eq(0..SENT + LATER), "exact FIFO order at DC 2");
+        assert!(delivered.iter().enumerate().all(|(i, e)| e.unblocks == (i == 0)));
+    }
+
+    /// A moved key blocked behind a spilled `HeldKey::Dst(old_dc, VShard)` or
+    /// a `HeldKey::Dc(old_dc)` queue must drain the mixed list without
+    /// livelocking and deliver every key's entries in exact FIFO order.
+    #[test]
+    fn moved_key_behind_spilled_vshard_and_dc_queue_rehomes_without_livelock() {
+        use std::collections::BTreeMap;
+        use plinth_core::cmd::CoreCmd;
+        use plinth_core::config::Tune;
+        use plinth_core::LogIndex;
+        use crate::tiny::{TinyCmd, TinyEngine};
+        use crate::{Effects, HeldTurns, OutboxNext, State};
+
+        let apply_one = |s: &mut State<TinyEngine<0>>, files: &mut BTreeMap<String, Vec<u8>>, index: &mut u64, cmd: TinyCmd| {
+            *index += 1;
+            let mut fx = Effects::default();
+            s.apply(LogIndex(*index), 1, LogTime(*index * 1_000), &[cmd], &mut fx);
+            for f in fx.files.drain(..) {
+                let file = files.entry(f.path).or_default();
+                assert_eq!(file.len() as u64, f.offset);
+                file.extend_from_slice(&f.bytes);
+            }
+        };
+        let run_slices = |s: &mut State<TinyEngine<0>>, files: &mut BTreeMap<String, Vec<u8>>, index: &mut u64| {
+            while let Some(cmd) = s.due_slice(LogTime((*index + 1) * 1_000), false) {
+                apply_one(s, files, index, cmd);
+            }
+        };
+        let read_from = |s: &State<TinyEngine<0>>, files: &BTreeMap<String, Vec<u8>>, stream: StreamKey, start: StreamSeq, limit: usize| -> Vec<StreamEntry<Note>> {
+            let mut out: Vec<StreamEntry<Note>> = Vec::new();
+            let mut from = start;
+            while out.len() < limit {
+                let want = limit - out.len();
+                match s.outbox_next(stream, from, want) {
+                    OutboxNext::Read(r) => {
+                        let bytes = &files[&r.path][r.offset as usize..r.offset as usize + r.len as usize];
+                        let got = s.outbox_spilled(stream, from, want, bytes).expect("spilled stream record");
+                        if got.is_empty() {
+                            break;
+                        }
+                        from = StreamSeq(got.last().unwrap().seq.0 + 1);
+                        out.extend(got);
+                    }
+                    OutboxNext::Entries(ram) => {
+                        out.extend(ram);
+                        break;
+                    }
+                }
+            }
+            out
+        };
+
+        let (src, k) = (Key::new(0, 1), Key::new(0, 7));
+        let k2 = (8..).map(|id| Key::new(0, id)).find(|x| x.vshard() == k.vshard()).unwrap();
+        let other = (8..).map(|id| Key::new(0, id)).find(|x| x.vshard() != k.vshard()).unwrap();
+        let old_stream = stream_key((DcId(1), GroupId(1)), DcId(1), GroupId(2));
+        let new_stream = stream_key((DcId(1), GroupId(1)), DcId(2), GroupId(9));
+        let group_of = |dc: DcId, _| Some(if dc == DcId(1) { GroupId(2) } else { GroupId(9) });
+
+        // Part A: spilled `HeldKey::Dst(DC 1, VShard(v))` with > REQUEUE_MAX
+        // entries for moved key `k` interleaved with staying sibling `k2`.
+        {
+            let mut state = State::<TinyEngine<0>>::new(GroupId(1), DcId(1), &Tune::default());
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            let mut index = 0u64;
+            apply_one(
+                &mut state,
+                &mut files,
+                &mut index,
+                TinyCmd::from(CoreCmd::SetGroupTune(GroupTune { outbox_ram_cap: 64, ..GroupTune::default() })),
+            );
+            let mut new = Vec::new();
+            let mut want_k = Vec::new();
+            let mut want_k2 = Vec::new();
+            // Fill `Dst(DC 1, VShard(v))` with 5,000 entries for `k` and 100
+            // for `k2` while `group` is unknown, spilling multiple records.
+            // Cap `outbox_ram_cap` high briefly? No: `apart_max` for cap 64 is
+            // 4, so use a known group behind an earlier stream to hold in
+            // `Dst(DC 1, VShard(v))` without triggering `HeldKey::Dc`.
+            state.sh.outbox.enqueue(src, KeyAt { key: k, dc: DcId(1) }, Some(GroupId(2)), Note(0), &mut new);
+            want_k.push(0u32);
+            let mut seq = 1u32;
+            for i in 0..5_000u32 {
+                // `behind` GroupId(2) routes into `Dst(DC 1, VShard(v))` without `Dc`.
+                state.sh.outbox.enqueue(src, KeyAt { key: k, dc: DcId(1) }, Some(GroupId(3)), Note(seq), &mut new);
+                want_k.push(seq);
+                seq += 1;
+                if i % 50 == 0 {
+                    state.sh.outbox.enqueue(src, KeyAt { key: k2, dc: DcId(1) }, Some(GroupId(3)), Note(seq), &mut new);
+                    want_k2.push(seq);
+                    seq += 1;
+                }
+                if seq % 4_096 == 0 {
+                    run_slices(&mut state, &mut files, &mut index);
+                }
+            }
+            run_slices(&mut state, &mut files, &mut index);
+            assert!(state.sh.outbox.streams.held[&HeldKey::Dst(DcId(1), MoveUnit::VShard(k.vshard()))].has_disk());
+            assert!(!state.sh.outbox.streams.held.contains_key(&HeldKey::Dc(DcId(1))));
+
+            let mut got_k2 = Vec::new();
+            let mut turns = HeldTurns::default();
+            let mut steps = 0;
+            while state.has_held() || state.outbox_acked(old_stream) < state.outbox_last(old_stream) {
+                steps += 1;
+                assert!(steps < 600, "vshard-spill livelock: {} held", state.sh.outbox.tally.held_total());
+                let acked = state.outbox_acked(old_stream);
+                if acked < state.outbox_last(old_stream) {
+                    let frame = read_from(&state, &files, old_stream, StreamSeq(acked.0 + 1), 64);
+                    let applied = frame.last().unwrap().seq;
+                    let mut bounced = Vec::new();
+                    for e in frame {
+                        if e.key == k {
+                            bounced.push(e);
+                        } else {
+                            got_k2.push(e.item.0);
+                        }
+                    }
+                    state.sh.outbox.ack(old_stream, 0, applied, &bounced, |key| (key == k).then_some(DcId(2))).unwrap();
+                    run_slices(&mut state, &mut files, &mut index);
+                }
+                let due = state.requeue_due(group_of, &[], 64);
+                let read = state.requeue_read(&mut turns, group_of).map(|r| {
+                    let bytes: Vec<Vec<u8>> =
+                        r.reads().iter().map(|f| files[&f.path][f.offset as usize..f.offset as usize + f.len as usize].to_vec()).collect();
+                    state.requeue_records(&mut turns, r, Some(bytes), group_of).expect("whole held records")
+                });
+                for cmd in due.into_iter().chain(read) {
+                    apply_one(&mut state, &mut files, &mut index, cmd);
+                }
+                run_slices(&mut state, &mut files, &mut index);
+            }
+            let got_k: Vec<u32> = read_from(&state, &files, new_stream, StreamSeq(1), usize::MAX).into_iter().map(|e| e.item.0).collect();
+            assert_eq!(got_k, want_k, "all moved-key entries arrive at DC 2 in FIFO order");
+            assert_eq!(got_k2, want_k2, "all sibling-key entries arrive at DC 1 in FIFO order");
+        }
+
+        // Part B: `HeldKey::Dc(DC 1)` in RAM alongside > REQUEUE_MAX bounced
+        // entries for moved key `k` in `HeldKey::Dst(DC 1, Key(k))` (all in RAM).
+        {
+            let mut state = State::<TinyEngine<0>>::new(GroupId(1), DcId(1), &Tune::default());
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            let mut index = 0u64;
+            apply_one(
+                &mut state,
+                &mut files,
+                &mut index,
+                TinyCmd::from(CoreCmd::SetGroupTune(GroupTune { outbox_ram_cap: 100_000, ..GroupTune::default() })),
+            );
+            let mut new = Vec::new();
+            const FIRST: u32 = 5_000;
+            const TAIL: u32 = 10;
+            for n in 0..FIRST {
+                state.sh.outbox.enqueue(src, KeyAt { key: k, dc: DcId(1) }, Some(GroupId(2)), Note(n), &mut new);
+            }
+            let sent = read_from(&state, &files, old_stream, StreamSeq(1), usize::MAX);
+            state.sh.outbox.ack(old_stream, 0, sent.last().unwrap().seq, &sent, |_| None).unwrap();
+            // Trigger `HeldKey::Dc(DC 1)` in RAM and place trailing entries for `k` inside it.
+            let apart = state.sh.outbox.tally.apart_max();
+            for n in 0..=apart {
+                state.sh.outbox.enqueue(src, KeyAt { key: other, dc: DcId(1) }, None, Note(n as u32), &mut new);
+            }
+            for n in FIRST..FIRST + TAIL {
+                state.sh.outbox.enqueue(src, KeyAt { key: k, dc: DcId(1) }, None, Note(n), &mut new);
+            }
+            assert!(state.sh.outbox.streams.held.contains_key(&HeldKey::Dc(DcId(1))));
+            assert!(state.sh.outbox.streams.held.contains_key(&HeldKey::Dst(DcId(1), MoveUnit::Key(k))));
+
+            let mut turns = HeldTurns::default();
+            let mut steps = 0;
+            while state.has_held() || state.outbox_acked(old_stream) < state.outbox_last(old_stream) {
+                steps += 1;
+                assert!(steps < 600, "dc-queue livelock: {} held", state.sh.outbox.tally.held_total());
+                let acked = state.outbox_acked(old_stream);
+                if acked < state.outbox_last(old_stream) {
+                    let frame = read_from(&state, &files, old_stream, StreamSeq(acked.0 + 1), 64);
+                    let applied = frame.last().unwrap().seq;
+                    let bounced: Vec<_> = frame.into_iter().filter(|e| e.key == k).collect();
+                    state.sh.outbox.ack(old_stream, 0, applied, &bounced, |key| (key == k).then_some(DcId(2))).unwrap();
+                }
+                if let Some(due) = state.requeue_due(group_of, &[], 64) {
+                    apply_one(&mut state, &mut files, &mut index, due);
+                }
+                if let Some(read) = state.requeue_read(&mut turns, group_of).map(|r| {
+                    let bytes: Vec<Vec<u8>> =
+                        r.reads().iter().map(|f| files[&f.path][f.offset as usize..f.offset as usize + f.len as usize].to_vec()).collect();
+                    state.requeue_records(&mut turns, r, Some(bytes), group_of).expect("whole held records")
+                }) {
+                    apply_one(&mut state, &mut files, &mut index, read);
+                }
+            }
+            let got_k: Vec<u32> = read_from(&state, &files, new_stream, StreamSeq(1), usize::MAX).into_iter().map(|e| e.item.0).collect();
+            assert!(got_k.into_iter().eq(0..FIRST + TAIL), "exact FIFO order across Dc(old_dc) drain and rehome");
+        }
+    }
 }

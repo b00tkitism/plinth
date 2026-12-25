@@ -927,3 +927,102 @@ fn adopting_a_new_base_clears_loaded_vshard_spans() {
     assert_eq!(s2.get(&k2).map(|u| u.n), Some(2));
     assert_eq!(s2.cache_violations(), 0);
 }
+
+/// A vshard's base span in `Evict::IndexOnly` mode must never return `None`
+/// past 4 GiB, never exceed `IO_MAX` (1 GiB) or the per-turn chunk budget
+/// (<= 8 MiB), must stream records split across chunk boundaries cleanly, and
+/// must reset progress if the base is replaced mid-span.
+#[test]
+fn base_vshard_span_chunks_large_and_over_4gib_spans() {
+    let k1 = bk(1);
+    let v = k1.0;
+
+    // Part A: synthetic base > 4 GiB must not silently return `None`.
+    let mut pages_5g = crate::cache::Pages::default();
+    pages_5g.note(k1, 0);
+    pages_5g.end(5u64 << 30);
+    let mut filter_5g = crate::cache::KeyFilter::default();
+    filter_5g.insert(k1.1);
+    let mut s_5g = units::<2>();
+    assert!(s_5g.adopt_base(SnapFileId { index: LogIndex(10), base: true }, pages_5g, filter_5g));
+    let mut out = Vec::new();
+    let span_5g = s_5g.vshard_out(v, &mut out).expect("vshard span > 4 GiB must not return None");
+    assert_eq!(span_5g.offset, 0);
+    assert!(span_5g.len > 0 && span_5g.len <= (8 << 20), "chunk exceeds 8 MiB: {}", span_5g.len);
+
+    // Part B: synthetic base in (1 GiB, 4 GiB] must be chunked well below IO_MAX.
+    let mut pages_2g = crate::cache::Pages::default();
+    pages_2g.note(k1, 0);
+    pages_2g.end(2u64 << 30);
+    let mut filter_2g = crate::cache::KeyFilter::default();
+    filter_2g.insert(k1.1);
+    let mut s_2g = units::<2>();
+    assert!(s_2g.adopt_base(SnapFileId { index: LogIndex(10), base: true }, pages_2g, filter_2g));
+    let mut out2 = Vec::new();
+    let span_2g = s_2g.vshard_out(v, &mut out2).expect("vshard span 2 GiB");
+    assert_eq!(span_2g.offset, 0);
+    assert!(span_2g.len > 0 && span_2g.len <= (8 << 20), "chunk exceeds 8 MiB: {}", span_2g.len);
+
+    // Part C: real > 8 MiB base span streams across multiple bounded chunks
+    // (including records split across chunk boundaries) and resets cleanly
+    // when a new base is adopted mid-span.
+    let mut s = units::<2>();
+    let mut disk = Disk::default();
+    let keys: Vec<BKey> = (1..).map(bk).filter(|k| k.0 == v).take(180).collect();
+    let pad: Vec<(FileId, u64)> = (0..1_500u64)
+        .map(|j| (FileId { group: GroupId(99), gen: LogIndex(j), crc: 0, len: 100 }, 1))
+        .collect();
+    for (i, &k) in keys.iter().enumerate() {
+        s.edit(k, |u| {
+            u.n = i as u32 + 1;
+            u.files = pad.clone();
+        });
+    }
+    snapshot(&mut s, &mut disk, 10, true);
+    s.evict_all_clean();
+    assert!(s.keys_of_vshard(v).is_empty());
+
+    let mut chunks = 0usize;
+    let mut prev_end = None;
+    while let Some(span) = s.vshard_out(v, &mut Vec::new()) {
+        assert!(span.len > 0 && span.len <= (8 << 20), "chunk {} too large: {}", chunks, span.len);
+        if let Some(pe) = prev_end {
+            assert_eq!(span.offset, pe, "chunks must be contiguous");
+        }
+        prev_end = Some(span.offset + u64::from(span.len));
+        s.load_span(v, &span, disk.read(&span)).unwrap();
+        chunks += 1;
+        assert!(chunks < 32, "too many chunks");
+    }
+    assert!(chunks >= 2, "expected > 8 MiB span to load in multiple chunks, got {chunks}");
+    let mut want = keys.clone();
+    want.sort_unstable();
+    assert_eq!(s.keys_of_vshard(v), want);
+    for (i, &k) in keys.iter().enumerate() {
+        assert_eq!(s.get(&k).map(|u| u.n), Some(i as u32 + 1));
+    }
+    assert_eq!(s.cache_violations(), 0);
+
+    // Mid-span base replacement: start streaming, replace base via adopt_base,
+    // and ensure progress resets so all units (including a new key) load.
+    s.evict_all_clean();
+    let first = s.vshard_out(v, &mut Vec::new()).expect("first chunk");
+    s.load_span(v, &first, disk.read(&first)).unwrap();
+    assert!(s.vshard_out(v, &mut Vec::new()).is_some(), "mid-span: more chunks remain");
+    let k_extra = (1..).map(bk).find(|k| k.0 == v && !keys.contains(k)).unwrap();
+    s.edit(k_extra, |u| u.n = 999);
+    snapshot(&mut s, &mut disk, 20, false);
+    s.evict_all_clean();
+    let base = merged(&disk, 20);
+    let file = SnapFileId { index: LogIndex(20), base: true };
+    let (pages, filter) = crate::cache::index_file(&mut base.as_slice()).unwrap();
+    disk.0.insert(file, base);
+    assert!(s.adopt_base(file, pages, filter));
+    while let Some(span) = s.vshard_out(v, &mut Vec::new()) {
+        assert!(span.len <= (8 << 20));
+        s.load_span(v, &span, disk.read(&span)).unwrap();
+    }
+    assert_eq!(s.get(&k_extra).map(|u| u.n), Some(999));
+    assert_eq!(s.keys_of_vshard(v).len(), keys.len() + 1);
+    assert_eq!(s.cache_violations(), 0);
+}
