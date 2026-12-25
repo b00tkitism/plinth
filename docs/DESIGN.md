@@ -1399,7 +1399,10 @@ rules hold for that list:
   local files that are not on it, each once every store holds it, and then
   writes the list to S3 (`runs/<group>/kept`). It writes the dead list and the
   warm floor again with it, so that no member waits longer for one that a store
-  lost or damaged.
+  lost or damaged. A list that a store did not take is written by the next
+  pass. A dead file stays on the dead list, though the state forgot it, until
+  every store has a list of the files to keep that was made without it: a
+  member that looks between the two never fetches it again.
 - **Every member's helper**, the leader's too, reads it from there after a start
   and once an hour. It fetches the files on it that are not here (not one on
   the dead list, which died since), and members that do not lead remove those
