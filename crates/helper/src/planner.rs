@@ -203,6 +203,8 @@ enum Waits {
     Addresses,
     /// Copies of groups of several voters.
     Copies,
+    /// Members that get no further.
+    Stuck,
     /// Read replicas.
     Replicas,
     /// Groups of one voter that lost it.
@@ -264,16 +266,24 @@ pub fn placement<'a>(view: &ClusterView, servers: &'a BTreeMap<NodeId, String>) 
 
 /// What [`copies::plan`] decides from: the engines for voters and this DC's
 /// groups of three voters, per etcd (`view`), the statuses of the
-/// engines that answered, the groups in recorded moves, and which engines
-/// have not answered for long (`gone`).
-pub fn copies_of(view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)], moving: &BTreeSet<GroupId>, gone: impl Fn(NodeId) -> bool, lag_max: u64) -> Copies {
+/// engines that answered, the groups in recorded moves, which engines have not
+/// answered for long (`gone`), and which members got no further for as long
+/// (`stuck`).
+pub fn copies_of(
+    view: &ClusterView,
+    statuses: &[(NodeId, Vec<GroupStatus>)],
+    moving: &BTreeSet<GroupId>,
+    gone: impl Fn(NodeId) -> bool,
+    stuck: &BTreeMap<GroupId, BTreeSet<NodeId>>,
+    lag_max: u64,
+) -> Copies {
     let answered: BTreeSet<NodeId> = statuses.iter().map(|(n, _)| *n).collect();
     let told = copies::told(statuses);
     let groups = shared_groups(view).map(|(id, m)| {
         let recorded = Members { voters: m.voters.clone(), learners: m.learners.clone() };
         let is_copy = |n: NodeId| n.dc() == id.dc() && !view.read_only(n);
         let g = copies::GroupView::new(&recorded, told.get(id).map_or(&[], Vec::as_slice), &answered, is_copy, lag_max);
-        (*id, copies::GroupView { busy: moving.contains(id), ..g })
+        (*id, copies::GroupView { busy: moving.contains(id), stuck: stuck.get(id).cloned().unwrap_or_default(), ..g })
     });
     let holders = holders(view);
     let known: BTreeSet<NodeId> = view.peers.keys().copied().filter(|n| answered.contains(n) && !view.read_only(*n)).chain(holders).collect();
@@ -1050,15 +1060,23 @@ fn wrong_records(view: &ClusterView, keys: &EtcdKeys) -> Vec<String> {
     unreadable.chain(unserved).chain(never_here).chain(alone).collect()
 }
 
-/// Two helpers that registered one address, if there are any: whoever calls one
-/// of them may reach the other. An `admin_addr` such as `127.0.0.1` is one's own
-/// on every server.
+/// Two helpers that registered one address, for themselves or their engines, if
+/// there are any: whoever calls one of them may reach the other. An address such
+/// as `127.0.0.1` is one's own on every server. An engine without a helper may be
+/// one that was replaced, by another at its address.
 fn one_address(view: &ClusterView) -> Option<String> {
+    let live = view.peers.iter().filter(|(n, _)| view.helpers.contains_key(n));
+    registered_twice("admin_addr", view.helpers.iter()).or_else(|| registered_twice("engine_peer_addr", live))
+}
+
+fn registered_twice<'a>(what: &str, all: impl Iterator<Item = (&'a NodeId, &'a String)>) -> Option<String> {
     let mut of: BTreeMap<&str, NodeId> = BTreeMap::new();
-    view.helpers.iter().find_map(|(n, addr)| {
-        let other = of.insert(addr, *n)?;
-        Some(format!("the helpers of engines {} and {} have the same admin_addr, {addr:?}: give each the address where the others reach it", other.0, n.0))
-    })
+    for (n, addr) in all {
+        if let Some(other) = of.insert(addr, *n) {
+            return Some(format!("the helpers of engines {} and {} have the same {what}, {addr:?}: give each the address where the others reach it", other.0, n.0));
+        }
+    }
+    None
 }
 
 /// `key` with its value, as `view` has it.
@@ -1234,6 +1252,7 @@ pub struct Driver<C, K> {
     planner: Planner,
     detector: Detector,
     silent: Silent,
+    behind: copies::Behind,
     refused: Refused,
     /// When a line about each thing that waits for an operator was last logged.
     alarmed_at: BTreeMap<Waits, u64>,
@@ -1255,7 +1274,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     /// A driver that has not taken the lock yet.
     pub fn new(mover: Mover<C, K>, view: watch::Receiver<Arc<ClusterView>>, me: NodeId, cfg: PlannerConfig) -> Self {
         let planner = Planner::new(cfg.clone(), 0);
-        Self { mover, view, me, wait_on_takeover: true, clock: steady_ms, restored: 0, cfg, planner, detector: Detector::default(), silent: Silent::default(), refused: Refused::default(), alarmed_at: BTreeMap::new(), held: false, lock_seen: None, unfinished: BTreeSet::new(), foreign: BTreeMap::new(), left: BTreeMap::new(), unknown: BTreeMap::new() }
+        Self { mover, view, me, wait_on_takeover: true, clock: steady_ms, restored: 0, cfg, planner, detector: Detector::default(), silent: Silent::default(), behind: copies::Behind::default(), refused: Refused::default(), alarmed_at: BTreeMap::new(), held: false, lock_seen: None, unfinished: BTreeSet::new(), foreign: BTreeMap::new(), left: BTreeMap::new(), unknown: BTreeMap::new() }
     }
 
     /// Take or renew the planner lock. False if another planner holds it;
@@ -1318,6 +1337,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             self.held = true;
             // Nobody looked for a while: what is missing now counts anew.
             self.silent = Silent::default();
+            self.behind = copies::Behind::default();
             self.foreign.clear();
             self.detector = Detector::default();
             self.planner = Planner::new(self.cfg.clone(), if self.wait_on_takeover { now_ms } else { 0 });
@@ -1456,19 +1476,42 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     fn copy_steps(&mut self, view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)], moving: &BTreeSet<GroupId>, now_ms: u64, log: &mut Vec<String>) -> (Vec<CopyStep>, Copies) {
         let answered = statuses.iter().map(|(n, _)| *n).collect();
         self.silent.look(view, &answered, now_ms);
+        self.behind.look(&copies::told(statuses), now_ms);
+        let stuck = self.behind.stuck(now_ms, self.cfg.replace_after_ms);
+        self.name_stuck(view, &stuck, now_ms, log);
         let gone = |n| self.silent.gone(n, now_ms, self.cfg.replace_after_ms);
-        let mut copies = copies_of(view, statuses, moving, gone, self.cfg.lag_max);
+        let mut copies = copies_of(view, statuses, moving, gone, &stuck, self.cfg.lag_max);
         copies.refused = self.refused.clone();
         let plan = copies::plan(&copies, self.cfg.even_copies);
         if (plan.too_many_gone.is_some() || !plan.no_place.is_empty()) && self.may_alarm(Waits::Copies, now_ms) {
             if let Some(n) = plan.too_many_gone {
-                log.push(format!("ALARM: {n} servers are gone at once: their copies are not made again by themselves; drain the engines that will not come back"));
+                log.push(format!("ALARM: {n} servers are gone or cut off at once: their copies are not made again by themselves; drain the engines that will not come back"));
             }
             if let Some(g) = plan.no_place.first() {
                 log.push(format!("ALARM: no engine on another server for a new copy of {} groups (group {} is one): add a server", plan.no_place.len(), g.0));
             }
         }
         (plan.steps, copies)
+    }
+
+    /// Say which engines have members that get no further (`stuck`), and have
+    /// others asked first for new copies: only an operator can put that right.
+    fn name_stuck(&mut self, view: &ClusterView, stuck: &BTreeMap<GroupId, BTreeSet<NodeId>>, now_ms: u64, log: &mut Vec<String>) {
+        let mut engines: BTreeMap<NodeId, Vec<GroupId>> = BTreeMap::new();
+        for (group, node) in stuck.iter().flat_map(|(group, nodes)| nodes.iter().map(|n| (*group, *n))) {
+            engines.entry(node).or_default().push(group);
+        }
+        engines.keys().for_each(|node| self.refused.is_stuck(*node));
+        if engines.is_empty() || !self.may_alarm(Waits::Stuck, now_ms) {
+            return;
+        }
+        log.extend(engines.iter().take(WRONG_LISTED).map(|(node, groups)| {
+            let addr = view.peers.get(node).map_or("?", String::as_str);
+            format!("ALARM: {} groups on engine {} get nothing new (group {} is one): do the other engines reach it at {addr}, and can it write to its disk?", groups.len(), node.0, groups[0].0)
+        }));
+        if let more @ 1.. = engines.len().saturating_sub(WRONG_LISTED) {
+            log.push(format!("ALARM: so on {more} more engines"));
+        }
     }
 
     /// Say what is wrong in etcd: only an operator can put it right.
@@ -2284,7 +2327,7 @@ pub(crate) mod tests {
         let members = Members { voters: vec![NodeId(1), NodeId(3)], learners: vec![] };
         let of = |role| vec![GroupStatus { members: Some(members.clone()), ..status(1, role, 1, 50) }];
         let statuses = [(NodeId(1), of(Role::Leader)), (NodeId(2), vec![]), (NodeId(3), of(Role::Keeper)), (NodeId(4), vec![])];
-        let plan = copies::plan(&copies_of(&view, &statuses, &BTreeSet::new(), |_| false, 100), true);
+        let plan = copies::plan(&copies_of(&view, &statuses, &BTreeSet::new(), |_| false, &BTreeMap::new(), 100), true);
         assert_eq!((plan.steps, plan.no_place), (vec![], vec![dc1(1)]));
     }
 
@@ -4289,6 +4332,12 @@ pub(crate) mod tests {
             d.round(now).await.unwrap();
         }
         assert_ne!(d.mover.cluster.steps(), vec![], "engine 3 is to be emptied");
+        // Or where the engines reach each other. One without a helper may be
+        // the one that the other replaced.
+        tx.send_modify(|v| _ = Arc::make_mut(v).peers.insert(e(9), "h1:1".into()));
+        assert_eq!(one_address(&d.view.borrow()), None);
+        tx.send_modify(|v| _ = Arc::make_mut(v).peers.insert(e(4), "h2:1".into()));
+        assert!(one_address(&d.view.borrow()).is_some_and(|why| why.contains("engine_peer_addr") && why.contains("h2:1")));
     }
 
     /// A drain that etcdctl wrote for an engine that runs voters = 1: nothing
@@ -4488,6 +4537,56 @@ pub(crate) mod tests {
             d.mover.map.put(&d.mover.keys.group_key(dc1(1)), &one).await.unwrap();
             d.round(1_002 + after).await.unwrap();
             assert_eq!(new_steps(&d), vec![join(1), change(&[1, 2, 3], &[4])]);
+        }
+    }
+
+    /// Engine 4 answers, but the leaders do not reach it: group 1's copy that is on
+    /// its way there goes elsewhere, as does one that is a voter, and the operator
+    /// is told where to look.
+    #[tokio::test]
+    async fn an_engine_that_the_leaders_do_not_reach_is_waited_for_only_so_long() {
+        let after = cfg().replace_after_ms;
+        for voter in [false, true] {
+            let (mut d, tx) = dc_of_four(cfg()).await;
+            let (voters, learners): (&[u64], &[u64]) = if voter { (&[1, 2, 4], &[]) } else { (&[1, 2, 3], &[4]) };
+            let ids = |l: &[u64]| l.iter().map(|n| e(*n)).collect();
+            let members = GroupMembers { voters: ids(voters), learners: ids(learners), restored: None };
+            d.mover.map.put(&d.mover.keys.group_key(dc1(1)), &group_value(&members)).await.unwrap();
+            tx.send_modify(|v| {
+                let v = Arc::make_mut(v);
+                v.groups.insert(dc1(1), members);
+                v.peers.insert(e(5), "h5:1".into());
+                v.helpers.insert(e(5), "h5:2".into());
+            });
+            let statuses = &mut d.mover.cluster.statuses;
+            statuses.insert(e(1), leads(1, voters, learners));
+            statuses.insert(e(4), vec![status(1, Role::NoLeader, 0, 0)]);
+            statuses.insert(e(5), vec![]);
+            if voter {
+                statuses.insert(e(3), vec![]);
+            }
+            for now in [1_000, 999 + after] {
+                let lines = d.round(now).await.unwrap();
+                assert!(new_steps(&d).is_empty() && !lines.iter().any(|l| l.starts_with("ALARM")), "it may still come: {lines:?}");
+            }
+            let lines = d.round(1_000 + after).await.unwrap();
+            let steps = new_steps(&d);
+            let says = |l: &&String| l.starts_with("ALARM") && ["h4:1", &e(4).0.to_string(), &format!("group {}", dc1(1).0)].iter().all(|p| l.contains(p));
+            assert_eq!(lines.iter().filter(says).count(), 1, "{lines:?}");
+            if voter {
+                assert!(matches!(steps[..], [Admin::JoinGroup { .. }, ref last] if *last == change(&[1, 2, 4], &[3]) || *last == change(&[1, 2, 4], &[5])), "{steps:?}");
+            } else {
+                assert_eq!(steps, vec![change(&[1, 2, 3], &[])]);
+                // Engine 3 is gone: its copy goes to engine 5, not to 4 again.
+                recorded(&d, &tx).await;
+                d.mover.cluster.statuses.insert(e(1), leads(1, &[1, 2, 3], &[]));
+                d.mover.cluster.statuses.insert(e(4), vec![]);
+                d.mover.cluster.statuses.remove(&e(3));
+                tx.send_modify(|v| drop(Arc::make_mut(v).drains.insert(e(3), String::new())));
+                let lines = d.round(1_010 + after).await.unwrap();
+                assert!(!lines.iter().any(|l| l.starts_with("ALARM")), "{lines:?}");
+                assert_eq!(new_steps(&d), vec![Admin::JoinGroup { group: dc1(1) }, change(&[1, 2, 3], &[5])]);
+            }
         }
     }
 
@@ -4727,7 +4826,7 @@ pub(crate) mod tests {
         let mut view = view_of_four();
         let guarded = GroupStatus { tail_guard: true, ..status(1, Role::Keeper, 1, 5_000) };
         let told = |leader: Vec<GroupStatus>, two: Vec<GroupStatus>| vec![(e(1), leader), (e(2), two), (e(4), vec![])];
-        let of = |view: &ClusterView, two| copies_of(view, &told(leads(1, &[1, 2, 3], &[]), two), &BTreeSet::new(), |_| false, 1_000);
+        let of = |view: &ClusterView, two| copies_of(view, &told(leads(1, &[1, 2, 3], &[]), two), &BTreeSet::new(), |_| false, &BTreeMap::new(), 1_000);
         let caught_up = |c: &Copies| c.groups[&dc1(1)].caught_up.iter().map(|n| n.number()).collect::<Vec<_>>();
         assert_eq!(caught_up(&of(&view, vec![status(1, Role::Keeper, 1, 4_000)])), vec![1, 2]);
         assert_eq!(caught_up(&of(&view, vec![status(1, Role::Keeper, 1, 3_999)])), vec![1], "behind");
@@ -4736,7 +4835,7 @@ pub(crate) mod tests {
         assert_eq!(c.groups[&dc1(1)].leader, Some(e(1)));
         assert_eq!(c.groups[&dc1(1)].absent, BTreeSet::from([e(2)]), "engine 3 did not answer");
         let changing = told(vec![status(1, Role::Leader, 1, 5_000)], vec![]);
-        assert_eq!(copies_of(&view, &changing, &BTreeSet::new(), |_| false, 1_000).groups[&dc1(1)].leader, None, "left alone while its members change");
+        assert_eq!(copies_of(&view, &changing, &BTreeSet::new(), |_| false, &BTreeMap::new(), 1_000).groups[&dc1(1)].leader, None, "left alone while its members change");
         assert_eq!(unrecorded(&view, &changing), BTreeMap::new());
         let presence = |c: &Copies| c.engines.values().map(|e| e.presence).collect::<Vec<_>>();
         assert_eq!(presence(&c), vec![Presence::Up, Presence::Up, Presence::Down, Presence::Up]);
@@ -4749,7 +4848,7 @@ pub(crate) mod tests {
         let mut leader = leads(1, &[1, 2, 3], &[4]);
         leader[0].members.as_mut().unwrap().learners.push(other);
         let told = vec![(e(1), leader)];
-        assert_eq!(copies_of(&view, &told, &BTreeSet::new(), |_| false, 1_000).groups[&dc1(1)].incoming, vec![]);
+        assert_eq!(copies_of(&view, &told, &BTreeSet::new(), |_| false, &BTreeMap::new(), 1_000).groups[&dc1(1)].incoming, vec![]);
         assert_eq!(unrecorded(&view, &told)[&dc1(1)].learners, vec![e(4), other]);
     }
 }

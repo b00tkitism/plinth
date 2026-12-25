@@ -51,15 +51,13 @@ impl Copies {
     }
 }
 
-/// Without a leader the copy with the most committed knows the newest change
-/// of the members. One that hears a leader, or has more, may know better.
-#[test]
-fn the_last_copy_knows_the_members() {
-    let copy = |role, commit, voters: &[u64]| GroupStatus {
+/// What a member of group 1 says that has nothing.
+fn told_status() -> GroupStatus {
+    GroupStatus {
         group: g(1),
-        role,
+        role: Role::Keeper,
         term: 1,
-        commit: LogIndex(commit),
+        commit: LogIndex(0),
         applied: LogIndex(0),
         first_index: LogIndex(1),
         learner_match: None,
@@ -78,9 +76,21 @@ fn the_last_copy_knows_the_members() {
         tail_unguarded: 0,
         applies: false,
         replicas: 0,
-        members: Some(Members { voters: nodes(voters), learners: vec![] }),
+        members: None,
         frozen: vec![],
         strays: vec![],
+    }
+}
+
+/// Without a leader the copy with the most committed knows the newest change
+/// of the members. One that hears a leader, or has more, may know better.
+#[test]
+fn the_last_copy_knows_the_members() {
+    let copy = |role, commit, voters: &[u64]| GroupStatus {
+        role,
+        commit: LogIndex(commit),
+        members: Some(Members { voters: nodes(voters), learners: vec![] }),
+        ..told_status()
     };
     let last = copy(Role::NoLeader, 56, &[2, 4, 5]);
     let left = copy(Role::NoLeader, 55, &[2, 3, 4]);
@@ -370,6 +380,69 @@ fn an_engine_that_refused_to_lead_is_asked_last() {
     assert_eq!(to(&c), 3);
     c.refused.did_not_lead(n(3));
     assert_eq!(to(&c), 2, "both refused");
+}
+
+/// An engine that answers, but that the leaders do not reach: what is on its way
+/// to it was waited for for ever, no copy was evened out meanwhile, its groups
+/// stayed on two copies, and it could not be emptied.
+#[test]
+fn a_copy_that_gets_no_further_is_made_elsewhere() {
+    let add = |group, node| CopyStep::Add { group: g(group), node: n(node) };
+    // On its way to engine 4, to even out.
+    let mut c = dc(5, 5, &[[1, 2, 3], [1, 2, 3], [1, 2, 3]]);
+    c.group(1).incoming = nodes(&[4]);
+    assert_eq!(plan(&c, true).steps, vec![], "it may still come");
+    c.group(1).stuck.insert(n(4));
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Cancel { group: g(1), node: n(4) }]);
+    c.group(1).incoming.clear();
+    c.group(1).stuck.clear();
+    c.refused.is_stuck(n(4));
+    for _ in 0..COPY_ROUNDS {
+        c.refused.next_round();
+        assert_eq!(plan(&c, true).steps, vec![add(1, 5)], "no copy of any group to engine 4");
+    }
+    c.refused.next_round();
+    assert_eq!(plan(&c, true).steps, vec![add(1, 4)], "long ago");
+    // A voter: another engine gets its copy, and it leaves.
+    let mut c = dc(4, 4, &[[1, 2, 3]]);
+    c.group(1).caught_up.remove(&n(3));
+    assert_eq!(plan(&c, true).steps, vec![], "it may still come");
+    c.group(1).stuck.insert(n(3));
+    assert_eq!(plan(&c, true).steps, vec![add(1, 4)]);
+    c.group(1).incoming = nodes(&[4]);
+    c.group(1).caught_up.insert(n(4));
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Swap { group: g(1), out: Some(n(3)), node: n(4) }]);
+    // Too many at once: rather a broken network. One that is emptied goes.
+    let mut c = dc(5, 5, &[[1, 2, 3], [2, 3, 1]]);
+    for (group, node) in [(1, 3), (2, 1)] {
+        c.group(group).caught_up.remove(&n(node));
+        c.group(group).stuck.insert(n(node));
+    }
+    let p = plan(&c, true);
+    assert_eq!((p.too_many_gone, p.steps), (Some(2), vec![]));
+    c.engine(3).drained = true;
+    assert_eq!(plan(&c, true).steps, vec![add(1, 4), add(2, 5)]);
+}
+
+/// Only a member that is behind in every round, and moves in none, is stuck.
+/// Engine 3 left the group, and still has its files.
+#[test]
+fn a_member_that_catches_up_is_not_stuck() {
+    let copy = |commit, role| GroupStatus { commit: LogIndex(commit), role, members: Some(Members { voters: nodes(&[1, 2]), learners: vec![] }), ..told_status() };
+    let mut b = Behind::default();
+    let mut look = |now, leads: Option<u64>, follows: u64| {
+        let list = [(n(1), copy(leads.unwrap_or(follows), if leads.is_some() { Role::Leader } else { Role::NoLeader })), (n(2), copy(follows, Role::Keeper)), (n(3), copy(1, Role::NoLeader))];
+        let told: Told<'_> = [(g(1), list.iter().map(|(n, s)| (*n, s)).collect())].into();
+        b.look(&told, now);
+        assert_eq!(b.stuck(now, 0), BTreeMap::new());
+        let stuck = b.stuck(now, 100);
+        assert!(stuck.values().flatten().all(|who| *who == n(2)), "{stuck:?}");
+        !stuck.is_empty()
+    };
+    assert!(!look(0, Some(10), 5) && !look(99, Some(20), 5) && look(100, Some(20), 5), "it got no further");
+    assert!(!look(101, Some(20), 6) && !look(200, Some(30), 6) && look(201, Some(30), 6), "counted anew once it moved");
+    assert!(!look(202, Some(30), 30) && !look(290, Some(40), 30) && !look(389, Some(40), 30) && look(390, Some(40), 30), "or was not behind");
+    assert!(!look(391, None, 30) && !look(392, Some(40), 30) && !look(491, Some(40), 30) && look(492, Some(40), 30), "or nobody led");
 }
 
 /// Whoever refused a group's copy is asked for it again only if no other is

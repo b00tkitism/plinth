@@ -19,7 +19,7 @@
 //! and the simulator's carry its steps out.
 
 use crate::control::{GroupStatus, Members, Role};
-use crate::{GroupId, NodeId};
+use crate::{GroupId, LogIndex, NodeId};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Whether an engine is there.
@@ -62,6 +62,8 @@ pub struct GroupView {
     pub caught_up: BTreeSet<NodeId>,
     /// Engines that answered and hold no member of the group.
     pub absent: BTreeSet<NodeId>,
+    /// Members that have been behind for long and get no further ([`Behind`]).
+    pub stuck: BTreeSet<NodeId>,
     /// A move of a vshard between groups runs: only a copy that is lost is made
     /// again (a move may stay unfinished for long).
     pub busy: bool,
@@ -83,6 +85,7 @@ const RESTORE_ROUNDS: u32 = 6;
 pub struct Refused {
     lead: BTreeMap<NodeId, u32>,
     copy: BTreeMap<(GroupId, NodeId), u32>,
+    stuck: BTreeMap<NodeId, u32>,
     restore: BTreeMap<NodeId, u32>,
 }
 
@@ -95,6 +98,11 @@ impl Refused {
     /// `node` did not start a copy of `group`.
     pub fn did_not_copy(&mut self, group: GroupId, node: NodeId) {
         self.copy.insert((group, node), COPY_ROUNDS);
+    }
+
+    /// A member on `node` gets no further: new copies there may not either.
+    pub fn is_stuck(&mut self, node: NodeId) {
+        self.stuck.insert(node, COPY_ROUNDS);
     }
 
     /// `node` did not do its part of a group's restore.
@@ -111,6 +119,7 @@ impl Refused {
         };
         self.lead.retain(|_, left| lasts(left));
         self.copy.retain(|_, left| lasts(left));
+        self.stuck.retain(|_, left| lasts(left));
         self.restore.retain(|_, left| lasts(left));
     }
 
@@ -119,9 +128,10 @@ impl Refused {
         self.lead.contains_key(&node)
     }
 
-    /// Whether `node` refused a copy of `group` lately.
+    /// Whether `node` refused a copy of `group` lately, or got no further with
+    /// one of any group.
     pub fn to_copy(&self, group: GroupId, node: NodeId) -> bool {
-        self.copy.contains_key(&(group, node))
+        self.copy.contains_key(&(group, node)) || self.stuck.contains_key(&node)
     }
 
     /// Whether `node` failed at a group's restore lately.
@@ -197,7 +207,7 @@ pub struct CopyPlan {
     pub steps: Vec<CopyStep>,
     /// Groups with a voter that is to leave and no engine for a new copy.
     pub no_place: Vec<GroupId>,
-    /// So many servers are gone at once that their copies are not made
+    /// So many servers are gone or cut off at once that their copies are not made
     /// again (`GONE_SHARE`): rather a broken network than broken servers.
     pub too_many_gone: Option<usize>,
 }
@@ -326,6 +336,11 @@ impl Copies {
         self.engines.get(&n).is_some_and(|e| e.presence == Presence::Gone)
     }
 
+    /// Whether `g`'s copy on `n` is one the group can no longer count on.
+    fn cut_off(&self, g: &GroupView, n: NodeId) -> bool {
+        self.is_gone(n) || g.stuck.contains(&n)
+    }
+
     fn is_drained(&self, n: NodeId) -> bool {
         self.engines.get(&n).is_some_and(|e| e.drained)
     }
@@ -345,13 +360,14 @@ impl Copies {
         self.apart(node, keep) && !g.voters.contains(&node)
     }
 
-    /// The servers with an engine that is gone and holds voters, and of all
-    /// that hold voters, how many there are.
+    /// The servers with an engine that is gone, or gets no further, and holds
+    /// voters, and of all that hold voters, how many there are.
     fn gone_servers(&self) -> (usize, usize) {
         let holding: BTreeSet<NodeId> = self.groups.values().flat_map(|g| g.voters.iter().copied()).collect();
         let servers = |which: &dyn Fn(NodeId) -> bool| holding.iter().filter(|n| which(**n)).filter_map(|n| self.server(*n)).collect::<BTreeSet<_>>().len();
+        let cut_off: BTreeSet<NodeId> = self.groups.values().flat_map(|g| g.voters.iter().copied().filter(|v| self.cut_off(g, *v))).collect();
         // One an operator empties is not a surprise.
-        (servers(&|n| self.is_gone(n) && !self.is_drained(n)), servers(&|_| true))
+        (servers(&|n| cut_off.contains(&n) && !self.is_drained(n)), servers(&|_| true))
     }
 }
 
@@ -390,6 +406,38 @@ pub fn last_known<'a>(told: &[(NodeId, &'a GroupStatus)], node: NodeId, recorded
     told.iter().all(|(_, s)| behind(s)).then_some(members)
 }
 
+/// The members that are behind their leader, each with its commit and since when
+/// that is the same. Their engines answer, so one that nothing reaches, or that
+/// cannot write, looks like one that catches up.
+#[derive(Clone, Debug, Default)]
+pub struct Behind(BTreeMap<(GroupId, NodeId), (LogIndex, u64)>);
+
+impl Behind {
+    /// What the members say at `now_ms`.
+    pub fn look(&mut self, told: &Told<'_>, now_ms: u64) {
+        let before = std::mem::take(&mut self.0);
+        for (group, members) in told {
+            // One that left the group may still have its files, and say so.
+            let Some((_, leads, has)) = leader(members) else { continue };
+            let is_member = |n: &NodeId| has.voters.contains(n) || has.learners.contains(n);
+            for (node, s) in members.iter().filter(|(n, s)| is_member(n) && s.commit < leads.commit) {
+                let at = (*group, *node);
+                let same = before.get(&at).filter(|(commit, _)| *commit == s.commit);
+                self.0.insert(at, same.copied().unwrap_or((s.commit, now_ms)));
+            }
+        }
+    }
+
+    /// The members that got no further for `after_ms` (0: never).
+    pub fn stuck(&self, now_ms: u64, after_ms: u64) -> BTreeMap<GroupId, BTreeSet<NodeId>> {
+        let mut stuck: BTreeMap<GroupId, BTreeSet<NodeId>> = BTreeMap::new();
+        for ((group, node), _) in self.0.iter().filter(|(_, (_, since))| after_ms > 0 && now_ms.saturating_sub(*since) >= after_ms) {
+            stuck.entry(*group).or_default().insert(*node);
+        }
+        stuck
+    }
+}
+
 impl GroupView {
     /// A group etcd records with the members `recorded`, from what its
     /// members say (`told`) and which engines answered. `is_copy`: whether a
@@ -408,6 +456,7 @@ impl GroupView {
             leader: leads.map(|(n, _, _)| n),
             caught_up: members().filter(|n| at(*n).is_some_and(whole)).collect(),
             absent: members().filter(|n| answered.contains(n) && at(*n).is_none()).collect(),
+            stuck: BTreeSet::new(),
             busy: false,
             incoming,
         }
@@ -447,7 +496,7 @@ struct Due<'a> {
 }
 
 /// The groups that need a new copy, of `groups` with the voter that is to leave
-/// each. Those with a copy on an engine that is gone, or too few, come first.
+/// each. Those with a copy that is cut off, or too few, come first.
 /// Those that every engine left refused come last: another group's copy may go there.
 fn due<'a>(c: &Copies, place: &Placement<'_>, groups: impl Iterator<Item = (GroupId, &'a GroupView, Option<NodeId>)>) -> Vec<Due<'a>> {
     let mut due: Vec<Due<'a>> = groups
@@ -460,7 +509,7 @@ fn due<'a>(c: &Copies, place: &Placement<'_>, groups: impl Iterator<Item = (Grou
             Due { group, view, out, keep, refused }
         })
         .collect();
-    due.sort_by_key(|d| (d.refused, d.out.is_some_and(|v| !c.is_gone(v))));
+    due.sort_by_key(|d| (d.refused, d.out.is_some_and(|v| !c.cut_off(d.view, v))));
     due
 }
 
@@ -473,13 +522,13 @@ pub fn plan(c: &Copies, even: bool) -> CopyPlan {
     if !replace_gone {
         out.too_many_gone = Some(gone);
     }
-    // Nothing is lost if it leaves: it is not there, or its engine has no
-    // member of the group.
-    let lost = |g: &GroupView, v: NodeId| c.is_gone(v) || g.absent.contains(&v);
+    // Nothing is lost if it leaves: it is not there or gets no further, or its
+    // engine has no member of the group.
+    let lost = |g: &GroupView, v: NodeId| c.cut_off(g, v) || g.absent.contains(&v);
     // The voter that is to leave, one that is lost first.
     let leaving = |g: &GroupView| -> Option<NodeId> {
         let find = |f: &dyn Fn(NodeId) -> bool| g.voters.iter().copied().find(|v| f(*v));
-        let first = |v| lost(g, v) && (replace_gone || c.is_drained(v) || !c.is_gone(v));
+        let first = |v| lost(g, v) && (replace_gone || c.is_drained(v) || !c.cut_off(g, v));
         // One of two on a server, as a group has them that was made while
         // servers were missing: that server's loss would stop it.
         let doubled = |v| g.leader != Some(v) && !c.apart(v, &g.without(v));
@@ -507,7 +556,7 @@ pub fn plan(c: &Copies, even: bool) -> CopyPlan {
             let slot = |v: NodeId| place.slot(v);
             g.voters.iter().copied().filter(|v| fits(*v) && slot(*v) >= slot(node)).max_by_key(|v| (slot(*v), *v))
         };
-        let step = if g.incoming.len() > 1 || c.is_gone(node) || c.is_drained(node) || !c.engines.contains_key(&node) {
+        let step = if g.incoming.len() > 1 || c.cut_off(g, node) || c.is_drained(node) || !c.engines.contains_key(&node) {
             CopyStep::Cancel { group, node }
         } else if !g.caught_up.contains(&node) {
             // Its engine lost it, or never got the first step.

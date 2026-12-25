@@ -38,6 +38,8 @@ pub(crate) struct SimPlanner {
     round_at: u64,
     /// Since when each engine for voters does not answer.
     silent: BTreeMap<usize, u64>,
+    /// The members that are behind, in each DC.
+    behind: BTreeMap<DcId, copies::Behind>,
     /// The steps of this round still to do: each is one or two admin steps.
     steps: VecDeque<VecDeque<(usize, Admin)>>,
     /// When the first of them was sent.
@@ -429,12 +431,14 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             engines.insert(node, EngineView { server: format!("s{i}"), presence, drained: emptied, filling });
         }
         let told = copies::told(&statuses);
+        self.planner.behind.entry(dc).or_default().look(&told, now);
+        let stuck = self.planner.behind[&dc].stuck(now, GONE_AFTER);
         let moving = self.moving_groups();
         let groups = self.shared_groups(dc).into_iter().map(|g| {
             let recorded = Members { voters: self.node_ids(&self.groups[&g]), learners: self.replica_ids(g) };
             let is_copy = |n: NodeId| engines.contains_key(&n);
             let view = GroupView::new(&recorded, told.get(&g).map_or(&[], Vec::as_slice), &answered, is_copy, LAG_MAX);
-            (g, GroupView { busy: moving.contains(&g), ..view })
+            (g, GroupView { busy: moving.contains(&g), stuck: stuck.get(&g).cloned().unwrap_or_default(), ..view })
         });
         let groups = groups.collect();
         Copies { engines, groups, ..Copies::default() }

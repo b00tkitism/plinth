@@ -1183,10 +1183,10 @@ its value and what is wrong (`planner::wrong_records`):
 A rescue or restore that can be read but not be carried out says why in every
 round.
 
-Each helper registers its `admin_addr`, where the others reach it. If two have
-the same one (`127.0.0.1` on every server), what is meant for one engine may
-reach another. The planner then takes no step and says so once a minute, and no
-group is created.
+Each helper registers its `admin_addr`, where the others reach it, and its
+engine's `engine_peer_addr`. If two have the same one (`127.0.0.1` on every
+server), what is meant for one engine may reach another. The planner then takes
+no step and says so once a minute, and no group is created.
 
 ## The units map and snapshots
 
@@ -2111,7 +2111,11 @@ new one. Copies move for four reasons, in this order:
   counted by one planner without a break. If more than one server and more than
   a tenth of them are gone at once, none is replaced and an alarm is raised:
   that is a broken network rather than broken servers. An engine that answers
-  but has no member of the group (its disk is new) gets the copy again.
+  but has no member of the group (its disk is new) gets the copy again. A
+  member whose engine answers, but that was behind its leader and got no further
+  for as long (`copies::Behind`), counts as gone: the other engines do not reach
+  it (a closed port, a wrong `engine_peer_addr`), or it cannot write. An alarm
+  names its engine, and its copy, also one on its way in, goes elsewhere.
 - **An operator empties an engine** (`etcdctl put /plinth/drains/<node> ''`, and
   `etcdctl del` to take that back): it gives all its
   copies away and gets none. Refused for an engine that never registered, and
@@ -2155,10 +2159,11 @@ that it is no member (above).
 An engine may refuse a step for long: a leadership while its disk is slow, a
 copy of a group while it has files of an earlier member. The planner remembers
 that for a while (`copies::Refused`: 6 rounds for leaderships, 60 for a copy of
-that group) and asks others first. If none is left for a group, it is asked
-again, but after the groups that others can take. To even out copies or leaders
-it is not asked at all meanwhile. A planner that takes over begins with an empty
-memory, which costs one more refusal.
+that group, and for any copy on an engine whose member got no further) and asks
+others first. If none is left for a group, it is asked again, but after the
+groups that others can take. To even out copies or leaders it is not asked at
+all meanwhile. A planner that takes over begins with an empty memory, which
+costs one more refusal.
 
 One damaged log and one engine gone for good at the same time leave a single
 good copy. The group then waits `Tune::lost_tail_alone_ms` (10 min) for the
