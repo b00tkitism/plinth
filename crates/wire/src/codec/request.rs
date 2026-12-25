@@ -2,19 +2,19 @@
 //! request encoding: the tag, then the fields in declaration order.
 
 use super::{put_slice, put_tag, DecodeError, Reader, Wire};
-use plinth_core::feed::FEED_WAIT_MS_MAX;
+use plinth_core::feed::{FeedMark, FEED_WAIT_MS_MAX};
 use plinth_core::limits::SUBSCRIBE_GROUPS_MAX;
 use plinth_core::request::{CoreRequest, CoreRequestRef};
-use plinth_core::{GroupId, LogIndex};
+use plinth_core::GroupId;
 
 /// Encode a core request with its tag, inside an engine's request encoding.
 #[inline]
 pub fn put_core_request(out: &mut Vec<u8>, req: CoreRequestRef<'_>) {
     match req {
-        CoreRequestRef::ReadLog { group, from, max_bytes } => {
+        CoreRequestRef::ReadLog { group, after, max_bytes } => {
             put_tag(out, CoreRequest::READ_LOG);
             group.encode(out);
-            from.encode(out);
+            after.encode(out);
             max_bytes.encode(out);
         }
         CoreRequestRef::Subscribe { groups, replace } => {
@@ -62,7 +62,7 @@ pub fn get_core_request(tag: u8, r: &mut Reader<'_>) -> Option<Result<CoreReques
 }
 
 fn read_log(r: &mut Reader<'_>) -> Result<CoreRequest, DecodeError> {
-    Ok(CoreRequest::ReadLog { group: GroupId::decode(r)?, from: LogIndex::decode(r)?, max_bytes: r.u32()? })
+    Ok(CoreRequest::ReadLog { group: GroupId::decode(r)?, after: FeedMark::decode(r)?, max_bytes: r.u32()? })
 }
 
 fn read_feed(r: &mut Reader<'_>) -> Result<CoreRequest, DecodeError> {
@@ -81,11 +81,12 @@ fn subscribe(r: &mut Reader<'_>) -> Result<CoreRequest, DecodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plinth_core::feed::{FeedFrom, FeedMark, FeedPos};
+    use plinth_core::feed::{FeedFrom, FeedPos};
+    use plinth_core::LogIndex;
 
     fn every_core_request() -> Vec<CoreRequest> {
         vec![
-            CoreRequest::ReadLog { group: GroupId(3), from: LogIndex(9), max_bytes: 700 },
+            CoreRequest::ReadLog { group: GroupId(3), after: FeedMark { index: LogIndex(9), term: 2 }, max_bytes: 700 },
             CoreRequest::Subscribe { groups: vec![GroupId(1), GroupId(2)], replace: true },
             CoreRequest::Unsubscribe { groups: vec![GroupId(4)] },
             CoreRequest::ReadFeed { from: vec![feed_from()], wait_ms: FEED_WAIT_MS_MAX, max_bytes: 9 },
@@ -97,7 +98,7 @@ mod tests {
 
     fn as_ref(req: &CoreRequest) -> CoreRequestRef<'_> {
         match req {
-            CoreRequest::ReadLog { group, from, max_bytes } => CoreRequestRef::ReadLog { group: *group, from: *from, max_bytes: *max_bytes },
+            CoreRequest::ReadLog { group, after, max_bytes } => CoreRequestRef::ReadLog { group: *group, after: *after, max_bytes: *max_bytes },
             CoreRequest::Subscribe { groups, replace } => CoreRequestRef::Subscribe { groups, replace: *replace },
             CoreRequest::Unsubscribe { groups } => CoreRequestRef::Unsubscribe { groups },
             CoreRequest::ReadFeed { from, wait_ms, max_bytes } => CoreRequestRef::ReadFeed { from, wait_ms: *wait_ms, max_bytes: *max_bytes },

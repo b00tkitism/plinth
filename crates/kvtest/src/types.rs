@@ -4,6 +4,7 @@
 
 use plinth_core::cmd::{Batch, CoreCmd, CoreCmdRef, CursorCmd, DeliveryAck, DeliverySpan, IndexMerge, LogCmd};
 use plinth_core::engine::{CoreError, Item};
+use plinth_core::feed::FeedMark;
 use plinth_core::request::{ClientRequest, CoreRequest, CoreRequestRef};
 use plinth_core::{KeyAt, Key, GroupId, LogIndex, MapEpoch, NodeId, StreamKey, StreamSeq};
 use plinth_wire::{get_core_cmd, get_core_request, put_core_cmd, put_core_request, put_tag, DecodeError, Reader, Wire};
@@ -93,9 +94,9 @@ pub enum KvReply {
     Log {
         /// The entries.
         entries: Vec<(LogIndex, Batch<KvCmd>)>,
-        /// Where to read on.
-        next: LogIndex,
-        /// The log was trimmed past `from`.
+        /// The last entry read.
+        last: FeedMark,
+        /// The log does not go on after the entry asked for.
         trimmed: bool,
     },
     /// A `ReadFeed` answer (`CoreAnswer::Feed`).
@@ -340,10 +341,10 @@ impl Wire for KvReply {
                 put_tag(out, 4);
                 not_leader.encode(out);
             }
-            KvReply::Log { entries, next, trimmed } => {
+            KvReply::Log { entries, last, trimmed } => {
                 put_tag(out, 5);
                 entries.encode(out);
-                next.encode(out);
+                last.encode(out);
                 trimmed.encode(out);
             }
             KvReply::Feed { chunks, not_leader, rewound } => {
@@ -369,7 +370,7 @@ impl Wire for KvReply {
             2 => KvReply::Conflict { version: r.u64()? },
             3 => KvReply::Err(get_error(r)?),
             4 => KvReply::Subscribed { not_leader: r.vec("KvReply.not_leader", GROUPS_MAX)? },
-            5 => KvReply::Log { entries: r.vec("KvReply.entries", LOG_ENTRIES_MAX)?, next: LogIndex::decode(r)?, trimmed: r.bool()? },
+            5 => KvReply::Log { entries: r.vec("KvReply.entries", LOG_ENTRIES_MAX)?, last: FeedMark::decode(r)?, trimmed: r.bool()? },
             6 => {
                 let (chunks, not_leader, rewound) = plinth_wire::get_feed_answer(r)?;
                 KvReply::Feed { chunks, not_leader, rewound }
@@ -521,7 +522,7 @@ impl Wire for KvCmd {
 /// A core request by reference.
 fn request_ref(r: &CoreRequest) -> CoreRequestRef<'_> {
     match r {
-        CoreRequest::ReadLog { group, from, max_bytes } => CoreRequestRef::ReadLog { group: *group, from: *from, max_bytes: *max_bytes },
+        CoreRequest::ReadLog { group, after, max_bytes } => CoreRequestRef::ReadLog { group: *group, after: *after, max_bytes: *max_bytes },
         CoreRequest::Subscribe { groups, replace } => CoreRequestRef::Subscribe { groups, replace: *replace },
         CoreRequest::Unsubscribe { groups } => CoreRequestRef::Unsubscribe { groups },
         CoreRequest::ReadFeed { from, wait_ms, max_bytes } => CoreRequestRef::ReadFeed { from, wait_ms: *wait_ms, max_bytes: *max_bytes },

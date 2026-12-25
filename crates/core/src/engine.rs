@@ -233,9 +233,12 @@ pub enum CoreAnswer<C> {
         /// change stream hides (`LogCmd::in_change_stream`). Entries that
         /// are not batches are skipped.
         entries: Vec<(LogIndex, Batch<C>)>,
-        /// Index to ask for next.
-        next: LogIndex,
-        /// True if `from` was already trimmed; the consumer restarts from a snapshot.
+        /// The last entry read, for the next request.
+        last: crate::feed::FeedMark,
+        /// True if the log cannot go on after the entry asked for: that one was
+        /// trimmed, or it is not in this log (the group lost its newest writes
+        /// or was restored from before them). `last` is then where the log
+        /// begins; the consumer reads the state anew and goes on from there.
         trimmed: bool,
     },
     /// `ReadFeed`: per group, its records, a redirect or a rewind.

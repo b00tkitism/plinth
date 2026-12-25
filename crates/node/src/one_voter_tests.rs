@@ -1393,6 +1393,49 @@ fn serve_restored<E: LoneEngine>(c: &mut LoneOf<E>, i: usize, keys: &[Key]) {
     }
 }
 
+/// A consumer of the change stream that read more than a history still has is
+/// told so once other writes have taken the indexes it read, and goes on from
+/// where the log begins. Until then there is nothing new for it.
+#[test]
+fn a_change_stream_position_of_a_lost_history_is_not_read_on_from() {
+    use plinth_core::feed::FeedMark;
+    let k = key(42);
+    let (mut c, s) = lone_with_snapshot(&[k]);
+    let read = |c: &mut Lone, i: usize, group: GroupId, after: FeedMark| {
+        let request = Request::Core(plinth_core::request::CoreRequest::ReadLog { group, after, max_bytes: 1 << 20 });
+        match c.ask(i, 70, request) {
+            KvReply::Log { entries, last, trimmed } => (entries.into_iter().map(|(at, _)| at.0).collect::<Vec<u64>>(), last, trimmed),
+            other => panic!("{other:?}: {}", c.w.describe()),
+        }
+    };
+    let (_, kept, _) = read(&mut c, 0, G1, FeedMark::default());
+    assert_eq!(kept.index, c.status(0, G1).applied, "read to the end");
+    for n in 4..=8 {
+        assert!(matches!(c.ask(0, n, send(k, n)), KvReply::Done { .. }));
+    }
+    let (entries, lost, trimmed) = read(&mut c, 0, G1, kept);
+    assert!(!trimmed && entries.len() >= 5 && lost.index == c.status(0, G1).applied, "{entries:?} {lost:?}");
+    assert_eq!(read(&mut c, 0, G1, lost), (vec![], lost, false), "nothing new");
+
+    // The group goes on from its snapshot: the last writes are gone.
+    c.w.frozen = Some(0);
+    let start = store_restored_base(&mut c.s3, G1, G3, s);
+    assert_eq!(c.step(1, start), Ok(()));
+    serve_restored(&mut c, 1, &[k]);
+    assert!(c.status(1, G3).applied < lost.index, "{}", c.w.describe());
+    assert_eq!(read(&mut c, 1, G3, lost), (vec![], lost, false), "not there yet");
+    let mut n = 4;
+    while c.status(1, G3).applied <= lost.index {
+        assert!(matches!(c.ask(1, n, send(k, n)), KvReply::Done { .. }));
+        n += 1;
+    }
+    let (entries, last, trimmed) = read(&mut c, 1, G3, lost);
+    assert!(entries.is_empty() && trimmed, "other writes have those indexes: {entries:?}");
+    assert_eq!(last.index, LogIndex(s), "the log begins after the snapshot");
+    let (entries, _, trimmed) = read(&mut c, 1, G3, last);
+    assert!(!trimmed && entries.contains(&(lost.index.0 + 1)), "{entries:?}");
+}
+
 /// The owner's restore test. The lone voter's machine dies; its group comes
 /// back as a new group on another engine, from its newest snapshot S in
 /// S3: the map gives the new group its vshards at the next epoch, and it
@@ -1447,7 +1490,7 @@ fn lone_group_comes_back<E: LoneEngine>() {
     c.run_until(2_000, |_, _| false);
     assert!(c.w.nodes[0].groups.get(&G1).is_some(), "it starts its old group from its log");
     assert_eq!(c.ask(0, 50, send(keys[0], 9)), KvReply::Err(CoreError::NotReady), "no map yet");
-    let read_log = Request::Core(plinth_core::request::CoreRequest::ReadLog { group: G1, from: LogIndex(1), max_bytes: 1 << 20 });
+    let read_log = Request::Core(plinth_core::request::CoreRequest::ReadLog { group: G1, after: Default::default(), max_bytes: 1 << 20 });
     assert_eq!(c.ask(0, 51, read_log), KvReply::Err(CoreError::NotReady), "nothing at all before the map");
     let read_feed = Request::Core(plinth_core::request::CoreRequest::ReadFeed {
         from: vec![plinth_core::feed::FeedFrom { pos: plinth_core::feed::FeedPos::start(G1), checkpoints: Vec::new() }],
@@ -1617,7 +1660,7 @@ fn a_lone_voter_fences_itself_once_its_helper_is_silent_past_the_bound() {
     deliver(&mut c, 0, 2);
     c.w.run_until(3_000, |_| false);
     assert_eq!(c.status(0, G1).applied, applied, "a fenced engine proposes nothing, nor takes a delivery");
-    let read_log = Request::Core(plinth_core::request::CoreRequest::ReadLog { group: G1, from: LogIndex(1), max_bytes: 1 << 20 });
+    let read_log = Request::Core(plinth_core::request::CoreRequest::ReadLog { group: G1, after: Default::default(), max_bytes: 1 << 20 });
     assert_eq!(ask_silent(&mut c, 0, 3, read_log), KvReply::Err(CoreError::NotReady));
     // A new helper: its map ends the fence.
     c.helpers[0] = c.connect_helper(0);

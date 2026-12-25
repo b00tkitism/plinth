@@ -322,7 +322,7 @@ impl<M: KvMode> ShellEngine for KvOf<M> {
     fn core_answer(a: CoreAnswer<KvCmd>) -> KvReply {
         match a {
             CoreAnswer::Subscribed { not_leader } => KvReply::Subscribed { not_leader },
-            CoreAnswer::Log { entries, next, trimmed } => KvReply::Log { entries, next, trimmed },
+            CoreAnswer::Log { entries, last, trimmed } => KvReply::Log { entries, last, trimmed },
             CoreAnswer::Feed { chunks, not_leader, rewound } => KvReply::Feed { chunks, not_leader, rewound },
             CoreAnswer::FeedInfo { infos, not_leader } => KvReply::FeedInfo { infos, not_leader },
             CoreAnswer::Hello { wire, release } => KvReply::Hello { wire, release },

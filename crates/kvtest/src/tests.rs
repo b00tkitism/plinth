@@ -540,7 +540,7 @@ fn merge() -> IndexMerge {
 fn routes_costs_and_reply_classes() {
     let to = KeyAt { key: key(2), dc: DC };
     assert_eq!(Kv::route(&KvRequest::Get { key: key(1) }), Route::Key(key(1)));
-    let read = KvRequest::Core(plinth_core::request::CoreRequest::ReadLog { group: GroupId(3), from: LogIndex(1), max_bytes: 10 });
+    let read = KvRequest::Core(plinth_core::request::CoreRequest::ReadLog { group: GroupId(3), after: Default::default(), max_bytes: 10 });
     assert_eq!(Kv::route(&read), Route::Group(GroupId(3)));
     assert_eq!(Kv::route(&KvRequest::Transfer { from: key(1), to, amount: 1 }), Route::Key(key(1)));
     let user = Key { kind: 1, id: 1 };
@@ -584,7 +584,7 @@ fn encodings_round_trip() {
     round(KvReply::Done { version: 1 });
     round(KvReply::Conflict { version: 1 });
     round(KvReply::Subscribed { not_leader: vec![(G, None)] });
-    round(KvReply::Log { entries: Vec::new(), next: LogIndex(4), trimmed: true });
+    round(KvReply::Log { entries: Vec::new(), last: plinth_core::feed::FeedMark { index: LogIndex(4), term: 2 }, trimmed: true });
     round(KvCmd::Put { key: key(1), value: 2, if_version: None });
     round(KvCmd::Debit { from: key(1), to, group: Some(G), amount: 4 });
     round(credit(1, 2, 3));

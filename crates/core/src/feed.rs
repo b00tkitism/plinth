@@ -18,7 +18,7 @@ pub const FEED_WAIT_MS_MAX: u32 = 10_000;
 /// The log entry whose apply wrote a feed record: `(0, 0)` before the
 /// first record. Two histories of a group that agree on it agree on every
 /// record up to it (raft's log matching).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub struct FeedMark {
     /// Log index.
     pub index: LogIndex,

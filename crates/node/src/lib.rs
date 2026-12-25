@@ -2990,7 +2990,7 @@ mod tests {
         client(&mut n, 5);
         let out = request(&mut n, 5, 1, get(key));
         assert_eq!(replies(&out), vec![(1, KvReply::Err(CoreError::Moved { epoch: MapEpoch(4) }))]);
-        let out = request(&mut n, 5, 2, KvRequest::Core(CoreRequest::ReadLog { group: GroupId(3), from: LogIndex(1), max_bytes: 10 }));
+        let out = request(&mut n, 5, 2, KvRequest::Core(CoreRequest::ReadLog { group: GroupId(3), after: Default::default(), max_bytes: 10 }));
         assert_eq!(replies(&out), vec![(2, KvReply::Err(CoreError::Moved { epoch: MapEpoch(4) }))]);
     }
 
@@ -3919,7 +3919,7 @@ mod tests {
     #[test]
     fn requests_before_the_hello_are_refused_only_with_a_wire_version() {
         let groups = [GroupId(1)];
-        let read = CoreRequestRef::ReadLog { group: GroupId(1), from: LogIndex(1), max_bytes: 1 };
+        let read = CoreRequestRef::ReadLog { group: GroupId(1), after: Default::default(), max_bytes: 1 };
         let feed = CoreRequestRef::FeedInfo { groups: &groups };
         let from = [];
         let read_feed = CoreRequestRef::ReadFeed { from: &from, wait_ms: 0, max_bytes: 1 };

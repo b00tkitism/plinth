@@ -26,6 +26,7 @@ use crate::space::Disks;
 use crate::stats::{GroupStats, RamReport, Refusal};
 use plinth_core::cmd::{Batch, EntryData, LogCmd};
 use plinth_core::engine::{CoreAnswer, CoreError};
+use plinth_core::feed::FeedMark;
 use plinth_core::config::{EngineConfig, FollowerApply, Tune, Voters};
 use plinth_core::control::{Admin, DiskSpace, GroupStatus, Members, Role, Uploaded};
 use plinth_core::io::{Input, IoError};
@@ -416,7 +417,7 @@ pub(crate) struct Group<E: NodeEngine> {
     /// Proposed configuration changes by log index (at most one pending
     /// in raft; ordered so a lost leadership answers them in index order).
     conf_waiters: BTreeMap<u64, Admin>,
-    read_logs: FastMap<u64, (ClientRef, LogIndex)>,
+    read_logs: FastMap<u64, (ClientRef, FeedMark)>,
     /// Read states that arrived inside a Ready, handled after `advance`.
     read_states: Vec<ReadState>,
     /// Soft-state change seen inside a Ready, handled after `advance`.
@@ -2102,8 +2103,8 @@ impl<E: NodeEngine> Group<E> {
 
     /// A client write or read for this group.
     pub fn client_request(&mut self, c: ClientRef, req: E::Request, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        if let Some(CoreRequestRef::ReadLog { from, max_bytes, .. }) = req.core() {
-            self.read_log(c, from, max_bytes, sink);
+        if let Some(CoreRequestRef::ReadLog { after, max_bytes, .. }) = req.core() {
+            self.read_log(c, after, max_bytes, sink);
             return;
         }
         let hint = self.leader_hint();
@@ -2189,7 +2190,10 @@ impl<E: NodeEngine> Group<E> {
 
     // ----- change stream ------------------------------------------------
 
-    fn read_log(&mut self, c: ClientRef, from: LogIndex, max_bytes: u32, sink: &mut Sink<E>) {
+    /// Answer the committed entries after `after`. One this member has not
+    /// applied yet may still come to it: nothing new, for now. One it has
+    /// applied with another term is of a history the group lost.
+    fn read_log(&mut self, c: ClientRef, after: FeedMark, max_bytes: u32, sink: &mut Sink<E>) {
         let hint = self.leader_hint();
         let Store::Running(raw) = &mut self.store else {
             sink.replies.push((c, error_reply::<E>(CoreError::NotReady)));
@@ -2200,20 +2204,17 @@ impl<E: NodeEngine> Group<E> {
             sink.replies.push((c, error_reply::<E>(CoreError::NotLeader { hint })));
             return;
         }
-        let first = raw.store().first_index().unwrap_or(1);
-        if from.0 < first {
-            let reply = Ok(CoreAnswer::Log { entries: Vec::new(), next: LogIndex(first), trimmed: true });
-            sink.replies.push((c, answer_reply::<E>(reply)));
+        let here = after.index.0 > self.raft_applied || raw.store().term(after.index.0).is_ok_and(|t| t == after.term);
+        if !here || after.index.0 >= self.raft_applied {
+            let last = if here { after } else { log_start(raw.store()) };
+            sink.replies.push((c, answer_reply::<E>(Ok(CoreAnswer::Log { entries: Vec::new(), last, trimmed: !here }))));
             return;
         }
-        if from.0 > self.raft_applied {
-            sink.replies.push((c, answer_reply::<E>(Ok(CoreAnswer::Log { entries: Vec::new(), next: from, trimmed: false }))));
-            return;
-        }
+        let from = LogIndex(after.index.0 + 1);
         let max = usize::try_from(max_bytes).unwrap_or(usize::MAX).min(CLIENT_FRAME_MAX - READ_LOG_SLACK);
         let to = LogIndex(self.raft_applied + 1);
         if let Some(entries) = raw.store().committed_in_ram(from, to, max) {
-            sink.replies.push((c, answer_reply::<E>(Ok(log_reply(from, entries)))));
+            sink.replies.push((c, answer_reply::<E>(Ok(log_reply(after, entries)))));
             return;
         }
         if self.read_logs.len() >= READ_LOGS_MAX {
@@ -2223,16 +2224,16 @@ impl<E: NodeEngine> Group<E> {
         }
         let request = sink.next_id();
         raw.mut_store().read_committed(request, from, to, max, &mut sink.out);
-        self.read_logs.insert(request, (c, from));
+        self.read_logs.insert(request, (c, after));
     }
 
     fn log_read_done(&mut self, request: u64, entries: Vec<Entry>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        if let Some((c, from)) = self.read_logs.remove(&request) {
+        if let Some((c, after)) = self.read_logs.remove(&request) {
+            // Trimmed while the disk was read.
             let reply = if entries.is_empty() {
-                let first = self.raft_log().and_then(|l| l.first_index().ok()).unwrap_or(1);
-                CoreAnswer::Log { entries: Vec::new(), next: LogIndex(first.max(from.0)), trimmed: true }
+                CoreAnswer::Log { entries: Vec::new(), last: self.raft_log().map_or(after, log_start), trimmed: true }
             } else {
-                log_reply(from, entries)
+                log_reply(after, entries)
             };
             sink.replies.push((c, answer_reply::<E>(Ok(reply))));
             return;
@@ -2892,11 +2893,11 @@ fn send_heartbeat_responses(group: GroupId, msgs: &mut Vec<RaftMessage>, sink: &
 }
 
 /// A `ReadLog` reply from raw entries: batches only, in order.
-fn log_reply<C: LogCmd + Wire>(from: LogIndex, entries: Vec<Entry>) -> CoreAnswer<C> {
-    let mut next = from;
+fn log_reply<C: LogCmd + Wire>(after: FeedMark, entries: Vec<Entry>) -> CoreAnswer<C> {
+    let mut last = after;
     let mut out: Vec<(LogIndex, Batch<C>)> = Vec::new();
     for e in entries {
-        next = LogIndex(e.index + 1);
+        last = FeedMark { index: LogIndex(e.index), term: e.term };
         if e.get_entry_type() != EntryType::EntryNormal || e.data.is_empty() {
             continue;
         }
@@ -2907,7 +2908,13 @@ fn log_reply<C: LogCmd + Wire>(from: LogIndex, entries: Vec<Entry>) -> CoreAnswe
             out.push((LogIndex(e.index), b));
         }
     }
-    CoreAnswer::Log { entries: out, next, trimmed: false }
+    CoreAnswer::Log { entries: out, last, trimmed: false }
+}
+
+/// The entry before the first one that `log` still has.
+fn log_start(log: &impl Storage) -> FeedMark {
+    let index = log.first_index().map_or(0, |first| first.saturating_sub(1));
+    FeedMark { index: LogIndex(index), term: log.term(index).unwrap_or(0) }
 }
 
 /// Until when a member guards its lost tail (`tail_guard_until`,
@@ -3065,13 +3072,13 @@ mod tests {
     fn the_change_stream_drops_hidden_commands_but_keeps_their_batches() {
         let hidden = Cmd::Hidden;
         let plain = Cmd::Core(CoreCmd::Slice(Slice { close: true }));
-        let entry = |index: u64, cmds: Vec<Cmd>| Entry { index, data: to_bytes(&EntryData::Batch(Batch { time: LogTime(1), cmds })).into(), ..Default::default() };
-        let reply = log_reply(LogIndex(4), vec![entry(4, vec![hidden.clone(), plain.clone()]), entry(5, vec![hidden])]);
+        let entry = |index: u64, cmds: Vec<Cmd>| Entry { index, term: 7, data: to_bytes(&EntryData::Batch(Batch { time: LogTime(1), cmds })).into(), ..Default::default() };
+        let reply = log_reply(FeedMark { index: LogIndex(3), term: 6 }, vec![entry(4, vec![hidden.clone(), plain.clone()]), entry(5, vec![hidden])]);
         let want = vec![
             (LogIndex(4), Batch { time: LogTime(1), cmds: vec![plain] }),
             (LogIndex(5), Batch { time: LogTime(1), cmds: vec![] }),
         ];
-        assert_eq!(reply, CoreAnswer::Log { entries: want, next: LogIndex(6), trimmed: false });
+        assert_eq!(reply, CoreAnswer::Log { entries: want, last: FeedMark { index: LogIndex(5), term: 7 }, trimmed: false });
     }
 
     #[test]
@@ -3303,12 +3310,12 @@ mod tests {
         let batch = Batch { time: LogTime(5), cmds: vec![KvCmd::Core(CoreCmd::Slice(Slice { close: true }))] };
         let e1 = Entry { index: 3, data: to_bytes(&EntryData::Batch(batch.clone())).into(), ..Default::default() };
         let e2 = Entry { index: 4, ..Default::default() };
-        let mut e3 = Entry { index: 5, ..Default::default() };
+        let mut e3 = Entry { index: 5, term: 2, ..Default::default() };
         e3.set_entry_type(EntryType::EntryConfChangeV2);
-        match log_reply::<KvCmd>(LogIndex(3), vec![e1, e2, e3]) {
-            CoreAnswer::Log { entries, next, trimmed } => {
+        match log_reply::<KvCmd>(FeedMark { index: LogIndex(2), term: 1 }, vec![e1, e2, e3]) {
+            CoreAnswer::Log { entries, last, trimmed } => {
                 assert_eq!(entries, vec![(LogIndex(3), batch)]);
-                assert_eq!(next, LogIndex(6));
+                assert_eq!(last, FeedMark { index: LogIndex(5), term: 2 });
                 assert!(!trimmed);
             }
             other => panic!("unexpected {:?}", other),

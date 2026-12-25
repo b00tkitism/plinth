@@ -2,19 +2,19 @@
 //! without the engine. An engine's request type carries
 //! them as its own arms, with these tags.
 
-use crate::feed::FeedFrom;
-use crate::{GroupId, LogIndex};
+use crate::feed::{FeedFrom, FeedMark};
+use crate::GroupId;
 
 /// A client request the node answers itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoreRequest {
-    /// Change stream: committed log entries of a group from `from`
-    ///. Served by any voter of the group.
+    /// Change stream: the committed log entries of a group after `after`.
+    /// Served by any voter of the group.
     ReadLog {
         /// Group.
         group: GroupId,
-        /// First index wanted.
-        from: LogIndex,
+        /// The last entry read (`FeedMark::default()`: none yet).
+        after: FeedMark,
         /// Reply size cap (capped by `limits::CLIENT_FRAME_MAX`).
         max_bytes: u32,
     },
@@ -94,8 +94,8 @@ pub enum CoreRequestRef<'a> {
     ReadLog {
         /// Group.
         group: GroupId,
-        /// First index wanted.
-        from: LogIndex,
+        /// The last entry read.
+        after: FeedMark,
         /// Reply size cap.
         max_bytes: u32,
     },
