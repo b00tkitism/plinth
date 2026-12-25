@@ -289,6 +289,27 @@ fn a_restored_source_gets_the_bounced_entries_back_it_had_recorded() {
     assert_eq!(h.s.inbound_ack(stream, StreamSeq(1), usize::MAX).1.iter().map(|e| e.seq.0).collect::<Vec<_>>(), [3]);
 }
 
+/// The source was lost before it stored a snapshot with the record, and its
+/// group is restored only much later (no engine of its DC was up). The entries
+/// are still here: only a source that lives says that a snapshot has them.
+#[test]
+fn a_source_restored_long_after_its_loss_gets_the_bounced_entries_back() {
+    let mut h = H::new();
+    h.put(2, 1, None);
+    h.one(credit(1, 2, 1));
+    h.one(D { unresolved: true, ..d(2, 3, 5) }.cmd());
+    h.one(D { unresolved: true, ..d(3, 3, 5) }.cmd());
+    h.one(D { acked: 3, ..d(4, 2, 1) }.cmd());
+    h.later(100 * KEPT_MS);
+    h.one(slice());
+    let mut h = restored_as(&mut h, G);
+    h.one(retarget(OTHER, RESTORED));
+    let stream = sk(RESTORED, G);
+    h.one(KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Rebase { stream, epoch: restored_epoch(RESTORED), base: Some(StreamSeq(3)) })));
+    let (mark, bounced) = h.s.inbound_ack(stream, StreamSeq(1), usize::MAX);
+    assert_eq!((mark, bounced.iter().map(|e| e.seq.0).collect::<Vec<_>>()), (StreamSeq(3), vec![2, 3]));
+}
+
 /// A bounced entry its source recorded stays for a while, then goes with the
 /// next entry of the stream. Too many go before that, the oldest first; those
 /// the source has not recorded all stay.
@@ -316,11 +337,13 @@ fn a_recorded_bounce_is_kept_for_a_while_only() {
     bounce(&mut h, 6, 4);
     bounce(&mut h, 7, 5);
     assert_eq!(kept(&h), [5, 6, 7]);
-    // Of a quiet stream they go with a slice.
+    // A quiet stream keeps them until its source speaks again: it may be lost.
     let mut quiet = restored_as(&mut h, G);
     quiet.later(KEPT_MS);
     quiet.one(slice());
-    assert_eq!(kept(&quiet), [6, 7]);
+    assert_eq!(kept(&quiet), [5, 6, 7]);
+    bounce(&mut quiet, 8, 5);
+    assert_eq!(kept(&quiet), [6, 7, 8]);
     const MOST: u64 = 1_024;
     for seq in 8..=MOST + 7 {
         bounce(&mut h, seq, 5);

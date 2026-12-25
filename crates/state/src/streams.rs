@@ -363,7 +363,8 @@ pub struct InStream<I> {
     /// source has not recorded yet, so a lost ack loses none; the others stay
     /// for a while (`source_recorded`).
     pub bounced: Vec<StreamEntry<I>>,
-    /// The bounced entries up to this sequence go at this time.
+    /// The bounced entries up to this sequence go with the first word of the
+    /// source from this time on.
     pub drop_at: Option<(StreamSeq, LogTime)>,
     /// Keys with an entry bounced on this stream, and when the last one
     /// did: every later entry for one bounces too, until an entry marked
@@ -381,8 +382,9 @@ pub struct InStream<I> {
 /// the key's new home, so nothing here says when the last of them came.
 const BLOCK_KEEP_MS: u64 = 7 * DAY_MS;
 
-/// How long a bounced entry stays once the source recorded it: well above the
-/// time between two snapshots of the source (`Tune::snapshot_interval_ms`).
+/// How long a bounced entry stays at least once the source recorded it: well
+/// above the time between two snapshots of the source
+/// (`Tune::snapshot_interval_ms`).
 const BOUNCE_KEEP_MS: u64 = 10 * 60_000;
 
 /// Bounced entries kept on a stream, unless the source has not recorded more
@@ -412,6 +414,8 @@ impl<I> InStream<I> {
     /// has those entries itself, but a group restored from an older snapshot of
     /// it has not: that one sends them again, and gets them back from here. So
     /// they go only once a newer snapshot has them, or if there are too many.
+    /// Time alone does not tell: a source that says nothing may be lost, and
+    /// restored much later.
     #[inline]
     pub(crate) fn source_recorded(&mut self, acked: StreamSeq, now: LogTime) {
         self.drop_due(now);
@@ -708,9 +712,7 @@ impl<I> Streams<I> {
             return;
         }
         let old = now.minus_ms(BLOCK_KEEP_MS);
-        for s in self.inbound.values_mut() {
-            s.drop_due(now);
-            let InStream { blocked, bounced, .. } = s;
+        for InStream { blocked, bounced, .. } in self.inbound.values_mut() {
             blocked.retain(|k, at| *at > old || !left(*k) || bounced.iter().any(|e| e.key == *k));
         }
         self.recount_blocked();

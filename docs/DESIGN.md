@@ -1380,7 +1380,9 @@ names a mark only once that cannot happen. The destination keeps a bounced
 entry for 10 minutes more, at most 1,024 on a stream: a source restored from a
 snapshot older than the record has the entry on its stream again, at a sequence
 consumed here, and no other copy. It names its lower mark, and gets the entry
-back. One acknowledgement holds at most
+back. The entry goes with the first frame of the source after those 10 minutes,
+not by time alone: a source that is silent may be lost, and restored only days
+later. One acknowledgement holds at most
 4 MiB of them; its mark then stops before the first one left out, and the next
 one, after the source named that mark, goes on from there. The key is
 then blocked on that stream: every later entry for it bounces too, until one
