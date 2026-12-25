@@ -675,7 +675,7 @@ fn a_rescued_group_keeps_vshards_that_moved_away_until_it_is_told() {
         let mut v: Vec<_> = c.w.nodes[LAST].leader_state(G3).expect("leads").vshards().collect();
         v.sort_by_key(|x| x.0);
         let now = c.w.now;
-        let mut strays = c.w.nodes[LAST].groups.get_mut(&G3).expect("a member").take_status(now, 0).strays;
+        let mut strays = c.w.nodes[LAST].groups.get_mut(&G3).expect("a member").take_status(now, 0, &mut 0).strays;
         strays.sort_unstable();
         (v, strays)
     };

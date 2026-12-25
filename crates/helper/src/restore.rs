@@ -1411,10 +1411,10 @@ mod tests {
         recent.apply(LogIndex(6), 1, LogTime(now), &[], &mut plinth_state::Effects::default());
         recent.snapshot_begin().unwrap();
         home.insert(&key(dc1(7), Kind::Snap, 6), std::iter::from_fn(|| recent.snapshot_next(1 << 20)).flatten().collect());
-        assert!(store_base(&stores, &data, dc1(7), dc1(11), None, &[]).await.unwrap_err().contains("side part"));
+        assert!(store_base(&stores, &data, (dc1(7), dc1(11)), None, &[], claim(3)).await.unwrap_err().contains("side part"));
         assert!(home.keys().iter().all(|k| !k.starts_with(&object_prefix(dc1(11), Kind::Sec))));
         backup.insert(&side_key(dc1(7), LogIndex(6), LogTime(now)), b"part".to_vec());
-        assert_eq!(store_base(&stores, &data, dc1(7), dc1(11), None, &[]).await, Ok((LogIndex(6), 1)));
+        assert_eq!(store_base(&stores, &data, (dc1(7), dc1(11)), None, &[], claim(3)).await, Ok((LogIndex(6), 1)));
         assert_eq!(home.get(&side_key(dc1(11), LogIndex(6), LogTime(now))), Some(b"part".to_vec()));
         assert_eq!(std::fs::read_dir(d.join(crate::files::TMP_DIR)).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&d);
@@ -1429,6 +1429,8 @@ mod tests {
         crate::files::reset_tmp(&d.to_string_lossy()).await.unwrap();
         let data = d.to_string_lossy().to_string();
         let stores = [1, 2].map(|dc| Arc::new(crate::store::MemStore::new(DcId(dc))));
+        let (etcd, keys) = (MemCoord::new(), EtcdKeys::default());
+        let claim = || Claim { etcd: &etcd, keys: &keys, node: NodeId(3) };
         let mut st = plinth_state::State::<plinth_kvtest::Kv>::new(G1, DcId(1), &plinth_core::config::Tune::default());
         let mut files = Vec::new();
         for at in [4, 5] {
@@ -1442,16 +1444,16 @@ mod tests {
                 stores.iter().for_each(|s| s.insert(key, bytes.clone()));
             }
             stores[0].damage(damaged);
-            assert_eq!(store_base(&stores, &data, G1, G3, None, &[]).await, Ok((LogIndex(5), 1)), "{damaged}");
+            assert_eq!(store_base(&stores, &data, (G1, G3), None, &[], claim()).await, Ok((LogIndex(5), 1)), "{damaged}");
             assert_eq!(stores[0].get(&side_key(G3, LogIndex(5), LogTime(5))), Some(b"side".to_vec()));
             stores[1].damage(damaged);
-            let e = store_base(&stores, &data, G1, G3, None, &[]).await.unwrap_err();
+            let e = store_base(&stores, &data, (G1, G3), None, &[], claim()).await.unwrap_err();
             assert!(e.contains(damaged.as_str()), "{e}");
         }
         // Lost in the other store too: the first store's trouble is told.
         stores[1].delete(&files[1].0).await.unwrap();
         stores[0].damage(&files[1].0);
-        let e = store_base(&stores, &data, G1, G3, None, &[]).await.unwrap_err();
+        let e = store_base(&stores, &data, (G1, G3), None, &[], claim()).await.unwrap_err();
         assert!(e.contains(files[1].0.as_str()), "{e}");
         let _ = std::fs::remove_dir_all(&d);
     }
