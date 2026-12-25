@@ -60,7 +60,8 @@ pub trait ObjectStore: Send + Sync + 'static {
     /// `path` is not touched). One request: no HEAD first.
     fn get_to_file(&self, key: &str, path: &Path) -> impl Future<Output = Result<Option<Downloaded>, StoreError>> + Send;
 
-    /// Keys under `prefix` after `start_after`, in order, at most `max`.
+    /// Keys under `prefix` after `start_after`, in order, at most `max`;
+    /// fewer only if there are no more.
     fn list(&self, prefix: &str, start_after: Option<&str>, max: usize)
         -> impl Future<Output = Result<Vec<String>, StoreError>> + Send;
 
@@ -360,17 +361,25 @@ impl ObjectStore for S3Store {
     }
 
     async fn list(&self, prefix: &str, start_after: Option<&str>, max: usize) -> Result<Vec<String>, StoreError> {
-        let out = self
+        let mut pages = self
             .client
             .list_objects_v2()
             .bucket(&self.bucket)
             .prefix(prefix)
             .set_start_after(start_after.map(str::to_string))
             .max_keys(i32::try_from(max.min(1000)).unwrap_or(1000))
-            .send()
-            .await
-            .map_err(|e| StoreError(format!("list {prefix}: {e}")))?;
-        Ok(out.contents().iter().filter_map(|o| o.key().map(str::to_string)).collect())
+            .into_paginator()
+            .send();
+        // A page may hold fewer keys than asked for, even none, with more
+        // to come.
+        let mut keys = Vec::new();
+        while keys.len() < max {
+            let Some(page) = pages.next().await else { break };
+            let page = page.map_err(|e| StoreError(format!("list {prefix}: {e}")))?;
+            keys.extend(page.contents().iter().filter_map(|o| o.key().map(str::to_string)));
+        }
+        keys.truncate(max);
+        Ok(keys)
     }
 
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
@@ -411,6 +420,58 @@ mod tests {
         let t = timeouts(&cfg);
         assert_eq!(t.connect_timeout(), Some(Duration::from_secs(10)));
         assert_eq!(t.read_timeout(), Some(Duration::from_secs(7)));
+    }
+
+    /// An S3 store on a loopback server that answers each request with the
+    /// next of `answers`, and the requests' first lines.
+    async fn answering(answers: Vec<String>) -> (S3Store, std::sync::Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let text = format!("dc = 1\nendpoint = \"http://{}\"\nbucket = \"b\"\naccess_key_env = \"K\"\nsecret_key_env = \"S\"\n", listener.local_addr().unwrap());
+        let cfg: S3Config = toml::from_str(&text).unwrap();
+        let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        tokio::spawn(async move {
+            let mut answers = answers.into_iter();
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    assert!(socket.read_until(b'\n', &mut request).await.unwrap() > 0, "a whole request");
+                }
+                lock(&seen).push(String::from_utf8_lossy(&request).lines().next().unwrap_or_default().to_string());
+                let body = answers.next().expect("one request per answer");
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                socket.write_all((head + &body).as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+        let client = build_s3_client(&cfg, "k".into(), "s".into()).await;
+        (S3Store { dc: cfg.dc, bucket: cfg.bucket, send_checksum: false, conditional_put: false, client }, asked)
+    }
+
+    fn page(keys: &[&str], next: Option<&str>) -> String {
+        let keys: String = keys.iter().map(|k| format!("<Contents><Key>{k}</Key></Contents>")).collect();
+        let next = next.map_or(String::new(), |t| format!("<NextContinuationToken>{t}</NextContinuationToken>"));
+        format!("<ListBucketResult><IsTruncated>{}</IsTruncated>{keys}{next}</ListBucketResult>", !next.is_empty())
+    }
+
+    /// S3 may end a page before it is full, or send an empty one, and say
+    /// that there is more: a listing taken as whole then hides the newest
+    /// snapshots from a restore.
+    #[tokio::test]
+    async fn a_short_page_is_not_the_end_of_a_listing() {
+        let (s, asked) = answering(vec![page(&["k/1", "k/2"], Some("t1")), page(&[], Some("t2")), page(&["k/3"], None)]).await;
+        assert_eq!(s.list("k/", None, 1000).await.unwrap(), vec!["k/1", "k/2", "k/3"]);
+        assert_eq!(lock(&asked).iter().map(|l| l.contains("continuation-token=")).collect::<Vec<_>>(), [false, true, true]);
+    }
+
+    #[tokio::test]
+    async fn a_listing_reads_no_page_past_the_keys_asked_for() {
+        let (s, asked) = answering(vec![page(&["k/1"], Some("t1"))]).await;
+        assert_eq!(s.list("k/", Some("k/0"), 1).await.unwrap(), vec!["k/1"]);
+        assert_eq!(lock(&asked).len(), 1);
     }
 
     #[test]
