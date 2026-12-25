@@ -509,7 +509,9 @@ count in the planner):
    took would be lost with it. It lets it go only when told to: it names
    it to its helper (`GroupStatus::strays`), and the planner has it released
    once the new group has the vshard for good (`Admin::Kept`, "The vshard map
-   and live moves").
+   and live moves"). Until then the planner moves that vshard nowhere: G2 takes
+   no import of it, and `Kept` is asked anew after every move, also one that was
+   undone.
 
 **Moves cut off.** A move whose source or target was lost ends at the group
 restored from it. Only the steps that end a move follow a group that way

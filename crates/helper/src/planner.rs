@@ -63,7 +63,7 @@ pub struct GroupView {
     pub vshards: usize,
     /// Leader's state bytes (`GroupStatus::state_bytes`).
     pub state_bytes: u64,
-    /// The lowest vshards the map gives this group (at most
+    /// The lowest vshards the map gives this group that may move (at most
     /// `OWNED_LISTED`): candidates for a size split.
     pub owned: Vec<VShardId>,
     /// Read replicas per etcd: learners in this DC.
@@ -90,12 +90,21 @@ pub struct Snapshot {
     /// Engines whose disk is filling up or that are emptied: nothing new goes
     /// to them.
     pub closed: BTreeSet<NodeId>,
+    /// Vshards a restored group still has an old copy of
+    /// (`GroupStatus::strays`): it takes no import of one, and every move of one
+    /// puts off the end of that copy (`Driver::settle_strays`). None is moved.
+    pub strays: BTreeSet<VShardId>,
 }
 
 impl Snapshot {
     /// Whether a unit may move to `g`: no voter's engine is closed.
     fn has_room(&self, g: &GroupView) -> bool {
         !g.voters.iter().any(|v| self.closed.contains(v))
+    }
+
+    /// The hottest vshard of `g` and its load, if it may move.
+    fn hottest(&self, g: &GroupView) -> Option<(VShardId, u32)> {
+        g.hot.first().copied().filter(|(v, _)| !self.strays.contains(v))
     }
 
     /// Whether a new group of `voters` can be placed.
@@ -305,7 +314,8 @@ pub fn snapshot(view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)], mov
             (*g, GroupView { voters: m.voters.clone(), vshards: vshards.get(g).copied().unwrap_or(0), replicas, ..GroupView::default() })
         })
         .collect();
-    for (v, (g, _)) in &view.map {
+    let strays: BTreeSet<VShardId> = statuses.iter().flat_map(|(_, list)| list).flat_map(|s| s.strays.iter().copied()).collect();
+    for (v, (g, _)) in view.map.iter().filter(|(v, _)| !strays.contains(v)) {
         if let Some(gv) = groups.get_mut(g).filter(|gv| gv.owned.len() < OWNED_LISTED) {
             gv.owned.push(*v);
         }
@@ -332,7 +342,7 @@ pub fn snapshot(view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)], mov
     }
     let (voting, reading) = live_engines(view);
     let closed = view.space.keys().chain(view.drains.keys()).copied().collect();
-    Snapshot { servers: servers_of(&voting), readers: servers_of(&reading), groups, moving, closed }
+    Snapshot { servers: servers_of(&voting), readers: servers_of(&reading), groups, moving, closed, strays }
 }
 
 /// Read replica changes toward each led group's setting (at most one per
@@ -510,7 +520,7 @@ impl Planner {
         let dedicate = led
             .iter()
             .filter(|(id, _)| ready(&self.alone_streak, id) && s.fits_a_group(self.cfg.voters))
-            .filter_map(|(id, g)| g.hot.first().map(|&(v, load)| (Reverse(load), *id, v)))
+            .filter_map(|(id, g)| s.hottest(g).map(|(v, load)| (Reverse(load), *id, v)))
             .min();
         if let Some((_, from, vshard)) = dedicate {
             self.settle(&[from], now);
@@ -526,7 +536,7 @@ impl Planner {
         let mut hot: Vec<(GroupId, &GroupView)> = led.iter().filter(|(id, g)| g.vshards >= 2 && ready(&self.hot_streak, id)).copied().collect();
         hot.sort_by_key(|(id, g)| (Reverse(g.load), *id));
         for (from, g) in hot {
-            let Some(&(vshard, v_load)) = g.hot.first().filter(|(_, l)| *l > 0) else { continue };
+            let Some((vshard, v_load)) = s.hottest(g).filter(|(_, l)| *l > 0) else { continue };
             // A group with one vshard is dedicated (or left empty for a
             // dedicated vshard): never a target.
             // Never past the state limit (it would only move back).
@@ -1639,7 +1649,7 @@ pub(crate) mod tests {
 
     fn snap(groups: Vec<GroupView>, hosts: u64) -> Snapshot {
         let n = groups.iter().flat_map(|g| g.voters.iter()).map(|v| v.0).max().unwrap_or(0);
-        Snapshot { servers: servers(n, hosts), readers: BTreeMap::new(), groups: groups.into_iter().enumerate().map(|(i, g)| (dc1(i as u64 + 1), g)).collect(), moving: BTreeSet::new(), closed: BTreeSet::new() }
+        Snapshot { servers: servers(n, hosts), readers: BTreeMap::new(), groups: groups.into_iter().enumerate().map(|(i, g)| (dc1(i as u64 + 1), g)).collect(), moving: BTreeSet::new(), closed: BTreeSet::new(), strays: BTreeSet::new() }
     }
 
     fn transfers(d: &[Decision]) -> Vec<(u64, u64)> {
@@ -2827,6 +2837,51 @@ pub(crate) mod tests {
             Admin::Release { group: dc1(1), unit, home: DcId(1), epoch: 8 },
         ];
         assert_eq!(d.mover.cluster.steps(), steps, "{log:?}");
+    }
+
+    /// A vshard that a restored group still has an old copy of does not move:
+    /// that group takes no import of it, and every undone move starts the wait
+    /// for the copy's end anew. The full group gives another one, if it has any.
+    #[tokio::test]
+    async fn a_vshard_with_a_stray_copy_does_not_move() {
+        // Group 2 serves a vshard, or none: then a split would take it again.
+        for (serves, strays, moved) in [(true, vec![1], Some(2)), (false, vec![1], Some(2)), (true, vec![1, 2], None), (false, vec![1, 2], None)] {
+            let mut c = fake();
+            c.voters.insert(dc1(2), vec![NodeId(1), NodeId(2), NodeId(3)]);
+            lock(&c.leader).insert(dc1(2), NodeId(1));
+            let full = GroupStatus { state_bytes: 2 << 20, ..status(1, Role::Leader, 1, 100) };
+            let restored = GroupStatus { strays: strays.iter().map(|v| VShardId(*v)).collect(), ..status(2, Role::Leader, 1, 100) };
+            c.statuses.insert(NodeId(1), vec![full, restored]);
+            for v in &strays {
+                let kept = Admin::Kept { group: dc1(1), unit: MoveUnit::VShard(VShardId(*v)), epoch: 1 };
+                c.says.push((kept, "no stored snapshot covers entry 5 yet; ask again".into()));
+            }
+            let mut view = view_for(&c);
+            view.map.extend(serves.then_some((VShardId(3), (dc1(2), MapEpoch(1)))));
+            let (_tx, rx) = plinth_directory::static_view(view);
+            let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::ZERO };
+            put_map(&m, &[(1, 1, 1), (2, 1, 1), (3, 2, 1)]).await;
+            let cfg = PlannerConfig { max_group_state_mib: 1, transfers_per_round: 0, ..cfg() };
+            let mut d = Driver { wait_on_takeover: false, clock: || 100_000, ..Driver::new(m, rx, NodeId(7), cfg) };
+            let log = d.round(100_000).await.unwrap();
+            let table = d.mover.read_table().await.unwrap();
+            let left: Vec<u16> = [1, 2].into_iter().filter(|v| table[&VShardId(*v)] != (dc1(1), MapEpoch(1))).collect();
+            assert_eq!(left, moved.into_iter().collect::<Vec<u16>>(), "{serves} {strays:?}: {log:?}");
+        }
+    }
+
+    /// Nor does a hot one.
+    #[test]
+    fn a_hot_vshard_with_a_stray_copy_does_not_move() {
+        let c = PlannerConfig { transfer_gap_ms: u64::MAX, ..cfg() };
+        let s = snap(vec![group(&[1, 2, 3], 1, 900, &[(7, 300)], 4), group(&[1, 2, 3], 2, 100, &[], 4), group(&[1, 2, 3], 3, 50, &[], 4)], 3);
+        for c in [PlannerConfig { dedicate_load: 200, ..c.clone() }, c] {
+            let mut p = Planner::new(c, 0);
+            let stray = Snapshot { strays: [VShardId(7)].into(), ..s.clone() };
+            assert!(p.round(&stray, 1_000).is_empty() && p.round(&stray, 1_100).is_empty());
+            let moved = p.round(&s, 1_200);
+            assert!(matches!(moved[..], [Decision::Move { vshard: VShardId(7), .. } | Decision::Dedicate { vshard: VShardId(7), .. }]), "{moved:?}");
+        }
     }
 
     /// Without its leader's word nobody knows where a group's log ends or
