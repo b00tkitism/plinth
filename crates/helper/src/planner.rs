@@ -945,7 +945,9 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     /// nothing when another planner holds the lock.
     pub async fn round(&mut self, now_ms: u64) -> Result<Vec<String>, String> {
         let mut log = Vec::new();
-        if !self.hold_lock(now_ms).await? {
+        // Etcd's view is not read yet (this node is in it once it is): nothing
+        // is known of the groups, nor which were restored as others.
+        if self.view.borrow().helpers.is_empty() || !self.hold_lock(now_ms).await? {
             return Ok(log);
         }
         if !self.held {
@@ -2427,6 +2429,24 @@ pub(crate) mod tests {
         let none = all(&[at(Role::Keeper, 2, 9, 12), GroupStatus { loading: true, ..at(Role::Leader, 2, 9, 12) }]);
         assert_eq!((log_start(&none, dc1(1)), log_end(&none, dc1(1))), (None, None));
         assert_eq!(log_end(&old, dc1(2)), None);
+    }
+
+    /// A planner that starts holds the lock its helper had before, and knows
+    /// nothing of the cluster until etcd's view is read: until then it decides
+    /// nothing, also about a move left unfinished.
+    #[tokio::test]
+    async fn a_planner_without_a_view_waits() {
+        let (tx, rx) = plinth_directory::static_view(ClusterView::default());
+        let m = Mover { cluster: fake(), map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        m.map.put(m.keys.planner_lock(), "7 1").await.unwrap();
+        put_map(&m, &[(1, 1, 1)]).await;
+        let left = MoveIntent { unit: MoveUnit::VShard(VShardId(1)), from: dc1(1), to: dc1(2), epoch: 1, dcs: None, object: None };
+        m.map.put(&m.keys.move_key(left.unit), &intent_value(&left)).await.unwrap();
+        let mut d = Driver::new(m, rx, NodeId(7), cfg());
+        assert_eq!(d.round(1_000).await, Ok(vec![]));
+        assert_eq!((d.mover.cluster.steps(), d.mover.read_table().await.unwrap()[&VShardId(1)]), (vec![], (dc1(1), MapEpoch(1))));
+        tx.send_replace(Arc::new(view_for(&d.mover.cluster)));
+        assert!(d.round(2_000).await.unwrap()[0].starts_with("recovered vshard 1"));
     }
 
     /// The lock is renewed before each action; a round whose renewal
