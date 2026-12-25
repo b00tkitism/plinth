@@ -404,13 +404,21 @@ impl<E: NodeEngine> Leader<E> {
         self.next_sidecar(sink);
     }
 
-    /// The oldest local snapshot file a unit read may still need
+    /// The oldest local snapshot file a unit read may still need, one asked
+    /// for before a newer base was adopted included
     /// (`GroupStatus::snap_floor`): the helper prunes none at or above it.
     pub fn snap_floor(&self) -> Option<LogIndex> {
-        if Self::evicting() {
-            self.state.sh.units.cache_floor()
-        } else {
-            None
+        if !Self::evicting() {
+            return None;
+        }
+        self.state.sh.units.cache_floor().into_iter().chain(self.loads.oldest_read()).min()
+    }
+
+    /// Close the snapshot files a newer base replaced (about once per
+    /// second).
+    pub(super) fn close_replaced_files(&mut self, sink: &mut Sink<E>) {
+        if let Some(floor) = self.snap_floor() {
+            self.loads.close_below(floor, sink);
         }
     }
 

@@ -220,6 +220,36 @@ fn a_merged_base_with_its_sidecar_is_adopted_and_moves_the_floor() {
     run::<KvIndexed>();
 }
 
+/// The leader closes the snapshot files a newer base replaced: the helper
+/// deletes them, and an open file kept its disk space until the leadership
+/// ended.
+#[test]
+fn the_files_a_newer_base_replaced_are_closed() {
+    fn run<E: KvEngine>() {
+        let n = 6;
+        let (mut w, helpers, l, client, last, path, _) = merged::<E>(n);
+        let open = |w: &World<E>| w.disks[l].open.values().filter(|p| p.starts_with("snap/1/")).cloned().collect::<Vec<_>>();
+        all_out(&mut w, l, n);
+        for k in 1..=n {
+            assert!(matches!(ask(&mut w, client, 1_000 + k, KvRequest::Get { key: key(k) }), KvReply::Value { .. }));
+        }
+        let first = snap_files(&w, l).into_keys().next().expect("a snapshot");
+        assert!(first < last && open(&w).contains(&format!("snap/1/{first:020}.snap")), "units read from it: {:?}", open(&w));
+        put_sidecar(&mut w, l, &path);
+        w.control(helpers[l], &ToEngine::FileChanged { path: path.clone() });
+        assert!(w.run_until(5_000, |w| floor(w, l) == Some(LogIndex(last))), "not adopted: {:?}", floor(&w, l));
+        w.run_until(2_000, |_| false);
+        let index = |p: &String| p.strip_prefix("snap/1/").and_then(|p| p.get(..20)).and_then(|i| i.parse::<u64>().ok());
+        assert!(open(&w).iter().all(|p| index(p) >= Some(last)), "still open: {:?}", open(&w));
+        all_out(&mut w, l, n);
+        for k in 1..=n {
+            assert!(matches!(ask(&mut w, client, 2_000 + k, KvRequest::Get { key: key(k) }), KvReply::Value { .. }));
+        }
+    }
+    run::<KvCache>();
+    run::<KvIndexed>();
+}
+
 /// A base told while the leader writes a snapshot waits for it, and is
 /// adopted on a tick after.
 #[test]

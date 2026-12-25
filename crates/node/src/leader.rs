@@ -2778,6 +2778,7 @@ impl<E: NodeEngine> Leader<E> {
         if trim_due {
             self.trim_check(raw, env, sink);
             self.send_index_merges(env, sink);
+            self.close_replaced_files(sink);
         }
         // A bounded slice per tick (it goes round), not every stream at once.
         self.inbound.forget_idle();
