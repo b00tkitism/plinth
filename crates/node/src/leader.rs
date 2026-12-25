@@ -27,7 +27,7 @@ use crate::outbox::{self, InAction, Inbound, Outbox};
 use crate::sink::{ClientRef, Sink, Waiter};
 use crate::stats::{GroupStats, RamReport, Refusal};
 use crate::sweep::SegSweep;
-use crate::trim::{trim_point, Standbys, TrimTracker};
+use crate::trim::{trim_point, Awaited, Standbys, TrimTracker};
 use plinth_core::cmd::{CursorCmd, HeldKey, IndexMerge, MoveCmd, ObjectRef, RunFile, RunRef, Slice};
 use plinth_core::cmd::{Batch, CoreCmd, CoreCmdRef, EntryData, LogCmd, StreamEpoch};
 use plinth_core::control::{Admin, FromEngine, GroupStatus, Uploaded};
@@ -130,8 +130,9 @@ const SNAPSHOT_VERIFY_WAIT_MAX_MS: u64 = 3_600_000;
 /// may lead instead (`crate::handover`). A failed fetch does not wait.
 const STORES_LATE_MS: u64 = 60_000;
 
-/// How long the log is kept for a standby that takes nothing while the disk of
-/// a voter fills up. Else it is `Tune::cursor_cap_ms`.
+/// How long the log is kept for a standby, or for another DC's store, that does
+/// not get what it lacks while the disk of a voter fills up. Else it is
+/// `Tune::cursor_cap_ms`.
 const STANDBY_WAIT_SHORT_MS: u64 = 60_000;
 
 /// Longest time a live move's base holds snapshots back (item 38): from
@@ -637,6 +638,8 @@ pub(crate) struct Leader<E: NodeEngine> {
     precopy: Option<Precopy>,
     trim: TrimTracker,
     standbys: Standbys,
+    /// The store of the standbys' DC.
+    backup: Awaited,
     last_snapshot_at: Mono,
     /// After a failed snapshot write: when to try again, and the wait used
     /// (doubled on the next failure, cleared by a written snapshot).
@@ -859,6 +862,7 @@ impl<E: NodeEngine> Leader<E> {
             precopy: None,
             trim: TrimTracker::new(),
             standbys: Standbys::default(),
+            backup: Awaited::default(),
             last_snapshot_at: sink.now,
             snapshot_retry: None,
             snapshot_past: None,
@@ -3767,7 +3771,7 @@ impl<E: NodeEngine> Leader<E> {
         let soon = self.snapshot_past.is_some_and(|p| self.state.applied().0 >= p) && self.snapshot_retry.is_none();
         let due = due || soon;
         if due && !self.snapshot_wanted && !self.writer.has_snapshot() && self.state.applied() > self.last_snapshot_index {
-            let backup = self.standby_match(raw, env).is_some();
+            let backup = self.needs_backup(raw, env);
             let verified = self.trim.snapshot_verified(self.last_snapshot_index, env.cfg.dc, backup);
             // Our own previous snapshot still uploading: its delta follows
             // once it is stored, rather than a whole one now.
@@ -3811,8 +3815,7 @@ impl<E: NodeEngine> Leader<E> {
         if raw.raft.prs().conf().voters().ids().iter().count() > 1 {
             return Ok(());
         }
-        let backup = self.standby_match(raw, env).is_some();
-        let stored = self.trim.safe_snapshot(env.cfg.dc, backup).map_or(0, |i| i.0);
+        let stored = self.trim.safe_snapshot(env.cfg.dc, self.needs_backup(raw, env)).map_or(0, |i| i.0);
         let asked = (unit, epoch);
         let past = match self.kept_past.get(&asked).copied() {
             Some(past) if stored >= past => {
@@ -3850,28 +3853,62 @@ impl<E: NodeEngine> Leader<E> {
         all.into_iter().filter(|(node, _)| self.standbys.holds(*node)).map(|(_, matched)| matched).min()
     }
 
-    /// Let go of standbys that took nothing for too long: they get a snapshot
-    /// once they are back.
-    fn watch_standbys(&mut self, raw: &Raw, env: &Env<'_, E>, sink: &Sink<E>) {
+    /// Whether trims wait for copies of the files in another DC's store too:
+    /// the group has standbys that the log is kept for, and it is kept for that
+    /// store.
+    fn needs_backup(&self, raw: &Raw, env: &Env<'_, E>) -> bool {
+        self.backup.holds() && self.standby_match(raw, env).is_some()
+    }
+
+    /// How long the log is kept for what another DC lacks, and whether that is
+    /// short because the disk of a voter fills up.
+    fn other_dc_wait(&self, raw: &Raw, env: &Env<'_, E>) -> (u64, bool) {
         let cap_ms = env.cfg.tune.cursor_cap_ms;
         let short = env.disks.one_short(self.group, raw.raft.prs());
-        let wait_ms = if short { cap_ms.min(STANDBY_WAIT_SHORT_MS) } else { cap_ms };
+        (if short { cap_ms.min(STANDBY_WAIT_SHORT_MS) } else { cap_ms }, short)
+    }
+
+    /// Let go of standbys that did not take in time what they lacked: they get
+    /// a snapshot if they need one.
+    fn watch_standbys(&mut self, raw: &Raw, env: &Env<'_, E>, sink: &Sink<E>) {
+        let (wait_ms, short) = self.other_dc_wait(raw, env);
         let all = standbys(raw, self.group, env.cfg.node.dc());
         let last = LogIndex(raw.raft.raft_log.last_index());
         for (node, held) in self.standbys.look(&all, last, wait_ms, sink.now) {
             if held {
-                info!(self.log, "a copy in another DC takes entries again: the log is kept for it"; "group" => self.group.0, "node" => node.0);
+                info!(self.log, "a copy in another DC has what it lacked: the log is kept for it again"; "group" => self.group.0, "node" => node.0);
             } else {
-                warn!(self.log, "ALARM: a copy in another DC takes no entries: the log is no longer kept for it, and it gets a snapshot once it is back";
+                warn!(self.log, "ALARM: a copy in another DC does not take entries, or fewer than are written: the log is no longer kept for it, and it gets a snapshot if it needs one";
                     "group" => self.group.0, "node" => node.0, "disk_fills_up" => short);
             }
         }
     }
 
+    /// The newest snapshot that may cover a trim. The files of a group with
+    /// standbys are to be in another DC's store too, as long as the log is kept
+    /// for that. What it lacks afterwards its helper sends later.
+    fn trim_snapshot(&mut self, raw: &Raw, env: &Env<'_, E>, sink: &Sink<E>) -> Option<LogIndex> {
+        let here = self.trim.safe_snapshot(env.cfg.dc, false);
+        let dcs: BTreeSet<Option<DcId>> = standbys(raw, self.group, env.cfg.node.dc()).iter().map(|(node, _)| node.dc()).collect();
+        if dcs.is_empty() {
+            self.backup = Awaited::default();
+            return here;
+        }
+        let elsewhere = self.trim.safe_snapshot(env.cfg.dc, true);
+        let (wait_ms, short) = self.other_dc_wait(raw, env);
+        match self.backup.look(elsewhere.unwrap_or(LogIndex(0)), here.unwrap_or(LogIndex(0)), wait_ms, sink.now) {
+            Some(true) => info!(self.log, "another DC's store has the group's files again: the log is kept for it"; "group" => self.group.0, "dcs" => ?dcs),
+            Some(false) => warn!(self.log, "ALARM: another DC's store does not take the group's files, or fewer than are written: the log is no longer kept for it, and it gets them later";
+                "group" => self.group.0, "dcs" => ?dcs, "disk_fills_up" => short),
+            None => {}
+        }
+        if self.needs_backup(raw, env) { elsewhere } else { here }
+    }
+
     fn trim_check(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         self.watch_standbys(raw, env, sink);
         let learners = self.standby_match(raw, env);
-        let Some(snapshot) = self.trim.safe_snapshot(env.cfg.dc, learners.is_some()) else { return };
+        let Some(snapshot) = self.trim_snapshot(raw, env, sink) else { return };
         let now = self.batcher.stamp(sink.wall_ms);
         let cap = now.minus_ms(env.cfg.tune.cursor_cap_ms);
         let mut floor: Option<LogIndex> = None;

@@ -243,13 +243,23 @@ Raft snapshots between members carry only a marker; the state itself is a set
 of files the helpers move through S3. A log prefix is trimmed only below a
 snapshot that is verified in S3, with every warm segment up to it verified
 too, and only as far as the group's copies in other DCs (learners there) and
-change-stream cursors allow. None of them holds it back for ever: a cursor that
-does not move for `cursor_cap_ms` (7 days) ends, and such a copy that lacks
-entries and takes none for as long is let go with an `ALARM` that names it. The
-trims then need no copy of the files in another DC's store, and the learner gets
-a snapshot once it is back. If the disk of one of the voters is `Low` the log is
-kept for it for a minute only: the group's writes come first. A new leader
+change-stream cursors allow. None of them holds it back for ever. A cursor that
+does not move for `cursor_cap_ms` (7 days) ends. A copy in another DC is to have
+by then what the log held when the wait began: one that takes nothing, or less
+than the group writes, is let go, and gets a snapshot if it needs one. For a
+group with such a copy the files are to be in another DC's store too, and that
+store is let go in the same way. An `ALARM` names what is let go; it counts
+again once it has what it lacked. If the disk of one of the voters is `Low`, a
+copy and a store have a minute only: the group's writes come first. A new leader
 counts from its start.
+
+While the other DC's store is let go, that DC cannot bring back the newest state
+alone: the store there lacks the last snapshots, side parts and segments, and the
+copy there trims the log before them. They are in the home store and on the
+voters' disks. As long as the home DC is there nothing else needs them: a member
+whose own store lacks a file gets it from the home store. Once the other store
+takes files again it gets the newest ones when they are sent again, and the rest
+from the hourly comparison ("Damaged files").
 
 A member that does not lead trims once its own helper has copied that snapshot
 and its side part (`ToEngine::FileChanged`): it can then take over from its own
@@ -1059,7 +1069,8 @@ are stored again. The backup gets each file on its own schedule and in its own
 upload slots, from the ordinary uploads and the hourly comparison ("Damaged
 files"). So its newest snapshot may come before its side part, segments or
 block files. The trim of a
-group with a standby waits until both stores have the first two; it does not
+group with a standby waits until both stores have the first two, though not for
+ever ("The raft log"); it does not
 wait for block files, which the members keep until both have them. A recovery
 by hand from the backup starts from the newest snapshot of which all that is
 there.
