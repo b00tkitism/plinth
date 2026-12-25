@@ -812,3 +812,78 @@ fn a_stuck_absent_voter_is_still_retried_when_it_cannot_be_replaced() {
     let p = plan(&c, true);
     assert_eq!((p.no_place, p.steps), (vec![], vec![add(1, 4)]), "replaces on spare server 4");
 }
+
+/// A joining learner (or voter) whose `tail_guard` never clears at the
+/// leader's commit is excluded from `caught_up` by `GroupView::new`, so
+/// `Behind` must track it too; otherwise it stalls `plan` forever without
+/// ever becoming stuck or cancelled. A healthy member that clears
+/// `tail_guard` promptly is unaffected.
+#[test]
+fn a_member_stuck_in_tail_guard_at_the_leaders_commit_is_stuck_and_cancelled() {
+    let members = Members { voters: nodes(&[1, 2, 3]), learners: nodes(&[4]) };
+    let leader_status = GroupStatus { role: Role::Leader, commit: LogIndex(101), members: Some(members.clone()), ..told_status() };
+    let voter_status = GroupStatus { role: Role::Keeper, commit: LogIndex(101), members: Some(members.clone()), ..told_status() };
+    let learner = |commit, tail_guard| GroupStatus {
+        role: if tail_guard { Role::NoLeader } else { Role::Learner },
+        commit: LogIndex(commit),
+        tail_guard,
+        members: Some(members.clone()),
+        ..told_status()
+    };
+    let answered: BTreeSet<NodeId> = nodes(&[1, 2, 3, 4]).into_iter().collect();
+
+    // Healthy learner clears `tail_guard` before `after_ms`: never stuck.
+    let mut b = Behind::default();
+    for (now, guarded) in [(0, true), (50, true), (99, false), (200, false)] {
+        let statuses = [(n(1), vec![leader_status.clone()]), (n(2), vec![voter_status.clone()]), (n(3), vec![voter_status.clone()]), (n(4), vec![learner(101, guarded)])];
+        let by_group = told(&statuses);
+        b.look_at(&by_group, &answered, now);
+        assert_eq!(b.stuck(now, 100), BTreeMap::new(), "cleared at {now}");
+    }
+
+    // Learner stuck with `tail_guard == true` at `commit == leads.commit`:
+    // not stuck before `after_ms`, becomes stuck at `after_ms`, and `plan` cancels it.
+    let mut b = Behind::default();
+    let statuses = [(n(1), vec![leader_status.clone()]), (n(2), vec![voter_status.clone()]), (n(3), vec![voter_status.clone()]), (n(4), vec![learner(101, true)])];
+    let by_group = told(&statuses);
+    b.look_at(&by_group, &answered, 0);
+    assert_eq!(b.stuck(0, 100), BTreeMap::new());
+    b.look_at(&by_group, &answered, 99);
+    assert_eq!(b.stuck(99, 100), BTreeMap::new());
+    b.look_at(&by_group, &answered, 100);
+    let stuck = b.stuck(100, 100);
+    assert_eq!(stuck, BTreeMap::from([(g(1), BTreeSet::from([n(4)]))]), "tail-guarded learner must become stuck");
+
+    let mut gv = GroupView::new(&members, &by_group[&g(1)], &answered, |id| id == n(4), 10);
+    assert!(!gv.caught_up.contains(&n(4)), "tail_guard excludes it from caught_up");
+    gv.stuck = stuck.get(&g(1)).cloned().unwrap_or_default();
+    let mut c = dc(4, 4, &[]);
+    c.groups.insert(g(1), gv);
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Cancel { group: g(1), node: n(4) }]);
+
+    // Learner that advances commit from 50 to 101 while still `tail_guard == true`:
+    // timer resets at the move, then becomes stuck `after_ms` later if guard never clears.
+    let mut b = Behind::default();
+    let at50 = [(n(1), vec![leader_status.clone()]), (n(2), vec![voter_status.clone()]), (n(3), vec![voter_status.clone()]), (n(4), vec![learner(50, true)])];
+    b.look_at(&told(&at50), &answered, 0);
+    let at101 = [(n(1), vec![leader_status.clone()]), (n(2), vec![voter_status.clone()]), (n(3), vec![voter_status.clone()]), (n(4), vec![learner(101, true)])];
+    b.look_at(&told(&at101), &answered, 50);
+    assert_eq!(b.stuck(50, 100), BTreeMap::new());
+    b.look_at(&told(&at101), &answered, 149);
+    assert_eq!(b.stuck(149, 100), BTreeMap::new());
+    b.look_at(&told(&at101), &answered, 150);
+    assert_eq!(b.stuck(150, 100), BTreeMap::from([(g(1), BTreeSet::from([n(4)]))]));
+
+    // Voter stuck in `tail_guard == true` at `commit == leads.commit` also becomes stuck.
+    let mut b = Behind::default();
+    let v_members = Members { voters: nodes(&[1, 2, 3]), learners: vec![] };
+    let v_leader = GroupStatus { members: Some(v_members.clone()), ..leader_status };
+    let v_voter = GroupStatus { members: Some(v_members), ..voter_status };
+    let guarded_voter = GroupStatus { tail_guard: true, ..v_voter.clone() };
+    let v_statuses = [(n(1), vec![v_leader]), (n(2), vec![v_voter]), (n(3), vec![guarded_voter])];
+    let v_answered: BTreeSet<NodeId> = nodes(&[1, 2, 3]).into_iter().collect();
+    let v_told = told(&v_statuses);
+    b.look_at(&v_told, &v_answered, 0);
+    b.look_at(&v_told, &v_answered, 100);
+    assert_eq!(b.stuck(100, 100), BTreeMap::from([(g(1), BTreeSet::from([n(3)]))]));
+}

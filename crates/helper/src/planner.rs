@@ -5021,6 +5021,30 @@ pub(crate) mod tests {
         assert_eq!(new_steps(&d), vec![Admin::JoinGroup { group: dc1(1) }, change(&[1, 2, 3], &[4])]);
     }
 
+    /// An incoming learner stuck in `tail_guard` at the leader's commit is
+    /// excluded from `caught_up`, so the planner must mark it stuck after
+    /// `replace_after_ms`, log an alarm, and cancel it instead of stalling
+    /// the group forever.
+    #[tokio::test]
+    async fn a_tail_guarded_incoming_learner_at_the_leaders_commit_is_cancelled() {
+        let after = cfg().replace_after_ms;
+        let (mut d, tx) = dc_of_four(cfg()).await;
+        let with_learner = GroupMembers { voters: vec![e(1), e(2), e(3)], learners: vec![e(4)], restored: None };
+        d.mover.map.put(&d.mover.keys.group_key(dc1(1)), &group_value(&with_learner)).await.unwrap();
+        tx.send_modify(|v| drop(Arc::make_mut(v).groups.insert(dc1(1), with_learner)));
+        d.mover.cluster.statuses.insert(e(1), leads(1, &[1, 2, 3], &[4]));
+        d.mover.cluster.statuses.insert(e(4), vec![GroupStatus { tail_guard: true, ..status(1, Role::NoLeader, 1, 5_000) }]);
+
+        let lines = d.round(1_000).await.unwrap();
+        assert!(!lines.iter().any(|l| l.starts_with("ALARM")), "not stuck yet: {lines:?}");
+        assert_eq!(new_steps(&d), vec![], "waits while guard may clear");
+
+        let lines = d.round(1_000 + after).await.unwrap();
+        assert!(lines.iter().any(|l| l.starts_with("ALARM") && l.contains(&e(4).0.to_string()) && l.contains("get nothing new")), "{lines:?}");
+        assert_eq!(new_steps(&d), vec![change(&[1, 2, 3], &[])], "cancelled stuck incoming learner");
+        assert_eq!(recorded(&d, &tx).await, (vec![1, 2, 3], vec![]));
+    }
+
     /// Too many read-only servers stuck at once (with none, or fewer than the
     /// limit, silent) suppresses stuck replacement and logs the `Waits::Replicas`
     /// alarm.

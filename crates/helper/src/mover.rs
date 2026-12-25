@@ -1242,4 +1242,44 @@ mod tests {
         m.map.set_down(true);
         assert!(m.recover().await[0].1.is_err());
     }
+
+    /// `Mover::in_no_group` must name the actual S3 key/prefixes (`Core::upload_key`
+    /// appends `-{len}-{crc}`), never the non-existent bare `{key}b` / `{key}d`.
+    #[tokio::test]
+    async fn in_no_group_alarm_names_actual_s3_key_and_prefixes() {
+        const NONE: &str = "Invalid(\"unfreeze to epoch 6 needs a frozen or active unit at a lower epoch; found None\")";
+        let prefix = export_key(B, U, 6);
+        let uploaded = format!("{prefix}b-4096-123456");
+
+        // Intent carries the uploaded base key (the normal case after `prepare`
+        // records `intent.object` before `Freeze`).
+        let mut m = mover();
+        m.cluster.says.push((unfreeze(A, 6), NONE.into()));
+        put_entry(&m, V, A.0, 6).await;
+        let intent = MoveIntent {
+            unit: U,
+            from: A,
+            to: B,
+            epoch: 5,
+            dcs: None,
+            dir: String::new(),
+            object: Some(ObjectRef { key: uploaded.clone(), len: 4096, crc: 123456 }),
+        };
+        m.map.put(&m.keys.move_key(U), &intent_value(&intent)).await.unwrap();
+        let why = m.recover().await.remove(0).1.unwrap_err();
+        assert!(why.starts_with("ALARM"), "{why}");
+        assert!(why.contains(&uploaded), "missing exact recorded base key: {why}");
+        assert!(why.contains(&format!("{prefix}d-")), "missing delta prefix: {why}");
+        assert!(!why.contains(&format!("as {prefix}b and {prefix}d")), "must not name non-existent bare keys: {why}");
+
+        // Intent has no recorded base object: alarm names S3 prefixes with trailing `-`.
+        let mut m = mover();
+        m.cluster.says.push((unfreeze(A, 6), NONE.into()));
+        crashed_at(&m, (A.0, 6)).await;
+        let why = m.recover().await.remove(0).1.unwrap_err();
+        assert!(why.starts_with("ALARM"), "{why}");
+        assert!(why.contains(&format!("{prefix}b-")), "missing base prefix: {why}");
+        assert!(why.contains(&format!("{prefix}d-")), "missing delta prefix: {why}");
+        assert!(!why.contains(&format!("as {prefix}b and {prefix}d")), "must not name non-existent bare keys: {why}");
+    }
 }
