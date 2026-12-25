@@ -191,7 +191,7 @@ impl TakeOver {
         let last = last + entries.len() as u64;
         self.last = LogIndex(last);
         // All it holds is the group's now: no wait for a leader that knows
-        // more (`rebooted`, `is_cut`).
+        // more (`may_lack_writes`, `is_cut`).
         log.boot_whole(&mut sink.out);
         // A crash keeps a prefix of this: never members without the changes
         // that made them.

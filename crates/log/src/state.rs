@@ -74,6 +74,8 @@ pub(crate) struct LogState {
     /// The machine boot the log was last opened in (0 = none recorded,
     /// `BOOT_CUT` = cut at damage since, `BOOT_JOINED` = joined empty).
     pub boot: u64,
+    /// Every write since was synced before it was reported persisted.
+    pub synced: bool,
 }
 
 impl Default for LogState {
@@ -91,6 +93,7 @@ impl Default for LogState {
             owed: None,
             applied: 0,
             boot: 0,
+            synced: false,
         }
     }
 }

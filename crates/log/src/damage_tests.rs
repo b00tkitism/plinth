@@ -117,7 +117,7 @@ fn check_cut(log: RaftLog, disk: &mut FakeDisk, before: &[(u64, u64)], at: &str)
     // A power loss right after the start changes nothing.
     disk.crash();
     let mut log = reopen(disk);
-    assert!(log.is_cut() && log.rebooted(), "{at}: the mark is durable");
+    assert!(log.is_cut() && log.may_lack_writes(), "{at}: the mark is durable");
     assert!(log.damage().is_none(), "{at}: found again: {:?}", log.damage());
     assert_eq!((hard_state(&log), held(&log), log.is_blank()), (hs.clone(), kept.clone(), blank), "{at}");
     // The leader sends what is missing.

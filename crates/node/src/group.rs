@@ -806,8 +806,8 @@ impl<E: NodeEngine> Group<E> {
             // A member before this start: it may have answered a leader's
             // heartbeats a moment ago.
             self.vote_fence_ticks = election_tick(&self.tune);
-            let synced = |l: &RaftLog| env.cfg.sync_on_commit || (l.is_alone() && !adds_voter(l));
-            if cut || self.raft_log().is_some_and(|l| l.rebooted() && !synced(l)) {
+            let alone = |l: &RaftLog| l.is_alone() && !adds_voter(l);
+            if cut || self.raft_log().is_some_and(|l| l.may_lack_writes() && !alone(l)) {
                 // The machine restarted since the log was last whole: a
                 // power loss may have taken writes it acknowledged but
                 // never synced (a process crash keeps them, and a lone

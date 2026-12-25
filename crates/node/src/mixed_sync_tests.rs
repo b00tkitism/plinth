@@ -6,7 +6,7 @@ use crate::cluster_tests::{activate, ask, history, second_group, send, World};
 use crate::replica_tests::replicated_in;
 use crate::testkit::*;
 use plinth_core::config::{EngineConfig, Tune};
-use plinth_core::control::{Admin, FromEngine, ToEngine};
+use plinth_core::control::{Admin, FromEngine, Role, ToEngine};
 use plinth_core::io::Listener;
 use plinth_core::{DcId, GroupId, Key, KeyAt, LogIndex, MapEpoch, MoveUnit};
 use plinth_kvtest::{key, KvReply, KvRequest};
@@ -160,4 +160,37 @@ fn restart_member(w: &mut World, i: usize, cfg: EngineConfig) {
     let commit = |w: &World, i: usize| w.nodes[i].group_status(GROUP).map(|s| s.commit);
     let target = commit(w, 0);
     assert!(w.run_until(1_000, |w| commit(w, i) >= target), "{}", w.describe());
+}
+
+/// The setting changes with the restart after a power loss. What the new
+/// one is says nothing of what the loss took: the two members that lack an
+/// acknowledged write wait for the one whose disk has it.
+#[test]
+fn a_power_loss_before_the_change_to_sync_on_commit_loses_no_write_that_a_disk_has() {
+    for now in [[true, true], [true, false], [false, true]] {
+        let (mut w, helpers) = led_by_node_1([false; 3]);
+        activate(&mut w, helpers[0], key(42));
+        let client = w.connect_test(0, Listener::Client);
+        assert!(matches!(ask(&mut w, client, 1, send(key(42), 1)), KvReply::Done { .. }));
+        w.run_until(1_000, |_| false);
+        // All of it is synced; the next write is not.
+        let left = [1, 2].map(|i| w.disks[i].files.clone());
+        assert!(matches!(ask(&mut w, client, 2, send(key(42), 2)), KvReply::Done { .. }));
+        w.frozen = Some(0);
+        for (i, files) in [1, 2].into_iter().zip(left) {
+            crate::cluster_tests::restart_member_with(&mut w, i, EngineConfig { boot_id: 2, ..cfg(i, now[i - 1]) });
+            w.disks[i].files = files;
+        }
+        let led = |w: &World| [1, 2].iter().any(|i| w.nodes[*i].group_status(GROUP).is_some_and(|s| s.role == Role::Leader));
+        assert!(!w.run_until(5_000, |w| led(w)), "{now:?}: led without the write: {}", w.describe());
+        // The one that has the write restarts too, a little later.
+        w.frozen = None;
+        w.held.clear();
+        let _ = crate::cluster_tests::restart_member_with(&mut w, 0, EngineConfig { boot_id: 2, ..cfg(0, true) });
+        assert!(w.run_until(20_000, |w| w.leader().is_some_and(|l| w.serving(l))), "{now:?}: {}", w.describe());
+        let l = w.leader().expect("a leader");
+        let reader = w.connect_test(l, Listener::Client);
+        let got = ask(&mut w, reader, 3, history(key(42)));
+        assert!(matches!(got, KvReply::Value { value: 2, .. }), "{now:?}: {got:?}");
+    }
 }

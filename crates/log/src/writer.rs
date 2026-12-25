@@ -244,7 +244,7 @@ impl RaftLog {
         for (index, conf) in &self.state.confs {
             header.push(Record::Conf { index: *index, conf: conf.clone() });
         }
-        header.push(Record::Boot(self.state.boot));
+        header.push(Record::Boot { boot: self.state.boot, synced: self.state.synced });
         header
     }
 

@@ -263,9 +263,10 @@ filesystem flush each other's data too; an idle engine issues no syncs.
 
 A process crash loses nothing in this mode, because the data is in the page
 cache. A power loss can. To stop that from turning into silent loss or
-diverging replicas, each log records the machine boot it was opened in. A
-member whose log was last opened in another boot may lack entries it
-acknowledged, and so, in both sync modes, may one whose log was cut at damage or
+diverging replicas, each log records the machine boot it was opened in and
+whether it was synced on commit then. A member whose log was last opened in
+another boot, and not synced on commit there, may lack entries it
+acknowledged, whatever its setting is now, and so, in both sync modes, may one whose log was cut at damage or
 whose leader knows of entries past its log's end (a disk that lost synced
 writes). Until it has caught up with a leader:
 
@@ -385,6 +386,11 @@ engine that syncs on commit, "all I acknowledged" (index `u64::MAX`), which a
 member under the lost-tail guard says only once it has caught up. Until then
 the leader counts what the member had reported before. Nothing so waits for a
 write that an idle group never gets.
+
+A log's record of how it is synced changes once the log is whole: to "synced on
+commit" after recovery synced all of it, and to the other on disk before the
+first write that is not synced. So a power loss at any moment of the change is
+taken for what it is by the next start (the lost-tail guard, above).
 
 A copy of the state goes by what the leader of its term says in
 `PeerMsg::Follow`: an index, or `u64::MAX` for all it commits.
