@@ -221,6 +221,7 @@ pub struct Node<E: NodeEngine> {
     feed_done_scratch: Vec<feed::PartDone>,
     feed_landed_scratch: Vec<GroupId>,
     groups: Groups<Group<E>>,
+    unread: Unread,
     dirty: Dirty,
     /// The groups a settle round steps (reused).
     dirty_scratch: Vec<GroupId>,
@@ -323,6 +324,20 @@ pub struct Node<E: NodeEngine> {
     reply_scratch: Vec<(ClientRef, E::Reply)>,
 }
 
+/// Logs read back at once at a start. Each one takes about 12 MiB of RAM
+/// meanwhile, and a disk is as fast with this many as with thousands.
+const LOGS_READ_MAX: usize = 16;
+
+/// The groups found on the disk at the start whose logs are not read back
+/// yet, lowest id first: every member of a group reads it at about the same
+/// time, so the first groups serve long before the last log is read.
+#[derive(Default)]
+struct Unread {
+    waiting: VecDeque<GroupId>,
+    /// Being read now, at most `LOGS_READ_MAX`.
+    reading: Vec<GroupId>,
+}
+
 /// Why the node refuses to start with `config`, if it does.
 fn config_error(config: &EngineConfig) -> Option<String> {
     if let Err(e) = config.dc.check() {
@@ -381,6 +396,7 @@ impl<E: NodeEngine> Node<E> {
             feed_done_scratch: Vec::new(),
             feed_landed_scratch: Vec::new(),
             groups: Groups::new(),
+            unread: Unread::default(),
             dirty: Dirty::default(),
             dirty_scratch: Vec::new(),
             uploads: Uploads::new(dc),
@@ -753,6 +769,7 @@ impl<E: NodeEngine> Node<E> {
         }
         let alone = marked(ALONE);
         self.set_aside = names.iter().filter(|n| dropped.contains(n.as_str())).filter_map(|n| n.parse().ok()).map(GroupId).collect();
+        let mut found = BTreeMap::new();
         for name in &names {
             if dropped.contains(name.as_str()) || left.contains(name.as_str()) || name.ends_with(DROPPED) || name.ends_with(ALONE) || Past::of_name(name).is_some() {
                 continue;
@@ -766,14 +783,31 @@ impl<E: NodeEngine> Node<E> {
                 warn!(self.log, "ignoring unexpected entry in log/"; "name" => name);
                 continue;
             };
-            let id = GroupId(id);
-            if self.groups.contains_key(&id) {
-                continue;
-            }
-            let seed = self.seed;
-            let log = self.log.clone();
+            found.insert(GroupId(id), alone.contains(name.as_str()));
+        }
+        for (id, alone) in found {
+            let (seed, log) = (self.seed, self.log.clone());
             let (env, groups) = self.env();
-            groups.insert(id, Group::restart(id, alone.contains(name.as_str()), &env, seed, log, sink));
+            groups.insert(id, Group::restart(id, alone, &env, seed, log, sink));
+            self.unread.waiting.push_back(id);
+        }
+        self.read_logs(sink);
+    }
+
+    /// Read back the next logs, once the ones before them are read
+    /// (`Unread`).
+    fn read_logs(&mut self, sink: &mut Sink<E>) {
+        let (Unread { waiting, reading }, groups) = (&mut self.unread, &mut self.groups);
+        reading.retain(|id| groups.get(id).is_some_and(Group::recovers_log));
+        while reading.len() < LOGS_READ_MAX {
+            let Some(id) = waiting.pop_front() else { return };
+            // Gone, or its log closed, if it was dropped meanwhile.
+            if let Some(group) = groups.get_mut(&id) {
+                group.recover_log(sink);
+                if group.recovers_log() {
+                    reading.push(id);
+                }
+            }
         }
     }
 
@@ -958,6 +992,9 @@ impl<E: NodeEngine> Node<E> {
         // The group is dirty already: its own wake (e.g. a persisted Ready)
         // steps it alone, not every group.
         sink.wake = earlier;
+        if !self.unread.reading.is_empty() {
+            self.read_logs(sink);
+        }
         if !handled {
             // The owner is gone (leadership ended): never leak a file.
             if let Some(file) = orphan {

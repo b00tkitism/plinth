@@ -87,7 +87,7 @@ use writer::{InFlight, Segment, Step};
 /// tail gets the rest, and at least `budget - budget / FETCH_SHARE`.
 const FETCH_SHARE: usize = 4;
 /// A short tail (`RaftLog::short_tail`) is the budget divided by this, and a
-/// whole one shrinks to it in as many steps.
+/// whole one shrinks to it in as many steps. Every log starts with one.
 const SHORT_TAIL_SHARE: usize = 8;
 
 /// What a Raft snapshot message carries between members.
@@ -305,7 +305,15 @@ impl RaftLog {
             return;
         }
         self.phase = Phase::Recovering;
+        // Many logs may be read back at once, each from its first entry.
+        self.ram_budget = self.ram_max / SHORT_TAIL_SHARE;
         self.begin_recovery(out);
+    }
+
+    /// The segments are being read back: up to two times
+    /// `recovery::READ_CHUNK` and a record are in RAM for it.
+    pub fn is_reading(&self) -> bool {
+        self.phase == Phase::Recovering
     }
 
     /// True if `token` belongs to this log.
@@ -492,11 +500,11 @@ impl RaftLog {
 
     /// This member leaves its group: close the log's files and do nothing
     /// more, so that they can be removed. False while a file operation is
-    /// under way (or the log recovers): call again later.
+    /// under way (or the log is read back): call again later.
     pub fn close(&mut self, out: &mut Vec<Output>) -> bool {
         let busy = self.in_flight.is_some() || self.behind.is_some() || self.segments.iter().any(|s| s.reads > 0 || s.allocating.is_some());
         match self.phase {
-            Phase::New | Phase::Recovering => return false,
+            Phase::Recovering => return false,
             Phase::Ready if busy => return false,
             _ => self.phase = Phase::Closed,
         }

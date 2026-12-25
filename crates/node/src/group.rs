@@ -485,16 +485,15 @@ pub(crate) struct Group<E: NodeEngine> {
 }
 
 impl<E: NodeEngine> Group<E> {
-    fn new(id: GroupId, env: &Env<'_, E>, seed: u64, log: Logger, start: Start, sink: &mut Sink<E>) -> Self {
-        let mut raft_log = new_log(id, env.cfg);
-        raft_log.start(sink.now, &mut sink.out);
+    /// Nothing is read before `recover_log`.
+    fn new(id: GroupId, env: &Env<'_, E>, seed: u64, log: Logger, start: Start, sink: &Sink<E>) -> Self {
         Self {
             id,
             me: env.cfg.node,
             seed,
             tune: env.cfg.tune.clone(),
             log,
-            store: Store::Recovering(raft_log),
+            store: Store::Recovering(new_log(id, env.cfg)),
             start: Some(start),
             alone: false,
             old_commit: LogIndex(0),
@@ -545,29 +544,48 @@ impl<E: NodeEngine> Group<E> {
         }
     }
 
-    /// An existing member found on disk at start. `alone`: it may have one
-    /// voter on an engine of 3-voter groups.
-    pub fn restart(id: GroupId, alone: bool, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
+    /// An existing member found on disk at start, its log still to be read
+    /// (`recover_log`). `alone`: it may have one voter on an engine of 3-voter
+    /// groups.
+    pub fn restart(id: GroupId, alone: bool, env: &Env<'_, E>, seed: u64, log: Logger, sink: &Sink<E>) -> Self {
         Self { alone, ..Self::new(id, env, seed, log, Start::Restart, sink) }
+    }
+
+    /// Read the log back, and start with what it holds.
+    pub fn recover_log(&mut self, sink: &mut Sink<E>) {
+        let now = sink.now;
+        if let Some(log) = self.raft_log_mut() {
+            log.start(now, &mut sink.out);
+        }
+    }
+
+    /// The log is being read back.
+    pub fn recovers_log(&self) -> bool {
+        self.raft_log().is_some_and(RaftLog::is_reading)
+    }
+
+    fn recovering(mut self, sink: &mut Sink<E>) -> Self {
+        self.recover_log(sink);
+        self
     }
 
     /// A group that took over the log of the group it was restored from,
     /// which had entries up to `committed` committed (`TakeOver`).
     pub fn rescued(id: GroupId, committed: LogIndex, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
-        Self { old_commit: committed, ..Self::restart(id, true, env, seed, log, sink) }
+        Self { old_commit: committed, ..Self::restart(id, true, env, seed, log, sink) }.recovering(sink)
     }
 
     /// `Admin::CreateGroup` on an empty member; `conf` from [`conf_state`],
     /// empty for `Admin::JoinGroup`.
     pub fn create(id: GroupId, conf: ConfState, admin: Admin, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
-        Self::new(id, env, seed, log, Start::Create(conf, admin), sink)
+        Self::new(id, env, seed, log, Start::Create(conf, admin), sink).recovering(sink)
     }
 
     /// `Admin::RestoreGroup` on an empty member: this engine is the lone
     /// voter, and the log starts after a snapshot marker at `end`.
     pub fn restore(id: GroupId, end: SnapEnd, admin: Admin, env: &Env<'_, E>, seed: u64, log: Logger, sink: &mut Sink<E>) -> Self {
         let conf = conf_state(id, &[env.cfg.node], &[]);
-        Self { alone: true, ..Self::new(id, env, seed, log, Start::Restore(conf, end, admin), sink) }
+        Self { alone: true, ..Self::new(id, env, seed, log, Start::Restore(conf, end, admin), sink) }.recovering(sink)
     }
 
     /// True while this member waits for its create or restore step again

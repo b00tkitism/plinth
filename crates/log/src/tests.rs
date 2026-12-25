@@ -1291,6 +1291,25 @@ fn a_short_tail_goes_a_step_at_a_time_and_grows_back_at_once() {
     assert!(full(&log, whole), "{} of {whole}", log.ram_bytes());
 }
 
+/// Many logs may start at once, and most of them will not lead: each keeps
+/// a short tail.
+#[test]
+fn a_log_starts_with_a_short_tail() {
+    let mut disk = FakeDisk::default();
+    let (mut log, _) = open(&mut disk, 1 << 20, true);
+    for i in 1..=80 {
+        persist(&mut log, &mut disk, i, vec![budget_entry(i)], Some(hard(budget_term(i), 1, i)));
+        log.set_applied(LogIndex(i));
+    }
+    let whole = log.ram_bytes();
+    persist(&mut log, &mut disk, 81, vec![], Some(hard(budget_term(80), 2, 80)));
+    let mut log = RaftLog::new(GROUP, &Tune { log_ram_bytes: whole, ..tune(1 << 20) }, true);
+    let mut out = Vec::new();
+    log.start(Mono(1), &mut out);
+    assert!(recovered(&drive(&mut log, &mut disk, out)));
+    assert!(log.ram_bytes() > 0 && log.ram_bytes() <= whole / crate::SHORT_TAIL_SHARE, "{} of {whole}", log.ram_bytes());
+}
+
 #[test]
 fn ram_budget_holds_under_a_slow_follower() {
     let mut disk = FakeDisk::default();

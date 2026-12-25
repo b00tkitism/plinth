@@ -149,6 +149,15 @@ cases are left to the operator: a segment of which nothing at all can be read
 (the disk may only be away) and a group's only copy, which is never cut (its log
 notes how far it was synced, to tell damage from a write cut short).
 
+A starting engine reads the logs of its groups back 16 at a time, the lowest
+group number first. A log takes about 12 MiB of RAM while it is read, so 16 of
+them fit any engine where the logs of thousands of groups would not, and a disk
+gains nothing from more. As every member goes through the groups in the same
+order, a group has its quorum, and serves, long before the last log is read. A
+member that waits for its turn answers nobody, like one that is down. What is
+read back stays in RAM as a short tail (an eighth of `log_ram_bytes`, and all
+that is not applied yet); a leader keeps the whole.
+
 The log of a group that was never trimmed starts at the group's first entry
 and holds only the changes of its first configuration. With the append that
 starts there the leader sends that configuration too, so a member with an
