@@ -526,15 +526,16 @@ count in the planner):
    fewest voter slots, G's voter) and G2's etcd record with no members, in
    one transaction: the id is G2's alone, at the first one free in this
    DC's range after the highest in its etcd and the last one with an object in
-   any store ("An older etcd"), and
-   nothing else uses G2 yet. Restores of one round each count the groups
-   placed before them.
+   S3 ("An older etcd"), and nothing else uses G2 yet. Restores of one round
+   each count the groups placed before them.
 2. **Base.** That engine's helper merges G's chain in S3 up to its newest
    snapshot S, stores it under G2 as G2's base at S (`snapfile::regroup`:
    the same records under a header naming G2 and G; it keeps the term of the
-   entry at S, as every snapshot's does) and copies G's side
-   part at S under G2. The restored base's header names G so G2 accepts
-   that side part; G2's own later files name only G2. A base that an attempt
+   entry at S, as every snapshot's does) and copies G's side part at S under
+   G2. All this needs the home store only. The backup store gets both files
+   afterwards, tried again until it has them; if the helper ends before, it
+   gets G2's next base. The restored base's header names G so G2 accepts that
+   side part; G2's own later files name only G2. A base that an attempt
    which stopped left under G2 goes first, but only while the claim waits for
    this engine's: a helper that was held up may come late, with G2 running
    elsewhere. With no snapshot in
@@ -948,7 +949,10 @@ etcd may have lost that count. Objects in S3 are named by group and log index,
 so a second group under an id would take the first one's snapshot for its own,
 and serve it after a restore. So for a new id (`create_groups`, a restore's G2)
 the helper of the new group's engine looks in every store, and the first id
-after the last one with an object is taken (`restore::free_group_id`). A helper
+after the last one with an object is taken (`restore::free_group_id`). A new
+group waits until every store answers. A restore, whose keys nobody serves,
+gives the backup store 3 s and then goes by the home store, where all that G2
+will read is; it logs that. A helper
 whose disk has an id that etcd does not know logs an alarm at its start
 (`disk::claim`).
 
@@ -1040,10 +1044,28 @@ base gets that base: a leader's log reaches past every stored snapshot, and a
 follower's copy waits for the entries. A helper that starts brings none of the
 deleted ones back.
 
-This order holds in the DC's own store. A backup DC's store gets each file on
-its own schedule, so its newest snapshot may come before its side part or
-segments. The trim waits for both stores, so a recovery by hand from the
-backup starts from the newest snapshot whose side part and segments are there.
+This order holds in the DC's own store. What that store and the DC's etcd can
+do alone never waits for the backup DC's store, another DC or the discovery
+etcd: uploads, fetches, block jobs, restores, the start-up sweep and files that
+are stored again. The backup gets each file on its own schedule and in its own
+upload slots, from the ordinary uploads and the hourly comparison ("Damaged
+files"). So its newest snapshot may come before its side part, segments or
+block files. The trim of a
+group with a standby waits until both stores have the first two; it does not
+wait for block files, which the members keep until both have them. A recovery
+by hand from the backup starts from the newest snapshot of which all that is
+there.
+
+A file here goes only once every store has it. While the backup is away the disk
+keeps what it lacks: such a file is not removed when its time is over. One GC
+pass waits for a store that is not the home store for 30 s in all
+(`store::ForPass`).
+
+A request that sends no file waits 10 s for its answer to start, and is then
+sent again on another connection, three times in all. So one that a gateway
+took along when it died does not hold a cold read, nor its place among the
+downloads. A put waits `read_timeout_ms` (5 min), as its file is sent in that
+time.
 
 **Formats.** Plinth reads only the formats it writes: one snapshot
 format version and one encoding of each log entry and command. It
@@ -1387,10 +1409,11 @@ node hangs (its host still answers TCP), and the node counts as lost.
 files. The leader asks the engine which units are due (`cold_jobs_due`) and
 hands the jobs to the helper. The helper runs the engine's file code
 (`EngineFiles::build`) to write the new pages into one block file per job,
-uploads it, and proposes an `IndexMerge`. Its apply swaps each listed unit's
-references to the new block, and skips a unit whose references changed in
-the meantime. Page layout, sealing and any compression are the engine's
-choice.
+uploads it to the home store, and proposes an `IndexMerge`. Its apply swaps
+each listed unit's references to the new block, and skips a unit whose
+references changed in the meantime. The backup store gets the file afterwards:
+folding goes on while that store is away. Page layout, sealing and any
+compression are the engine's choice.
 
 **GC.** Each unit reports which block files it refers to and how many bytes
 (`Unit::cold_refs`), and the map keeps a per-file count from that on every
@@ -1423,13 +1446,17 @@ rules hold for that list:
   local files that are not on it, each once every store holds it, and then
   writes the list to S3 (`runs/<group>/kept`). It writes the dead list and the
   warm floor again with it, so that no member waits longer for one that a store
-  lost or damaged.
+  lost or damaged. A list that a store did not take is written by the next
+  pass. A dead file stays on the dead list, though the state forgot it, until
+  every store has a list of the files to keep that was made without it: a
+  member that looks between the two never fetches it again.
 - **Every member's helper**, the leader's too, reads it from there after a start
   and once an hour. It fetches the files on it that are not here (not one on
-  the dead list, which died since), and members that do not lead remove those
-  not on it. Newer files they find by listing S3 from the list's entry on. What
-  a failure of S3 left to do goes on in the next pass. A member that finds no
-  list yet (the group is new) lists all there is.
+  the dead list, which died since). Of a group that it does not lead, its next
+  GC pass removes those not on it, each once every store holds it. Newer files
+  it finds by listing S3 from the list's entry on. What a failure of S3 left to
+  do goes on in the next pass. A member that finds no list yet (the group is
+  new) lists all there is.
 
 The entry in a file's name is past the empty entry that every leadership begins
 with. So a job of an earlier leader, whose helper may end it late and remove its
@@ -1976,7 +2003,8 @@ With no copy in S3 the file is one that never got there, or one S3 lost:
   files they hold whole (`AdminRequest::StoreAgain`), at most every 30 s for a
   group. The same happens when a fetch or a reindex finds that S3 lacks a file,
   which may be another group's: then that group's helpers are asked. Each helper
-  lists what S3 holds once and uploads only what is missing.
+  lists what S3 holds once and uploads only what is missing, to each store on
+  its own.
 - A store can lose files that nobody asks for before a restore does, and a group
   that takes no writes sends it nothing any more. So each member's helper compares
   once an hour, for each of its groups and each store on its own, the files it
@@ -1998,10 +2026,10 @@ With no copy in S3 the file is one that never got there, or one S3 lost:
   snapshot takes the next whole base. Damage that nobody reads is not looked
   for: a member removes an old segment once the object's length and metadata
   match its own.
-- A member that is about to remove a dead block file asks S3 for it first, and
-  stores its copy again if it is not there: a unit that moved to another group
-  may still refer to the file. An engine that left a group does the same with
-  every segment and block file it held.
+- A member that is about to remove a block file nobody keeps asks every store
+  for it first, and stores its copy again where it is not: a unit that moved to
+  another group may still refer to the file. An engine that left a group does
+  the same with every segment and block file it held.
 - A side part is needed for 8 days: all that was queued by then is taken or has
   expired. A restore whose snapshot is older takes a missing part as empty. Of
   a younger one the part was lost: the members are asked for it, and a leader

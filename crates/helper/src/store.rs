@@ -10,7 +10,7 @@ use plinth_core::DcId;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
@@ -69,6 +69,11 @@ pub trait ObjectStore: Send + Sync + 'static {
 
     /// Delete an object; a missing one is no error.
     fn delete(&self, key: &str) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Whether its requests fail without being sent ([`ForPass`]).
+    fn is_away(&self) -> bool {
+        false
+    }
 }
 
 /// Result of a download.
@@ -107,6 +112,75 @@ pub(crate) fn unix_ms() -> Option<u64> {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().and_then(|d| u64::try_from(d.as_millis()).ok())
 }
 
+/// How long the requests to another DC's store may fail in one pass.
+const PASS_PATIENCE: Duration = Duration::from_secs(30);
+
+/// A put may take longer: this much for each KiB of the file.
+const PUT_TIME_PER_KIB: Duration = Duration::from_millis(1);
+
+/// A store as one pass over the groups uses it. Requests to another DC's may
+/// fail for [`PASS_PATIENCE`] in all; then it is away, and the rest of the
+/// pass does not wait for it. The home store is always asked.
+pub struct ForPass<S> {
+    store: Arc<S>,
+    /// The time left; `None`: the home store.
+    patience: Option<Mutex<Duration>>,
+}
+
+impl<S: ObjectStore> ForPass<S> {
+    /// The stores for a new pass; the first is the home store.
+    pub fn of(stores: &[Arc<S>]) -> Vec<Arc<Self>> {
+        let patience = |i| (i > 0).then(|| Mutex::new(PASS_PATIENCE));
+        stores.iter().enumerate().map(|(i, store)| Arc::new(Self { store: store.clone(), patience: patience(i) })).collect()
+    }
+
+    /// The answer to `request`, which may take `extra` longer than others.
+    async fn ask<T>(&self, extra: Duration, request: impl Future<Output = Result<T, StoreError>>) -> Result<T, StoreError> {
+        let Some(patience) = &self.patience else { return request.await };
+        let left = *lock(patience);
+        if left.is_zero() {
+            return Err(StoreError(format!("the store of DC {} does not answer", self.dc().0)));
+        }
+        let began = tokio::time::Instant::now();
+        let answer = tokio::time::timeout(left + extra, request).await.unwrap_or_else(|_| Err(StoreError("no answer in time".into())));
+        if answer.is_err() {
+            *lock(patience) = left.saturating_sub(began.elapsed());
+        }
+        answer
+    }
+}
+
+impl<S: ObjectStore> ObjectStore for ForPass<S> {
+    fn dc(&self) -> DcId {
+        self.store.dc()
+    }
+
+    async fn put_file(&self, key: &str, path: &Path, len: u64, crc: u32, create_only: bool) -> Result<(), StoreError> {
+        let extra = PUT_TIME_PER_KIB.saturating_mul(u32::try_from(len / 1024).unwrap_or(u32::MAX));
+        self.ask(extra, self.store.put_file(key, path, len, crc, create_only)).await
+    }
+
+    async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, StoreError> {
+        self.ask(Duration::ZERO, self.store.head(key)).await
+    }
+
+    async fn get_to_file(&self, key: &str, path: &Path) -> Result<Option<Downloaded>, StoreError> {
+        self.ask(Duration::ZERO, self.store.get_to_file(key, path)).await
+    }
+
+    async fn list(&self, prefix: &str, start_after: Option<&str>, max: usize) -> Result<Vec<String>, StoreError> {
+        self.ask(Duration::ZERO, self.store.list(prefix, start_after, max)).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.ask(Duration::ZERO, self.store.delete(key)).await
+    }
+
+    fn is_away(&self) -> bool {
+        self.patience.as_ref().is_some_and(|left| lock(left).is_zero())
+    }
+}
+
 /// An in-memory store (tests, and fault injection in them).
 pub struct MemStore {
     dc: DcId,
@@ -125,6 +199,8 @@ pub struct MemStore {
     pub lists: Mutex<u32>,
     /// Deletes that still succeed; `None`: all.
     pub deletes_left: Mutex<Option<u32>>,
+    /// Take every request and answer none.
+    pub hangs: Mutex<bool>,
 }
 
 impl MemStore {
@@ -140,6 +216,7 @@ impl MemStore {
             fail_lists: Mutex::new(0),
             lists: Mutex::new(0),
             deletes_left: Mutex::new(None),
+            hangs: Mutex::new(false),
         }
     }
 
@@ -177,6 +254,14 @@ impl MemStore {
     pub fn keys(&self) -> Vec<String> {
         lock(&self.objects).keys().cloned().collect()
     }
+
+    /// Ready unless the store hangs.
+    async fn answers(&self) {
+        let hangs = *lock(&self.hangs);
+        if hangs {
+            std::future::pending().await
+        }
+    }
 }
 
 /// Lock ignoring poison (the protected data stays consistent).
@@ -190,6 +275,7 @@ impl ObjectStore for MemStore {
     }
 
     async fn put_file(&self, key: &str, path: &Path, len: u64, crc: u32, create_only: bool) -> Result<(), StoreError> {
+        self.answers().await;
         {
             let mut fails = lock(&self.fail_puts);
             if *fails > 0 {
@@ -213,10 +299,12 @@ impl ObjectStore for MemStore {
     }
 
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, StoreError> {
+        self.answers().await;
         Ok(lock(&self.objects).get(key).map(|(b, m)| ObjectMeta { len: b.len() as u64, ..*m }))
     }
 
     async fn get_to_file(&self, key: &str, path: &Path) -> Result<Option<Downloaded>, StoreError> {
+        self.answers().await;
         {
             let mut fails = lock(&self.fail_gets);
             if *fails > 0 {
@@ -237,6 +325,7 @@ impl ObjectStore for MemStore {
     }
 
     async fn list(&self, prefix: &str, start_after: Option<&str>, max: usize) -> Result<Vec<String>, StoreError> {
+        self.answers().await;
         {
             let mut f = lock(&self.fail_lists);
             if *f > 0 {
@@ -255,6 +344,7 @@ impl ObjectStore for MemStore {
     }
 
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.answers().await;
         if let Some(left) = lock(&self.deletes_left).as_mut() {
             *left = left.checked_sub(1).ok_or_else(|| StoreError("injected delete failure".into()))?;
         }
@@ -269,8 +359,16 @@ pub struct S3Store {
     bucket: String,
     send_checksum: bool,
     conditional_put: bool,
+    /// For puts.
     client: aws_sdk_s3::Client,
+    /// For all else: it waits at most `ANSWER_MAX` for an answer to start.
+    asks: aws_sdk_s3::Client,
 }
+
+/// Longest wait for the start of an answer to a request that sends no file.
+/// Then it is sent again on another connection (three times in all). Engines
+/// have few downloads open at once: one that hangs holds up other reads.
+const ANSWER_MAX: Duration = Duration::from_secs(10);
 
 impl S3Store {
     /// Build the client. Credentials come from the environment variables
@@ -278,14 +376,14 @@ impl S3Store {
     pub async fn new(cfg: &S3Config) -> Result<Self, String> {
         let key = std::env::var(&cfg.access_key_env).map_err(|_| format!("{} is not set", cfg.access_key_env))?;
         let side = std::env::var(&cfg.secret_key_env).map_err(|_| format!("{} is not set", cfg.secret_key_env))?;
-        let client = build_s3_client(cfg, key, side).await;
-        Ok(Self { dc: cfg.dc, bucket: cfg.bucket.clone(), send_checksum: cfg.send_checksum, conditional_put: cfg.conditional_put, client })
+        let (client, asks) = build_s3_clients(cfg, key, side).await;
+        Ok(Self { dc: cfg.dc, bucket: cfg.bucket.clone(), send_checksum: cfg.send_checksum, conditional_put: cfg.conditional_put, client, asks })
     }
 }
 
-/// The one place that builds an SDK client (API written from the SDK's
-/// documented builder pattern).
-async fn build_s3_client(cfg: &S3Config, key: String, side: String) -> aws_sdk_s3::Client {
+/// The one place that builds SDK clients (API written from the SDK's
+/// documented builder pattern): the one for puts, and the one for all else.
+async fn build_s3_clients(cfg: &S3Config, key: String, side: String) -> (aws_sdk_s3::Client, aws_sdk_s3::Client) {
     let creds = aws_sdk_s3::config::Credentials::new(key, side, None, None, "plinth-helper");
     let shared = aws_config::defaults(aws_config::BehaviorVersion::latest())
         .region(aws_sdk_s3::config::Region::new(cfg.region.clone()))
@@ -294,16 +392,18 @@ async fn build_s3_client(cfg: &S3Config, key: String, side: String) -> aws_sdk_s
         .load()
         .await;
     // RGW buckets are addressed by path, not by virtual host.
-    let conf = aws_sdk_s3::config::Builder::from(&shared).force_path_style(true).timeout_config(timeouts(cfg)).build();
-    aws_sdk_s3::Client::from_conf(conf)
+    let put_max = Duration::from_millis(cfg.read_timeout_ms);
+    let client = |answer| aws_sdk_s3::Client::from_conf(aws_sdk_s3::config::Builder::from(&shared).force_path_style(true).timeout_config(timeouts(cfg, answer)).build());
+    (client(put_max), client(put_max.min(ANSWER_MAX)))
 }
 
-/// The store's request timeouts: no call may hang for good on a stalled
-/// connection (it would hold its job, and its upload slot, forever).
-fn timeouts(cfg: &S3Config) -> aws_sdk_s3::config::timeout::TimeoutConfig {
+/// The store's request timeouts, with the longest wait until an answer
+/// starts: no call may hang for good on a stalled connection (it would hold
+/// its job, and its upload slot, forever).
+fn timeouts(cfg: &S3Config, answer: Duration) -> aws_sdk_s3::config::timeout::TimeoutConfig {
     aws_sdk_s3::config::timeout::TimeoutConfig::builder()
         .connect_timeout(Duration::from_millis(cfg.connect_timeout_ms))
-        .read_timeout(Duration::from_millis(cfg.read_timeout_ms))
+        .read_timeout(answer)
         .build()
 }
 
@@ -362,7 +462,7 @@ impl ObjectStore for S3Store {
     }
 
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, StoreError> {
-        match self.client.head_object().bucket(&self.bucket).key(key).send().await {
+        match self.asks.head_object().bucket(&self.bucket).key(key).send().await {
             Ok(out) => {
                 let modified = out.last_modified().and_then(|t| t.to_millis().ok());
                 Ok(Some(parse_meta(out.content_length(), out.metadata().and_then(|m| m.get(META_CRC)), modified)))
@@ -378,7 +478,7 @@ impl ObjectStore for S3Store {
     }
 
     async fn get_to_file(&self, key: &str, path: &Path) -> Result<Option<Downloaded>, StoreError> {
-        let out = match self.client.get_object().bucket(&self.bucket).key(key).send().await {
+        let out = match self.asks.get_object().bucket(&self.bucket).key(key).send().await {
             Ok(out) => out,
             Err(e) if e.as_service_error().is_some_and(|s| s.is_no_such_key()) => return Ok(None),
             Err(e) => return Err(StoreError(format!("get {key}: {e}"))),
@@ -398,7 +498,7 @@ impl ObjectStore for S3Store {
 
     async fn list(&self, prefix: &str, start_after: Option<&str>, max: usize) -> Result<Vec<String>, StoreError> {
         let mut pages = self
-            .client
+            .asks
             .list_objects_v2()
             .bucket(&self.bucket)
             .prefix(prefix)
@@ -419,7 +519,7 @@ impl ObjectStore for S3Store {
     }
 
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
-        self.client.delete_object().bucket(&self.bucket).key(key).send().await.map_err(|e| StoreError(format!("delete {key}: {e}")))?;
+        self.asks.delete_object().bucket(&self.bucket).key(key).send().await.map_err(|e| StoreError(format!("delete {key}: {e}")))?;
         Ok(())
     }
 }
@@ -448,15 +548,51 @@ mod tests {
         assert!(!verifies(None, 3, 7));
     }
 
-    #[test]
-    fn store_requests_have_timeouts() {
-        // Without them a half-open connection hangs a request for good.
-        let text = "dc = 1\nendpoint = \"http://x\"\nbucket = \"b\"\naccess_key_env = \"K\"\nsecret_key_env = \"S\"\nread_timeout_ms = 7000\n";
-        let cfg: S3Config = toml::from_str(text).unwrap();
-        let t = timeouts(&cfg);
-        assert_eq!(t.connect_timeout(), Some(Duration::from_secs(10)));
-        assert_eq!(t.read_timeout(), Some(Duration::from_secs(7)));
+    /// The time that another DC's store may fail in a pass is for all its
+    /// requests together. Failures that come fast use up little of it.
+    #[tokio::test(start_paused = true)]
+    async fn another_dcs_store_that_does_not_answer_is_away_for_the_rest_of_a_pass() {
+        let stores = [1, 2].map(|dc| Arc::new(MemStore::new(DcId(dc))));
+        let [home, other] = ForPass::of(&stores).try_into().ok().expect("two stores");
+        *lock(&stores[1].fail_lists) = 100;
+        for _ in 0..100 {
+            assert!(other.list("", None, 1).await.is_err());
+        }
+        assert_eq!(other.list("", None, 1).await, Ok(vec![]));
+        assert!(!other.is_away());
+        *lock(&stores[1].hangs) = true;
+        let began = tokio::time::Instant::now();
+        assert!(other.head("k").await.unwrap_err().0.contains("no answer"));
+        assert!(other.is_away());
+        assert!(other.get_to_file("k", Path::new("/nowhere")).await.unwrap_err().0.contains("DC 2 does not answer"));
+        assert!(other.put_file("k", Path::new("/nowhere"), 1 << 20, 0, true).await.is_err());
+        assert!(other.delete("k").await.is_err());
+        assert_eq!(began.elapsed(), PASS_PATIENCE);
+        // A large file may take longer; the home store as long as it likes.
+        let [_, other] = ForPass::of(&stores).try_into().ok().expect("two stores");
+        assert!(other.put_file("k", Path::new("/nowhere"), 60 << 20, 0, true).await.is_err());
+        assert!(began.elapsed() > PASS_PATIENCE * 3);
+        *lock(&stores[0].hangs) = true;
+        assert!(tokio::time::timeout(PASS_PATIENCE * 100, home.head("k")).await.is_err());
+        assert!(!home.is_away());
     }
+
+    /// Without them a half-open connection hangs a request for good.
+    #[tokio::test]
+    async fn store_requests_have_timeouts() {
+        for (set, put, ask) in [("", 300, 10), ("read_timeout_ms = 7000", 7, 7)] {
+            let text = format!("dc = 1\nendpoint = \"http://x\"\nbucket = \"b\"\naccess_key_env = \"K\"\nsecret_key_env = \"S\"\n{set}\n");
+            let (client, asks) = build_s3_clients(&toml::from_str(&text).unwrap(), "k".into(), "s".into()).await;
+            for (client, answer) in [(client, put), (asks, ask)] {
+                let limits = client.config().timeout_config().expect("limits").clone();
+                assert_eq!(limits.connect_timeout(), Some(Duration::from_secs(10)));
+                assert_eq!(limits.read_timeout(), Some(Duration::from_secs(answer)));
+            }
+        }
+    }
+
+    /// The request is taken, and the connection stays open.
+    const NO_ANSWER: &str = "no answer";
 
     /// An S3 store on a loopback server that answers each request with the
     /// next of `answers`, and the requests' first lines.
@@ -469,6 +605,7 @@ mod tests {
         let seen = asked.clone();
         tokio::spawn(async move {
             let mut answers = answers.into_iter();
+            let mut silent = Vec::new();
             loop {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut socket = BufReader::new(socket);
@@ -478,13 +615,17 @@ mod tests {
                 }
                 lock(&seen).push(String::from_utf8_lossy(&request).lines().next().unwrap_or_default().to_string());
                 let body = answers.next().expect("one request per answer");
+                if body == NO_ANSWER {
+                    silent.push(socket);
+                    continue;
+                }
                 let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
                 socket.write_all((head + &body).as_bytes()).await.unwrap();
                 socket.shutdown().await.unwrap();
             }
         });
-        let client = build_s3_client(&cfg, "k".into(), "s".into()).await;
-        (S3Store { dc: cfg.dc, bucket: cfg.bucket, send_checksum: false, conditional_put: false, client }, asked)
+        let (client, asks) = build_s3_clients(&cfg, "k".into(), "s".into()).await;
+        (S3Store { dc: cfg.dc, bucket: cfg.bucket, send_checksum: false, conditional_put: false, client, asks }, asked)
     }
 
     fn page(keys: &[&str], next: Option<&str>) -> String {
@@ -508,6 +649,38 @@ mod tests {
         let (s, asked) = answering(vec![page(&["k/1"], Some("t1"))]).await;
         assert_eq!(s.list("k/", Some("k/0"), 1).await.unwrap(), vec!["k/1"]);
         assert_eq!(lock(&asked).len(), 1);
+    }
+
+    /// What `request` gives if S3 takes it and never answers, and answers the
+    /// next one with `body`. `None`: it still waits after 11 s.
+    async fn after_no_answer<T, F: Future<Output = T>>(body: &str, request: impl FnOnce(S3Store) -> F) -> Option<T> {
+        let (s, asked) = answering(vec![NO_ANSWER.into(), body.into()]).await;
+        let mut request = std::pin::pin!(request(s));
+        while lock(&asked).is_empty() {
+            let _ = tokio::time::timeout(Duration::from_millis(1), &mut request).await;
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(5), request).await.ok()
+    }
+
+    /// A gateway that went away with a request open never ends the
+    /// connection. What reads or deletes asks again soon. A put has the time
+    /// that its file needs.
+    #[tokio::test]
+    async fn a_request_that_s3_never_answers_is_sent_again() {
+        let dir = std::env::temp_dir().join(format!("plinth-no-answer-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let file = dir.join("file");
+        let got = after_no_answer("body", async |s| s.get_to_file("k", &file).await).await;
+        assert_eq!(got.expect("in time").unwrap().map(|d| d.len), Some(4));
+        assert_eq!(tokio::fs::read(&file).await.unwrap(), b"body");
+        assert_eq!(after_no_answer("", async |s| s.head("k").await).await, Some(Ok(Some(ObjectMeta { len: 0, crc: None, modified_ms: None }))));
+        assert_eq!(after_no_answer(&page(&["k/1"], None), async |s| s.list("k/", None, 9).await).await, Some(Ok(vec!["k/1".into()])));
+        assert_eq!(after_no_answer("", async |s| s.delete("k").await).await, Some(Ok(())));
+        assert_eq!(after_no_answer("", async |s| s.put_file("k", &file, 4, 0, false).await).await, None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

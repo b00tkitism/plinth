@@ -47,9 +47,18 @@ pub enum AdminRequest {
     /// helper holds (`Action::StoreAgain`). `Done` at once; it goes on in
     /// the background.
     StoreAgain(Gap),
-    /// The first group id from this one on that no store has an object of
-    /// (`restore::free_group_id`).
-    FreeGroup(GroupId),
+    /// A group id that is free in the stores.
+    FreeGroup(FreeId),
+}
+
+/// Asks for the first group id from `from` on that no store has an object of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreeId {
+    /// The first id that is free in etcd.
+    pub from: GroupId,
+    /// It is for a restored group, whose keys are not served meanwhile
+    /// (`restore::free_restored_id`); else `restore::free_group_id`.
+    pub restored: bool,
 }
 
 /// A helper's answer.
@@ -113,9 +122,10 @@ impl Wire for AdminRequest {
                 group.encode(out);
                 damaged.encode(out);
             }
-            AdminRequest::FreeGroup(from) => {
+            AdminRequest::FreeGroup(FreeId { from, restored }) => {
                 out.push(5);
                 from.encode(out);
+                restored.encode(out);
             }
         }
     }
@@ -127,7 +137,7 @@ impl Wire for AdminRequest {
             2 => Ok(AdminRequest::Status),
             3 => Ok(AdminRequest::RestoreBase { from: GroupId::decode(r)?, to: GroupId::decode(r)?, replaces: Option::<GroupId>::decode(r)? }),
             4 => Ok(AdminRequest::StoreAgain(Gap { group: GroupId::decode(r)?, damaged: Option::<String>::decode(r)? })),
-            5 => Ok(AdminRequest::FreeGroup(GroupId::decode(r)?)),
+            5 => Ok(AdminRequest::FreeGroup(FreeId { from: GroupId::decode(r)?, restored: bool::decode(r)? })),
             tag => Err(DecodeError::BadTag { what: "AdminRequest", tag }),
         }
     }
@@ -313,7 +323,7 @@ mod tests {
         round(AdminRequest::Export { step: Admin::ExportLive { group, unit, epoch: 3, base }, key: "move/v2/3d".into() });
         round(AdminRequest::StoreAgain(Gap::lost(GroupId(7))));
         round(AdminRequest::StoreAgain(Gap { group: GroupId(7), damaged: Some("dc1/7/warm/1".into()) }));
-        round(AdminRequest::FreeGroup(GroupId(7)));
+        round(AdminRequest::FreeGroup(FreeId { from: GroupId(7), restored: true }));
         round(AdminRequest::RestoreBase { from: GroupId(1), to: GroupId(5), replaces: None });
         round(AdminRequest::RestoreBase { from: GroupId(1), to: GroupId(5), replaces: Some(GroupId(4)) });
         round(AdminRequest::Engine(Admin::RestoreGroup { group: GroupId(5), from: GroupId(1), index: LogIndex(9), term: 4 }));

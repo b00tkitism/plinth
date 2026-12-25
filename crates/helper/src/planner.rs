@@ -31,6 +31,7 @@ use crate::config::PlannerConfig;
 use crate::coord::Coord;
 use crate::homemove::{left_keys, LET_GO, SERVED_AGAIN};
 use crate::mover::{record_of, Mover, Outcome};
+use crate::proto::FreeId;
 use crate::restore::{self, Detector, Lost};
 use plinth_directory::keys::{group_value, left_value, node_key, parse_group_value, parse_rescue_value, parse_restore_value, rescue_value, unit_name, EtcdKeys, GroupMembers, MoveIntent, Rescue};
 use plinth_directory::ClusterView;
@@ -851,7 +852,7 @@ pub async fn create_groups<C: Cluster, K: Coord>(
         let chosen = place.place_group(n).ok_or_else(|| format!("fewer than {n} engines with helpers and room on their disk"))?;
         let mut g = next.ok_or_else(|| format!("DC {}'s group ids are exhausted", mover.dc.0))?;
         if let (true, Some(node)) = (made.is_empty(), chosen.first()) {
-            g = mover.cluster.free_group_on(*node, g).await?;
+            g = mover.cluster.free_group_on(*node, FreeId { from: g, restored: false }).await?;
         }
         next = GroupId::in_dc(mover.dc, g.number() + 1);
         let m = GroupMembers { voters: chosen, learners: vec![], restored: None };

@@ -791,7 +791,7 @@ mod tests {
             stores[0].insert(&key, bytes.clone());
             stores[0].damage(&key);
             let job = |request| crate::core::FetchJob { request, keys: vec![key.clone()], expect: None, base: None, side: None };
-            let failed = jobs::fetch(&stores, &[], &other.0, &job(1)).await.unwrap_err();
+            let failed = jobs::fetch(&stores, &other.0, &job(1)).await.unwrap_err();
             assert_eq!(Gap::of(G, &failed), Some(Gap { group: G, damaged: Some(key.clone()) }), "{failed}");
             assert_eq!(replace_damaged::<Files, _>(&stores, &here.0, G, &key, &SLOTS).await, Ok(0), "{path}: not here");
             here.put(&path, &flipped(&bytes));
@@ -800,7 +800,7 @@ mod tests {
             assert_eq!(replace_damaged::<Files, _>(&stores, &here.0, G, &key, &SLOTS).await, Ok(1), "{path}");
             assert_eq!(replace_damaged::<Files, _>(&stores, &here.0, G, &key, &SLOTS).await, Ok(0), "{path}: whole now");
             assert_eq!(stores[0].get(&key), Some(bytes.clone()));
-            assert_eq!(jobs::fetch(&stores, &[], &other.0, &job(2)).await, Ok(("fetch/2".into(), None)));
+            assert_eq!(jobs::fetch(&stores, &other.0, &job(2)).await, Ok(("fetch/2".into(), None)));
             assert_eq!(other.get("fetch/2"), bytes);
         }
     }
