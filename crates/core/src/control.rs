@@ -54,7 +54,8 @@ pub enum ToEngine {
         /// (vshard, owning group, epoch of that entry), changed ones only.
         entries: Vec<(VShardId, GroupId, MapEpoch)>,
     },
-    /// Address of a peer engine process.
+    /// Address of a peer engine process. The engine's own too: it tells
+    /// other DCs' engines where to answer it.
     PeerAddr {
         /// Process.
         node: NodeId,
@@ -139,10 +140,10 @@ pub enum ToEngine {
         node: NodeId,
     },
     /// The helper is up and its etcd registration was renewed lately: sent
-    /// about every second. A 1-voter engine whose helper sent nothing for
-    /// more than `silence_ms` fences itself: it serves nothing, proposes
-    /// nothing and uploads nothing until a fresh `Map` of its DC, sent on
-    /// a new connection (`docs/DESIGN.md`, "Self-fence"). 0: never.
+    /// about every second. A 1-voter engine that got none for more than
+    /// `silence_ms`, whatever else came, fences itself: it serves nothing,
+    /// proposes nothing and uploads nothing until a fresh `Map` of its DC,
+    /// sent on a new connection (`docs/DESIGN.md`, "Self-fence"). 0: never.
     KeepAlive {
         /// The silence after which the engine fences itself.
         silence_ms: u64,

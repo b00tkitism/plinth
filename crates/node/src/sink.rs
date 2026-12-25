@@ -42,6 +42,11 @@ pub(crate) enum Class {
 /// engines: control bytes on top of full bulk), and capacity counts too.
 const SEND_START_BYTES: usize = 256;
 
+/// A bulk send this large takes no more frames: the next one starts another.
+/// The runtime drops a bulk buffer whole at its cap (`SEND_QUEUE_MAX`), so the
+/// appends of many groups in one buffer would all be lost, every time again.
+pub(crate) const BULK_JOIN_MAX: usize = 1 << 20;
+
 /// Who gets the result of one proposed command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Waiter {
@@ -231,8 +236,8 @@ impl IoSink {
     }
 
     /// Append bytes of `class` for `conn` with `f`: to the connection's
-    /// latest send of that class in this call if there is one, else to a
-    /// new one. `f` must write whole frames.
+    /// latest send of that class in this call if there is one with room
+    /// (`BULK_JOIN_MAX`), else to a new one. `f` must write whole frames.
     pub fn send_class_with(&mut self, conn: ConnId, class: Class, f: impl FnOnce(&mut Vec<u8>)) {
         self.send_class_room_with(conn, class, 0, f);
     }
@@ -240,7 +245,8 @@ impl IoSink {
     /// `send_class_with`, with `room` bytes made free first (`send_room_with`).
     pub(crate) fn send_class_room_with(&mut self, conn: ConnId, class: Class, room: usize, f: impl FnOnce(&mut Vec<u8>)) {
         if let Some(&(_, _, i)) = self.sends.iter().find(|(c, k, _)| *c == conn && *k == class) {
-            if let Some(data) = self.out.get_mut(i).and_then(|o| send_data(o, conn, class)) {
+            let joins = |data: &&mut Vec<u8>| class == Class::Control || data.len() < BULK_JOIN_MAX;
+            if let Some(data) = self.out.get_mut(i).and_then(|o| send_data(o, conn, class)).filter(joins) {
                 data.reserve(room);
                 f(data);
                 return;
@@ -360,6 +366,7 @@ fn send_data(o: &mut Output, conn: ConnId, class: Class) -> Option<&mut Vec<u8>>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plinth_core::limits::SEND_QUEUE_MAX;
 
     #[test]
     fn ids_are_unique_and_continue() {
@@ -460,6 +467,22 @@ mod tests {
         s.close(ConnId(1));
         s.send_class_with(ConnId(1), Class::Bulk, |b| b.push(8));
         assert_eq!(s.out[4], Output::SendBulk { conn: ConnId(1), data: vec![8] });
+    }
+
+    /// The runtime drops a bulk buffer whole once too much is unsent on its
+    /// connection: many groups' appends of one turn must not be one buffer.
+    #[test]
+    fn many_large_bulk_frames_go_out_in_several_buffers() {
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        for i in 0..20 {
+            s.send_class_with(ConnId(1), Class::Bulk, |b| b.resize(b.len() + (1 << 20), i));
+            s.send_class_with(ConnId(1), Class::Bulk, |b| b.push(i));
+        }
+        let bufs: Vec<&Vec<u8>> = s.out.iter().map(|o| if let Output::SendBulk { data, .. } = o { data } else { panic!("{o:?}") }).collect();
+        assert!(bufs.iter().all(|b| b.len() <= SEND_QUEUE_MAX / 4), "{:?}", bufs.iter().map(|b| b.len()).collect::<Vec<_>>());
+        let sent: Vec<u8> = bufs.into_iter().flatten().copied().collect();
+        assert_eq!(sent.len(), 20 * ((1 << 20) + 1));
+        assert!(sent.is_sorted(), "in order");
     }
 
     #[test]

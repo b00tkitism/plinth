@@ -8,7 +8,7 @@
 use crate::cluster_tests::{activate, ask, history, history_len, send, World};
 use crate::testkit::*;
 use plinth_core::config::EngineConfig;
-use plinth_core::control::{Admin, AdminError, FromEngine, Role, ToEngine};
+use plinth_core::control::{Admin, AdminError, FromEngine, GroupStatus, Role, ToEngine};
 use plinth_core::io::Listener;
 use plinth_core::{DcId, Key, LogIndex, MapEpoch, NodeId, VShardId, VSHARDS};
 use plinth_kvtest::{key, KvItem, KvReply};
@@ -221,6 +221,35 @@ fn a_create_crashed_before_its_first_write_is_created_again() {
     let (l, client) = first_write(&mut w, &helpers, key);
     if l != CRASHED {
         the_longer_log_leads(w, l, 1 - l, CRASHED, client, key);
+    }
+}
+
+/// The groups in the next status node 3 sends its helper.
+fn told(w: &mut World, helper: u64) -> Vec<GroupStatus> {
+    let mut list = None;
+    w.run_until(5_000, |w| {
+        list = w.take_frames(helper).iter().find_map(|f| match from_bytes::<FromEngine>(f) {
+            Ok(FromEngine::Status(list)) => Some(list),
+            _ => None,
+        });
+        list.is_some()
+    });
+    list.unwrap_or_else(|| panic!("no status: {}", w.describe()))
+}
+
+/// The planner takes the step again only at an engine that says it has no
+/// member of the group: one that waits for that step must say so.
+#[test]
+fn a_member_that_waits_for_its_first_step_is_not_in_the_status() {
+    for admin in [Admin::JoinGroup { group: GROUP }, Admin::CreateGroup { group: GROUP, voters: ids(&[0, 1, 2]), learners: vec![] }] {
+        let mut w = World::with_config(3, |c| c);
+        let h = connect_helper(&mut w, CRASHED);
+        crash_before_first_write(&mut w, h, &admin, config(CRASHED as u64 + 1));
+        let h = connect_helper(&mut w, CRASHED);
+        assert_eq!(told(&mut w, h), vec![], "{admin:?}");
+        assert_eq!(step(&mut w, h, &admin), Ok(()));
+        let groups: Vec<_> = told(&mut w, h).iter().map(|s| s.group).collect();
+        assert_eq!(groups, vec![GROUP], "{admin:?}");
     }
 }
 

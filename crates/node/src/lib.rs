@@ -121,7 +121,7 @@ use plinth_core::control::{Admin, DiskSpace, FromEngine, ToEngine, Uploaded};
 use plinth_core::engine::{CoreAnswer, CoreError, Engine, ReplyClass, Route};
 use plinth_state::hooks::LeaderEngine;
 use plinth_core::io::{tag, ConnId, Input, IoError, Listener, Machine, Output, Token};
-use plinth_core::limits::{CLIENT_BATCH_MAX_ITEMS, CLIENT_FRAME_MAX};
+use plinth_core::limits::{BATCH_CLOSE_MAX, CLIENT_BATCH_MAX_ITEMS, CLIENT_FRAME_MAX};
 use plinth_core::peer::{DurableMark, Owner, PeerMsg, Restore, FORWARD_HOPS_MAX};
 use plinth_core::request::{ClientRequest, CoreRequestRef};
 use plinth_core::{DcId, FastMap, GroupId, MapEpoch, Mono, NodeId, VShardId};
@@ -282,10 +282,10 @@ pub struct Node<E: NodeEngine> {
     /// just built again): no given-up copy is built until every one is.
     copies_behind: bool,
     next_status: Mono,
-    /// Self-fence (1-voter engines): when the helper last sent anything,
-    /// the silence it allows (`ToEngine::KeepAlive`; 0 = no fence), and
-    /// whether the engine is fenced now.
-    helper_heard: Mono,
+    /// Self-fence (1-voter engines): when the helper's last keep-alive
+    /// came, how long the next may take (`ToEngine::KeepAlive`; 0 = no
+    /// fence), and whether the engine is fenced now.
+    kept_alive: Mono,
     helper_silence_ms: u64,
     fenced: bool,
     /// The loop is busy (`Input::Load`).
@@ -297,8 +297,8 @@ pub struct Node<E: NodeEngine> {
     /// `Clock::checked` at the last tick.
     clock_checked: bool,
     /// The engine's own periodic ticks, counted, and when the last ran: a
-    /// gap above half the allowed silence is a stall, and helper frames
-    /// read before the next tick after it do not count (`helper_frame_counts`).
+    /// gap above half the allowed silence is a stall, and keep-alives
+    /// read before the next tick after it do not count (`Node::keep_alive`).
     ticks: u64,
     last_tick: Option<Mono>,
     fresh_from_tick: u64,
@@ -326,6 +326,8 @@ fn config_error(config: &EngineConfig) -> Option<String> {
         Some(format!("node id {} is not in DC {}'s range: node ids are dc << 48 | n, n from 1 (NodeId::in_dc)", config.node.0, config.dc.0))
     } else if config.memory_mib < MEMORY_MIB_MIN {
         Some(format!("memory_mib = {} is below the supported minimum of {} (budgets under 1 GiB are not supported)", config.memory_mib, MEMORY_MIB_MIN))
+    } else if config.tune.batch_close_bytes > BATCH_CLOSE_MAX {
+        Some(format!("batch_close_bytes = {} is above the most a peer frame has room for, {BATCH_CLOSE_MAX}", config.tune.batch_close_bytes))
     } else if config.voters == Voters::ONE && !config.sync_on_commit {
         // No other voter has the writes that one power loss would take.
         Some("voters = 1 needs sync_on_commit = true: periodic sync is for groups of 3 voters".into())
@@ -401,7 +403,7 @@ impl<E: NodeEngine> Node<E> {
             spare_work: SpareQueues::default(),
             copies_behind: false,
             next_status: Mono(0),
-            helper_heard: Mono(0),
+            kept_alive: Mono(0),
             helper_silence_ms: 0,
             fenced: false,
             busy: false,
@@ -666,6 +668,7 @@ impl<E: NodeEngine> Node<E> {
             fenced: self.fenced,
             clock_checked: self.clock_checked,
             busy: self.busy,
+            my_addr: self.peers.my_addr(),
             leaves: &self.leaves,
         };
         (env, &mut self.groups)
@@ -1114,8 +1117,8 @@ impl<E: NodeEngine> Node<E> {
 
     fn periodic(&mut self, sink: &mut Sink<E>) {
         self.peers.tick(sink);
-        // Frames read in this tick after a stall do not count: only from
-        // the next one.
+        // Keep-alives read in this tick after a stall do not count: only
+        // from the next one.
         let stalled = self.stalled(sink.now);
         self.ticks += 1;
         if stalled {
@@ -1174,10 +1177,12 @@ impl<E: NodeEngine> Node<E> {
             }
             // Load counts reset when taken: take them only to send them.
             // Not before every group on the disk is known: one that is
-            // missing in a status is not here.
+            // missing in a status is not here. So is a member that waits for
+            // its first step: the planner takes that step again only where
+            // no member is.
             if self.conns.control().is_some() && self.list_seq.is_none() {
                 let (now, wall_ms) = (sink.now, sink.wall_ms);
-                let status = self.groups.values_mut().map(|g| g.take_status(now, wall_ms)).collect();
+                let status = self.groups.values_mut().filter(|g| !g.awaits_start()).map(|g| g.take_status(now, wall_ms)).collect();
                 self.send_helper(FromEngine::Status(status), sink);
             }
         }
@@ -1525,15 +1530,15 @@ impl<E: NodeEngine> Node<E> {
         PeerMsg::Beat { disk: self.disks.level(self.cfg.node), clock_ms: self.clock.server_ms() }
     }
 
-    /// A group here waits for another engine's clock (`Group::needs_nobody`),
+    /// A group here waits for another server's clock (`Group::needs_nobody`),
     /// and a link opens only if there is something to say: tell some engines
-    /// this one's, each second others.
+    /// there this one's, each second others.
     fn ask_for_clocks(&mut self, sink: &mut Sink<E>) {
         let waits = || self.groups.values().any(|g| g.needs_nobody(self.cfg.voters));
         if !self.clock.ask(sink.now, waits) {
             return;
         }
-        let named = self.peers.named();
+        let named = self.peers.on_other_servers();
         let turn = (sink.now.0 / 1_000_000_000) as usize * CLOCKS_ASKED;
         for i in 0..named.len().min(CLOCKS_ASKED) {
             sink.peer.push((named[(turn + i) % named.len()], self.beat()));
@@ -1542,9 +1547,9 @@ impl<E: NodeEngine> Node<E> {
 
     /// Set the time again, for the rest of this turn too (`clock`).
     fn correct_clock(&mut self, sink: &mut Sink<E>) {
-        match self.clock.correct(sink.now) {
+        match self.clock.correct(sink.now, |node| self.peers.other_server(node)) {
             ServerClock::Fine => {}
-            ServerClock::Wrong(ahead_ms) => warn!(self.log, "ALARM: this server's clock is wrong, the other engines' is used"; "ahead_ms" => ahead_ms),
+            ServerClock::Wrong(ahead_ms) => warn!(self.log, "ALARM: this server's clock is wrong, the other servers' is used"; "ahead_ms" => ahead_ms),
             ServerClock::RightAgain => info!(self.log, "this server's clock is right again, and used"),
         }
         sink.wall_ms = self.clock.time(sink.now, self.clock.server_ms());
@@ -1827,9 +1832,6 @@ impl<E: NodeEngine> Node<E> {
 
     fn control_frame(&mut self, frame: &[u8], sink: &mut Sink<E>) -> bool {
         let Ok(msg) = from_bytes::<ToEngine>(frame) else { return false };
-        if self.helper_frame_counts(sink.now) {
-            self.helper_heard = sink.now;
-        }
         self.control(msg, sink);
         true
     }
@@ -1867,7 +1869,12 @@ impl<E: NodeEngine> Node<E> {
                     self.end_fence(sink);
                 }
             }
-            ToEngine::KeepAlive { silence_ms } => self.helper_silence_ms = silence_ms,
+            // The only frame that holds off the self-fence: a helper cut off
+            // from etcd goes on sending the others.
+            ToEngine::KeepAlive { silence_ms } => {
+                self.keep_alive(sink.now);
+                self.helper_silence_ms = silence_ms;
+            }
             ToEngine::MapChanges { dc, epoch, entries } => {
                 if let Err(e) = self.routing.apply_changes(dc, epoch, &entries) {
                     warn!(self.log, "map changes rejected"; "dc" => dc.0, "error" => e);
@@ -1877,7 +1884,11 @@ impl<E: NodeEngine> Node<E> {
             }
             // The helper names this DC's nodes only; node ids hold their
             // DC, so one of another DC is a broken helper and is ignored.
-            ToEngine::PeerAddr { node, addr } if node.is_in(self.cfg.dc) => self.peers.set_addr(node, addr, sink),
+            ToEngine::PeerAddr { node, addr } if node.is_in(self.cfg.dc) => {
+                self.peers.set_addr(node, addr, sink);
+                // Its clock may have come before: now its server is known.
+                self.correct_clock(sink);
+            }
             ToEngine::PeerAddr { node, .. } => warn!(self.log, "peer address of a node outside this DC ignored"; "node" => node.0),
             ToEngine::PeerGone { node } => {
                 self.peers.remove(node, sink);
@@ -2087,19 +2098,19 @@ impl<E: NodeEngine> Node<E> {
         }
     }
 
-    /// The self-fence of a 1-voter engine: its helper sent nothing for more
-    /// than the silence its keep-alives allow. Then the helper may be gone
-    /// from etcd and this engine's groups restored elsewhere (the planner
+    /// The self-fence of a 1-voter engine: its helper sent no keep-alive for
+    /// longer than they allow. Then the helper may be gone from etcd and
+    /// this engine's groups restored elsewhere (the planner
     /// waits at least twice that long, see `docs/DESIGN.md`): it serves,
     /// proposes and uploads nothing, and closes the helper's connection, so
     /// only a new one (which drops restored groups before its map) ends
     /// the fence. Engines of 3-voter groups never fence.
     fn fence_if_silent(&mut self, sink: &mut Sink<E>) {
-        let silent_ms = sink.now.since(self.helper_heard) / 1_000_000;
+        let silent_ms = sink.now.since(self.kept_alive) / 1_000_000;
         if self.cfg.voters != Voters::ONE || self.fenced || self.helper_silence_ms == 0 || silent_ms <= self.helper_silence_ms {
             return;
         }
-        warn!(self.log, "helper silent: fenced until a new map"; "silent_ms" => silent_ms, "allowed_ms" => self.helper_silence_ms);
+        warn!(self.log, "no keep-alive from the helper: fenced until a new map"; "silent_ms" => silent_ms, "allowed_ms" => self.helper_silence_ms);
         self.fenced = true;
         if let Some(conn) = self.conns.control() {
             self.close(conn, sink);
@@ -2107,24 +2118,28 @@ impl<E: NodeEngine> Node<E> {
     }
 
     /// Whether the engine's loop stalled: more than half the allowed
-    /// silence (R/4) since its last tick. A helper frame read then may have
+    /// silence (R/4) since its last tick. A keep-alive read then may have
     /// waited in the socket all that time.
     fn stalled(&self, now: Mono) -> bool {
         let gap_ms = self.last_tick.map_or(0, |t| now.since(t) / 1_000_000);
         self.helper_silence_ms > 0 && gap_ms > self.helper_silence_ms / 2
     }
 
-    /// Whether a helper frame read now shows the helper alive for the
-    /// self-fence: not in a stalled wake-up, nor before the first normal
-    /// tick after one.
-    fn helper_frame_counts(&self, now: Mono) -> bool {
-        !self.stalled(now) && self.ticks >= self.fresh_from_tick
+    /// A keep-alive read now: it shows the helper alive for the self-fence,
+    /// but not in a stalled wake-up, nor before the first normal tick after
+    /// one.
+    fn keep_alive(&mut self, now: Mono) {
+        if !self.stalled(now) && self.ticks >= self.fresh_from_tick {
+            self.kept_alive = now;
+        }
     }
 
     /// A fresh map of this DC ended the fence: serve again, and announce
-    /// the files held back.
+    /// the files held back. The helper sends it only after a renewal of its
+    /// registration, so it is as good as a keep-alive.
     fn end_fence(&mut self, sink: &mut Sink<E>) {
         info!(self.log, "fence ended by a new map");
+        self.keep_alive(sink.now);
         self.fenced = false;
         self.dirty.insert_all();
         self.uploads.resend(sink.now);
@@ -2760,6 +2775,7 @@ mod tests {
     use plinth_core::config::Tune;
     use plinth_core::Key;
     use plinth_core::io::FileId;
+    use plinth_core::limits::PEER_FRAME_MAX;
     use plinth_core::{DcId, LogIndex, MapEpoch, MoveUnit, StreamKey, StreamSeq};
     use plinth_core::peer::Restore;
     use plinth_wire::{frame_into, to_bytes};
@@ -2861,6 +2877,17 @@ mod tests {
         let mut floor = config(1);
         floor.memory_mib = MEMORY_MIB_MIN;
         assert_eq!(config_error(&floor), None, "the floor itself starts");
+    }
+
+    /// One append carries up to `batch_close_bytes` of entries, and a
+    /// follower closes the link at a frame above `PEER_FRAME_MAX`.
+    #[test]
+    fn a_batch_size_no_peer_frame_holds_exits_at_start() {
+        let with = |batch_close_bytes| EngineConfig { tune: Tune { batch_close_bytes, ..Tune::default() }, ..config(1) };
+        let why = config_error(&with(PEER_FRAME_MAX)).expect("refused");
+        assert!(why.contains("batch_close_bytes = 8388608"), "{why}");
+        assert!(config_error(&with(BATCH_CLOSE_MAX + 1)).is_some());
+        assert_eq!(config_error(&with(BATCH_CLOSE_MAX)), None);
     }
 
     #[test]
@@ -3655,6 +3682,46 @@ mod tests {
         // A peer that left the view loses its link.
         n.control(ToEngine::PeerGone { node: nid(2) }, &mut s);
         assert!(n.peers.describe().is_empty());
+    }
+
+    /// The peer listener may listen on every address of the server: others
+    /// are told the address the helper names for this engine.
+    #[test]
+    fn other_engines_are_told_the_address_the_helper_names() {
+        let mut n = Node::new(EngineConfig { peer_addr: "0.0.0.0:7101".into(), ..config(1) }, 1);
+        let (dc, door) = (DcId(7), far(DcId(7), 71));
+        let mut s = sink();
+        n.control(ToEngine::PeerAddr { node: nid(1), addr: "10.0.0.5:7101".into() }, &mut s);
+        n.control(ToEngine::Dc { dc, doors: vec![(door, "10.7.0.71:7101".into())] }, &mut s);
+        s.peer.clear();
+        leader::ask_for_leader(GroupId::in_dc(dc, 9).unwrap(), dc, 0, &mut n.env().0, &mut s);
+        let [(to, PeerMsg::Forward { origin, addr, .. })] = &s.peer[..] else { panic!("{:?}", s.peer) };
+        assert_eq!((*to, *origin, addr.as_str()), (door, nid(1), "10.0.0.5:7101"));
+        n.flush(&mut s);
+        let Some(token) = s.out.iter().find_map(|o| if let Output::Connect { token, .. } = o { Some(*token) } else { None }) else { panic!("no connect") };
+        let out = run(&mut n, Input::Connected { token, conn: ConnId(5) });
+        let Some(Output::Send { data, .. }) = out.first() else { panic!("no hello: {out:?}") };
+        let hello = PeerMsg::Hello { node: nid(1), addr: "10.0.0.5:7101".into() };
+        assert_eq!(from_bytes::<PeerFrame<Kv>>(&raw_frames(data)[0]), Ok(hello));
+    }
+
+    /// A peer's clock can come before the helper named that peer. It counts
+    /// once its server is known to be another one, and at once then: this
+    /// engine may campaign as soon as it knows the peers.
+    #[test]
+    fn a_clock_heard_early_counts_once_its_server_is_known() {
+        let day = 86_400_000;
+        for (peer, right) in [("10.0.0.2:1", true), ("10.0.0.1:2", false)] {
+            let mut n = Node::new(config(1), 1);
+            // This server's clock is a day ahead.
+            let ahead = n.clock.time(Mono(0), 2 * day);
+            let mut s = sink();
+            n.peer_msg(nid(2), PeerMsg::Beat { disk: DiskSpace::Ok, clock_ms: day }, &mut s);
+            assert_eq!((s.wall_ms, n.clock.checked(s.now)), (ahead, false), "whose clock is that?");
+            n.control(ToEngine::PeerAddr { node: nid(1), addr: "10.0.0.1:1".into() }, &mut s);
+            n.control(ToEngine::PeerAddr { node: nid(2), addr: peer.into() }, &mut s);
+            assert_eq!((s.wall_ms, n.clock.checked(s.now)), (if right { day } else { ahead }, right), "{peer}");
+        }
     }
 
     #[test]

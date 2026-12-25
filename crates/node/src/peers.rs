@@ -42,7 +42,7 @@
 
 use crate::framing::{frame_raft, frame_value, raft_frame_len};
 use prost::Message as _;
-use crate::sink::{Class, IoSink};
+use crate::sink::{Class, IoSink, BULK_JOIN_MAX};
 use plinth_core::io::{tag, ConnId, Output};
 use plinth_core::peer::PeerMsg;
 use plinth_core::{FastMap, GroupId, Mono, NodeId};
@@ -107,6 +107,12 @@ pub(crate) fn peer_class<I>(msg: &PeerMsg<I>) -> Class {
         | PeerMsg::NotMember { .. }
         | PeerMsg::Follow { .. } => Class::Control,
     }
+}
+
+/// The server a peer address is on: its host. Engines of one server have
+/// different ports.
+fn server_of(addr: &str) -> &str {
+    addr.rsplit_once(':').map_or(addr, |(host, _)| host)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,8 +236,12 @@ impl Peers {
 /// All outgoing peer links.
 pub(crate) struct Peers {
     me: NodeId,
-    /// This process's peer address, sent in every `Hello`.
+    /// The peer address others reach this process at, sent in every `Hello`:
+    /// as the helper names it (`set_addr`). Until then the one it listens
+    /// at, which may be a wildcard.
     my_addr: String,
+    /// The server this process runs on, once the helper named its address.
+    my_server: Option<String>,
     links: FastMap<NodeId, Link>,
     by_conn: FastMap<ConnId, NodeId>,
     by_token: FastMap<u64, NodeId>,
@@ -264,6 +274,7 @@ impl Peers {
         Self {
             me,
             my_addr,
+            my_server: None,
             links: FastMap::default(),
             by_conn: FastMap::default(),
             by_token: FastMap::default(),
@@ -344,6 +355,11 @@ impl Peers {
         true
     }
 
+    /// The peer address others reach this process at.
+    pub fn my_addr(&self) -> &str {
+        &self.my_addr
+    }
+
     /// Whether `node` is of another DC than this process.
     fn other_dc(&self, node: NodeId) -> bool {
         node.dc() != self.me.dc()
@@ -371,10 +387,13 @@ impl Peers {
             + (self.by_conn.capacity() + self.by_token.capacity()) * (size_of::<(u64, NodeId)>() + 1)
     }
 
-    /// Record a peer's address. A changed address takes effect on the next
-    /// connect; an open link is closed so that happens soon.
+    /// Record a peer's address, or this process's own (`my_addr`). A changed
+    /// address takes effect on the next connect; an open link is closed so
+    /// that happens soon.
     pub fn set_addr(&mut self, node: NodeId, addr: String, sink: &mut IoSink) {
         if node == self.me {
+            self.my_server = Some(server_of(&addr).to_string());
+            self.my_addr = addr;
             return;
         }
         let link = self.links.entry(node).or_insert_with(Link::new);
@@ -482,10 +501,11 @@ impl Peers {
 
     /// Frame a message into `node`'s held buffer of `class`, so frames
     /// between leaders and read replicas share one send per
-    /// `Tune::replica_flush_ms` instead of one per loop turn. A link that
+    /// `Tune::replica_flush_ms` instead of one per loop turn. A full buffer
+    /// of bulk frames (`BULK_JOIN_MAX`) goes at once. A link that
     /// is not up queues the frame as `send_encoded` does.
     fn hold_encoded(&mut self, node: NodeId, class: Class, room: usize, sink: &mut IoSink, encode: impl FnOnce(&mut Vec<u8>)) -> bool {
-        let Some(link) = self.links.get_mut(&node).filter(|l| matches!(l.state, State::Up(_))) else {
+        let Some((link, conn)) = self.links.get_mut(&node).and_then(|l| if let State::Up(conn) = l.state { Some((l, conn)) } else { None }) else {
             return self.send_encoded(node, class, room, sink, encode);
         };
         link.used_at = sink.now;
@@ -501,6 +521,9 @@ impl Peers {
         }
         self.held_since.get_or_insert(sink.now);
         encode(buf);
+        if class == Class::Bulk && buf.len() >= BULK_JOIN_MAX {
+            sink.send_class_vec(conn, class, std::mem::take(buf));
+        }
         true
     }
 
@@ -668,9 +691,17 @@ impl Peers {
         self.by_conn.contains_key(&conn)
     }
 
-    /// Every peer the helper named: the engines of this DC.
-    pub fn named(&self) -> Vec<NodeId> {
-        self.links.iter().filter(|(n, l)| l.addr.is_some() && !self.learned.contains(n)).map(|(n, _)| *n).collect()
+    /// The server of engine `node`. `None` if it is this process's own, or if
+    /// the helper did not name both yet.
+    pub fn other_server(&self, node: NodeId) -> Option<&str> {
+        let mine = self.my_server.as_deref()?;
+        let theirs = server_of(self.links.get(&node)?.addr.as_deref()?);
+        (theirs != mine).then_some(theirs)
+    }
+
+    /// The engines of this DC on other servers.
+    pub fn on_other_servers(&self) -> Vec<NodeId> {
+        self.links.iter().filter(|(n, l)| !l.learned && self.other_server(**n).is_some()).map(|(n, _)| *n).collect()
     }
 
     /// The peers whose link is up.
@@ -1318,6 +1349,25 @@ mod tests {
         let mut s = IoSink::new(Mono(10), 0, 40);
         p.flush_held(&mut s);
         assert!(s.out.is_empty(), "nothing held: {:?}", s.out);
+    }
+
+    /// Held appends of many groups leave a buffer at a time, in order: in
+    /// one buffer they would be lost together (`BULK_JOIN_MAX`).
+    #[test]
+    fn many_held_appends_leave_in_several_sends() {
+        let mut p = Peers::new(NodeId(1), "me:1".into(), 8, PEER_PENDING_MAX, 60_000);
+        up(&mut p);
+        let mut s = IoSink::new(Mono(5), 0, 20);
+        for group in 0..40 {
+            assert!(p.hold(NodeId(2), &PeerMsg::Raft { group: GroupId(group), msg: vec![0; 1 << 19] }, &mut s));
+        }
+        assert!(p.hold(NodeId(2), &PeerMsg::NotHere { stream: SK }, &mut s));
+        p.flush_held(&mut s);
+        let sizes: Vec<usize> = s.out.iter().map(|o| if let Output::SendBulk { data, .. } | Output::Send { data, .. } = o { data.len() } else { 0 }).collect();
+        assert!(sizes.iter().all(|n| *n <= plinth_core::limits::SEND_QUEUE_MAX / 4), "{sizes:?}");
+        let groups: Vec<u64> = sends(&s.out).into_iter().flat_map(|(_, f)| f).filter_map(|m| if let PeerMsg::Raft { group, .. } = m { Some(group.0) } else { None }).collect();
+        assert_eq!(groups, (0..40).collect::<Vec<_>>());
+        assert_eq!(sends(&s.out).iter().filter(|(bulk, _)| !bulk).count(), 1, "the control frame, once");
     }
 
     /// A bulk frame sent at once goes after the link's held bulk frames, so

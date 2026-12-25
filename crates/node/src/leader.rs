@@ -4391,7 +4391,7 @@ fn route<E: NodeEngine>(dc: DcId, group: GroupId, env: &mut Env<'_, E>, sink: &m
 /// through a front door.
 fn through_door<E: NodeEngine>(via_door: bool, frame: PeerMsg<<E as Engine>::Item>, env: &Env<'_, E>) -> PeerMsg<<E as Engine>::Item> {
     if via_door {
-        PeerMsg::Forward { origin: env.cfg.node, addr: env.cfg.peer_addr.clone(), hops: 0, frame: Box::new(frame) }
+        PeerMsg::Forward { origin: env.cfg.node, addr: env.my_addr.to_string(), hops: 0, frame: Box::new(frame) }
     } else {
         frame
     }

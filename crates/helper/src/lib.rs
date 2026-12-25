@@ -666,7 +666,7 @@ mod tests {
             data_dir = "{}"
             engine_control_addr = "127.0.0.1:1"
             engine_client_addr = "c:1"
-            engine_peer_addr = "p:1"
+            engine_peer_addr = "127.0.0.1:2"
             admin_addr = "a:1"
             dc_etcd = []
             [home_s3]
@@ -703,7 +703,7 @@ mod tests {
             data_dir = "/d"
             engine_control_addr = "127.0.0.1:1"
             engine_client_addr = "c:1"
-            engine_peer_addr = "p:1"
+            engine_peer_addr = "127.0.0.1:2"
             admin_addr = "a:1"
             dc_etcd = []
             [home_s3]
@@ -840,7 +840,7 @@ mod tests {
             vec![
                 ("/plinth/clients/281474976710660".to_string(), "c:1".to_string()),
                 ("/plinth/helpers/281474976710660".to_string(), "a:1".to_string()),
-                ("/plinth/peers/281474976710660".to_string(), "p:1".to_string()),
+                ("/plinth/peers/281474976710660".to_string(), "127.0.0.1:2".to_string()),
             ]
         );
         // Only the helper's entry is leased; it goes with its lease.

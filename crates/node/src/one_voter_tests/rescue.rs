@@ -426,6 +426,34 @@ fn a_lone_rescued_member_waits_for_another_clock() {
     }
 }
 
+/// As above, with another engine on the same server: that one's clock is the
+/// same, an hour ahead, and says nothing. The engine waits for one of
+/// another server.
+#[test]
+fn an_engine_of_the_same_server_is_not_another_clock() {
+    const NEIGHBOUR: usize = 3;
+    let mut c = three(true);
+    rescued(&mut c);
+    for (i, server) in [(LAST, "s1"), (NEIGHBOUR, "s1"), (4, "s2")] {
+        c.w.addrs[i] = format!("{server}:{i}");
+    }
+    c.w.dead.insert(4);
+    for i in [LAST, NEIGHBOUR] {
+        c.w.wall_ahead_ms[i] = 3_600_000;
+        let cfg = c.w.nodes[i].cfg.clone();
+        c.restart(i, cfg);
+    }
+    assert!(!c.run_until(6_000, |w, _| serves(w, LAST, G3)), "led on its own server's clock: {}", c.w.describe());
+    c.w.dead.remove(&4);
+    let cfg = c.w.nodes[4].cfg.clone();
+    c.restart(4, cfg);
+    assert!(c.run_until(3_000, |w, _| serves(w, LAST, G3)), "{}", c.w.describe());
+    write(&mut c, LAST, 6..=6);
+    let time = c.w.nodes[LAST].leader_state(G3).map(|s| s.last_time().0).unwrap();
+    let ahead = time.saturating_sub(c.w.now.0 / 1_000_000);
+    assert!(ahead < 6_000, "{ahead} ms ahead");
+}
+
 /// Where the engine crashes in the middle of the takeover.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Crash {

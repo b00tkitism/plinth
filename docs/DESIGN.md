@@ -166,20 +166,24 @@ the state machine knows. A group's time never goes back, so one batch stamped a
 year ahead by a wrong clock would stay: every timer due by then fires at once.
 An engine therefore does not take the time from its server's clock as it is. Its
 time runs on the steady clock, which never jumps, and is set again once a second
-from the clocks of the engines of its DC: each tells the others what its
+from the clocks of the servers of its DC: each engine tells the others what its
 server's clock says, once a second and first thing on a new link
 (`PeerMsg::Beat`), so whoever is elected knows the clocks of those that voted.
+The engines of one server share its clock, so they are one voice: a server is
+the host of the peer address the helper names, and an engine does not count
+those of its own server.
 
 - Most of them agree, within 5 s: the engine uses its own clock if that is one
   of them, else the middle one's time. It keeps its groups, which have the right
   time, and logs an `ALARM` once a minute until its clock is right.
-- No majority, as with two engines left that differ, or one that hears no
+- No majority, as with two servers left that differ, or one that hears no
   other: the engine's time goes on as it was. One that never had a majority
   yet, as after its start, takes the lower of two: a time that is behind waits
-  at the group's newest batch until a third engine is heard.
-- An engine that never heard another, as with one-voter groups, follows its own
-  clock. A group rescued from its last copy has one voter too, for a while: it
-  has no leader until its engine heard another one, or for 10 s (`Clock::checked`).
+  at the group's newest batch until a third server is heard.
+- An engine that never heard another server, as with one-voter groups, follows
+  its own clock. A group rescued from its last copy has one voter too, for a
+  while: it has no leader until its engine heard another server, or for 10 s
+  (`Clock::checked`).
 
 If most clocks of a DC are wrong the same way, the time follows them. Keep the
 servers' clocks in sync from more than one source.
@@ -524,11 +528,12 @@ its engine: a live engine whose helper died, hung or lost etcd would keep
 serving G on its old map while G2 is restored. So a 1-voter engine fences
 itself. Its helper's link sends `KeepAlive { silence_ms }` every second,
 but only while its registration was renewed within `restore_after_ms` / 4
-(R/4); `silence_ms` is R/2. An engine that heard nothing from its helper
-for more than `silence_ms` (checked every engine tick) serves nothing
-(`NotReady`, for every request), proposes nothing (no leader timers, no
-deliveries taken), uploads nothing (kept for later) and closes the
-helper's connection. Only a new connection's map ends the fence, and that
+(R/4); `silence_ms` is R/2. An engine that got no `KeepAlive` for more than
+`silence_ms` (checked every engine tick) serves nothing (`NotReady`, for
+every request), proposes nothing (no leader timers, no deliveries taken),
+uploads nothing (kept for later) and closes the helper's connection. The
+helper's other frames do not count: one that lost etcd still stores uploads
+and answers reads. Only a new connection's map ends the fence, and that
 connection drops restored groups first. The helper's watched view may be
 from before the restore, so to an engine with 1-voter groups it sends that
 map only after a fresh renewal of its registration and then a new read of
@@ -541,7 +546,7 @@ sees it missing from c at the earliest and restores from c + R. The last
 keep-alive left before c + R/4, so the engine is fenced by c + 3R/4 plus a
 tick. R/4 is left for clock drift between the machines, the keep-alive
 period and local delays. A keep-alive may also wait in the socket while
-the engine itself is stalled: so a helper frame counts only if the
+the engine itself is stalled: so it counts only if the
 engine's own loop gap (monotonic, from its last tick to now) is at most
 R/4, and not before the next normal tick after a larger gap. A stalled
 engine thus stays fenced, or fences, until a keep-alive arrives in a

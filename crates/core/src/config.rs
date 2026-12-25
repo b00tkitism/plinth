@@ -24,7 +24,8 @@ pub struct EngineConfig {
     pub core: Option<usize>,
     /// Client listener "host:port".
     pub client_addr: String,
-    /// Peer listener "host:port".
+    /// Peer listener "host:port". Others connect to the address its helper
+    /// names (`engine_peer_addr` there), so this one may be a wildcard.
     pub peer_addr: String,
     /// Control listener for the local helper, must be loopback.
     pub control_addr: String,
@@ -204,7 +205,9 @@ pub struct Tune {
     /// Then commands wait for the loop anyway, and fewer, fuller rounds
     /// leave it more time.
     pub batch_close_busy_us: u64,
-    /// A batch closes at this many bytes, or after `batch_close_us`.
+    /// A batch closes at this many bytes, or after `batch_close_us`. Also
+    /// the most one append to a follower carries; at most
+    /// `limits::BATCH_CLOSE_MAX`.
     pub batch_close_bytes: usize,
     /// Log segment file size.
     pub log_segment_bytes: u64,
