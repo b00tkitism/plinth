@@ -826,8 +826,10 @@ impl Relay {
                 self.stats.cache += 1;
                 return self.done(p, PartOut::Chunk(FeedChunk { group: pos.group, records, next, at_end }));
             }
-            // Followed from here on: the tail ask gets what came since.
-            Some(Hit::AtEnd) if grp.tail.is_none() => grp.tail = Some(pos),
+            // Followed from here on: the tail ask gets what came since. Not
+            // if the leader could not read it last: it is no end then, and
+            // is asked alone until the leader says what it is.
+            Some(Hit::AtEnd) if grp.tail.is_none() && !grp.refused.contains_key(&key(&pos)) => grp.tail = Some(pos),
             _ => {}
         }
         if grp.tail == Some(pos) {
@@ -1279,7 +1281,7 @@ impl Relay {
     /// The leader cannot read the position `asked` now, or refused the
     /// `whole` ask it was in. The parts waiting for its answer are to be
     /// retried. A followed end that cannot be read is followed no longer:
-    /// the parts there ask for themselves again.
+    /// the parts there are to be retried too, and ask for themselves then.
     fn refused(&mut self, asked: Asked, lane: Option<Lane>, whole: bool, out: &mut Vec<Out>) {
         let Some(grp) = self.groups.get_mut(&asked.group).filter(|grp| grp.epoch == asked.epoch) else { return };
         if lane == Some(Lane::Back) {
@@ -1294,6 +1296,7 @@ impl Relay {
         let passes = whole && grp.fails == 0;
         grp.failed(self.now, &mut self.stats);
         if !passes {
+            grp.refuse(&asked.pos, self.now, &mut self.stats);
             grp.tail = None;
             let again = std::mem::take(&mut grp.parked);
             self.resolve_all(again, out);

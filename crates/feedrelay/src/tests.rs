@@ -1528,6 +1528,52 @@ fn an_end_the_leader_refuses_leaves_the_tail_of_the_others() {
     assert!(got.iter().any(|(conn, a)| *conn == 1 && *a != Answer::Retry), "G1's record: {got:?}");
 }
 
+/// The same at an end the relay knows from the answer that brought its
+/// consumer there, records and all: its consumer is to retry, not told that
+/// it is at the end, and the position is asked alone until the leader says
+/// that it is the end after all.
+#[test]
+fn an_end_reached_with_records_that_the_leader_refuses_is_no_end() {
+    let mut r = relay(&[(G1, None), (G2, None)]);
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    let mut tail = None;
+    // The consumers read up to their ends, then wait there.
+    let mut out = asks(&mut r, 0, 1, &[p(G1, 5)], 0);
+    out.extend(asks(&mut r, 0, 2, &[p(G2, 5)], 0));
+    assert_eq!(drive(&mut r, 0, out, &mut |o| l.answer(o)).len(), 2);
+    let mut out = asks(&mut r, 0, 1, &[p(G1, 10)], 10_000);
+    out.extend(asks(&mut r, 0, 2, &[p(G2, 10)], 10_000));
+    for o in &out {
+        let Out::Read { ask, lane: Lane::Tail(_), .. } = o else { panic!("the ends are known: {o:?}") };
+        tail = Some(*ask);
+    }
+    let mut out = Vec::new();
+    r.handle(In::Read { ask: tail.expect("a tail ask"), result: Ok((vec![end(G1, p(G1, 10)), busy(p(G2, 10))], vec![], vec![])) }, 0, &mut out);
+    let mut refuses = |r: &mut Relay, now: u64, out: Vec<Out>, by: fn(u64) -> In| {
+        let mut lanes = Vec::new();
+        let got = drive(r, now, out, &mut |o| match o {
+            Out::Read { ask, lane, from, .. } if from.iter().any(|f| f.pos.group == G2) => {
+                lanes.push((*lane, from.len()));
+                (*lane == Lane::Back).then(|| by(*ask))
+            }
+            o => l.answer(o),
+        });
+        (got, lanes)
+    };
+    let refused = |ask| In::Read { ask, result: Err(Upstream::Retry) };
+    assert_eq!(refuses(&mut r, 0, out, refused), (vec![(2, Answer::Retry)], vec![]), "there is more, which cannot be read");
+    // Asked with no wait too: never at the end.
+    let out = asks(&mut r, 1, 2, &[p(G2, 10)], 0);
+    assert_eq!(refuses(&mut r, 1, out, refused), (vec![(2, Answer::Retry)], vec![]), "a pause");
+    let out = asks(&mut r, BACKOFF_MAX_MS, 2, &[p(G2, 10)], 10_000);
+    assert_eq!(refuses(&mut r, BACKOFF_MAX_MS, out, refused), (vec![(2, Answer::Retry)], vec![(Lane::Back, 1)]), "asked alone");
+    // The end after all: followed again.
+    let now = 3 * BACKOFF_MAX_MS;
+    let out = asks(&mut r, now, 2, &[p(G2, 10)], 10_000);
+    let at_end = |ask| In::Read { ask, result: Ok((vec![end(G2, p(G2, 10))], vec![], vec![])) };
+    assert_eq!(refuses(&mut r, now, out, at_end), (vec![], vec![(Lane::Back, 1), (Lane::Tail(0), 2)]));
+}
+
 /// A leader refuses a tail ask while it reads for the one before on the
 /// connection: it is sent again, and no consumer hears of it. Refused
 /// again, it is the positions: their consumers are to retry.
