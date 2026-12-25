@@ -796,7 +796,7 @@ newest first, then bases, so what is left at any point still restores. That
 base stays however old it is, and so does everything after it: the newest
 complete set is never touched, and the state of any moment of the last 7 days
 can be restored. Nothing goes that a RAM-cache leader may still read, and side
-parts go after 8 days. A move's exports are named after the group that imports
+parts go after 8 days, or a day after `snapshot_keep_ms` if that is longer. A move's exports are named after the group that imports
 them (`move/<group>/<unit>/<epoch>`) and go in the same pass, once the oldest
 snapshot kept is a day younger than they are: their import is below it then.
 What is stored decides this, not a helper's memory. A key that moves to another

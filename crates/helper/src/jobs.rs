@@ -570,7 +570,8 @@ pub async fn fetch_side<S: ObjectStore>(
 ///   reads from that base on, one that asks for less gets it (`fetch_base`).
 ///   Without such a base nothing goes. Deltas first, newest first, so what is
 ///   left at any point still restores;
-/// - the side parts more than `SIDE_PART_KEEP_MS` older;
+/// - the side parts more than `SIDE_PART_KEEP_MS` older, but none before it
+///   named the snapshots to delete: a day after `keep_ms` at the earliest;
 /// - the group's move exports from before that base (`old_exports`).
 ///
 /// No snapshot at or above `floor` goes, nor what it is restored from
@@ -584,9 +585,10 @@ pub async fn prune_stored<S: ObjectStore>(
     floor: Option<LogIndex>,
 ) -> Result<usize, String> {
     let older = |t: LogTime, ms: u64| t.0.saturating_add(ms) < time.0;
-    let sides = old_sides(store, group, |i, t| i < index && older(t, keep_ms.min(SIDE_PART_KEEP_MS))).await?;
+    let side_keep_ms = SIDE_PART_KEEP_MS.max(keep_ms.saturating_add(plinth_core::limits::DAY_MS));
+    let sides = old_sides(store, group, |i, t| i < index && older(t, keep_ms)).await?;
     let mut old = Vec::new();
-    if let Some(cut) = sides.iter().filter(|(_, _, t)| older(*t, keep_ms)).map(|(_, i, _)| *i).max() {
+    if let Some(cut) = sides.last().map(|(_, i, _)| *i) {
         let cut = floor.map_or(cut, |f| cut.min(f));
         let end = |kind, i: LogIndex| object_key(group, kind, i);
         let bases = list_until(store, &object_prefix(group, Kind::Base), None, Some(&end(Kind::Base, LogIndex(cut.0.saturating_add(1))))).await?;
@@ -601,7 +603,7 @@ pub async fn prune_stored<S: ObjectStore>(
             }
         }
     }
-    old.extend(sides.into_iter().filter(|(_, _, t)| older(*t, SIDE_PART_KEEP_MS)).map(|(key, ..)| key));
+    old.extend(sides.into_iter().filter(|(_, _, t)| older(*t, side_keep_ms)).map(|(key, ..)| key));
     for key in &old {
         store.delete(key).await.map_err(|e| format!("delete {key}: {e}"))?;
     }
@@ -3628,6 +3630,28 @@ mod tests {
         assert_eq!(pruned(&s, 6, 0, None).await, Ok(2));
         assert_eq!(left(&s), [vec![(Kind::Base, 5), (Kind::Snap, 5), (Kind::Snap, 6)], sides(6)].concat());
         assert_eq!(pruned(&s, 6, 0, None).await, Ok(0));
+    }
+
+    /// The side parts name the log times of the snapshots, so they stay as
+    /// long as these: with any `keep_ms`, 30 days leave no more than it asks.
+    #[tokio::test]
+    async fn snapshots_kept_for_longer_than_side_parts_go_too() {
+        for keep_days in [7, 8, 10] {
+            let s = MemStore::new(DcId(1));
+            for day in 1..=30u64 {
+                for kind in [Kind::Snap, Kind::Base] {
+                    s.insert(&object_key(GroupId(1), kind, LogIndex(day)), vec![1]);
+                }
+                s.insert(&sec_key(day, day * DAY), vec![1]);
+                prune_stored(&s, GroupId(1), (LogIndex(day), LogTime(day * DAY)), keep_days * DAY, None).await.unwrap();
+            }
+            let oldest = |kind| s.keys().iter().filter_map(|k| parse_object_key(&object_prefix(GroupId(1), kind), k)).min();
+            // One older than the days kept, and what is newer.
+            let first = LogIndex(30 - keep_days - 1);
+            assert_eq!((oldest(Kind::Base), oldest(Kind::Snap)), (Some(first), Some(first)), "{keep_days} days");
+            let sides = s.keys().iter().filter(|k| parse_side_key(&object_prefix(GroupId(1), Kind::Sec), k).is_some()).count() as u64;
+            assert!(sides <= keep_days + 2, "{sides} side parts for {keep_days} days");
+        }
     }
 
     /// An export goes with the snapshots from before its import, whoever
