@@ -1541,9 +1541,7 @@ impl<E: NodeEngine> Leader<E> {
     fn adopt_streams(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         warn!(self.log, "ALARM: restored group: what the old one acknowledged after this time and entry is missing";
             "group" => self.group.0, "old_group" => self.state.stream_group().0, "time_ms" => self.state.last_time().0, "entry" => self.ready_at.saturating_sub(1));
-        let bases = self.state.restored_bases(&self.shared);
-        let cmd = E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Adopt { to: self.group, bases }));
-        self.propose(cmd, Waiter::Nobody, raw, env, sink);
+        self.propose(self.state.takeover(&self.shared), Waiter::Nobody, raw, env, sink);
     }
 
     /// Caught up: remove stale local segments first (`sweep`), then serve.

@@ -2,8 +2,8 @@
 
 use super::{put_tag, DecodeError, Reader, Wire};
 use plinth_core::{
-    DcId, DirEpoch, GroupId, Key, KeyAt, LogIndex, LogTime, MapEpoch, Mono, MoveUnit, NodeId, RequestId, StreamKey,
-    StreamSeq, VShardId,
+    DcId, DirEpoch, GroupId, Key, KeyAt, LeftKey, LogIndex, LogTime, MapEpoch, Mono, MoveUnit, NodeId, RequestId,
+    StreamKey, StreamSeq, VShardId,
 };
 
 /// A one-field integer wrapper encodes exactly as its integer.
@@ -68,6 +68,17 @@ impl Wire for KeyAt {
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         Ok(KeyAt { key: Key::decode(r)?, dc: DcId::decode(r)? })
+    }
+}
+
+impl Wire for LeftKey {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.key.encode(out);
+        self.dc.encode(out);
+        self.epoch.encode(out);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(LeftKey { key: Key::decode(r)?, dc: DcId::decode(r)?, epoch: DirEpoch::decode(r)? })
     }
 }
 

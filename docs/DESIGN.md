@@ -503,9 +503,12 @@ then nobody sends it again.
   bounce to its new home, which G2 does not know. So the mover notes it before
   it sends G the `Release`: `left/<key>` in the DC's etcd, with the new home and
   the move's epoch. The base G2 starts from names those keys
-  (`snapfile::regroup`), and G2 lets each go before it takes its first delivery
-  (`StreamEpoch::Adopt`), unless it is gone from there already or is back at a
-  later epoch. The note stays until a stored snapshot has the `Release`: the
+  (`snapfile::regroup`), and G2 lets each go before it takes its first delivery,
+  unless it is gone from there already or is back at a later epoch. It goes
+  whatever S has it in: served, frozen, an import, or in a vshard that is not
+  served. The takeover's log entry (`StreamEpoch::Adopt`) names the keys, so a
+  replay of it does the same: a group rescued a second time may replay it from
+  another base. The note stays until a stored snapshot has the `Release`: the
   planner asks the group that has the key's vshard to let the key go (it did,
   unless a restore gave it an older copy), and deletes the note once the
   leader's log begins after that (`Driver::settle_left`).

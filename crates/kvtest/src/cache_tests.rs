@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use plinth_core::cmd::{CoreCmd, MoveCmd};
-use plinth_core::{KeyAt, DcId, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, VShardId};
+use plinth_core::{KeyAt, DcId, DirEpoch, GroupId, LeftKey, LogIndex, LogTime, MapEpoch, MoveUnit, VShardId};
 use plinth_state::cache::{Evict, Locate, SnapFileId, SpanRead};
 use plinth_state::store::Loaded;
 use plinth_state::Effects;
@@ -132,6 +132,42 @@ impl<M: KvMode> C<M> {
         s.sh.units.evict_all_clean();
         C { s, index: newest.0, disk: self.disk.clone(), whole: self.whole.clone() }
     }
+}
+
+/// A group restored from a snapshot, most of its units out of RAM, takes over:
+/// of the keys noted as gone it lets go the one it still has from before, and
+/// keeps the one that was back at the snapshot.
+#[test]
+fn a_takeover_reads_back_the_keys_that_left() {
+    fn run<M: KvMode>() {
+        const NEW: GroupId = GroupId(9);
+        let mut c = C::<M>::new();
+        c.apply((1..=3).map(|id| KvCmd::Put { key: key(id), value: id, if_version: None }).collect());
+        let back = MoveUnit::Key(key(2));
+        c.apply([MoveCmd::Freeze { unit: back, epoch: 5 }, MoveCmd::Unfreeze { unit: back, epoch: 5 }].map(|m| KvCmd::Core(CoreCmd::Move(m))).to_vec());
+        c.snapshot(true);
+        let left = [1, 2].map(|id| LeftKey { key: key(id), dc: DcId(2), epoch: DirEpoch(4) });
+        let mut base = Vec::new();
+        plinth_state::snapfile::regroup(&mut &c.disk.values().next_back().unwrap()[..], NEW, &left, &mut base).unwrap();
+        c.s = StateOf::<M>::new(NEW, DC, &Tune::default());
+        c.s.sh.units.set_cache_budget(1);
+        let file = SnapFileId { index: LogIndex(c.index), base: true };
+        if M::EVICT != Evict::Off {
+            c.s.restore_open(file);
+        }
+        c.s.restore_chunk(&base).unwrap();
+        c.s.restore_finish(file.index).unwrap();
+        c.disk = BTreeMap::from([(file, base)]);
+        c.s.sh.units.evict_all_clean();
+
+        let replies = c.apply(vec![c.s.takeover(&c.s.outbox_lasts())]);
+        assert_eq!(replies, [KvReply::Done { version: 0 }]);
+        assert_eq!([1, 2].map(|id| c.s.sh.moved_to(key(id))), [Some(DcId(2)), None], "{:?}", M::EVICT);
+        assert_eq!([2, 3].map(|id| c.get(id)), [2, 3].map(|id| KvReply::Value { version: 1, value: id, balance: INITIAL_BALANCE }));
+    }
+    run::<Ram>();
+    run::<PerKey>();
+    run::<IndexOnly>();
 }
 
 /// The vshards of the test's keys.

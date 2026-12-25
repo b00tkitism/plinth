@@ -190,7 +190,7 @@ pub struct KeyAt {
 
 /// A key whose home moved from this DC to another. A group restored from
 /// before it let the key go has to let it go again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeftKey {
     /// The key.
     pub key: Key,

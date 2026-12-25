@@ -130,10 +130,11 @@ impl Wire for StreamEpoch {
                 last.encode(out);
                 acked.encode(out);
             }
-            StreamEpoch::Adopt { to, bases } => {
+            StreamEpoch::Adopt { to, bases, left } => {
                 put_tag(out, 5);
                 to.encode(out);
                 put_slice(out, bases);
+                put_slice(out, left);
             }
         }
     }
@@ -143,7 +144,11 @@ impl Wire for StreamEpoch {
             1 => Ok(StreamEpoch::Rebase { stream: StreamKey::decode(r)?, epoch: r.u64()?, base: Option::decode(r)? }),
             2 => Ok(StreamEpoch::Raise { stream: StreamKey::decode(r)?, applied: StreamSeq::decode(r)? }),
             3 => Ok(StreamEpoch::Retarget { from: GroupId::decode(r)?, to: GroupId::decode(r)? }),
-            5 => Ok(StreamEpoch::Adopt { to: GroupId::decode(r)?, bases: r.vec("StreamEpoch.bases", usize::MAX)? }),
+            5 => Ok(StreamEpoch::Adopt {
+                to: GroupId::decode(r)?,
+                bases: r.vec("StreamEpoch.bases", usize::MAX)?,
+                left: r.vec("StreamEpoch.left", usize::MAX)?,
+            }),
             4 => Ok(StreamEpoch::Skip {
                 stream: StreamKey::decode(r)?,
                 first: StreamSeq::decode(r)?,
@@ -503,6 +508,7 @@ impl<C: Wire> Wire for Batch<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plinth_core::{DirEpoch, LeftKey};
 
     fn every_core_cmd() -> Vec<CoreCmd> {
         vec![
@@ -584,7 +590,11 @@ mod tests {
             StreamEpoch::Raise { stream, applied: StreamSeq(7) },
             StreamEpoch::Retarget { from: GroupId(3), to: GroupId(7) },
             StreamEpoch::Skip { stream, first: StreamSeq(3), last: StreamSeq(5), acked: StreamSeq(1) },
-            StreamEpoch::Adopt { to: GroupId(7), bases: vec![(stream, StreamSeq(4))] },
+            StreamEpoch::Adopt {
+                to: GroupId(7),
+                bases: vec![(stream, StreamSeq(4))],
+                left: vec![LeftKey { key: Key::new(1, 3), dc: DcId(2), epoch: DirEpoch(5) }],
+            },
         ] {
             let mut out = Vec::new();
             step.encode(&mut out);

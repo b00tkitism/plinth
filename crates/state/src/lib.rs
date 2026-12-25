@@ -52,7 +52,7 @@ pub mod fuzz;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use plinth_core::cmd::{CoreCmd, CoreCmdRef, HeldKey, LogCmd, Requeue, RunRef};
+use plinth_core::cmd::{CoreCmd, CoreCmdRef, HeldKey, LogCmd, Requeue, RunRef, StreamEpoch};
 use plinth_core::config::{GroupTune, Tune};
 use plinth_core::engine::{CoreError, Engine, Pace, StreamEntry, TimerId};
 use plinth_core::feed::FeedPos;
@@ -312,9 +312,9 @@ pub struct Shell<E: ShellEngine> {
     /// Delivery streams of the group, held entries and their totals
     ///.
     pub outbox: outbox::Outbox<<E as Engine>::Item>,
-    /// A restored group, until it takes over (`State::adopt`): keys the old
-    /// one may have let go after the snapshot. Not encoded: no snapshot is
-    /// taken before, and the base restored names them.
+    /// A restored group, until it takes over: keys the old one may have let go
+    /// after the snapshot, for the leader's `Adopt` (`State::takeover`). Not
+    /// encoded: no snapshot is taken before, and the base restored names them.
     pub(crate) left: Vec<LeftKey>,
     /// Every vshard this log ever had state for (guards bootstrap `Activate`).
     pub(crate) seen: BTreeSet<VShardId>,
@@ -545,6 +545,7 @@ impl<E: ShellEngine> State<E> {
         for cmd in cmds {
             match cmd.core() {
                 Some(CoreCmdRef::Move(m)) => self.move_touches(m, &mut f),
+                Some(CoreCmdRef::StreamEpoch(StreamEpoch::Adopt { left, .. })) => left.iter().for_each(|l| f(store::bkey(l.key))),
                 Some(_) => {}
                 None => E::cmd_touches(cmd, |k| f(store::bkey(k))),
             }
@@ -722,11 +723,12 @@ impl<E: ShellEngine> State<E> {
         self.sh.outbox.lasts()
     }
 
-    /// The bases of `StreamEpoch::Adopt`, given what `outbox_lasts` was
-    /// after the last entry the old group is known to have committed.
-    /// O(streams).
-    pub fn restored_bases(&self, shared: &FastMap<StreamKey, StreamSeq>) -> Vec<(StreamKey, StreamSeq)> {
-        self.sh.outbox.bases_from(shared)
+    /// The step with which this restored group takes over from the old one
+    /// (`StreamEpoch::Adopt`), given what `outbox_lasts` was after the last
+    /// entry the old group is known to have committed. O(streams).
+    pub fn takeover(&self, shared: &FastMap<StreamKey, StreamSeq>) -> E::Cmd {
+        let (bases, left) = (self.sh.outbox.bases_from(shared), self.sh.left.clone());
+        CoreCmd::StreamEpoch(StreamEpoch::Adopt { to: self.sh.group, bases, left }).into()
     }
 
     /// Outbox entries of `stream` in RAM from `from`, at most `max`. Empty

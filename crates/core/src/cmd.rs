@@ -11,7 +11,7 @@
 use crate::config::GroupTune;
 use crate::engine::StreamEntry;
 use crate::peer::MovedUnit;
-use crate::{Key, DcId, GroupId, LogIndex, LogTime, MoveUnit, StreamKey, StreamSeq};
+use crate::{Key, DcId, GroupId, LeftKey, LogIndex, LogTime, MoveUnit, StreamKey, StreamSeq};
 use serde::{Deserialize, Serialize};
 
 /// The log commands every engine shares. An
@@ -284,8 +284,9 @@ pub enum StreamEpoch {
     /// this end, as the old group's log, which it may replay past the
     /// snapshot, names them. Its outbox streams start the restore epoch,
     /// each with its last sequence as the base, or the one in `bases`. In a
-    /// group whose streams are `to`'s already it changes nothing. (Wire
-    /// sub-tag 5.)
+    /// group whose streams are `to`'s already it changes nothing. It names all
+    /// it decides: a group restored a second time may replay it from another
+    /// base, and must come out the same. (Wire sub-tag 5.)
     Adopt {
         /// The restored group.
         to: GroupId,
@@ -294,6 +295,9 @@ pub enum StreamEpoch {
         /// before those: their destinations may have got others under the
         /// same sequences, so they take what comes after it.
         bases: Vec<(StreamKey, StreamSeq)>,
+        /// Keys that had moved to other DCs when the group was restored. What
+        /// is left of one here goes, unless it came back since.
+        left: Vec<LeftKey>,
     },
 }
 

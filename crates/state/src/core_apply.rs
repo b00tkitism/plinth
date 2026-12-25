@@ -2,7 +2,7 @@
 //! moves, cursors, group settings and the outbox's requeue and forget.
 //! Slices are in `warm`, moves in `moves`.
 
-use plinth_core::cmd::{CoreCmdRef, CursorCmd, ForgetStreams, LogCmd, Requeue, StreamEpoch};
+use plinth_core::cmd::{CoreCmdRef, CursorCmd, ForgetStreams, HeldKey, LogCmd, Requeue, StreamEpoch};
 use plinth_core::config::GroupTune;
 use plinth_core::engine::{CoreError, CoreReply};
 use plinth_core::limits::CURSOR_NAME_MAX;
@@ -90,27 +90,35 @@ impl<E: ShellEngine> State<E> {
             CoreCmdRef::StreamEpoch(StreamEpoch::Skip { stream, first, last, acked }) => {
                 self.sh.skip_inbound(*stream, *first, *last, *acked, fx).map_err(|why| CoreError::Invalid(why.into()))
             }
-            CoreCmdRef::StreamEpoch(StreamEpoch::Adopt { to, bases }) => self.adopt(ctx, *to, bases, fx),
+            CoreCmdRef::StreamEpoch(StreamEpoch::Adopt { to, bases, left }) => self.adopt(ctx, *to, bases, left, fx),
         }
     }
 
-    /// This restored group takes over from the old one: first it lets go the
-    /// keys that one let go to other DCs (nothing the snapshot or the log
-    /// replayed since says so), then the streams become its own. Stopped in
-    /// between, it goes on with the next `Adopt`.
-    fn adopt(&mut self, ctx: Ctx, to: GroupId, bases: &[(StreamKey, StreamSeq)], fx: &mut Effects<E>) -> CoreReply {
-        while let Some(LeftKey { key, dc, epoch }) = self.sh.left.last().copied() {
-            let unit = MoveUnit::Key(key);
-            let gone = self.freeze(ctx, unit, epoch.0, fx).and_then(|()| self.release(unit, dc, epoch.0, fx));
-            // Any other refusal: it went already, came back since, or is not
-            // of this group.
-            if let Err(e @ CoreError::RetryLater { .. }) = gone {
-                return Err(e);
-            }
-            self.sh.left.pop();
+    /// This restored group takes over from the old one: the keys that one let
+    /// go to other DCs go (`left`; nothing the snapshot or the log replayed
+    /// since says so), and the streams become its own. If the batch cannot
+    /// write the keys' last data nothing changes, and the leader asks again.
+    fn adopt(&mut self, ctx: Ctx, to: GroupId, bases: &[(StreamKey, StreamSeq)], left: &[LeftKey], fx: &mut Effects<E>) -> CoreReply {
+        if self.sh.me().1 == to {
+            return Ok(());
+        }
+        let left: Vec<&LeftKey> = left.iter().filter(|l| self.still_here(l)).collect();
+        if !left.is_empty() && !self.slice_now(ctx, true, fx) {
+            return Err(CoreError::RetryLater { ms: 1 });
+        }
+        for l in &left {
+            self.drop_left(l, fx);
         }
         self.sh.outbox.adopt(to, bases);
         self.sh.outbox.recount(self.sh.group_tune.outbox_cap_per_dst as usize);
+        // The old group could let a key go only once its last home was
+        // drained, so nothing of it waits for that any more. Behind the bases
+        // just set, or its destinations would take the entries for old ones.
+        let keys = left.iter().map(|l| (HeldKey::Src(MoveUnit::Key(l.key)), None)).collect();
+        self.sh.outbox.requeue(&Requeue { keys }, &mut fx.outbox);
+        if to == self.sh.group {
+            self.sh.left = Vec::new();
+        }
         Ok(())
     }
 
