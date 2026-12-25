@@ -311,7 +311,7 @@ impl<E: ShellEngine> State<E> {
         }
         self.sh.units.cold.encode_dead(&mut out);
         self.sh.feed_history.encode(&mut out);
-        self.sh.seg_link.encode(&mut out);
+        crate::feed::put_feed_pos(&mut out, &self.sh.last_fed);
         out
     }
 
@@ -347,7 +347,7 @@ impl<E: ShellEngine> State<E> {
         }
         self.sh.units.cold.decode_dead(d)?;
         self.sh.feed_history = crate::feed::FeedHistory::decode(d)?;
-        self.sh.seg_link = crate::warm::SegLink::decode(d)?;
+        self.sh.last_fed = crate::feed::get_feed_pos(d)?;
         Ok(())
     }
 

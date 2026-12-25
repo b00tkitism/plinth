@@ -28,7 +28,7 @@ pub struct FeedMark {
 
 /// Where a reader is in a group's feed. Opaque to the reader: it stores
 /// the value and sends it back.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FeedPos {
     /// The group whose segments `seg` names (a restored group serves its
     /// old group's positions up to the restore point).
@@ -45,6 +45,14 @@ impl FeedPos {
     /// The start of `group`'s feed: its whole history follows.
     pub fn start(group: GroupId) -> Self {
         Self { group, seg: LogIndex(0), offset: 0, last: FeedMark::default() }
+    }
+
+    /// True if `pos` is in the same segment, before this position: with
+    /// this the end of the segment's last record, a reader at `pos` has
+    /// not read the segment to its end, though the records of one step all
+    /// carry one mark.
+    pub fn is_past(&self, pos: &FeedPos) -> bool {
+        (self.group, self.seg) == (pos.group, pos.seg) && self.offset > pos.offset
     }
 }
 
@@ -310,6 +318,14 @@ mod tests {
         assert_eq!(r, same, "equal by their bytes and positions, whatever buffer holds them");
         assert_eq!(format!("{buf:?}"), "FeedBytes(5 bytes)");
         assert!(buf.capacity() >= 5);
+    }
+
+    #[test]
+    fn a_position_is_past_another_only_further_on_in_its_segment() {
+        assert!(pos(20).is_past(&pos(10)));
+        assert!(!pos(20).is_past(&pos(20)) && !pos(10).is_past(&pos(20)));
+        assert!(!pos(20).is_past(&FeedPos { seg: LogIndex(1), ..pos(10) }), "another segment");
+        assert!(!pos(20).is_past(&FeedPos { group: GroupId(2), ..pos(10) }), "another group");
     }
 
     #[test]

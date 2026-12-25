@@ -407,7 +407,7 @@ enum Step {
     /// Reading a window at `pos`.
     Window,
     /// Reading the records that hold the scan's attachments.
-    Holes(Scanned),
+    Holes(Box<Scanned>),
 }
 
 /// An upstream ask in flight.
@@ -829,7 +829,7 @@ impl Relay {
                 if !s.fill(&bytes) {
                     return self.back_job(job);
                 }
-                s
+                *s
             }
             _ => {
                 let history = &self.groups[&job.group].info.as_ref().expect("valid").history;
@@ -840,7 +840,7 @@ impl Relay {
                     self.quiet.note(job.src.owner, job.pos, &s);
                 }
                 if !s.holes.is_empty() {
-                    job.step = Step::Holes(s);
+                    job.step = Step::Holes(Box::new(s));
                     return self.fetch(job, 0, out);
                 }
                 s

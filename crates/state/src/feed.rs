@@ -35,7 +35,7 @@ use plinth_core::limits::FEED_RECORD_MAX;
 use plinth_core::{GroupId, LogIndex};
 use plinth_wire::{DecodeError, Wire};
 
-use crate::codec::{one_record, put_bytes, put_len, put_u32, put_u64, put_u8, Dec, FRAME_HEADER};
+use crate::codec::{get_index, one_record, put_bytes, put_index, put_len, put_u32, put_u64, put_u8, Dec, FRAME_HEADER};
 
 /// Tag of a feed record in a warm segment.
 pub const REC_FEED: u8 = 24;
@@ -455,6 +455,20 @@ fn put_wire_record_inner<'b>(
     }
     d.finish()?;
     Ok(head)
+}
+
+/// Append a position (segment headers, snapshots).
+pub(crate) fn put_feed_pos(out: &mut Vec<u8>, p: &FeedPos) {
+    put_u64(out, p.group.0);
+    put_index(out, p.seg);
+    put_u64(out, p.offset);
+    put_index(out, p.last.index);
+    put_u64(out, p.last.term);
+}
+
+/// Read a position (`put_feed_pos`).
+pub(crate) fn get_feed_pos(d: &mut Dec<'_>) -> Result<FeedPos, DecodeError> {
+    Ok(FeedPos { group: GroupId(d.u64()?), seg: get_index(d)?, offset: d.u64()?, last: FeedMark { index: get_index(d)?, term: d.u64()? } })
 }
 
 /// One framed record found by `next_frame`.

@@ -878,11 +878,13 @@ next segment). The reader's position never moves into the span. Feed records liv
 long as the segments are: on the leader's disk for `warm_window_ms`, then in
 S3 for good. There is no trim point to fall behind.
 
-**No segment is skipped unseen.** The header of each segment names the segment
-before it (a restored group's first: its old group's last) and the last feed
-record or mark before it (`SegLink`, group state carried in the snapshots). A
-reader that comes to a segment without having read that record lacks a segment
-between the two.
+**No segment is skipped unseen.** The header of each segment tells where the
+last feed record or mark before it ends: its segment (for a restored group's
+first segment, one of its old group), its offset there and its `(index, term)`
+(`fed_before`, group state carried in the snapshots). A reader that comes to a
+segment without having read that record lacks a segment between the two. The
+records of one step all carry one `(index, term)`: the offset tells a reader
+that stands between two of them.
 
 **Feed history.** Each group keeps, as replicated state carried in its
 snapshots, the term of each run of applied entries, empty ones too (one entry per new term)
@@ -921,7 +923,10 @@ from the position, through the same bounded disk reads as everything else
   at or after it. The segment itself, or a listing that fails: the fault
   passes, and the ask is answered "retry later". A later one, or none:
   the segment is gone for good (a power loss took it whole, so it held
-  nothing of the history), and the reader goes on as after its end;
+  nothing of the history), and the reader goes on as after its end. If
+  the later one's header (or, with none, the leader's own state) names a
+  record further on in the segment that is gone, S3 lost that: the reader
+  stays where it is, and is answered "retry later";
 - a segment whose header names a record the reader has not read (`Stop::Gap`)
   is not read on: one before it is missing where the next one was looked
   up, as S3 lost it. The reader goes back to the segment the header names

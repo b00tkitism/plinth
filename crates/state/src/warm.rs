@@ -32,14 +32,14 @@
 
 use plinth_core::cmd::{CoreCmd, RunFile, RunRef, Slice};
 use plinth_core::engine::{CoreReply, Engine, StreamEntry};
-use plinth_core::feed::FeedMark;
+use plinth_core::feed::{FeedMark, FeedPos};
 use plinth_core::{GroupId, LogIndex, LogTime, StreamKey};
 use plinth_wire::DecodeError;
 
 use crate::core_apply::Ctx;
 
 use crate::codec::*;
-use crate::feed::{FeedBuf, FeedError, FeedTail};
+use crate::feed::{get_feed_pos, put_feed_pos, FeedBuf, FeedError, FeedTail};
 use crate::hooks::ShellEngine;
 use crate::streams::{entry_ram, SpillRef};
 use crate::{Effects, FileWrite, State};
@@ -115,45 +115,20 @@ pub(crate) fn segment_closed(file: &[u8]) -> Option<SegmentEnd> {
     (crc32c::crc32c(body) == end.crc && end.records >= 1).then_some(end)
 }
 
-/// What a segment's header says of the segments before it, so that a feed
-/// reader notices one that is missing: the stores and folders its next
-/// segment is looked up in may have lost it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SegLink {
-    /// The segment before it in the group's history: the group that wrote
-    /// it (a group this one was restored from, for its first segment) and
-    /// its name. `None`: it is the first.
-    pub prev: Option<(GroupId, LogIndex)>,
-    /// The last feed record or mark in the segments before it (index 0:
-    /// none). A reader that arrives without having read it lacks a segment.
-    pub before: FeedMark,
-}
-
-impl SegLink {
-    /// The link in the header record `payload`; `None` if it is no
-    /// segment's header.
-    pub fn of_header(payload: &[u8]) -> Option<Self> {
-        let mut d = Dec::new(payload);
-        if d.u8().ok()? != REC_SEG_HEADER || &d.array::<4>().ok()? != SEG_MAGIC || d.u8().ok()? != SEG_VERSION {
-            return None;
-        }
-        // The segment's own group, name and time.
-        d.array::<24>().ok()?;
-        Self::decode(&mut d).ok()
+/// What the segment header record `payload` says of the segments before
+/// it: the position after the last feed record or mark in them (segment 0:
+/// none). A feed reader that arrives without having read up to there
+/// notices so that a segment is missing: the stores and folders its next
+/// segment is looked up in may have lost it. `None` if `payload` is no
+/// segment's header.
+pub fn fed_before(payload: &[u8]) -> Option<FeedPos> {
+    let mut d = Dec::new(payload);
+    if d.u8().ok()? != REC_SEG_HEADER || &d.array::<4>().ok()? != SEG_MAGIC || d.u8().ok()? != SEG_VERSION {
+        return None;
     }
-
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
-        let (group, seg) = self.prev.unwrap_or_default();
-        put_u64(out, group.0);
-        put_index(out, seg);
-        put_index(out, self.before.index);
-        put_u64(out, self.before.term);
-    }
-
-    pub(crate) fn decode(d: &mut Dec<'_>) -> Result<Self, DecodeError> {
-        let (group, seg) = (GroupId(d.u64()?), get_index(d)?);
-        Ok(Self { prev: (seg != LogIndex(0)).then_some((group, seg)), before: FeedMark { index: get_index(d)?, term: d.u64()? } })
-    }
+    // The segment's own group, name and time.
+    d.array::<24>().ok()?;
+    get_feed_pos(&mut d).ok()
 }
 
 /// The segment slices append to.
@@ -315,12 +290,12 @@ struct KeptTail {
 impl SegmentWriter {
     /// Start segment `index`, a group's first (its header first).
     pub fn new(group: GroupId, index: LogIndex, time: LogTime) -> Self {
-        Self::after(group, index, time, SegLink::default())
+        Self::after(group, index, time, FeedPos::default())
     }
 
-    /// Start segment `index` (its header first), after the segments `link`
-    /// tells of.
-    pub fn after(group: GroupId, index: LogIndex, time: LogTime, link: SegLink) -> Self {
+    /// Start segment `index` (its header first); `before` is where the last
+    /// feed record of the segments before it ends (`fed_before`).
+    pub fn after(group: GroupId, index: LogIndex, time: LogTime, before: FeedPos) -> Self {
         let mut payload = Vec::new();
         put_u8(&mut payload, REC_SEG_HEADER);
         payload.extend_from_slice(SEG_MAGIC);
@@ -328,7 +303,7 @@ impl SegmentWriter {
         put_u64(&mut payload, group.0);
         put_index(&mut payload, index);
         put_time(&mut payload, time);
-        link.encode(&mut payload);
+        put_feed_pos(&mut payload, &before);
         let mut bytes = Vec::new();
         put_record(&mut bytes, &payload);
         Self { group, index, base: 0, base_records: 0, base_crc: 0, bytes, frames: 1, last: (0, 0), records: 0, feed: FeedBuf::default(), step: (index, 0), fed: false, last_feed_end: None, tail: None, budget: usize::MAX }
@@ -626,7 +601,7 @@ impl<E: ShellEngine> State<E> {
         }
         let mut seg = match self.sh.seg {
             Some(open) => SegmentWriter::resume(self.sh.group, open),
-            None => SegmentWriter::after(self.sh.group, ctx.index, ctx.time, self.sh.seg_link),
+            None => SegmentWriter::after(self.sh.group, ctx.index, ctx.time, self.sh.last_fed),
         };
         let mut feed = std::mem::take(&mut self.sh.feed);
         feed.on = self.sh.group_tune.feed;
@@ -658,11 +633,11 @@ impl<E: ShellEngine> State<E> {
         let close = close || seg.len_after_feed() >= SEGMENT_CLOSE_BYTES;
         // A step that writes nothing ends without a record, unless it
         // closes the open segment: then its mark precedes the trailer.
-        let opened = self.sh.seg_link;
+        let before = self.sh.last_fed;
         if seg.step_wrote() || (close && self.sh.seg.is_some()) {
             seg.end_step(close);
             if seg.feed_on() {
-                self.sh.seg_link.before = FeedMark { index: ctx.index, term: ctx.term };
+                self.sh.last_fed = FeedPos { group: self.sh.group, seg: seg.index, offset: seg.len(), last: FeedMark { index: ctx.index, term: ctx.term } };
             }
         }
         if let Some(end) = seg.last_feed_end {
@@ -691,8 +666,7 @@ impl<E: ShellEngine> State<E> {
         }
         if self.sh.seg.is_none() {
             self.sh.opened_at = ctx.index;
-            self.sh.opened = Some((ctx.index, opened));
-            self.sh.seg_link.prev = Some((self.sh.group, ctx.index));
+            self.sh.opened = Some((ctx.index, before));
         }
         let open = seg.open_seg();
         if close {

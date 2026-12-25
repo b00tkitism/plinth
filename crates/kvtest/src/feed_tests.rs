@@ -405,34 +405,47 @@ fn a_restored_group_keeps_its_old_groups_history() {
     assert_eq!(t.sh.feed_history.restored(), &[(G, at)]);
 }
 
-/// The header of the segment file `name` of group `g`.
-fn link(h: &H, g: GroupId, seg: LogIndex) -> plinth_state::warm::SegLink {
+/// What the header of segment `seg` of group `g` says of those before it.
+fn before(h: &H, g: GroupId, seg: LogIndex) -> plinth_core::feed::FeedPos {
     let file = &h.files[&plinth_state::warm::segment_path(g, seg)];
     let header = next_frame(file, 0).unwrap().unwrap();
-    plinth_state::warm::SegLink::of_header(header.payload).expect("a segment header")
+    plinth_state::warm::fed_before(header.payload).expect("a segment header")
 }
 
-/// Each segment's header names the segment before it and the last feed
-/// mark written in those before it, also across a restart from a snapshot
-/// and, for a restored group's first, the group it was restored from.
+/// The position after the last feed record in segment `seg` of `G`.
+fn end_of(h: &H, seg: LogIndex) -> plinth_core::feed::FeedPos {
+    use plinth_core::feed::{FeedMark, FeedPos};
+    let file = &h.files[&plinth_state::warm::segment_path(G, seg)];
+    let (mut at, mut end) = (0, None);
+    while let Some(Ok(f)) = next_frame(file, at) {
+        at += f.frame.len();
+        if let Ok(r) = plinth_state::feed::feed_head(f.payload) {
+            end = Some(FeedPos { group: G, seg, offset: at as u64, last: FeedMark { index: r.index, term: r.term } });
+        }
+    }
+    end.expect("a feed record")
+}
+
+/// Each segment's header tells where the last feed record or mark before it
+/// ends, also across a restart from a snapshot and, for a restored group's
+/// first, in the group it was restored from.
 #[test]
 fn a_segment_tells_of_the_one_before_it() {
-    use plinth_core::feed::FeedMark;
-    use plinth_state::warm::SegLink;
+    use plinth_core::feed::{FeedMark, FeedPos};
     const NEW: GroupId = GroupId(9);
-    let mark = |index, term| FeedMark { index, term };
     let mut h = H::new();
-    assert_eq!(h.s.newest_segment(), SegLink::default());
+    assert_eq!(h.s.last_fed(), FeedPos::default());
     // The first segment: two steps, the second (term 2) closes it.
     h.put(1, 1);
     h.slice(false);
     let first = h.s.applied();
-    assert_eq!(link(&h, G, first), SegLink::default(), "nothing before the first");
-    assert_eq!(h.s.newest_segment(), SegLink { prev: Some((G, first)), before: mark(first, 1) });
+    assert_eq!(before(&h, G, first), FeedPos::default(), "nothing before the first");
+    assert_eq!(h.s.last_fed(), end_of(&h, first));
     h.put(1, 2);
     h.apply_at(2, vec![KvCmd::Core(CoreCmd::Slice(Slice { close: true }))]);
-    let end = mark(h.s.applied(), 2);
-    assert_eq!(h.s.newest_segment(), SegLink { prev: Some((G, first)), before: end });
+    let end = end_of(&h, first);
+    assert_eq!(end.last, FeedMark { index: h.s.applied(), term: 2 }, "the closing step's");
+    assert_eq!(h.s.last_fed(), end);
     // The second, by the group and by a replica started from its snapshot.
     let (whole, side) = snapshot(&mut h);
     let mut again = H::of(load(&[&whole, &side], h.s.applied()), h.index);
@@ -440,13 +453,13 @@ fn a_segment_tells_of_the_one_before_it() {
         h.put(2, 3);
         h.slice(true);
         let second = h.s.applied();
-        assert_eq!(link(h, G, second), SegLink { prev: Some((G, first)), before: end });
-        assert_eq!(h.s.opened_after(second), Some(SegLink { prev: Some((G, first)), before: end }));
+        assert_eq!(before(h, G, second), end);
+        assert_eq!(h.s.opened_after(second), Some(end));
         assert_eq!(h.s.opened_after(first), None, "not the newest");
     }
-    assert_eq!(h.s.newest_segment(), again.s.newest_segment());
-    let last = h.s.newest_segment();
-    assert_eq!(last.prev, Some((G, h.s.applied())));
+    assert_eq!(h.s.last_fed(), again.s.last_fed());
+    let last = h.s.last_fed();
+    assert_eq!(last, end_of(&h, h.s.applied()));
     // A group restored from it.
     let (base, side) = snapshot(&mut h);
     let mut moved = Vec::new();
@@ -459,5 +472,5 @@ fn a_segment_tells_of_the_one_before_it() {
     r.s.set_map(MapEpoch(1), &vshards());
     r.put(3, 4);
     r.slice(true);
-    assert_eq!(link(&r, NEW, r.s.applied()), last);
+    assert_eq!(before(&r, NEW, r.s.applied()), last);
 }

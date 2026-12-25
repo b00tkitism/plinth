@@ -55,6 +55,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use plinth_core::cmd::{CoreCmd, CoreCmdRef, HeldKey, LogCmd, Requeue, RunRef};
 use plinth_core::config::{GroupTune, Tune};
 use plinth_core::engine::{CoreError, Engine, Pace, StreamEntry, TimerId};
+use plinth_core::feed::FeedPos;
 use plinth_core::{
     KeyAt, DcId, FastMap, FastSet, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, StreamKey, StreamSeq,
     VShardId,
@@ -335,12 +336,12 @@ pub struct Shell<E: ShellEngine> {
     /// One batch opens at most one segment, so a name has one content.
     /// Not encoded: batches after a restore have higher indexes.
     pub(crate) opened_at: LogIndex,
-    /// What the next segment opened is to say of those before it: the
-    /// newest segment and the last feed mark.
-    pub(crate) seg_link: warm::SegLink,
+    /// The position after the last feed record or mark written (segment 0:
+    /// none): what the next segment opened says of those before it.
+    pub(crate) last_fed: FeedPos,
     /// The newest segment this replica opened, and what it says of those
     /// before it. Not encoded.
-    pub(crate) opened: Option<(LogIndex, warm::SegLink)>,
+    pub(crate) opened: Option<(LogIndex, FeedPos)>,
     /// The feed buffer each slice step lends its writer (`feed`): kept so
     /// steps reuse its capacity. Empty between steps; not encoded.
     pub(crate) feed: feed::FeedBuf,
@@ -396,7 +397,7 @@ impl<E: ShellEngine> State<E> {
             slice_more: false,
             data_gen: 0,
             opened_at: LogIndex(0),
-            seg_link: warm::SegLink::default(),
+            last_fed: FeedPos::default(),
             opened: None,
             feed: feed::FeedBuf::new(true),
             step_bytes: 0,
@@ -642,16 +643,16 @@ impl<E: ShellEngine> State<E> {
         self.sh.feed_tails
     }
 
-    /// The newest segment of the history, and its last feed mark: what the
-    /// next segment opened will say of those before it.
-    pub fn newest_segment(&self) -> warm::SegLink {
-        self.sh.seg_link
+    /// The position after the history's last feed record or mark (segment
+    /// 0: none): what the next segment opened will say of those before it.
+    pub fn last_fed(&self) -> FeedPos {
+        self.sh.last_fed
     }
 
     /// What segment `seg`, if this replica opened it and none since, says
     /// of those before it.
-    pub fn opened_after(&self, seg: LogIndex) -> Option<warm::SegLink> {
-        self.sh.opened.filter(|(s, _)| *s == seg).map(|(_, link)| link)
+    pub fn opened_after(&self, seg: LogIndex) -> Option<FeedPos> {
+        self.sh.opened.filter(|(s, _)| *s == seg).map(|(_, before)| before)
     }
 
     /// The terms applied and the groups restored from: tells a feed

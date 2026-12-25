@@ -107,6 +107,10 @@ struct FeedJob {
     /// The read only asks whether `pos.seg` can be read, for a reader that
     /// goes back to it from a position in this group (`feed_back`).
     back: Option<GroupId>,
+    /// Where the reader still is, in a segment that cannot be read, while
+    /// the one after it is read from its start: its header tells whether
+    /// the reader has read all of the one it is in.
+    left: Option<FeedPos>,
 }
 
 /// What a lookup asks the helper about the position's segment.
@@ -242,7 +246,7 @@ impl<E: NodeEngine> Leader<E> {
                     }
                     // At the segment's start only for a reader that lacks
                     // no segment before it: else the header is read.
-                    let linked = pos.offset > 0 || self.state.opened_after(pos.seg).is_some_and(|l| l.before.index <= pos.last.index);
+                    let linked = pos.offset > 0 || self.state.opened_after(pos.seg).is_some_and(|before| before.last.index <= pos.last.index);
                     if let Some(out) = linked.then(|| self.feed_from_tail(part, pos, budget, end, sink)).flatten() {
                         return Some(out);
                     }
@@ -263,7 +267,7 @@ impl<E: NodeEngine> Leader<E> {
             self.feed_lookup(Lookup { part, pos, ask: Ask::After, src, records: FeedRecords::new(), budget, at: sink.now }, sink);
             return None;
         }
-        self.feed_read(FeedJob { part, pos, at, src, budget, asked, whole, scanned: None, reread: false, back: None }, Round::First, env, sink)
+        self.feed_read(FeedJob { part, pos, at, src, budget, asked, whole, scanned: None, reread: false, back: None, left: None }, Round::First, env, sink)
     }
 
     /// The window of a part's next read, from file offset `at` of segment
@@ -304,7 +308,7 @@ impl<E: NodeEngine> Leader<E> {
         self.feed_watch(sink.now);
         let src = FeedSource { owner: self.group, restore: None };
         let whole = next.offset >= end;
-        let job = FeedJob { part, pos, at: pos.offset, src, budget, asked: 0, whole, scanned: None, reread: false, back: None };
+        let job = FeedJob { part, pos, at: pos.offset, src, budget, asked: 0, whole, scanned: None, reread: false, back: None, left: None };
         self.feed_answer(job, records, next, stop, sink)
     }
 
@@ -337,6 +341,11 @@ impl<E: NodeEngine> Leader<E> {
             }
             Err(ReadFail::Io(why)) => {
                 warn!(self.log, "feed read failed"; "group" => self.group.0, "segment" => job.pos.seg.0, "error" => why);
+                if job.left.is_some() {
+                    // The segment after the one that cannot be read: nothing
+                    // tells yet whether the reader may leave that one.
+                    return Some(PartOut::Busy);
+                }
                 // Gone for good, or a fault that passes: the helper's
                 // listing says which (`on_next_segment`).
                 self.feed_lookup(Lookup { part: job.part, pos: job.pos, ask: Ask::From, src: job.src, records: FeedRecords::new(), budget: job.budget, at: sink.now }, sink);
@@ -365,6 +374,14 @@ impl<E: NodeEngine> Leader<E> {
         let scanned = scan(&bytes, job.at, job.pos, job.src.restore.map(|(s, _)| s), job.budget, &held);
         plinth_core::buf::recycle(bytes);
         self.stats.feed.stops[stop_slot(scanned.stop)] += 1;
+        let stays = job.left.take().is_some_and(|left| match scanned.before {
+            Some(before) => held(before.last) && before.is_past(&left),
+            // Only a damaged header says nothing (`feed_leave`).
+            None => scanned.stop != Stop::Damaged,
+        });
+        if stays {
+            return Some(PartOut::Busy);
+        }
         // A closed file ends with its trailer: a scan that ran past its end
         // followed the length of a damaged frame. (Records it found are
         // answered first: the next read, from after them, ends here again.)
@@ -446,7 +463,20 @@ impl<E: NodeEngine> Leader<E> {
         }
         let Some(src) = self.feed_source(prev.0) else { return Some(PartOut::Busy) };
         let to = FeedPos { group: prev.0, seg: prev.1, offset: 0, last: pos.last };
-        let job = FeedJob { part, pos: to, at: 0, src, budget, asked: FEED_READ_MIN as u32, whole: false, scanned: None, reread: false, back: Some(pos.group) };
+        let job = FeedJob { part, pos: to, at: 0, src, budget, asked: FEED_READ_MIN as u32, whole: false, scanned: None, reread: false, back: Some(pos.group), left: None };
+        self.feed_read(job, Round::Later, env, sink)
+    }
+
+    /// The segment of the reader's position (`l.pos`) is in no store: read
+    /// on from `to`, the start of the next one, if that says that the
+    /// reader has read all of the one it is in (`FeedJob::left`).
+    fn feed_leave(&mut self, l: &Lookup, to: FeedPos, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> Option<PartOut> {
+        let (asked, whole) = self.feed_window(l.src, to.seg, 0, l.budget);
+        if asked == 0 {
+            // Its first write has not landed.
+            return Some(PartOut::Busy);
+        }
+        let job = FeedJob { part: l.part, pos: to, at: 0, src: l.src, budget: l.budget, asked, whole, scanned: None, reread: false, back: None, left: Some(l.pos) };
         self.feed_read(job, Round::Later, env, sink)
     }
 
@@ -511,10 +541,10 @@ impl<E: NodeEngine> Leader<E> {
         // lost window left), or not after the position: none.
         let unwritten = |seg: LogIndex| seg <= l.pos.seg || (l.src.owner == self.group && seg > self.state.applied());
         let start_of = |(group, seg)| FeedPos { group, seg, offset: 0, last: l.pos.last };
-        // Records written after the position: the segment they are in.
-        let newest = self.state.newest_segment();
-        let unread = newest.prev.filter(|_| newest.before.index > l.pos.last.index);
-        if l.ask == Ask::From && unread == Some((l.pos.group, l.pos.seg)) {
+        // Records written after the position: the segment of the last one.
+        let last_fed = self.state.last_fed();
+        let unread = (last_fed.last.index > l.pos.last.index).then_some((last_fed.group, last_fed.seg));
+        if l.ask == Ask::From && last_fed.is_past(&l.pos) {
             sink.feed_done.push(PartDone { of: l.part, out: PartOut::Busy });
             return true;
         }
@@ -522,7 +552,7 @@ impl<E: NodeEngine> Leader<E> {
             // The segment that is gone is another history's, or missing:
             // the next one tells, before the reader leaves its position.
             Ok(Some(seg)) if l.ask == Ask::From => {
-                if let Some(out) = self.feed_part(l.part, start_of((l.src.owner, seg)), l.budget, env, sink) {
+                if let Some(out) = self.feed_leave(&l, start_of((l.src.owner, seg)), env, sink) {
                     sink.feed_done.push(PartDone { of: l.part, out });
                 }
                 return true;
