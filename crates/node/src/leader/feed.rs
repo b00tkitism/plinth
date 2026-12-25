@@ -331,7 +331,7 @@ impl<E: NodeEngine> Leader<E> {
         }
         let mut data = match result {
             Ok(data) => data,
-            Err(ReadFail::Busy | ReadFail::Expired) => {
+            Err(ReadFail::Busy | ReadFail::Expired | ReadFail::Away) => {
                 self.stats.refused.add(Refusal::ReadFeed);
                 return Some(PartOut::Busy);
             }
@@ -565,15 +565,11 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
-    /// A fetch for a feed read came back. True if it was ours.
-    pub(crate) fn feed_fetched(&mut self, request: u64, result: Result<String, String>, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
-        if !self.feed.reads.owns_fetch(request) {
-            return false;
-        }
-        if let Some(d) = self.feed.reads.on_fetched(request, result, env.disk, sink) {
+    /// The download of `path` ended (`Leader::on_downloaded`).
+    pub(crate) fn feed_downloaded(&mut self, path: &str, copy: &Result<String, String>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        for d in self.feed.reads.on_downloaded(path, copy, env.disk, sink) {
             self.feed_finished(d, env, sink);
         }
-        true
     }
 
     /// Reads came free: start the next queued feed read. True if one was
@@ -641,6 +637,14 @@ impl<E: NodeEngine> Leader<E> {
         self.state.keep_feed_tails(false);
         self.feed.tail = None;
         self.feed.tails_written.clear();
+    }
+
+    /// Reads that waited too long for a segment from S3
+    /// (`Leader::expire_downloads`).
+    pub(crate) fn feed_expire_downloads(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        for d in self.feed.reads.expire_downloads(env.disk, sink.now) {
+            self.feed_finished(d, env, sink);
+        }
     }
 
     /// Every tick: opens to send again, lookups the helper lost.

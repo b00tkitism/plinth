@@ -320,10 +320,10 @@ impl IoSink {
     }
 
     /// Ask the helper for an object that belongs to `owner` (its S3 key uses
-    /// that group) on behalf of `requester`, which receives the reply. Used
-    /// for warm segments of keys imported from another group.
-    pub fn fetch_for(&mut self, requester: GroupId, owner: GroupId, object: Uploaded) -> u64 {
-        let request = self.fetch(owner, object, None);
+    /// that group) on behalf of `requester`, which receives the reply (group
+    /// 0: the engine, `Downloads`).
+    pub fn fetch_for(&mut self, requester: GroupId, owner: GroupId, object: Uploaded, key: Option<ObjectRef>) -> u64 {
+        let request = self.fetch(owner, object, key);
         if requester != owner {
             self.fetch_requesters.push((request, requester));
         }
@@ -500,8 +500,8 @@ mod tests {
     fn fetch_for_records_the_requester_only_when_it_differs() {
         let mut s = IoSink::new(Mono(0), 0, 0);
         let object = Uploaded::Warm { index: plinth_core::LogIndex(5) };
-        let own = s.fetch_for(GroupId(2), GroupId(2), object.clone());
-        let other = s.fetch_for(GroupId(3), GroupId(1), object.clone());
+        let own = s.fetch_for(GroupId(2), GroupId(2), object.clone(), None);
+        let other = s.fetch_for(GroupId(3), GroupId(1), object.clone(), None);
         assert_eq!(s.fetch_requesters, vec![(other, GroupId(3))]);
         assert!(matches!(s.helper[0], FromEngine::Fetch { request, group: GroupId(2), .. } if request == own));
         assert!(matches!(s.helper[1], FromEngine::Fetch { request, group: GroupId(1), .. } if request == other));

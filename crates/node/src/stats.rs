@@ -32,6 +32,9 @@ pub(crate) enum Refusal {
     /// A new read request waited `READ_QUEUE_WAIT_MS` for disk reads:
     /// dropped unread.
     ReadExpired,
+    /// A file that is not on the local disk took too long to come from S3,
+    /// or too many were on their way.
+    Download,
     /// A `ReadIndex` round expired.
     RoundExpired,
     /// Too many `ReadLog` disk reads.
@@ -54,7 +57,7 @@ pub(crate) enum Refusal {
     DiskFull,
 }
 
-const REFUSALS: usize = 18;
+const REFUSALS: usize = 19;
 
 impl Refusal {
     const ALL: [Refusal; REFUSALS] = [
@@ -68,6 +71,7 @@ impl Refusal {
         Refusal::UnitsFull,
         Refusal::ReadFailed,
         Refusal::ReadExpired,
+        Refusal::Download,
         Refusal::RoundExpired,
         Refusal::ReadLogs,
         Refusal::ClientInflight,
@@ -90,6 +94,7 @@ impl Refusal {
             Refusal::UnitsFull => "units_full",
             Refusal::ReadFailed => "read_failed",
             Refusal::ReadExpired => "read_expired",
+            Refusal::Download => "download",
             Refusal::RoundExpired => "round_expired",
             Refusal::ReadLogs => "read_logs",
             Refusal::ClientInflight => "client_inflight",

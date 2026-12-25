@@ -1,17 +1,17 @@
 //! File IO of a group leader, as small state machines over `Output`s:
-//! - [`Reads`]: the disk reads a state step asked for (`NeedRead`), with a
-//!   fallback to the helper for warm segments no longer on local disk;
+//! - [`Reads`]: the disk reads a state step asked for (`NeedRead`); a file
+//!   no longer on the local disk is downloaded first (`crate::downloads`);
 //! - [`Writer`]: snapshot, warm and export files, one at a time, each written
 //!   as `<path>.tmp`, synced, renamed and its directory synced, so a crash
 //!   never leaves a partial file under the final name;
 //! - [`FileFeed`]: reads whole files in slices (snapshot restore, import
 //!   staging).
 
+use crate::downloads::{Wanted, DOWNLOAD_WAIT_MS};
 use crate::fds::{DiskReads, Lane, READ_QUEUE_WAIT_MS};
 use crate::sink::IoSink;
 use crate::NodeEngine;
-use plinth_core::cmd::ObjectRef;
-use plinth_core::control::{Admin, Uploaded};
+use plinth_core::control::Admin;
 use plinth_core::io::{tag, FileId, IoError, Output};
 use plinth_core::{FastMap, GroupId, LogIndex, LogTime, Mono, MoveUnit};
 use plinth_core::engine::Engine;
@@ -203,6 +203,9 @@ pub(crate) enum ReadFail {
     /// A new request's job waited `READ_QUEUE_WAIT_MS` for disk reads:
     /// dropped unread (a load refusal, retry later).
     Expired,
+    /// A file it needs is not here yet: its download took longer than
+    /// `DOWNLOAD_WAIT_MS`, or too many run (retry later).
+    Away,
 }
 
 /// Which round of a read request a job is.
@@ -236,11 +239,15 @@ struct ReadJob<P, C> {
     /// The reads of the request's earlier rounds.
     earlier: Vec<FileRead>,
     data: Vec<Vec<u8>>,
+    /// Reads not ended.
     left: usize,
+    /// Of those, the ones waiting for a download.
+    away: usize,
     error: Option<ReadFail>,
     /// Holds its reads in `ReadSlots` (false while queued).
     started: bool,
-    /// Reads it counts in `ReadSlots`.
+    /// Reads it counts in `ReadSlots`: none while all it waits for are
+    /// downloads.
     units: usize,
     /// When a new request's job was queued (`None` once started, and for
     /// later rounds): it is dropped unread after `READ_QUEUE_WAIT_MS`.
@@ -250,34 +257,30 @@ struct ReadJob<P, C> {
 }
 
 enum Step {
-    /// An open of a read's own path, for every read waiting in `opening`.
-    Open { path: String },
-    /// An open of the fetched copy `at` of one read's path.
-    OpenFetched { job: u64, idx: usize, at: String },
+    /// An open of `path`, or of its downloaded copy, for every read waiting
+    /// in `opening`.
+    Open { path: String, copy: bool },
     /// A read on a pinned handle.
-    Read { job: u64, idx: usize, file: FileId, fetched: bool },
-}
-
-/// An open to send again at the next tick (descriptor limit reached).
-struct Retry {
-    job: u64,
-    idx: usize,
-    /// The fetched copy, for a fetched read.
-    at: Option<String>,
+    Read { job: u64, idx: usize, file: FileId, copy: bool },
 }
 
 /// Read jobs of one leader (one lane of it). Handles come from the
 /// engine's `FdCache` and stay open there; a job counts its reads in the
 /// engine's `ReadSlots` while it runs, or waits until they fit. Every
 /// request ends: a new one waits at most `READ_QUEUE_WAIT_MS` (then it is
-/// answered "retry later", unread), and an admitted one's later rounds go
-/// first, their number bounded by the state.
+/// answered "retry later", unread), an admitted one's later rounds go
+/// first, their number bounded by the state, and each round waits at most
+/// `DOWNLOAD_WAIT_MS` for files that are not here.
 pub(crate) struct Reads<P, C> {
     group: GroupId,
     lane: Lane,
     jobs: FastMap<u64, ReadJob<P, C>>,
     steps: FastMap<u64, Step>,
-    fetches: FastMap<u64, (u64, usize)>,
+    /// Reads waiting for the download of their path, oldest first. Those of
+    /// jobs that gave up are skipped (`waits`).
+    away: FastMap<String, VecDeque<(u64, usize)>>,
+    /// Jobs with such reads, by when the first began to wait.
+    away_since: VecDeque<(Mono, u64)>,
     /// Reads waiting for an open of their path already in flight: one
     /// open per path, whatever the number of reads.
     opening: FastMap<String, Vec<(u64, usize)>>,
@@ -289,8 +292,9 @@ pub(crate) struct Reads<P, C> {
     waiting: VecDeque<u64>,
     /// Later rounds waiting, oldest first (started before `waiting`).
     waiting_later: VecDeque<u64>,
-    /// Opens to send again at the next tick.
-    retry: Vec<Retry>,
+    /// Reads whose open is sent again at the next tick (descriptor limit
+    /// reached).
+    retry: Vec<(u64, usize)>,
     /// Feed reads (`reading_written`): never wait for our writer, and take a
     /// short read of a warm segment that ends at its trailer as its end.
     feed: bool,
@@ -304,7 +308,8 @@ impl<P, C> Reads<P, C> {
             lane,
             jobs: FastMap::default(),
             steps: FastMap::default(),
-            fetches: FastMap::default(),
+            away: FastMap::default(),
+            away_since: VecDeque::new(),
             opening: FastMap::default(),
             parked: FastMap::default(),
             waiting: VecDeque::new(),
@@ -344,11 +349,6 @@ impl<P, C> Reads<P, C> {
         let mut paths: Vec<String> = self.parked.keys().cloned().collect();
         paths.sort_unstable();
         paths
-    }
-
-    /// True if the fetch request is one of ours.
-    pub fn owns_fetch(&self, request: u64) -> bool {
-        self.fetches.contains_key(&request)
     }
 
     /// Start reading, or queue until the reads fit. Returns the result at
@@ -404,7 +404,7 @@ impl<P, C> Reads<P, C> {
         disk.slots.note_reads(units, reads.iter().zip(&data).filter(|x| from_disk(*x)).count());
         let job = sink.next_id();
         let queued_at = (!started && !later).then_some(sink.now);
-        let j = ReadJob { purpose, cont, reads, earlier, data, left: units, error: None, started, units, queued_at, fd_retries: 0 };
+        let j = ReadJob { purpose, cont, reads, earlier, data, left: units, away: 0, error: None, started, units, queued_at, fd_retries: 0 };
         self.jobs.insert(job, j);
         if started {
             self.begin(job, writer, disk, sink);
@@ -489,41 +489,45 @@ impl<P, C> Reads<P, C> {
         disk.fds.begin_open(path);
         let path = path.clone();
         let token = sink.token(tag::QUERY, self.group);
-        self.steps.insert(token.seq, Step::Open { path: path.clone() });
+        self.steps.insert(token.seq, Step::Open { path: path.clone(), copy: false });
         self.opening.insert(path.clone(), vec![(job, idx)]);
         sink.out.push(Output::Open { token, path, create: false });
     }
 
-    /// Open the fetched copy `at` of one read's path; its handle is cached
-    /// under that path (the same closed file), so later reads of it need
-    /// neither a fetch nor an open.
-    fn open_fetched(&mut self, job: u64, idx: usize, at: String, disk: &mut DiskReads, sink: &mut IoSink) {
-        let Some(path) = self.jobs.get(&job).map(|j| j.reads[idx].path.clone()) else { return };
+    /// Open the downloaded copy `at` of `path` for `reads`; its handle is
+    /// cached under that path (the same closed file), so later reads of it
+    /// need neither a download nor an open.
+    fn open_copy(&mut self, path: String, at: String, reads: Vec<(u64, usize)>, disk: &mut DiskReads, sink: &mut IoSink) {
+        if let Some(w) = self.opening.get_mut(&path) {
+            w.extend(reads);
+            return;
+        }
         disk.fds.begin_open(&path);
         let token = sink.token(tag::QUERY, self.group);
-        self.steps.insert(token.seq, Step::OpenFetched { job, idx, at: at.clone() });
+        self.steps.insert(token.seq, Step::Open { path: path.clone(), copy: true });
+        self.opening.insert(path, reads);
         sink.out.push(Output::Open { token, path: at, create: false });
     }
 
     /// Send the read of `idx` on a handle pinned for it.
-    fn read(&mut self, job: u64, idx: usize, file: FileId, fetched: bool, sink: &mut IoSink) {
+    fn read(&mut self, job: u64, idx: usize, file: FileId, copy: bool, sink: &mut IoSink) {
         let Some(r) = self.jobs.get(&job).map(|j| &j.reads[idx]) else { return };
         let (offset, len) = (r.offset, r.len);
         let token = sink.token(tag::QUERY, self.group);
         sink.out.push(Output::Read { token, file, offset, len });
-        self.steps.insert(token.seq, Step::Read { job, idx, file, fetched });
+        self.steps.insert(token.seq, Step::Read { job, idx, file, copy });
     }
 
     /// `Opened` for one of our tokens. Returns the jobs that finished.
     pub fn on_opened(&mut self, seq: u64, result: Result<(FileId, u64), IoError>, disk: &mut DiskReads, sink: &mut IoSink) -> Vec<ReadDone<P, C>> {
         let mut done = Vec::new();
         match self.steps.remove(&seq) {
-            Some(Step::Open { path }) => {
+            Some(Step::Open { path, copy }) => {
                 let waiters = self.opening.remove(&path).unwrap_or_default();
                 match result {
                     Ok((file, _)) => {
                         // Pinned once by `opened`, once more per further read.
-                        let file = disk.fds.opened(&path, file, false, &mut sink.out);
+                        let file = disk.fds.opened(&path, file, copy, &mut sink.out);
                         if waiters.is_empty() {
                             disk.fds.unpin(file, &mut sink.out);
                         }
@@ -531,36 +535,18 @@ impl<P, C> Reads<P, C> {
                             if n > 0 {
                                 disk.fds.pin(file);
                             }
-                            self.read(job, idx, file, false, sink);
+                            self.read(job, idx, file, copy, sink);
                         }
                     }
                     Err(e) => {
                         disk.fds.open_ended(&path);
                         shed_if_out_of_fds(&e, disk, sink);
+                        if copy && !out_of_fds(&e) {
+                            disk.downloads.forget(&path);
+                        }
                         for (job, idx) in waiters {
-                            done.extend(self.open_failed(job, idx, None, &e, disk, sink));
+                            done.extend(self.open_failed(job, idx, copy, &e, disk, sink));
                         }
-                    }
-                }
-            }
-            Some(Step::OpenFetched { job, idx, at }) => {
-                let Some(path) = self.jobs.get(&job).map(|j| j.reads[idx].path.clone()) else {
-                    // Its job is gone (cannot happen: a job ends only after
-                    // every read): never leak the file.
-                    if let Ok((file, _)) = result {
-                        sink.out.push(Output::CloseFile { file });
-                    }
-                    return done;
-                };
-                match result {
-                    Ok((file, _)) => {
-                        let file = disk.fds.opened(&path, file, true, &mut sink.out);
-                        self.read(job, idx, file, true, sink);
-                    }
-                    Err(e) => {
-                        disk.fds.open_ended(&path);
-                        shed_if_out_of_fds(&e, disk, sink);
-                        done.extend(self.open_failed(job, idx, Some(at), &e, disk, sink));
                     }
                 }
             }
@@ -576,8 +562,8 @@ impl<P, C> Reads<P, C> {
     /// An open for one read failed. `EMFILE`/`ENFILE` is a shortage, not a
     /// fault: the open is sent again at the next tick
     /// ([`Reads::retry_opens`]; idle handles were shed once per failed
-    /// open). A missing local file is fetched from S3.
-    fn open_failed(&mut self, job: u64, idx: usize, at: Option<String>, e: &IoError, disk: &mut DiskReads, sink: &mut IoSink) -> Option<ReadDone<P, C>> {
+    /// open). A missing local file is downloaded from S3.
+    fn open_failed(&mut self, job: u64, idx: usize, copy: bool, e: &IoError, disk: &mut DiskReads, sink: &mut IoSink) -> Option<ReadDone<P, C>> {
         match e {
             e if out_of_fds(e) => {
                 let j = self.jobs.get_mut(&job)?;
@@ -585,12 +571,12 @@ impl<P, C> Reads<P, C> {
                 if j.fd_retries > FD_RETRIES_MAX {
                     return self.fail(job, ReadFail::Busy, disk);
                 }
-                self.retry.push(Retry { job, idx, at });
+                self.retry.push((job, idx));
                 None
             }
-            IoError::NotFound if at.is_none() => self.fetch_instead(job, idx, disk, sink),
+            IoError::NotFound if !copy => self.download(job, idx, disk, sink),
             e => {
-                if at.is_none() {
+                if !copy {
                     disk.damaged(&self.jobs.get(&job)?.reads[idx].path, sink);
                 }
                 self.fail(job, ReadFail::Io(io_text(e)), disk)
@@ -601,68 +587,128 @@ impl<P, C> Reads<P, C> {
     /// Send again the opens that found no descriptor (every tick). Bounded
     /// by the reads in flight.
     pub fn retry_opens(&mut self, writer: &Writer, disk: &mut DiskReads, sink: &mut IoSink) {
-        for Retry { job, idx, at } in std::mem::take(&mut self.retry) {
+        for (job, idx) in std::mem::take(&mut self.retry) {
             let Some(path) = self.jobs.get(&job).map(|j| &j.reads[idx].path) else { continue };
-            match at {
-                Some(at) => self.open_fetched(job, idx, at, disk, sink),
-                None if !self.feed && writer.writing(path) => self.parked.entry(path.clone()).or_default().push((job, idx)),
-                None => self.open(job, idx, disk, sink),
+            if !self.feed && writer.writing(path) {
+                self.parked.entry(path.clone()).or_default().push((job, idx));
+            } else {
+                self.open(job, idx, disk, sink);
             }
         }
     }
 
-    /// The local file is missing (or a short warm segment): ask the helper
-    /// for it from S3.
-    fn fetch_instead(&mut self, job: u64, idx: usize, disk: &mut DiskReads, sink: &mut IoSink) -> Option<ReadDone<P, C>> {
-        let path = &self.jobs.get(&job)?.reads[idx].path;
-        let request = if let Some((group, index)) = warm_location(path) {
-            // Cold: the warm window passed and the file was removed locally
-            //, or it belongs to the source group of an imported
-            // key. The helper fetches it from S3 under the group named in the
-            // path, not necessarily ours.
-            Some(sink.fetch_for(self.group, group, Uploaded::Warm { index }))
-        } else if let Some(id) = plinth_core::cold::FileId::parse(path) {
-            // A block file (gone locally: a keeper that has not mirrored it
-            // yet, or a copy GC removed after a read started): its path is
-            // its S3 key, and its name carries the length and crc the helper
-            // checks the download against. With a named key the helper
-            // fetches exactly that object and ignores `object` (no contract
-            // variant for blocks).
-            let key = ObjectRef { key: path.clone(), len: id.len, crc: id.crc };
-            Some(sink.fetch(self.group, Uploaded::Warm { index: LogIndex(0) }, Some(key)))
-        } else {
-            None
-        };
-        match request {
-            Some(request) => {
-                self.fetches.insert(request, (job, idx));
+    /// The local file is missing (or a short warm segment): read its copy
+    /// from S3, once that is here. The read gives up its place on the disk
+    /// until then.
+    fn download(&mut self, job: u64, idx: usize, disk: &mut DiskReads, sink: &mut IoSink) -> Option<ReadDone<P, C>> {
+        let j = self.jobs.get(&job)?;
+        if let Some(why) = j.error.clone() {
+            return self.fail(job, why, disk);
+        }
+        let path = j.reads[idx].path.clone();
+        match disk.downloads.want(&path, self.group, sink) {
+            Wanted::Here(at) => {
+                self.open_copy(path, at, vec![(job, idx)], disk, sink);
                 None
             }
-            None => self.fail(job, ReadFail::Io("not found".into()), disk),
+            Wanted::Coming => self.wait_for(path, job, idx, disk, sink.now),
+            Wanted::Full => self.fail(job, ReadFail::Away, disk),
+            Wanted::Unknown => self.fail(job, ReadFail::Io("not found".into()), disk),
         }
+    }
+
+    /// Read `idx` of `job` waits for the download of `path`.
+    fn wait_for(&mut self, path: String, job: u64, idx: usize, disk: &mut DiskReads, now: Mono) -> Option<ReadDone<P, C>> {
+        let j = self.jobs.get_mut(&job)?;
+        if j.away == 0 {
+            self.away_since.push_back((now, job));
+        }
+        j.away += 1;
+        j.units -= 1;
+        disk.slots.release(1);
+        let mut waiting = self.away.remove(&path).unwrap_or_default();
+        while waiting.front().is_some_and(|(job, _)| !self.waits(*job)) {
+            waiting.pop_front();
+        }
+        waiting.push_back((job, idx));
+        self.away.insert(path, waiting);
+        self.settle(job, disk)
+    }
+
+    /// True if `job` waits for downloads (false: it gave up, or ended).
+    fn waits(&self, job: u64) -> bool {
+        self.jobs.get(&job).is_some_and(|j| j.away > 0)
+    }
+
+    /// The download of `path` ended (`copy`: where its copy is): the reads
+    /// waiting for it take places on the disk again, or fail. Returns the
+    /// jobs that finished.
+    pub fn on_downloaded(&mut self, path: &str, copy: &Result<String, String>, disk: &mut DiskReads, sink: &mut IoSink) -> Vec<ReadDone<P, C>> {
+        let mut waiting = self.away.remove(path).unwrap_or_default();
+        let at = match copy {
+            Ok(at) => at.clone(),
+            Err(why) => return waiting.iter().filter_map(|(job, _)| self.give_up(*job, ReadFail::Io(why.clone()), disk)).collect(),
+        };
+        waiting.retain(|(job, _)| self.waits(*job));
+        for (job, _) in &waiting {
+            if let Some(j) = self.jobs.get_mut(job) {
+                j.away -= 1;
+                j.units += 1;
+            }
+        }
+        disk.downloads.end_waits(waiting.len());
+        disk.slots.force(waiting.len());
+        if !waiting.is_empty() {
+            self.open_copy(path.to_string(), at, waiting.into(), disk, sink);
+        }
+        Vec::new()
+    }
+
+    /// End the jobs that waited `DOWNLOAD_WAIT_MS` for downloads (every
+    /// tick; O(1) while none is due). The downloads go on.
+    pub fn expire_downloads(&mut self, disk: &mut DiskReads, now: Mono) -> Vec<ReadDone<P, C>> {
+        let mut done = Vec::new();
+        while let Some(&(at, job)) = self.away_since.front() {
+            if now < at.plus_ms(DOWNLOAD_WAIT_MS) {
+                break;
+            }
+            self.away_since.pop_front();
+            done.extend(self.give_up(job, ReadFail::Away, disk));
+        }
+        done
+    }
+
+    /// `job` waits for no download any more: it fails once its reads on the
+    /// disk ended. Nothing if it waits for none.
+    fn give_up(&mut self, job: u64, why: ReadFail, disk: &mut DiskReads) -> Option<ReadDone<P, C>> {
+        let j = self.jobs.get_mut(&job).filter(|j| j.away > 0)?;
+        j.error.get_or_insert(why);
+        self.settle(job, disk)
     }
 
     /// `Read` for one of our tokens.
     pub fn on_read(&mut self, seq: u64, result: Result<Vec<u8>, IoError>, disk: &mut DiskReads, sink: &mut IoSink) -> Option<ReadDone<P, C>> {
-        let Some(Step::Read { job, idx, file, fetched }) = self.steps.remove(&seq) else { return None };
+        let Some(Step::Read { job, idx, file, copy }) = self.steps.remove(&seq) else { return None };
         disk.fds.unpin(file, &mut sink.out);
         match result {
             // A local warm segment shorter than the record: a partial file a
             // crashed or replaced leadership left (the sweep removes those
             // of led groups; others, e.g. a source group's file read for
             // imported keys, may still be here). Never served: its handle
-            // is dropped and the closed segment fetched instead.
+            // is dropped and the closed segment downloaded instead.
             Ok(bytes)
-                if !fetched
+                if !copy
                     && (bytes.len() as u64) < u64::from(self.jobs.get(&job)?.reads[idx].len)
                     && warm_location(&self.jobs.get(&job)?.reads[idx].path).is_some()
                     && !(self.feed && ends_at_trailer(self.jobs.get(&job)?.reads[idx].offset, &bytes)) =>
             {
                 if let Some(path) = self.jobs.get(&job).map(|j| j.reads[idx].path.clone()) {
-                    disk.invalidate(&path, &mut sink.out);
+                    // Not its downloaded copy, if there is one.
+                    disk.fds.invalidate(&path, &mut sink.out);
+                    disk.index.forget(&path);
                 }
                 plinth_core::buf::recycle(bytes);
-                self.fetch_instead(job, idx, disk, sink)
+                self.download(job, idx, disk, sink)
             }
             Ok(bytes) => {
                 let j = self.jobs.get_mut(&job)?;
@@ -676,7 +722,7 @@ impl<P, C> Reads<P, C> {
                 }
                 j.data[idx] = bytes;
                 j.left -= 1;
-                self.finish_if_done(job, disk)
+                self.settle(job, disk)
             }
             Err(e) => {
                 disk.damaged(&self.jobs.get(&job)?.reads[idx].path, sink);
@@ -685,36 +731,31 @@ impl<P, C> Reads<P, C> {
         }
     }
 
-    /// `Fetched` for one of our requests.
-    pub fn on_fetched(&mut self, request: u64, result: Result<String, String>, disk: &mut DiskReads, sink: &mut IoSink) -> Option<ReadDone<P, C>> {
-        let (job, idx) = self.fetches.remove(&request)?;
-        if !self.jobs.contains_key(&job) {
-            return None;
-        }
-        match result {
-            Ok(at) => {
-                self.open_fetched(job, idx, at, disk, sink);
-                None
-            }
-            Err(e) => self.fail(job, ReadFail::Io(e), disk),
-        }
-    }
-
     fn fail(&mut self, job: u64, why: ReadFail, disk: &mut DiskReads) -> Option<ReadDone<P, C>> {
         let j = self.jobs.get_mut(&job)?;
         j.error.get_or_insert(why);
         j.left -= 1;
-        self.finish_if_done(job, disk)
+        self.settle(job, disk)
     }
 
-    fn finish_if_done(&mut self, job: u64, disk: &mut DiskReads) -> Option<ReadDone<P, C>> {
-        if self.jobs.get(&job)?.left > 0 {
+    /// A read of `job` ended, or waits for a download now: with none left on
+    /// the disk the job gives up its places there, and with none left at all
+    /// it is finished. A failed job waits for no download.
+    fn settle(&mut self, job: u64, disk: &mut DiskReads) -> Option<ReadDone<P, C>> {
+        let j = self.jobs.get_mut(&job)?;
+        if j.error.is_some() {
+            disk.downloads.end_waits(j.away);
+            j.left -= j.away;
+            j.away = 0;
+        }
+        if j.left > j.away {
+            return None;
+        }
+        disk.slots.release(std::mem::take(&mut j.units));
+        if j.left > 0 {
             return None;
         }
         let mut j = self.jobs.remove(&job)?;
-        if j.started {
-            disk.slots.release(j.units);
-        }
         j.reads.append(&mut j.earlier);
         let result = match j.error {
             Some(e) => {
@@ -739,21 +780,18 @@ impl<P, C> Reads<P, C> {
         steps.sort_unstable_by_key(|(seq, _)| *seq);
         for (_, step) in steps {
             match step {
-                Step::Open { path } => disk.fds.open_ended(&path),
-                Step::OpenFetched { job, idx, .. } => {
-                    if let Some(j) = jobs.get(&job) {
-                        disk.fds.open_ended(&j.reads[idx].path);
-                    }
-                }
+                Step::Open { path, .. } => disk.fds.open_ended(&path),
                 Step::Read { file, .. } => disk.fds.unpin(file, &mut sink.out),
             }
         }
         let waiting = jobs.values().filter(|j| !j.started).count();
         for j in jobs.values().filter(|j| j.started) {
             disk.slots.release(j.units);
+            disk.downloads.end_waits(j.away);
         }
         disk.slots.unqueued(waiting);
-        self.fetches.clear();
+        self.away.clear();
+        self.away_since.clear();
         self.opening.clear();
         self.parked.clear();
         self.waiting.clear();
@@ -1781,6 +1819,8 @@ impl FileFeed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plinth_core::cmd::ObjectRef;
+    use plinth_core::control::Uploaded;
     use plinth_kvtest::{key, Kv};
 
     #[test]
@@ -2027,7 +2067,7 @@ mod tests {
         assert_eq!(closes(&s), vec![FileId(1)], "the partial file's handle is dropped");
         let Some(FromEngine::Fetch { request, group, object, .. }) = s.helper.first().cloned() else { panic!("no fetch") };
         assert_eq!((group, object), (GroupId(2), Uploaded::Warm { index: LogIndex(7) }));
-        r.on_fetched(request, Ok("fetch/9".into()), &mut d, &mut s);
+        assert!(came(&mut r, request, Ok("fetch/9"), &mut d, &mut s).is_empty());
         assert!(matches!(s.out.last(), Some(Output::Open { path, .. }) if path == "fetch/9"));
         r.on_opened(last_token(&s), Ok((FileId(2), 100)), &mut d, &mut s);
         let done = r.on_read(last_token(&s), Ok(b"12345678".to_vec()), &mut d, &mut s).expect("done");
@@ -2054,14 +2094,200 @@ mod tests {
         let Some(FromEngine::Fetch { request, object, key, .. }) = s.helper.first().cloned() else { panic!("no fetch") };
         assert_eq!(object, Uploaded::Warm { index: LogIndex(7) });
         assert_eq!(key, None);
-        assert!(r.owns_fetch(request));
-        assert!(r.on_fetched(request, Ok("fetch/77".into()), &mut d, &mut s).is_none());
+        assert!(came(&mut r, request, Ok("fetch/77"), &mut d, &mut s).is_empty());
         assert!(matches!(s.out.last(), Some(Output::Open { path, .. }) if path == "fetch/77"));
         let open2 = last_token(&s);
         // A second NotFound is final.
         let done = r.on_opened(open2, Err(IoError::NotFound), &mut d, &mut s).pop().expect("done");
         assert!(matches!(done.result, Err(ReadFail::Io(_))));
         assert_eq!(d.slots.in_flight(), 0);
+        // The next request has it downloaded again.
+        r.start(vec![read("warm/1/00000000000000000007.seg")], (), 1, Round::First, &idle(), &mut d, &mut s);
+        r.on_opened(last_token(&s), Err(IoError::NotFound), &mut d, &mut s);
+        assert_eq!(fetches(&s).len(), 2);
+    }
+
+    /// The downloads asked of the helper.
+    fn fetches(s: &IoSink) -> Vec<u64> {
+        s.helper.iter().filter_map(|m| if let FromEngine::Fetch { request, .. } = m { Some(*request) } else { None }).collect()
+    }
+
+    /// The helper answers download `request`, which only `r` waits for.
+    fn came(r: &mut Reads<u8, ()>, request: u64, copy: Result<&str, &str>, d: &mut DiskReads, s: &mut IoSink) -> Vec<ReadDone<u8, ()>> {
+        let copy = copy.map(String::from).map_err(String::from);
+        let (path, _) = d.downloads.ended(request, &copy, s.now).expect("a download");
+        r.on_downloaded(&path, &copy, d, s)
+    }
+
+    /// Ask for `paths`, none of which is on the local disk.
+    fn start_away(r: &mut Reads<u8, ()>, paths: &[&str], purpose: u8, d: &mut DiskReads, s: &mut IoSink) -> Vec<ReadDone<u8, ()>> {
+        s.out.clear();
+        assert!(r.start(paths.iter().map(|p| read(p)).collect(), (), purpose, Round::First, &idle(), d, s).is_none());
+        opens(s).into_iter().flat_map(|open| r.on_opened(open, Err(IoError::NotFound), d, s)).collect()
+    }
+
+    const AWAY: &str = "warm/2/00000000000000000007.seg";
+    const AWAY_TOO: &str = "warm/2/00000000000000000008.seg";
+
+    /// Each read of a missing file asked for a download of its own.
+    #[test]
+    fn a_missing_file_is_downloaded_once_for_every_read_of_it() {
+        let (mut r, mut d) = reads();
+        let mut other = Reads::new(GroupId(5), Lane::Writes);
+        let mut s = sink();
+        // Two reads of one job, one of another, one of another group.
+        r.start(vec![read(AWAY), FileRead { offset: 40, ..read(AWAY) }], (), 1, Round::First, &idle(), &mut d, &mut s);
+        r.start(vec![read(AWAY)], (), 2, Round::First, &idle(), &mut d, &mut s);
+        r.on_opened(last_token(&s), Err(IoError::NotFound), &mut d, &mut s);
+        start_away(&mut other, &[AWAY], 3, &mut d, &mut s);
+        assert_eq!(fetches(&s).len(), 1);
+        assert_eq!(d.downloads.counts(), (4, 1));
+
+        let copy = Ok("fetch/9".to_string());
+        let (path, groups) = d.downloads.ended(fetches(&s)[0], &copy, s.now).expect("a download");
+        assert_eq!((path.as_str(), groups), (AWAY, vec![GroupId(1), GroupId(5)]));
+        let mut done = Vec::new();
+        for (r, reads) in [(&mut r, 3), (&mut other, 1)] {
+            s.out.clear();
+            assert!(r.on_downloaded(&path, &copy, &mut d, &mut s).is_empty());
+            assert!(matches!(&s.out[..], [Output::Open { path, .. }] if path == "fetch/9"), "one open: {:?}", s.out);
+            let open = last_token(&s);
+            s.out.clear();
+            r.on_opened(open, Ok((FileId(open), 100)), &mut d, &mut s);
+            let sent: Vec<u64> = s.out.iter().filter_map(|o| if let Output::Read { token, .. } = o { Some(token.seq) } else { None }).collect();
+            assert_eq!(sent.len(), reads);
+            done.extend(sent.into_iter().filter_map(|t| r.on_read(t, Ok(b"12345678".to_vec()), &mut d, &mut s)));
+        }
+        assert_eq!(done.iter().map(|j| (j.purpose, j.result.is_ok())).collect::<Vec<_>>(), [(1, true), (2, true), (3, true)]);
+        assert_eq!((d.downloads.counts(), d.slots.in_flight(), d.fds.pinned()), ((0, 0), 0, 0));
+    }
+
+    /// Reads waiting for S3 used up the places of every group's local reads.
+    #[test]
+    fn a_read_waiting_for_a_download_holds_no_place_on_the_disk() {
+        let (mut r, _) = reads();
+        let mut d = DiskReads::with_bounds(8, 2);
+        let mut s = sink();
+        // One of the first job's files is here: its places are free once
+        // that read ended.
+        r.start(vec![read(AWAY), read("a")], (), 1, Round::First, &idle(), &mut d, &mut s);
+        let open = opens(&s);
+        r.on_opened(open[0], Err(IoError::NotFound), &mut d, &mut s);
+        r.on_opened(open[1], Ok((FileId(1), 100)), &mut d, &mut s);
+        assert_eq!(d.slots.in_flight(), 1);
+        assert!(r.on_read(last_token(&s), Ok(b"of a....".to_vec()), &mut d, &mut s).is_none());
+        start_away(&mut r, &[AWAY_TOO], 2, &mut d, &mut s);
+        assert_eq!((d.slots.in_flight(), d.downloads.counts()), (0, (2, 2)));
+        s.out.clear();
+        let mut other = Reads::<u8, ()>::new(GroupId(5), Lane::Writes);
+        assert!(other.start(vec![read("b"), read("c")], (), 3, Round::First, &idle(), &mut d, &mut s).is_none());
+        assert_eq!(opens(&s).len(), 2, "read at once");
+        // The copy is read whatever else is on the disk.
+        assert!(came(&mut r, fetches(&s)[0], Ok("fetch/1"), &mut d, &mut s).is_empty());
+        assert_eq!((d.slots.in_flight(), d.downloads.counts()), (3, (1, 1)));
+        r.on_opened(last_token(&s), Ok((FileId(2), 100)), &mut d, &mut s);
+        let done = r.on_read(last_token(&s), Ok(b"of away.".to_vec()), &mut d, &mut s).expect("done");
+        assert_eq!(done.result, Ok(vec![b"of away.".to_vec(), b"of a....".to_vec()]));
+        assert_eq!(d.slots.in_flight(), 2);
+        // The other job goes with its leadership.
+        assert_eq!(r.cancel_all(&mut d, &mut s), vec![2]);
+        assert_eq!((d.slots.in_flight(), d.downloads.counts()), (2, (0, 1)));
+        assert!(came(&mut r, fetches(&s)[1], Ok("fetch/2"), &mut d, &mut s).is_empty());
+    }
+
+    /// A read waited for S3 for as long as that took: its client had given
+    /// up and asked again, for one more download.
+    #[test]
+    fn a_request_waits_only_so_long_for_a_download_which_goes_on() {
+        let (mut r, mut d) = reads();
+        let mut s = sink();
+        start_away(&mut r, &[AWAY, AWAY_TOO], 1, &mut d, &mut s);
+        s.now = s.now.plus_ms(DOWNLOAD_WAIT_MS - 1);
+        assert!(r.expire_downloads(&mut d, s.now).is_empty());
+        start_away(&mut r, &[AWAY], 2, &mut d, &mut s);
+        s.now = s.now.plus_ms(1);
+        let late = r.expire_downloads(&mut d, s.now);
+        assert_eq!(late.iter().map(|j| (j.purpose, j.result.clone())).collect::<Vec<_>>(), [(1, Err(ReadFail::Away))]);
+        assert_eq!((r.len(), d.downloads.counts()), (1, (1, 2)));
+        // The other goes on; asked again, the first finds the copy.
+        assert!(came(&mut r, fetches(&s)[0], Ok("fetch/1"), &mut d, &mut s).is_empty());
+        let open = last_token(&s);
+        assert!(start_away(&mut r, &[AWAY_TOO], 1, &mut d, &mut s).is_empty());
+        assert!(came(&mut r, fetches(&s)[1], Ok("fetch/2"), &mut d, &mut s).is_empty());
+        let second = last_token(&s);
+        for (open, purpose) in [(open, 2), (second, 1)] {
+            r.on_opened(open, Ok((FileId(open), 100)), &mut d, &mut s);
+            let done = r.on_read(last_token(&s), Ok(b"12345678".to_vec()), &mut d, &mut s).expect("done");
+            assert_eq!((done.purpose, done.result.is_ok()), (purpose, true));
+        }
+        s.now = s.now.plus_ms(DOWNLOAD_WAIT_MS);
+        assert!(r.expire_downloads(&mut d, s.now).is_empty(), "none waits any more");
+        assert_eq!((fetches(&s).len(), d.slots.in_flight(), d.downloads.counts()), (2, 0, (0, 0)));
+    }
+
+    /// Nothing is kept of requests that gave up while S3 does not answer.
+    #[test]
+    fn requests_that_gave_up_leave_nothing_behind() {
+        let (mut r, mut d) = reads();
+        let mut s = sink();
+        for i in 0..100 {
+            start_away(&mut r, &[AWAY], i, &mut d, &mut s);
+            s.now = s.now.plus_ms(DOWNLOAD_WAIT_MS);
+            assert_eq!(r.expire_downloads(&mut d, s.now).len(), 1);
+        }
+        assert_eq!(fetches(&s).len(), 1);
+        assert_eq!((r.len(), r.away[AWAY].len(), r.away_since.len(), d.downloads.counts()), (0, 1, 0, (0, 1)));
+    }
+
+    /// Past the bound a request is answered at once, and what it waited for
+    /// is given up.
+    #[test]
+    fn a_request_past_the_bound_on_downloads_is_answered_at_once() {
+        let (mut r, _) = reads();
+        let mut d = DiskReads::with_bounds(8, 1);
+        let mut s = sink();
+        let third = "warm/2/00000000000000000009.seg";
+        let done = start_away(&mut r, &[AWAY, AWAY_TOO, third], 1, &mut d, &mut s);
+        assert_eq!(done.iter().map(|j| j.result.clone()).collect::<Vec<_>>(), [Err(ReadFail::Away)]);
+        assert_eq!((r.len(), d.slots.in_flight(), d.downloads.counts()), (0, 0, (0, 1)), "the download goes on");
+        // One that fails ends every read waiting for it.
+        start_away(&mut r, &[AWAY], 2, &mut d, &mut s);
+        let done = came(&mut r, fetches(&s)[0], Err("no such object"), &mut d, &mut s);
+        assert_eq!(done.iter().map(|j| (j.purpose, j.result.clone())).collect::<Vec<_>>(), [(2, Err(ReadFail::Io("no such object".into())))]);
+        assert_eq!(d.downloads.counts(), (0, 0));
+    }
+
+    /// The copy serves later reads while the helper keeps it, also when its
+    /// handle is gone.
+    #[test]
+    fn a_copy_is_opened_again_not_downloaded_again() {
+        let (mut r, mut d) = reads();
+        let mut s = sink();
+        start_away(&mut r, &[AWAY], 1, &mut d, &mut s);
+        came(&mut r, fetches(&s)[0], Ok("fetch/1"), &mut d, &mut s);
+        // No descriptor is free: the same again at the tick.
+        assert!(r.on_opened(last_token(&s), Err(IoError::Os(EMFILE)), &mut d, &mut s).is_empty());
+        for purpose in [1, 2] {
+            s.out.clear();
+            if purpose == 1 {
+                r.retry_opens(&idle(), &mut d, &mut s);
+            } else {
+                d.fds.forget_all(&mut s.out);
+                r.start(vec![read(AWAY)], (), 2, Round::First, &idle(), &mut d, &mut s);
+            }
+            // A partial file is here: never served.
+            r.on_opened(last_token(&s), Ok((FileId(purpose), 3)), &mut d, &mut s);
+            assert!(r.on_read(last_token(&s), Ok(b"abc".to_vec()), &mut d, &mut s).is_none());
+            assert!(matches!(s.out.last(), Some(Output::Open { path, .. }) if path == "fetch/1"));
+            r.on_opened(last_token(&s), Ok((FileId(10 + purpose), 100)), &mut d, &mut s);
+            let done = r.on_read(last_token(&s), Ok(b"12345678".to_vec()), &mut d, &mut s).expect("done");
+            assert_eq!(done.result, Ok(vec![b"12345678".to_vec()]));
+        }
+        assert_eq!(fetches(&s).len(), 1);
+        // The file changed here: so may what S3 has.
+        d.invalidate(AWAY, &mut s.out);
+        start_away(&mut r, &[AWAY], 3, &mut d, &mut s);
+        assert_eq!(fetches(&s).len(), 2);
     }
 
     /// The files named to the helper as damaged.
@@ -2170,7 +2396,7 @@ mod tests {
         assert!(r.on_opened(open, Err(IoError::NotFound), &mut d, &mut s).is_empty());
         let Some(FromEngine::Fetch { request, key, .. }) = s.helper.first().cloned() else { panic!("no fetch") };
         assert_eq!(key, Some(ObjectRef { key: path.to_string(), len: 12, crc: 0xabcd }));
-        assert!(r.on_fetched(request, Ok("fetch/blk".into()), &mut d, &mut s).is_none());
+        assert!(came(&mut r, request, Ok("fetch/blk"), &mut d, &mut s).is_empty());
         assert!(matches!(s.out.last(), Some(Output::Open { path, .. }) if path == "fetch/blk"));
         // A fetch that fails ends the read with an error (the leader
         // answers it RetryLater); nothing is held.
@@ -2179,7 +2405,7 @@ mod tests {
         r.start(vec![read(path)], (), 1, Round::First, &idle(), &mut d, &mut s);
         r.on_opened(last_token(&s), Err(IoError::NotFound), &mut d, &mut s);
         let Some(FromEngine::Fetch { request, .. }) = s.helper.first().cloned() else { panic!("no fetch") };
-        let done = r.on_fetched(request, Err("no such object".into()), &mut d, &mut s).expect("done");
+        let done = came(&mut r, request, Err("no such object"), &mut d, &mut s).pop().expect("done");
         assert!(matches!(done.result, Err(ReadFail::Io(_))));
         assert_eq!((d.slots.in_flight(), d.fds.pinned()), (0, 0));
         // A name that is not a block's (not from the state) is not fetched.

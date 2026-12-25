@@ -1051,6 +1051,18 @@ older than `warm_window_ms` (7 days). Segments that still hold spilled outbox
 entries stay. This GC removes local files; a member that needs one again
 fetches it from S3.
 
+**Reads of files not on the local disk** (`downloads.rs`). The first read that
+misses a warm segment or a block file asks the helper to download it; every
+other read of it, of any group of the engine, waits for the same download and
+then reads the same copy. S3 may be slow or down, so such a read:
+- holds no place among the engine's disk reads, which stay free for files
+  that are here;
+- waits at most 500 ms (`DOWNLOAD_WAIT_MS`), and is then answered "retry
+  later" (`Refusal::Download`), within the client's attempt timeout. The
+  download goes on, and the request finds the copy when it is asked again;
+- is answered so at once while 64 downloads run, or as many reads wait for
+  them as the engine may have on the disk.
+
 ## The vshard map and live moves
 
 The map lives in etcd, one key per vshard, whose value is `<group>:<epoch>`.
@@ -1374,7 +1386,7 @@ files, warm segments and move exports, fetches objects, merges snapshot
 deltas, builds cold page files, keeps followers' local copies, removes local
 files no longer needed and runs vshard moves. A fetched file
 (`fetch/<request>`) is removed 5 minutes after its download: the engine opens
-it at once and reads on through its handle.
+it within 4, and reads on through its handle.
 
 It sends the members of every DC's groups into one table in the engine,
 which is safe because group ids hold their DC. A group found in a DC's etcd

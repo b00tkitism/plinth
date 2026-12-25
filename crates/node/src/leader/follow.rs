@@ -389,6 +389,7 @@ impl<E: NodeEngine> Leader<E> {
         self.writer.retry_opens(sink);
         self.prepares.retry_opens(&self.writer, env.disk, sink);
         self.writes.retry_opens(&self.writer, env.disk, sink);
+        self.expire_downloads(raw, env, sink);
         let ask_ns = env.cfg.tune.election_ms.saturating_mul(1_000_000) / 2;
         while let Some(r) = self.reads.expire_oldest(sink.now, ask_ns) {
             self.stats.refused.add_n(Refusal::Follower, r.reqs.len() as u64);
