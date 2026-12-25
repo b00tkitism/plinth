@@ -23,14 +23,20 @@ pub const PEER_FRAME_MAX: usize = 8 << 20;
 /// entries fits a peer frame with what the framing of each entry adds.
 pub const BATCH_CLOSE_MAX: usize = PEER_FRAME_MAX / 2;
 /// Most bytes queued for sending on one connection. Past it, `Send` bytes
-/// (client replies, small control frames between engines) close the
-/// connection as slow; a `SendBulk` buffer (appends and delivery runs
+/// between engines (small control frames) close the connection as slow
+/// (replies to clients: `CLIENT_PAUSE_BYTES`, `CLIENT_SEND_MAX`); a `SendBulk` buffer (appends and delivery runs
 /// between engines) that would take the connection's unsent bytes past it
 /// is dropped instead, so the connection and its control frames stay up
 /// (Raft retransmits, the outbox resends; a dead peer is cut by
 /// the runtime's `TCP_USER_TIMEOUT` first). So a connection between engines
 /// holds up to twice this: control bytes on top of full bulk.
 pub const SEND_QUEUE_MAX: usize = 16 << 20;
+/// A client with more reply bytes than this not sent yet reads slower than
+/// it asks: its next requests wait until half of them are gone.
+pub const CLIENT_PAUSE_BYTES: usize = SEND_QUEUE_MAX / 2;
+/// A client with more reply bytes than this not sent yet (the replies to
+/// requests taken in before it was made to wait) is closed.
+pub const CLIENT_SEND_MAX: usize = 4 * SEND_QUEUE_MAX;
 /// Longest cursor name.
 pub const CURSOR_NAME_MAX: usize = 64;
 /// Most items in one `ClientFrame::RequestBatch` / `ReplyBatch`; the whole

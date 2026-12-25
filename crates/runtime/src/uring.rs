@@ -21,7 +21,7 @@ use crate::syncfs::SyncThread;
 use crate::stats::{memory_line, parse_rss, print_stats, Buffers, InputKey, LoopStats, MallocTotals, OpKind, StatsSource, STATS_INTERVAL_MS};
 use io_uring::{opcode, types, IoUring};
 use plinth_core::io::{ConnId, FileId, Input, IoError, Listener, Machine, Output, Token};
-use plinth_core::limits::SEND_QUEUE_MAX;
+use plinth_core::limits::{CLIENT_PAUSE_BYTES, CLIENT_SEND_MAX, SEND_QUEUE_MAX};
 use plinth_core::Mono;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::CString;
@@ -874,7 +874,11 @@ impl SendQueue {
     /// a reader that does not read (`Full`). A `SendBulk` buffer that would
     /// take the unsent bytes past it is dropped instead, so bulk backlog
     /// never closes a connection (its sender resends).
-    fn push(&mut self, data: Vec<u8>, bulk: bool) -> Pushed {
+    ///
+    /// A `client` asked for its bytes, all in one turn perhaps, and had no
+    /// chance to read those: only what waited before `data` counts, against
+    /// `CLIENT_SEND_MAX`. Its requests wait long before (`Conn::is_full`).
+    fn push(&mut self, data: Vec<u8>, bulk: bool, client: bool) -> Pushed {
         if bulk {
             if self.unsent().saturating_add(data.len()) > SEND_QUEUE_MAX {
                 return Pushed::Dropped;
@@ -882,10 +886,11 @@ impl SendQueue {
             self.bulk_bytes += data.len();
             self.bulk.push_back(data);
         } else {
-            self.plain_bytes += data.len();
-            if self.plain_bytes > SEND_QUEUE_MAX {
+            let (waiting, cap) = if client { (self.plain_bytes, CLIENT_SEND_MAX) } else { (self.plain_bytes.saturating_add(data.len()), SEND_QUEUE_MAX) };
+            if waiting > cap {
                 return Pushed::Full;
             }
+            self.plain_bytes += data.len();
             self.plain.push_back(data);
         }
         Pushed::Queued
@@ -1147,6 +1152,18 @@ struct Conn {
     /// When the oldest queued buffer was queued (the start of the `handle`
     /// call that produced it); meaningful while `queue` is not empty.
     queued_at: u64,
+    /// Requests received while the client was full, in order: handled once
+    /// it has read enough of its answers (`Executor::resume`).
+    put_off: VecDeque<Vec<u8>>,
+    /// Bytes in `put_off`.
+    put_off_bytes: usize,
+}
+
+impl Conn {
+    /// A client that asks faster than it reads: its next requests wait.
+    fn is_full(&self) -> bool {
+        self.client && (!self.put_off.is_empty() || self.queue.plain_bytes > CLIENT_PAUSE_BYTES)
+    }
 }
 
 /// What a runtime timer is for.
@@ -1369,7 +1386,7 @@ impl<M: Machine + StatsSource> Executor<M> {
     fn drain_inputs(&mut self) -> io::Result<bool> {
         let mut began = None;
         for _ in 0..INPUTS_PER_DRAIN {
-            let Some(input) = self.inputs.pop_front() else { break };
+            let Some(input) = self.next_input() else { break };
             let now = self.handle(input)?;
             if self.machine.should_exit() {
                 return Ok(true);
@@ -1380,6 +1397,36 @@ impl<M: Machine + StatsSource> Executor<M> {
             }
         }
         Ok(false)
+    }
+
+    /// The next input to handle. What a full client sent is put off; one
+    /// that goes on asking and reads nothing is closed.
+    fn next_input(&mut self) -> Option<Input> {
+        loop {
+            let input = self.inputs.pop_front()?;
+            let Input::Received { conn, data } = input else { return Some(input) };
+            let Some(c) = self.conns.get_mut(conn.0).filter(|c| c.is_full()) else { return Some(Input::Received { conn, data }) };
+            self.received_at.pop_front();
+            c.put_off_bytes += data.len();
+            c.put_off.push_back(data);
+            if c.put_off_bytes > SEND_QUEUE_MAX {
+                self.close_conn(conn);
+            }
+        }
+    }
+
+    /// `conn` has read enough of its answers: what it asked meanwhile is
+    /// next, before anything it sent later.
+    fn resume(&mut self, conn: ConnId) {
+        let Some(c) = self.conns.get_mut(conn.0) else { return };
+        if c.put_off.is_empty() || c.queue.plain_bytes > CLIENT_PAUSE_BYTES / 2 {
+            return;
+        }
+        c.put_off_bytes = 0;
+        for data in std::mem::take(&mut c.put_off).into_iter().rev() {
+            self.inputs.push_front(Input::Received { conn, data });
+            self.received_at.push_front(self.awake_at);
+        }
     }
 
     /// Whether the inputs left may wait for the next drain: timers may not,
@@ -1888,6 +1935,8 @@ impl<M: Machine + StatsSource> Executor<M> {
             client,
             recvs: 0,
             queued_at: 0,
+            put_off: VecDeque::new(),
+            put_off_bytes: 0,
         };
         let id = ConnId(self.conns.insert(conn).ok_or_else(|| io::Error::other("connection table full"))?);
         if client {
@@ -2050,7 +2099,7 @@ impl<M: Machine + StatsSource> Executor<M> {
             return Ok(());
         }
         let was_empty = c.queue.is_empty();
-        match c.queue.push(data, bulk) {
+        match c.queue.push(data, bulk, c.client) {
             Pushed::Queued => {}
             Pushed::Dropped => {
                 // Bulk between engines that does not drain: dropped, the
@@ -2407,6 +2456,7 @@ impl<M: Machine + StatsSource> Executor<M> {
                         return Ok(());
                     }
                     self.mark_pump(conn);
+                    self.resume(conn);
                 } else if res == -libc::EAGAIN {
                     return self.wait_room(conn, fd, batch);
                 } else if res == -libc::EINTR {
@@ -2613,17 +2663,17 @@ mod tests {
         let mut q = SendQueue::default();
         let mut out = Vec::new();
         for b in [1u8, 2, 3] {
-            assert_eq!(q.push(vec![b; 4], true), Pushed::Queued);
+            assert_eq!(q.push(vec![b; 4], true, false), Pushed::Queued);
         }
-        assert_eq!(q.push(vec![9; 4], false), Pushed::Queued);
+        assert_eq!(q.push(vec![9; 4], false, false), Pushed::Queued);
         assert_eq!((q.bufs(), q.unsent()), (4, 16));
         // The control buffer first, then bulk in order, within the caps.
         assert_eq!(q.take(12, 8, &mut out), (12, 8));
         assert_eq!(firsts(&out), vec![9, 1, 2]);
         // In flight: a new control buffer passes the bulk still queued
         // (3), not the bytes already taken.
-        assert_eq!(q.push(vec![4; 4], true), Pushed::Queued);
-        assert_eq!(q.push(vec![8; 4], false), Pushed::Queued);
+        assert_eq!(q.push(vec![4; 4], true, false), Pushed::Queued);
+        assert_eq!(q.push(vec![8; 4], false, false), Pushed::Queued);
         q.sent(12, 8);
         assert_eq!(q.unsent(), 12);
         out.clear();
@@ -2634,12 +2684,12 @@ mod tests {
         assert_eq!(q.unsent(), 0);
         // The buffer cap counts both lanes; a big control buffer still
         // goes alone and leaves no byte room for bulk.
-        q.push(vec![5; 50], false);
-        q.push(vec![6; 1], true);
+        q.push(vec![5; 50], false, false);
+        q.push(vec![6; 1], true, false);
         out.clear();
         assert_eq!(q.take(10, 8, &mut out), (50, 0));
         out.clear();
-        q.push(vec![7; 1], false);
+        q.push(vec![7; 1], false, false);
         assert_eq!(q.take(100, 1, &mut out), (1, 0), "one buffer: the control one");
         assert_eq!(firsts(&out), vec![7]);
         assert_eq!(q.bufs(), 1, "the bulk buffer waits");
@@ -2654,25 +2704,31 @@ mod tests {
     fn bulk_past_the_cap_is_dropped_and_control_still_flows() {
         let mut q = SendQueue::default();
         let half = SEND_QUEUE_MAX / 2;
-        assert_eq!(q.push(vec![1; half], true), Pushed::Queued);
-        assert_eq!(q.push(vec![2; half], true), Pushed::Queued);
-        assert_eq!(q.push(vec![3; 1], true), Pushed::Dropped);
-        assert_eq!(q.push(vec![4; 100], false), Pushed::Queued, "control queues past full bulk");
+        assert_eq!(q.push(vec![1; half], true, false), Pushed::Queued);
+        assert_eq!(q.push(vec![2; half], true, false), Pushed::Queued);
+        assert_eq!(q.push(vec![3; 1], true, false), Pushed::Dropped);
+        assert_eq!(q.push(vec![4; 100], false, false), Pushed::Queued, "control queues past full bulk");
         assert_eq!(q.unsent(), SEND_QUEUE_MAX + 100);
         let mut out = Vec::new();
         assert_eq!(q.take(1, 8, &mut out), (100, 0));
         assert_eq!(firsts(&out), vec![4]);
         q.sent(100, 0);
         // Still full of bulk: more bulk is dropped, until some goes out.
-        assert_eq!(q.push(vec![5; 1], true), Pushed::Dropped);
+        assert_eq!(q.push(vec![5; 1], true, false), Pushed::Dropped);
         out.clear();
         assert_eq!(q.take(1, 8, &mut out), (half, half));
         q.sent(half, half);
-        assert_eq!(q.push(vec![6; 1], true), Pushed::Queued);
+        assert_eq!(q.push(vec![6; 1], true, false), Pushed::Queued);
         // Control bytes alone past the cap: too slow.
         let mut q = SendQueue::default();
-        assert_eq!(q.push(vec![1; SEND_QUEUE_MAX], false), Pushed::Queued);
-        assert_eq!(q.push(vec![2; 1], false), Pushed::Full);
+        assert_eq!(q.push(vec![1; SEND_QUEUE_MAX], false, false), Pushed::Queued);
+        assert_eq!(q.push(vec![2; 1], false, false), Pushed::Full);
+        // A client asked for them: however many one push brings, it is too
+        // slow only for what waited before.
+        let mut q = SendQueue::default();
+        assert_eq!(q.push(vec![1; CLIENT_SEND_MAX + 1], false, true), Pushed::Queued);
+        assert_eq!(q.push(vec![2; 1], false, true), Pushed::Full);
+        assert_eq!(q.unsent(), CLIENT_SEND_MAX + 1, "what is refused does not count");
     }
 
     /// The counter moves with allocations (only with `alloc-count`, which
@@ -3148,6 +3204,131 @@ mod tests {
         assert!(!timed_out, "the connection never closed");
         assert!(same.expect("read"), "bytes lost or out of order");
         assert!(waited >= 1, "the socket never filled");
+    }
+
+    /// Answers every byte received with `ANSWER_BYTES` of that byte, those of
+    /// one receive in one buffer; exits when the connection closes (or after
+    /// 20 s).
+    struct Answers {
+        asked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        timed_out: bool,
+        exit: bool,
+    }
+
+    const ANSWER_BYTES: usize = 3 << 20;
+
+    impl Machine for Answers {
+        fn handle(&mut self, now: Mono, _wall_ms: u64, input: Input, out: &mut Vec<Output>) {
+            match input {
+                Input::Start => out.push(Output::SetTimer { token: Token { tag: 6, group: 0, seq: 1 }, at: now.plus_ms(20_000) }),
+                Input::Received { conn, data } => {
+                    self.asked.fetch_add(data.len(), std::sync::atomic::Ordering::SeqCst);
+                    let mut answers = Vec::with_capacity(data.len() * ANSWER_BYTES);
+                    for b in data {
+                        answers.resize(answers.len() + ANSWER_BYTES, b);
+                    }
+                    out.push(Output::Send { conn, data: answers });
+                }
+                Input::Closed { .. } => self.exit = true,
+                Input::Timer { .. } => {
+                    self.timed_out = true;
+                    self.exit = true;
+                }
+                _ => {}
+            }
+        }
+
+        fn should_exit(&self) -> bool {
+            self.exit
+        }
+    }
+
+    impl StatsSource for Answers {
+        fn stats_lines(&mut self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    /// Runs `Answers` against `client`, given the connection and the count
+    /// of bytes asked so far; what it returned, and whether the time ran out.
+    fn answered<T: Send + 'static>(name: &str, client: impl FnOnce(std::net::TcpStream, &std::sync::atomic::AtomicUsize) -> T + Send + 'static) -> (T, bool) {
+        let dir = std::env::temp_dir().join(format!("plinth-runtime-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let machine = Answers { asked: asked.clone(), timed_out: false, exit: false };
+        let mut exec = Executor::new(machine, &dir, &[(Listener::Client, "127.0.0.1:0".to_string())], [0, 0], RecvRingSize::SMALL, 0, usize::MAX).expect("executor");
+        let addr = exec.listeners[0].1.local_addr().expect("bound");
+        let client = std::thread::spawn(move || client(std::net::TcpStream::connect(addr).expect("connect"), &asked));
+        exec.run().expect("run");
+        let timed_out = exec.machine.timed_out;
+        drop(exec);
+        let got = client.join().expect("client thread");
+        let _ = std::fs::remove_dir_all(&dir);
+        (got, timed_out)
+    }
+
+    /// The answers to `asks`, whole and in order.
+    fn read_answers(s: &mut std::net::TcpStream, asks: &[u8]) -> std::io::Result<bool> {
+        use std::io::Read as _;
+        let mut back = vec![0u8; ANSWER_BYTES];
+        for a in asks {
+            s.read_exact(&mut back)?;
+            if back.iter().any(|b| b != a) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// One receive full of requests whose answers together pass
+    /// `SEND_QUEUE_MAX`: a client that reads gets them all.
+    #[test]
+    fn a_burst_of_large_answers_does_not_close_a_client_that_reads() {
+        use std::io::Write as _;
+        let asks: Vec<u8> = (1..=(SEND_QUEUE_MAX / ANSWER_BYTES + 2) as u8).collect();
+        let (got, timed_out) = answered("burst", move |mut s, _| {
+            s.write_all(&asks)?;
+            read_answers(&mut s, &asks)
+        });
+        assert!(!timed_out, "the connection never closed");
+        assert!(got.expect("closed before its answers were read"), "answers lost or out of order");
+    }
+
+    /// A client that goes on asking while it does not read: its requests wait
+    /// until it reads, then they are answered in their order.
+    #[test]
+    fn a_client_that_asks_faster_than_it_reads_waits() {
+        use std::io::Write as _;
+        let asks: Vec<u8> = (1..=60).collect();
+        let (got, timed_out) = answered("faster", move |mut s, asked| {
+            s.set_nodelay(true)?;
+            for a in &asks {
+                s.write_all(&[*a])?;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let before = asked.load(std::sync::atomic::Ordering::SeqCst);
+            read_answers(&mut s, &asks).map(|same| (same, before))
+        });
+        assert!(!timed_out, "the connection never closed");
+        let (same, before) = got.expect("closed before its answers were read");
+        assert!(same, "answers lost or out of order");
+        // `CLIENT_PAUSE_BYTES`, what the sockets hold, and a receive or two.
+        assert!(before < 20, "{before} of 60 requests taken in while nothing was read");
+    }
+
+    /// A client that sends without end and reads nothing is closed.
+    #[test]
+    fn a_client_that_never_reads_is_closed() {
+        use std::io::Write as _;
+        let (sent, timed_out) = answered("never", move |mut s, _| {
+            s.write_all(&[1; 8]).expect("the first requests");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let more = vec![2u8; 1 << 20];
+            (0..64).find(|_| s.write_all(&more).is_err())
+        });
+        assert!(!timed_out, "the connection never closed");
+        assert!(sent.is_some(), "64 MiB of requests taken in");
     }
 
     /// A connection closed while its frames fill the socket (a reader that
