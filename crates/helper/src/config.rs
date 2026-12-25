@@ -316,7 +316,8 @@ pub struct PlannerConfig {
     /// planner also ends a vshard move of others that got no further for this
     /// long: its mover is gone.
     pub lock_ttl_ms: u64,
-    /// Longest wait for one admin step of the planner.
+    /// Longest wait for one admin step of the planner, and for one engine's
+    /// answer to it (the others are asked meanwhile).
     pub step_timeout_ms: u64,
     /// A group whose state passes this many MiB gives a vshard to a group
     /// with room, or to a new group (a new

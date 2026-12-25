@@ -432,6 +432,37 @@ mod tests {
         Some((g, MapEpoch(e)))
     }
 
+    /// A voter of both groups does not answer, though its helper is registered
+    /// still. The vshard is frozen for the moment that its move takes.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_voter_does_not_keep_a_moving_vshard_frozen() {
+        let mut m = mover();
+        m.step_timeout = Duration::from_secs(60);
+        m.assign(&[V], A).await.unwrap();
+        m.cluster.silent.push(NodeId(1));
+        m.cluster.voters.insert(B, vec![NodeId(1), NodeId(3), NodeId(4)]);
+        let began = Instant::now();
+        assert_eq!(m.move_vshard(V, B).await, Ok(Outcome::Moved(MapEpoch(2))));
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+    }
+
+    /// The leader that exported the base is the one that died: no other has
+    /// that base, so the move is undone at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_vshard_whose_leader_dies_while_it_is_frozen_goes_back_at_once() {
+        let mut m = mover();
+        m.step_timeout = Duration::from_secs(60);
+        m.assign(&[V], A).await.unwrap();
+        m.cluster.silent.push(NodeId(1));
+        let base = cluster::fake::export_object(&format!("{}b", export_key(B, U, 2)));
+        let delta = Admin::ExportLive { group: A, unit: U, epoch: 2, base: Some(base) };
+        m.cluster.says.push((delta, "this leader holds no open base of that unit".into()));
+        let began = Instant::now();
+        assert_eq!(m.move_vshard(V, B).await, Ok(Outcome::Aborted(MapEpoch(2))));
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        assert_eq!(map_of(&m).await, entry(A, 2));
+    }
+
     #[tokio::test]
     async fn assign_then_repeat() {
         let m = mover();

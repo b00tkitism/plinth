@@ -9,6 +9,7 @@ use plinth_core::cmd::ObjectRef;
 use plinth_core::control::{Admin, GroupStatus};
 use plinth_core::{DcId, GroupId, MoveUnit, NodeId};
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
@@ -154,48 +155,106 @@ impl Cluster for HelperCluster {
 /// Pause between rounds over a group's voters.
 pub(crate) const ROUND_PAUSE: Duration = Duration::from_millis(200);
 
+/// How long one voter is waited for alone. A group's leader does most steps in
+/// a few milliseconds, and the others refuse at once.
+const SILENT_AFTER: Duration = Duration::from_millis(500);
+
+/// The calls to a group's voters that have no answer yet.
+struct Open<F> {
+    calls: Vec<(NodeId, Pin<Box<F>>)>,
+    /// The last refusal.
+    refusal: String,
+}
+
+impl<T, F: Future<Output = Result<T, String>>> Open<F> {
+    fn has(&self, node: NodeId) -> bool {
+        self.calls.iter().any(|(n, _)| *n == node)
+    }
+
+    /// The first answer that is no refusal; none once `enough` are answered.
+    async fn first(&mut self, enough: impl Fn(&Self) -> bool) -> Option<T> {
+        std::future::poll_fn(|cx| {
+            let mut done = None;
+            let refusal = &mut self.refusal;
+            self.calls.retain_mut(|(node, call)| match call.as_mut().poll(cx) {
+                Poll::Pending => true,
+                Poll::Ready(Ok(answer)) => {
+                    done = Some(answer);
+                    false
+                }
+                Poll::Ready(Err(e)) => {
+                    *refusal = format!("node {}: {e}", node.0);
+                    false
+                }
+            });
+            match done.is_some() || enough(self) {
+                true => Poll::Ready(done),
+                false => Poll::Pending,
+            }
+        })
+        .await
+    }
+}
+
+/// Ask for `admin` what only the leader of a group gives. Its `voters` are
+/// asked one after another, over and over until `deadline` (or for `rounds`),
+/// as the others refuse at once. One that does not answer soon may have died,
+/// or lead and need long: its call goes on, and the next ones are asked beside
+/// it. So a step may reach two leaders, one after the other, as after any lost
+/// answer. In the end those who still have a call are waited for.
+async fn of_leader<T, F: Future<Output = Result<T, String>>>(
+    voters: impl Fn() -> Vec<NodeId>,
+    admin: &Admin,
+    rounds: u32,
+    deadline: Instant,
+    call: impl Fn(NodeId) -> F,
+) -> Result<T, String> {
+    let mut open = Open { calls: vec![], refusal: format!("group {} has no voters", admin.group().0) };
+    let mut round = 0;
+    loop {
+        for node in voters() {
+            if open.has(node) {
+                continue;
+            }
+            open.calls.push((node, Box::pin(call(node))));
+            if let Ok(Some(answer)) = tokio::time::timeout(SILENT_AFTER, open.first(|o| !o.has(node))).await {
+                return Ok(answer);
+            }
+        }
+        round += 1;
+        let last = Instant::now() + ROUND_PAUSE > deadline || (round >= rounds && open.calls.is_empty());
+        let answer = match last {
+            true => open.first(|o| o.calls.is_empty()).await,
+            false => tokio::time::timeout(ROUND_PAUSE, open.first(|_| false)).await.unwrap_or(None),
+        };
+        match answer {
+            Some(answer) => return Ok(answer),
+            None if last => return Err(format!("{admin:?} not done: {}", open.refusal)),
+            None => {}
+        }
+    }
+}
+
 /// Run a log step on whichever voter of `group` is leader, retrying over
-/// all voters until one accepts or `deadline` passes. Steps must be
-/// idempotent in the engine: a repeat of a committed step succeeds. The
+/// all voters until one accepts or `deadline` passes ([`of_leader`]). Steps
+/// must be idempotent in the engine: a repeat of a committed step succeeds. The
 /// steps that end a move follow a group that was restored
 /// (`Admin::for_group`).
 pub async fn step<C: Cluster>(c: &C, group: GroupId, admin: &Admin, deadline: Instant) -> Result<(), String> {
-    let mut last = format!("group {} has no voters", group.0);
-    loop {
-        let group = c.restored_as(group);
-        let admin = &admin.clone().for_group(group);
-        for node in c.voters(group) {
-            match c.step_on(node, admin.clone()).await {
-                Ok(()) => return Ok(()),
-                Err(e) => last = format!("node {}: {e}", node.0),
-            }
-        }
-        if Instant::now() + ROUND_PAUSE > deadline {
-            return Err(format!("{admin:?} not done: {last}"));
-        }
-        tokio::time::sleep(ROUND_PAUSE).await;
-    }
+    let voters = || c.voters(c.restored_as(group));
+    of_leader(voters, admin, u32::MAX, deadline, |node| c.step_on(node, admin.clone().for_group(c.restored_as(group)))).await
 }
 
 /// Run `admin` on the leader among `nodes` until it is done (`None`), refused
 /// with one of the texts `refusals` (its place there), or the deadline.
 pub(crate) async fn ask<C: Cluster>(c: &C, nodes: &[NodeId], admin: &Admin, refusals: &[&str], deadline: Instant) -> Result<Option<usize>, String> {
-    loop {
-        let mut last = "no voters".to_string();
-        for node in nodes {
-            match c.step_on(*node, admin.clone()).await {
-                Ok(()) => return Ok(None),
-                Err(e) => match refusals.iter().position(|r| e.contains(r)) {
-                    Some(at) => return Ok(Some(at)),
-                    None => last = format!("node {}: {e}", node.0),
-                },
-            }
+    let call = |node| async move {
+        match c.step_on(node, admin.clone()).await {
+            Ok(()) => Ok(None),
+            Err(e) => refusals.iter().position(|r| e.contains(r)).map(Some).ok_or(e),
         }
-        if Instant::now() + ROUND_PAUSE > deadline {
-            return Err(format!("{admin:?} not done: {last}"));
-        }
-        tokio::time::sleep(ROUND_PAUSE).await;
-    }
+    };
+    of_leader(|| nodes.to_vec(), admin, u32::MAX, deadline, call).await
 }
 
 /// Wait until `group`, which serves `unit` at `epoch`, has it for good
@@ -261,29 +320,25 @@ pub(crate) async fn let_go<C: Cluster>(c: &C, group: GroupId, unit: MoveUnit, ho
 /// dropped connection to the leader that exported the base).
 const DELTA_ROUNDS: u32 = 2;
 
+/// How a leader refuses a delta if it did not export the base.
+const NO_BASE: &str = "holds no open base";
+
 /// Run the export step `admin` on `group`'s leader, like [`step`]. Only the
 /// leader that exported a live move's base exports its delta, so
 /// a delta fails if the leader changed in between, and waiting for a new
-/// leader cannot help: a delta is tried for `DELTA_ROUNDS` rounds only,
+/// leader cannot help: a delta is tried for `DELTA_ROUNDS` rounds only, or
+/// until the new leader says so while the old one does not answer,
 /// and the mover aborts at once instead of holding the vshard frozen for
 /// the whole step deadline.
 pub async fn export<C: Cluster>(c: &C, group: GroupId, admin: &Admin, key: &str, deadline: Instant) -> Result<ObjectRef, String> {
-    let delta = matches!(admin, Admin::ExportLive { base: Some(_), .. });
-    let mut last = format!("group {} has no voters", group.0);
-    let mut rounds = 0;
-    loop {
-        for node in c.voters(group) {
-            match c.export_on(node, admin.clone(), key.to_string()).await {
-                Ok(o) => return Ok(o),
-                Err(e) => last = format!("node {}: {e}", node.0),
-            }
+    let rounds = if matches!(admin, Admin::ExportLive { base: Some(_), .. }) { DELTA_ROUNDS } else { u32::MAX };
+    let call = |node| async move {
+        match c.export_on(node, admin.clone(), key.to_string()).await {
+            Err(e) if e.contains(NO_BASE) => Ok(Err(format!("{admin:?} not done: node {}: {e}", node.0))),
+            other => other.map(Ok),
         }
-        rounds += 1;
-        if Instant::now() + ROUND_PAUSE > deadline || (delta && rounds >= DELTA_ROUNDS) {
-            return Err(format!("{admin:?} not done: {last}"));
-        }
-        tokio::time::sleep(ROUND_PAUSE).await;
-    }
+    };
+    of_leader(|| c.voters(group), admin, rounds, deadline, call).await?
 }
 
 /// Run a per-node step (e.g. `CreateGroup`) on every listed node.
@@ -343,6 +398,8 @@ pub(crate) mod fake {
         pub says: Vec<(Admin, String)>,
         /// Engines without a helper: every step on one fails.
         pub gone: Vec<NodeId>,
+        /// Engines that do not answer: a call to one fails after a minute.
+        pub silent: Vec<NodeId>,
         /// What else happens while a base is stored.
         pub meanwhile: Option<Box<dyn Fn() + Send + Sync>>,
     }
@@ -357,6 +414,10 @@ pub(crate) mod fake {
         async fn step_on(&self, node: NodeId, admin: Admin) -> Result<(), String> {
             if self.gone.contains(&node) {
                 return Err(format!("no helper registered for node {}", node.0));
+            }
+            if self.silent.contains(&node) {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                return Err("no answer".into());
             }
             if lock(&self.refuse).contains(&admin) {
                 return Err("refused".into());
@@ -466,6 +527,58 @@ mod tests {
         lock(&c.refuse).push(a.clone());
         assert!(step(&c, GroupId(1), &a, Instant::now()).await.is_err());
         assert!(step(&c, GroupId(9), &a, Instant::now()).await.unwrap_err().contains("not done"));
+    }
+
+    /// Node 3 leads and needs long for the step: it is asked once, and its answer
+    /// counts, also past the deadline. So does that of node 1, which never comes.
+    #[tokio::test(start_paused = true)]
+    async fn a_leader_that_needs_long_is_waited_for() {
+        let a = Admin::Freeze { group: GroupId(1), unit: V, epoch: 1 };
+        for (limit, leader_is_up) in [(60, true), (0, true), (60, false), (0, false)] {
+            let asked = std::sync::Mutex::new(vec![]);
+            let call = |node: NodeId| {
+                lock(&asked).push(node.0);
+                async move {
+                    match node.0 {
+                        3 if leader_is_up => tokio::time::sleep(Duration::from_secs(5)).await,
+                        2 => return Err("not leader".to_string()),
+                        _ => {
+                            tokio::time::sleep(Duration::from_secs(70)).await;
+                            return Err("no answer".into());
+                        }
+                    }
+                    Ok(node)
+                }
+            };
+            let began = Instant::now();
+            let voters = || [1, 2, 3].map(NodeId).to_vec();
+            let done = of_leader(voters, &a, u32::MAX, began + Duration::from_secs(limit), call).await;
+            let took = began.elapsed().as_secs();
+            match leader_is_up {
+                true => assert_eq!((done, took), (Ok(NodeId(3)), 5)),
+                false => assert!(done.unwrap_err().ends_with("no answer") && took == 70, "{took}"),
+            }
+            let times = |n| lock(&asked).iter().filter(|a| **a == n).count();
+            assert_eq!((times(1), times(3)), (1, 1), "each has its call already");
+            assert_eq!(times(2) > 1, limit > 0, "it may lead by now");
+        }
+    }
+
+    /// Node 1 led and died. Those it leaves refuse until they have a leader.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_does_not_wait_for_a_dead_leader() {
+        let mut c = cluster();
+        c.silent = vec![NodeId(1)];
+        lock(&c.leader).insert(GroupId(1), NodeId(1));
+        let a = Admin::Freeze { group: GroupId(1), unit: V, epoch: 1 };
+        let began = Instant::now();
+        let elected = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            lock(&c.leader).insert(GroupId(1), NodeId(2));
+        };
+        let (done, ()) = tokio::join!(step(&c, GroupId(1), &a, began + Duration::from_secs(60)), elected);
+        assert_eq!((done, c.steps()), (Ok(()), vec![a]));
+        assert!(began.elapsed() < Duration::from_secs(4), "{:?}", began.elapsed());
     }
 
     /// The target of an undone move is not waited for once none of its voters

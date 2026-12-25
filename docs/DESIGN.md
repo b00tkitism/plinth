@@ -1495,7 +1495,11 @@ mover changes nothing. An export still being written for a given-up move
 refuses the next move's, which asks again: the old file may lack writes the
 unit took between the two. The source's helper answers a repeated export step
 with the object it stored until the move ends there or its engine leads the
-group no longer; then it forgets it. An export stays in S3 as long as a kept snapshot of
+group no longer; then it forgets it. Each step is asked of the group's voters
+one after another, as all but the leader refuse at once. One that does not
+answer within half a second may be dead: its call goes on, and the next voters
+are asked beside it, so it does not keep the vshard frozen. An export stays in S3
+as long as a kept snapshot of
 the importing group may be older than its import (see the snapshots' deletion):
 a member that starts there replays the import. A new mover resolves a crashed one from its intent key
 and `v`'s map key: `(A, e)` means abort, `(B, e+1)` means finish, `(A, e+1)`
