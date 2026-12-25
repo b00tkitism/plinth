@@ -1349,8 +1349,9 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         let mut due: BTreeMap<GroupId, Lost> = BTreeMap::new();
         if one {
             due.extend(self.detector.due(view, now_ms, self.cfg.restore_after_ms).into_iter().map(|(g, v)| (g, Lost { gone: vec![v], on: None })));
-            if let Some(n) = self.detector.held_back().filter(|_| self.may_alarm(now_ms)) {
-                log.push(format!("ALARM: {n} servers with groups of one voter are gone at once: none of these groups is restored by itself, as the servers have the newest writes; bring them back, or drain the engines that will not come back"));
+            let alarms = self.detector.alarms();
+            if !alarms.is_empty() && self.may_alarm(now_ms) {
+                log.extend(alarms);
             }
         }
         let (map, keys) = (&self.mover.map, &self.mover.keys);

@@ -658,7 +658,8 @@ impl Core {
     fn on_engine(&mut self, msg: FromEngine) -> Vec<Action> {
         match msg {
             // The link consumed the first hello; a repeat changes nothing.
-            FromEngine::Hello { .. } => vec![],
+            // Keep-alives are the link's too.
+            FromEngine::Hello { .. } | FromEngine::KeptAlive { .. } => vec![],
             FromEngine::Upload { group, object, path, sum } => self.on_upload(group, object, path, sum),
             FromEngine::Fetch { request, group, object, key } => {
                 if self.fetching.contains_key(&request) {

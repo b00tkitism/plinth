@@ -424,10 +424,14 @@ A 1-voter group whose engine is gone is restored on another engine as a
 new group, from its newest snapshot in S3. The planner's detector finds it
 due once its voter's helper has been missing from etcd for `[planner]
 restore_after_ms` (10 min, longer than a reboot, since a restore gives up the
-writes after the snapshot; 0 turns restores off). So is a group that has given
-all its vshards away: it may still have to deliver what they sent, and until it
-says that it has (`Drained`), their new groups hold back what they send since.
-Only one with no vshard and nothing in S3 is left alone.
+writes after the snapshot; 0 turns restores off). The value is that of the
+voter's helper, which records it (`fences/<node>`, "Self-fence"), not the
+planner's. Without a record the old engine may serve for ever: its groups are
+not restored by themselves, and the planner says so once a minute (`ALARM: the
+engines [N] have groups of one voter and lost their helpers`). A group that has
+given all its vshards away is due too: it may still have to deliver what they
+sent, and until it says that it has (`Drained`), their new groups hold back what
+they send since. Only one with no vshard and nothing in S3 is left alone.
 
 Servers that are gone together are in their boot after a power cut, or cut
 off, with all their data. So while more than max(1, a tenth) of the servers
@@ -635,6 +639,16 @@ engine thus stays fenced, or fences, until a keep-alive arrives in a
 later normal tick. The helper refuses `restore_after_ms` below
 20 s (but 0), so R/4 is above the 10 s lease's renewal period. Engines of
 3-voter groups never fence.
+
+R is one value on both sides, though every helper has its own and an operator
+changes them one after another. The helper records its R in etcd without a
+lease (`fences/<node>`), and the detector waits for the recorded one. The record
+is never shorter than what the engine keeps to (`fence`). A longer R is recorded
+before the helper registers, so before the engine hears of it; with 0 the record
+goes. A shorter one, or the first, is recorded once the engine answered a
+`KeepAlive` that names it (`KeptAlive`): until then it keeps to the last
+helper's. A helper with restores off sends `KeepAlive { silence_ms: 0 }`, or an
+engine that had another one before would fence itself again and again.
 
 While fenced, a disk read or a unit load that finishes can still propose
 its write. A lone voter commits it, but the reply waits until the fence
@@ -845,6 +859,9 @@ operator writes what is missing:
   `to=<G2>;node=N;gone=<old voter>;at=0;end=<snapshot>,0`, and
   `groups/<G2>` last. The planner then finishes that restore again: G2 runs, and
   gets every vshard the copy still gives G.
+
+With any copy restart the helpers after that, one by one: each writes its
+addresses and its time without a helper (`fences/<node>`, "Self-fence") again.
 
 An id is used once. The planner takes the next one by count from etcd, and
 etcd may have lost that count. Objects in S3 are named by group and log index,

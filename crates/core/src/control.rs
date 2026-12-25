@@ -503,6 +503,13 @@ pub enum FromEngine {
         /// This process.
         node: NodeId,
     },
+    /// Answer of a 1-voter engine to each `ToEngine::KeepAlive`: from now on
+    /// it fences itself after that silence, no longer after one it was told
+    /// before.
+    KeptAlive {
+        /// From the keep-alive.
+        silence_ms: u64,
+    },
     /// A closed file is ready to upload.
     Upload {
         /// Group.

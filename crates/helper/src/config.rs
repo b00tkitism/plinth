@@ -307,10 +307,11 @@ pub struct PlannerConfig {
     /// Voters of each group it creates: the engines' `voters`, 1 or 3
     /// (default). The engines refuse a group of another size.
     pub voters: Voters,
-    /// With `voters = 1`: restore a group on another engine once its voter's
-    /// helper has been missing from etcd this long. That gives up the writes
-    /// since its last snapshot, so it is longer than a server's reboot. 0 =
-    /// never.
+    /// With `voters = 1`: restore the groups of this helper's engine on others
+    /// once this helper has been missing from etcd this long; the engine fences
+    /// itself in time. That gives up the writes since the last snapshots, so it
+    /// is longer than a server's reboot. 0 = never; nor does this helper's
+    /// planner then look for groups to restore.
     pub restore_after_ms: u64,
     /// With `voters = 3`: make the copies of an engine again on others once
     /// it did not answer for this long. 0 = never.

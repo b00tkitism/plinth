@@ -413,6 +413,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 
     fn on_from_engine(&mut self, i: usize, msg: FromEngine) {
         match msg {
+            // It answers keep-alives, which are not simulated.
+            FromEngine::KeptAlive { .. } => {}
             FromEngine::Hello { .. } => {
                 self.helpers[i].ready = true;
                 // Its own DC only, as the real helper: no other DC's map,

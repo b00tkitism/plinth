@@ -459,6 +459,10 @@ impl Wire for FromEngine {
                 put_slice(out, files);
                 more.encode(out);
             }
+            FromEngine::KeptAlive { silence_ms } => {
+                put_tag(out, 12);
+                silence_ms.encode(out);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
@@ -516,6 +520,7 @@ impl Wire for FromEngine {
                 files: r.vec("FromEngine.kept", usize::MAX)?,
                 more: r.bool()?,
             }),
+            12 => Ok(FromEngine::KeptAlive { silence_ms: r.u64()? }),
             tag => Err(DecodeError::BadTag { what: "FromEngine", tag }),
         }
     }
@@ -746,6 +751,8 @@ mod tests {
         }
         let keep = ToEngine::KeepAlive { silence_ms: 15_000 };
         assert_eq!(from_bytes::<ToEngine>(&to_bytes(&keep)), Ok(keep));
+        let kept = FromEngine::KeptAlive { silence_ms: 15_000 };
+        assert_eq!(from_bytes::<FromEngine>(&to_bytes(&kept)), Ok(kept));
     }
 
     #[test]

@@ -75,12 +75,17 @@ pub struct Detector {
     many_at: Option<u64>,
     /// So many are, and a group waits longer than its time for that.
     held_back: Option<usize>,
+    /// Engines that are gone and may serve their groups for ever.
+    unfenced: BTreeSet<NodeId>,
 }
 
 impl Detector {
-    /// The 1-voter groups of `view` whose voter has been missing for at
-    /// least `after_ms` at `now_ms`, with that voter. A voter seen again,
-    /// a group that changed voter or left the view, starts over. A group
+    /// The 1-voter groups of `view` whose voter's helper has been missing at
+    /// `now_ms` for as long as it had recorded (`ClusterView::fenced_after`),
+    /// with that voter: its engine serves none of them any more. Without a
+    /// record it may for ever: no group of it is due, and after `after_ms` the
+    /// operator is told (`alarms`). A voter seen again, a group that changed
+    /// voter or left the view, starts over. A group
     /// that owns no vshard is due too: what those it had sent may still wait
     /// in its queues, and until that is delivered their new groups hold back
     /// all they send since (`Drained`).
@@ -96,16 +101,22 @@ impl Detector {
         if many.is_some() {
             self.many_at = Some(now_ms);
         }
-        let few_for_long = self.many_at.is_none_or(|at| now_ms.saturating_sub(at) >= after_ms);
         self.held_back = None;
+        self.unfenced.clear();
         self.missing_since.retain(|g, (v, _)| lone_missing.get(g) == Some(v));
         self.empty.retain(|g| lone_missing.contains_key(g) && !owns_any(view, *g));
         let mut due = Vec::new();
         for (g, v) in lone_missing {
             let (_, since) = *self.missing_since.entry(g).or_insert((v, now_ms));
-            if now_ms.saturating_sub(since) < after_ms || self.empty.contains(&g) {
+            let fenced_after = view.fenced_after(v);
+            if now_ms.saturating_sub(since) < fenced_after.unwrap_or(after_ms) || self.empty.contains(&g) {
                 continue;
             }
+            let Some(after) = fenced_after else {
+                self.unfenced.insert(v);
+                continue;
+            };
+            let few_for_long = self.many_at.is_none_or(|at| now_ms.saturating_sub(at) >= after);
             match few_for_long || view.drained(v) {
                 true => due.push((g, v)),
                 false => self.held_back = many,
@@ -114,10 +125,19 @@ impl Detector {
         due
     }
 
-    /// So many servers are gone at once that groups which would be due now are
-    /// not.
-    pub fn held_back(&self) -> Option<usize> {
-        self.held_back
+    /// Why groups that lost their voter are not due, if an operator has to see
+    /// to them.
+    pub fn alarms(&self) -> Vec<String> {
+        let many = self.held_back.map(|n| {
+            format!("ALARM: {n} servers with groups of one voter are gone at once: none of these groups is restored by itself, as the servers have the newest writes; bring them back, or drain the engines that will not come back")
+        });
+        let unfenced = (!self.unfenced.is_empty()).then(|| {
+            format!(
+                "ALARM: the engines [{}] have groups of one voter and lost their helpers, but may still serve them (restore_after_ms was 0 there): none of these groups is restored by itself; bring the engines back, or stop them for good and ask for the rescue of each group",
+                join_nodes(&self.unfenced.iter().copied().collect::<Vec<_>>())
+            )
+        });
+        many.into_iter().chain(unfenced).collect()
     }
 
     /// `group` owns no vshard and has nothing in S3 to start it from: it is not
@@ -760,9 +780,17 @@ mod tests {
             v.groups.insert(dc1(*g), GroupMembers { voters: voters.iter().map(|n| NodeId(*n)).collect(), learners: vec![], restored: None });
             v.map.insert(VShardId(*g as u16), (dc1(*g), MapEpoch(1)));
         }
+        let voters = groups.iter().flat_map(|(_, voters)| voters.iter());
+        v.fences = voters.map(|n| (NodeId(*n), "10".into())).collect();
         for n in helpers {
             v.helpers.insert(NodeId(*n), format!("h{n}:1"));
         }
+        v
+    }
+
+    /// `v`, with this time recorded for every voter.
+    fn fenced_after(mut v: ClusterView, ms: u64) -> ClusterView {
+        v.fences.values_mut().for_each(|f| *f = ms.to_string());
         v
     }
 
@@ -786,6 +814,7 @@ mod tests {
     #[test]
     fn a_lone_voter_missing_for_the_timeout_makes_its_group_due() {
         let mut d = Detector::default();
+        let view = |groups: &[(u64, &[u64])], helpers: &[u64]| fenced_after(view(groups, helpers), 30_000);
         let all = view(&[(1, &[1]), (2, &[2]), (3, &[1, 2, 3])], &[1, 2, 3]);
         assert!(d.due(&all, 0, 30_000).is_empty());
         let gone = view(&[(1, &[1]), (2, &[2]), (3, &[1, 2, 3])], &[2, 3]);
@@ -812,7 +841,7 @@ mod tests {
             let fenced_by = fence.fresh_ms + fence.silence_ms + KEEPALIVE_MS;
             assert!(fenced_by + r / 8 <= r, "R = {r}: fenced by {fenced_by}");
             let mut d = Detector::default();
-            let gone = view(&[(1, &[1])], &[2]);
+            let gone = fenced_after(view(&[(1, &[1])], &[2]), r);
             for t in (0..r).step_by(250) {
                 assert!(d.due(&gone, t, r).is_empty(), "R = {r}: due at {t}");
             }
@@ -1377,6 +1406,7 @@ mod tests {
             v.map.insert(VShardId(n as u16), (dc1(n), MapEpoch(1)));
             v.peers.insert(NodeId(n), format!("server{}:{n}", n.div_ceil(engines)));
             v.helpers.insert(NodeId(n), format!("server{}:h{n}", n.div_ceil(engines)));
+            v.fences.insert(NodeId(n), "10".into());
             c.snapshots.insert(dc1(n), LogIndex(40));
             lock(&c.leader).insert(dc1(5 * engines + n), NodeId(1));
         }
@@ -1445,6 +1475,42 @@ mod tests {
         tx.send_modify(|v| drop(Arc::make_mut(v).drains.insert(NodeId(5), String::new())));
         d.round(100_025).await.unwrap();
         assert_eq!(restored_groups(&d).await, [dc1(3)]);
+    }
+
+    /// A group waits as long as the helper of its voter recorded: the engine
+    /// fences itself in time for that. The planner's own time may be another one.
+    #[tokio::test]
+    async fn a_group_waits_as_long_as_its_voters_helper_recorded() {
+        let (mut d, tx) = five_servers(1).await;
+        only_missing(&tx, &[5]);
+        tx.send_modify(|v| drop(Arc::make_mut(v).fences.insert(NodeId(5), "40".into())));
+        for now in [100_000, 100_010, 100_039] {
+            d.round(now).await.unwrap();
+            assert!(restored_groups(&d).await.is_empty(), "its engine may still serve at {now}");
+        }
+        d.round(100_040).await.unwrap();
+        assert_eq!(restored_groups(&d).await, [dc1(5)]);
+    }
+
+    /// The helper of an engine runs without restores, or never heard that the
+    /// engine fences itself: it may serve for ever, and an operator is told.
+    #[tokio::test]
+    async fn a_group_whose_engine_may_serve_for_ever_is_not_restored() {
+        for recorded in [Some("0"), None] {
+            let (mut d, tx) = five_servers(1).await;
+            only_missing(&tx, &[5]);
+            tx.send_modify(|v| {
+                let fences = &mut Arc::make_mut(v).fences;
+                fences.remove(&NodeId(5));
+                fences.extend(recorded.map(|r| (NodeId(5), r.to_string())));
+            });
+            assert_eq!(alarms(&d.round(100_000).await.unwrap()).len(), 0, "its helper may be back in time");
+            let lines = d.round(100_010).await.unwrap();
+            assert!(matches!(alarms(&lines)[..], [line] if line.contains("[5]") && line.contains("rescue")), "{lines:?}");
+            assert_eq!(alarms(&d.round(100_020).await.unwrap()).len(), 0, "said once a minute");
+            d.round(900_000).await.unwrap();
+            assert!(restored_groups(&d).await.is_empty(), "recorded {recorded:?}");
+        }
     }
 
     /// The engines of one server go with it: that is one server.
