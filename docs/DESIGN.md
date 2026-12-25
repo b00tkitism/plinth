@@ -86,6 +86,14 @@ randomised up to twice that. A batch is committed once two of the three
 members hold it (with one voter, once its own log write is done: see
 [One voter](#one-voter)).
 
+Frames for an engine whose link is down wait for it, up to 8 MiB a class.
+Those that only say what holds now do not: heartbeats, their answers, the
+order to lead now, and what an engine tells of its disk and clock. So a member
+that was away hears one heartbeat when it is back, not each one it missed. A
+member that lacks entries, and whose end of the log the leader does not know,
+is sent them again only once nothing came of them for an election timeout, not
+for every heartbeat it answers.
+
 **Followers do not apply**, unless the group asks for it (`SetFollowers`; a
 read replica always does). They store log entries and act only on
 configuration changes and trim records, reading just the tag byte of other

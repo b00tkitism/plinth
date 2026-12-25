@@ -11,7 +11,7 @@ use plinth_core::engine::CoreError;
 use plinth_core::io::{ConnId, Input, Listener, Machine, Token};
 use plinth_core::{DcId, GroupId, Key, LogIndex, MapEpoch, Mono, MoveUnit, NodeId, VShardId, VSHARDS};
 use plinth_kvtest::{key, Kv, KvItem, KvMode, KvOf, KvReply, KvRequest, Ram};
-use plinth_wire::{frame_into, from_bytes, to_bytes};
+use plinth_wire::{frame_into, from_bytes, to_bytes, FrameReader};
 use prost::Message as _;
 use raft::eraftpb::{Message as RaftMessage, MessageType};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2074,6 +2074,95 @@ fn a_member_back_for_a_moment_helps_to_elect_the_next_leader() {
     pass(&mut w, 700);
     stop(&mut w, l);
     assert!(w.run_until(1_500, |w| w.serving(back) || w.serving(stays)), "no leader: {}", w.describe());
+}
+
+/// The entries in the appends that the next step of `w` brings to node `i`.
+fn entries_arriving(w: &World, i: usize) -> usize {
+    let Some((to, Input::Received { data, .. })) = w.queue.front() else { return 0 };
+    if *to != i {
+        return 0;
+    }
+    let mut frames = FrameReader::new(usize::MAX);
+    frames.push(data);
+    let mut entries = 0;
+    while let Ok(Some(f)) = frames.next_frame() {
+        let raft = crate::framing::raft_in_place(&f).and_then(|(_, m)| RaftMessage::decode(m).ok());
+        entries += raft.filter(|m| m.get_msg_type() == MessageType::MsgAppend).map_or(0, |m| m.entries.len());
+    }
+    entries
+}
+
+fn commit_of(w: &World, i: usize) -> u64 {
+    w.nodes[i].group_status(GROUP).map_or(0, |s| s.commit.0)
+}
+
+fn write_50(w: &mut World, client: u64, key: Key) {
+    for id in 10..60 {
+        assert!(matches!(ask(w, client, id, send(key, id)), KvReply::Done { .. }));
+    }
+}
+
+/// Run `w` for `ms`; the entries that node `i` was sent.
+fn sent_in(w: &mut World, i: usize, ms: u64) -> usize {
+    let mut sent = 0;
+    w.run_until(ms, |w| {
+        sent += entries_arriving(w, i);
+        false
+    });
+    sent
+}
+
+/// A member that was away for ten seconds is sent what it lacks once, and
+/// not once for each heartbeat that it missed.
+#[test]
+fn a_member_that_was_away_is_sent_what_it_lacks_once() {
+    let (mut w, _helpers, l, client, key) = leased_cluster();
+    let (back, _) = others(l);
+    let addr = w.addrs[back].clone();
+    stop(&mut w, back);
+    write_50(&mut w, client, key);
+    pass(&mut w, 10_000);
+    w.dead.clear();
+    w.addrs[back] = addr;
+    restart_member(&mut w, back);
+    let sent = sent_in(&mut w, back, 10_000);
+    assert_eq!(commit_of(&w, back), commit_of(&w, l), "not caught up: {}", w.describe());
+    assert!((50..=55).contains(&sent), "it lacked 50 entries and was sent {sent}");
+}
+
+/// A cluster one of whose members was cut off for 50 writes, and the next
+/// step brings it all of them in one append: the world, the leader, that
+/// member.
+fn a_member_about_to_catch_up() -> (World, usize, usize) {
+    let (mut w, _helpers, l, client, key) = leased_cluster();
+    let (back, _) = others(l);
+    w.cut = Some(back);
+    write_50(&mut w, client, key);
+    w.cut = None;
+    assert!(w.run_until(5_000, |w| entries_arriving(w, back) >= 50), "sent nothing: {}", w.describe());
+    (w, l, back)
+}
+
+/// A member answers heartbeats while its disk still writes what it was sent:
+/// that is not sent again for each answer.
+#[test]
+fn a_member_that_writes_what_it_lacked_is_not_sent_it_again() {
+    let (mut w, l, back) = a_member_about_to_catch_up();
+    w.hold_syncs = Some((back, "log/"));
+    let mut sent = sent_in(&mut w, back, 250);
+    assert!(!w.held_syncs.is_empty(), "its disk was to be slow");
+    w.land_held_syncs();
+    sent += sent_in(&mut w, back, 1_000);
+    assert_eq!(commit_of(&w, back), commit_of(&w, l), "not caught up: {}", w.describe());
+    assert!((50..=55).contains(&sent), "it lacked 50 entries and was sent {sent}");
+}
+
+/// What it lacks was lost on the way: it is sent again soon.
+#[test]
+fn a_member_whose_entries_were_lost_is_sent_them_again() {
+    let (mut w, l, back) = a_member_about_to_catch_up();
+    w.queue.pop_front();
+    assert!(w.run_until(500, |w| commit_of(w, back) == commit_of(w, l)), "not caught up: {}", w.describe());
 }
 
 /// The close time of the group commit tests: far above anything else a

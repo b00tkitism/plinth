@@ -22,6 +22,7 @@ use crate::{answer_reply, error_reply, NodeEngine};
 use crate::leave::Past;
 use crate::logging::raft_logger;
 use crate::mirror::Mirror;
+use crate::probes::Probes;
 use crate::sink::{ClientRef, IoSink, Sink};
 use crate::space::{DiskWait, Disks, SLOW_MS};
 use crate::stats::{GroupStats, RamReport, Refusal};
@@ -468,6 +469,7 @@ pub(crate) struct Group<E: NodeEngine> {
     /// one came.
     vote_fence_ticks: usize,
     answered: Answered,
+    probes: Probes,
     /// When a leader that should not lead (its disk is full or slow, or it
     /// cannot load) may next try to hand over (`HAND_OVER_EVERY_MS`).
     next_hand_over: Mono,
@@ -549,6 +551,7 @@ impl<E: NodeEngine> Group<E> {
             stats: GroupStats::default(),
             vote_fence_ticks: 0,
             answered: Answered::default(),
+            probes: Probes::default(),
             next_hand_over: Mono(0),
             disk_wait: DiskWait::default(),
             own_files: OwnFiles::default(),
@@ -1450,6 +1453,10 @@ impl<E: NodeEngine> Group<E> {
         if let Store::Running(raw) = &mut self.store {
             let hand_on = removed_and_ahead(&raw.raft, &msg) && !lacks(raw, self.past) && !snapshot_waits(&self.waiting);
             let heartbeat = (msg.get_msg_type() == MessageType::MsgHeartbeat).then_some((msg.from, msg.term));
+            if msg.get_msg_type() == MessageType::MsgHeartbeatResponse {
+                self.probes.step_answer(raw, msg, sink.now, self.tune.election_ms);
+                return;
+            }
             // Errors are messages for removed peers or local types sent by a
             // confused peer; dropping them is what raft expects.
             let _ = raw.step(msg);

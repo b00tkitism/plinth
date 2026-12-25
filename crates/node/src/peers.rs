@@ -30,6 +30,13 @@
 //! - A dropped bulk buffer costs time only: Raft retransmits, the outbox
 //!   resends from its acknowledged mark.
 //!
+//! While a link is down its frames are queued, except those that only say
+//! what holds now (`waits`, `raft_waits`): heartbeats, their answers,
+//! `TimeoutNow` and `Beat`. Each is made again soon, or sent first on a new
+//! link, and an old one does harm: a leader answers every heartbeat answer
+//! of a member that is behind with the entries it lacks, and a `Beat` tells
+//! the time.
+//!
 //! Frames between a group's leader and its read replicas (appends, the
 //! replicas' answers to them, `Follow`) are **held** (`hold_raft`, `hold`)
 //! and sent once per `Tune::replica_flush_ms`, one send per link and class
@@ -73,6 +80,19 @@ pub(crate) fn raft_class(m: &RaftMessage) -> Class {
         MessageType::MsgAppend | MessageType::MsgSnapshot => Class::Bulk,
         _ => Class::Control,
     }
+}
+
+/// Whether a Raft message is queued for a link that is down (see the module
+/// comment). A read that waits for a heartbeat's answer rides on the next
+/// heartbeat too, and a leader gives a hand-over up that is not taken.
+fn raft_waits(m: &RaftMessage) -> bool {
+    !matches!(m.get_msg_type(), MessageType::MsgHeartbeat | MessageType::MsgHeartbeatResponse | MessageType::MsgTimeoutNow)
+}
+
+/// Whether a peer message is queued for a link that is down (see the module
+/// comment).
+fn waits<I>(msg: &PeerMsg<I>) -> bool {
+    !matches!(msg, PeerMsg::Beat { .. })
 }
 
 /// The class of a peer message: delivery runs (and a raw Raft frame, which
@@ -450,9 +470,9 @@ impl Peers {
     }
 
     /// Send one message in its class (`peer_class`). Returns false if it
-    /// was dropped (queue full or no address known).
+    /// was dropped (queue full, no address known, or not one to queue).
     pub fn send<I: Wire>(&mut self, node: NodeId, msg: &PeerMsg<I>, sink: &mut IoSink) -> bool {
-        self.send_encoded(node, peer_class(msg), 0, sink, |out| {
+        self.send_encoded(node, peer_class(msg), 0, waits(msg), sink, |out| {
             frame_value(msg, out);
         })
     }
@@ -462,18 +482,18 @@ impl Peers {
     /// dropped.
     pub fn send_raft(&mut self, node: NodeId, group: GroupId, m: &RaftMessage, sink: &mut IoSink) -> bool {
         let msg_len = m.encoded_len();
-        self.send_encoded(node, raft_class(m), raft_frame_len(msg_len), sink, |out| frame_raft(group, m, msg_len, out))
+        self.send_encoded(node, raft_class(m), raft_frame_len(msg_len), raft_waits(m), sink, |out| frame_raft(group, m, msg_len, out))
     }
 
     /// Frame a message of `room` bytes (0: not known) with `encode`: on an
     /// open link into the call's send buffer of its class, with the room
-    /// made first, else into the link's queue of that class.
+    /// made first, else into the link's queue of that class if it `waits`.
     ///
     /// A node of another DC whose address is not held (never learned, or
     /// its link was evicted) gets no link: the frame is dropped, so no
     /// queue grows outside the shared cap, and the sender's timeout sends
     /// the next frame through a front door (`remote_failed`).
-    fn send_encoded(&mut self, node: NodeId, class: Class, room: usize, sink: &mut IoSink, encode: impl FnOnce(&mut Vec<u8>)) -> bool {
+    fn send_encoded(&mut self, node: NodeId, class: Class, room: usize, waits: bool, sink: &mut IoSink, encode: impl FnOnce(&mut Vec<u8>)) -> bool {
         if !self.links.contains_key(&node) && self.other_dc(node) {
             return false;
         }
@@ -487,17 +507,21 @@ impl Peers {
             sink.send_class_room_with(conn, class, room, encode);
             return true;
         }
-        let mut frame = Vec::with_capacity(room);
-        encode(&mut frame);
-        let len = frame.len();
-        // A link of another DC queues only within the share left for all
-        // of them; a frame refused still opens the link (later frames go
-        // straight out, and the stream sends the refused one again).
-        let room = !link.learned || self.learned_queued + len <= self.learned_queue_max;
-        let queued = room && link.pending(class).push(frame);
-        if queued && link.learned {
-            self.learned_queued += len;
+        let mut queued = false;
+        if waits {
+            let mut frame = Vec::with_capacity(room);
+            encode(&mut frame);
+            let len = frame.len();
+            // A link of another DC queues only within the share left for all
+            // of them.
+            let room = !link.learned || self.learned_queued + len <= self.learned_queue_max;
+            queued = room && link.pending(class).push(frame);
+            if queued && link.learned {
+                self.learned_queued += len;
+            }
         }
+        // A frame not queued still opens the link: later ones go straight
+        // out, and the stream sends a refused one again.
         if link.state == State::Idle && sink.now >= link.retry_at {
             self.connect(node, sink);
         }
@@ -525,7 +549,7 @@ impl Peers {
     /// is not up queues the frame as `send_encoded` does.
     fn hold_encoded(&mut self, node: NodeId, class: Class, room: usize, sink: &mut IoSink, encode: impl FnOnce(&mut Vec<u8>)) -> bool {
         let Some((link, conn)) = self.links.get_mut(&node).and_then(|l| if let State::Up(conn) = l.state { Some((l, conn)) } else { None }) else {
-            return self.send_encoded(node, class, room, sink, encode);
+            return self.send_encoded(node, class, room, true, sink, encode);
         };
         link.used_at = sink.now;
         if link.held.control.is_empty() && link.held.bulk.is_empty() {
@@ -1349,10 +1373,10 @@ mod tests {
         up(&mut p);
         assert_eq!(p.on_closed(ConnId(5), Mono(0)), Some(NodeId(2)));
         let mut s = IoSink::new(Mono(0), 0, 20);
-        let (a1, a2, hb) = (raft(MessageType::MsgAppend, 1), raft(MessageType::MsgAppend, 2), raft(MessageType::MsgHeartbeat, 0));
+        let (a1, a2, vote) = (raft(MessageType::MsgAppend, 1), raft(MessageType::MsgAppend, 2), raft(MessageType::MsgRequestVote, 0));
         let ack = PeerMsg::Ack { stream: SK, applied: plinth_core::StreamSeq(4), epoch: 0, bounced: Vec::new(), moved: Vec::new(), owners: Vec::new(), restores: Vec::new() };
         assert!(p.send_raft(NodeId(2), GroupId(1), &a1, &mut s));
-        assert!(p.send_raft(NodeId(2), GroupId(1), &hb, &mut s));
+        assert!(p.send_raft(NodeId(2), GroupId(1), &vote, &mut s));
         assert!(p.send_raft(NodeId(2), GroupId(1), &a2, &mut s));
         assert!(p.send(NodeId(2), &ack, &mut s));
         assert!(s.out.is_empty(), "inside the backoff: {:?}", s.out);
@@ -1366,7 +1390,7 @@ mod tests {
         assert_eq!(got, vec![
             (false, PeerMsg::Hello { node: NodeId(1), addr: "me:1".into() }),
             (false, PeerMsg::Beat { disk: plinth_core::control::DiskSpace::Ok, slow: false, clock_ms: 7, periodic: false }),
-            (false, as_frame(&hb)),
+            (false, as_frame(&vote)),
             (false, ack),
             (true, as_frame(&a1)),
             (true, as_frame(&a2)),
@@ -1382,7 +1406,7 @@ mod tests {
         let big = PeerMsg::Raft { group: GroupId(1), msg: vec![0; PEER_PENDING_MAX / 2] };
         assert!(p.send(NodeId(2), &big, &mut s));
         assert!(!p.send(NodeId(2), &big, &mut s), "bulk queue full");
-        assert!(p.send_raft(NodeId(2), GroupId(1), &raft(MessageType::MsgHeartbeat, 0), &mut s), "control still queues");
+        assert!(p.send_raft(NodeId(2), GroupId(1), &raft(MessageType::MsgRequestVote, 0), &mut s), "control still queues");
         assert!(p.send(NodeId(2), &PeerMsg::NotHere { stream: SK }, &mut s));
         assert!(p.pending_bytes() > PEER_PENDING_MAX / 2);
         p.set_addr(NodeId(2), "a:1".into(), &mut s);
@@ -1390,7 +1414,35 @@ mod tests {
         let mut s = IoSink::new(Mono(0), 0, 10);
         p.on_connected(t.seq, ConnId(5), &beat(), &mut s);
         let kinds: Vec<bool> = sends(&s.out).into_iter().map(|(bulk, _)| bulk).collect();
-        assert_eq!(kinds, vec![false, false, false, true], "hello, heartbeat, NotHere, then the bulk frame");
+        assert_eq!(kinds, vec![false, false, false, true], "hello, vote, NotHere, then the bulk frame");
+    }
+
+    /// What was said to a node that is away is not told to it hours later: it
+    /// hears what holds when it is back. Each such frame still tries the link.
+    #[test]
+    fn what_only_holds_now_does_not_wait_for_a_link() {
+        let mut p = Peers::new(NodeId(1), "me:1".into(), 8, PEER_PENDING_MAX, 60_000);
+        up(&mut p);
+        assert_eq!(p.on_closed(ConnId(5), Mono(0)), Some(NodeId(2)));
+        let mut s = IoSink::new(Mono(0), 0, 20);
+        let vote = raft(MessageType::MsgRequestVote, 0);
+        assert!(p.send_raft(NodeId(2), GroupId(1), &vote, &mut s));
+        let queued = p.pending_bytes();
+        for _ in 0..1_000 {
+            for t in [MessageType::MsgHeartbeat, MessageType::MsgHeartbeatResponse, MessageType::MsgTimeoutNow] {
+                assert!(!p.send_raft(NodeId(2), GroupId(1), &raft(t, 0), &mut s), "{t:?} is queued");
+            }
+            assert!(!p.send(NodeId(2), &beat(), &mut s), "an old clock is queued");
+        }
+        assert_eq!(p.pending_bytes(), queued);
+        assert!(s.out.is_empty(), "inside the backoff: {:?}", s.out);
+        let mut s = IoSink::new(Mono(60_000_000), 0, 30);
+        assert!(!p.send_raft(NodeId(2), GroupId(1), &raft(MessageType::MsgHeartbeat, 0), &mut s));
+        let t = connect_token(&s.out);
+        let mut s = IoSink::new(Mono(60_000_000), 0, 40);
+        assert_eq!(p.on_connected(t.seq, ConnId(7), &beat(), &mut s), Some(NodeId(2)));
+        let now = PeerMsg::Beat { disk: plinth_core::control::DiskSpace::Ok, slow: false, clock_ms: 7, periodic: false };
+        assert_eq!(sends(&s.out), vec![(false, vec![hello(), now]), (false, vec![as_frame(&vote)])]);
     }
 
     /// Held frames wait for `flush_held`, which sends them in one send per
