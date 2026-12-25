@@ -446,15 +446,20 @@ pub struct MoveIntent {
     pub epoch: u64,
     /// Home moves only: the source and target DC.
     pub dcs: Option<(DcId, DcId)>,
+    /// Home moves only: the name of the directory the move commits in
+    /// ([`Directory::name`](crate::Directory::name)); only a mover with that
+    /// one can tell how the move ends.
+    pub dir: String,
     /// The uploaded export, once known.
     pub object: Option<ObjectRef>,
 }
 
-/// Value of a move intent: `from=1;to=2;epoch=7[;key=..;len=..;crc=..]`.
+/// Value of a move intent:
+/// `from=1;to=2;epoch=7[;fromdc=1;todc=2;dir=..][;key=..;len=..;crc=..]`.
 pub fn intent_value(i: &MoveIntent) -> String {
     let mut s = format!("from={};to={};epoch={}", i.from.0, i.to.0, i.epoch);
     if let Some((a, b)) = i.dcs {
-        s.push_str(&format!(";fromdc={};todc={}", a.0, b.0));
+        s.push_str(&format!(";fromdc={};todc={};dir={}", a.0, b.0, i.dir));
     }
     if let Some(o) = &i.object {
         s.push_str(&format!(";key={};len={};crc={}", o.key, o.len, o.crc));
@@ -471,7 +476,7 @@ pub fn left_value(l: &LeftKey) -> String {
 fn parse_intent_value(unit: MoveUnit, value: &str) -> Option<MoveIntent> {
     let (mut from, mut to, mut epoch) = (None, None, None);
     let (mut okey, mut len, mut crc) = (None, None, None);
-    let (mut fromdc, mut todc) = (None, None);
+    let (mut fromdc, mut todc, mut dir) = (None, None, None);
     for part in value.split(';') {
         let (name, v) = part.split_once('=')?;
         match name {
@@ -483,6 +488,7 @@ fn parse_intent_value(unit: MoveUnit, value: &str) -> Option<MoveIntent> {
             "crc" => crc = Some(v.parse().ok()?),
             "fromdc" => fromdc = Some(DcId(v.parse().ok()?)),
             "todc" => todc = Some(DcId(v.parse().ok()?)),
+            "dir" => dir = Some(v.to_string()),
             _ => return None,
         }
     }
@@ -491,12 +497,12 @@ fn parse_intent_value(unit: MoveUnit, value: &str) -> Option<MoveIntent> {
         (None, None, None) => None,
         _ => return None,
     };
-    let dcs = match (fromdc, todc) {
-        (Some(a), Some(b)) => Some((a, b)),
-        (None, None) => None,
+    let (dcs, dir) = match (fromdc, todc, dir) {
+        (Some(a), Some(b), Some(dir)) => (Some((a, b)), dir),
+        (None, None, None) => (None, String::new()),
         _ => return None,
     };
-    Some(MoveIntent { unit, from: from?, to: to?, epoch: epoch?, dcs, object })
+    Some(MoveIntent { unit, from: from?, to: to?, epoch: epoch?, dcs, dir, object })
 }
 
 #[cfg(test)]
@@ -611,6 +617,7 @@ mod tests {
             to: GroupId(2),
             epoch: 5,
             dcs: None,
+            dir: String::new(),
             object: None,
         };
         let k = keys().move_key(i.unit);
@@ -618,8 +625,10 @@ mod tests {
         i.object = Some(ObjectRef { key: "move/v3/5".into(), len: 10, crc: 99 });
         assert_eq!(keys().parse_intent(&k, &intent_value(&i)), Some(i.clone()));
         i.dcs = Some((DcId(1), DcId(2)));
+        i.dir = "app".into();
         assert_eq!(keys().parse_intent(&k, &intent_value(&i)), Some(i.clone()));
         assert_eq!(keys().parse_intent(&k, "from=1;to=2;epoch=5;fromdc=1"), None);
+        assert_eq!(keys().parse_intent(&k, "from=1;to=2;epoch=5;fromdc=1;todc=2"), None, "no directory");
         assert_eq!(keys().parse_intent(&k, "from=1;to=2"), None);
         assert_eq!(keys().parse_intent(&k, "from=1;to=2;epoch=5;key=a"), None);
         assert_eq!(keys().parse_intent(&k, "from=1;to=2;epoch=5;zzz=1"), None);

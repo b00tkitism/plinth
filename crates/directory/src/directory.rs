@@ -33,6 +33,14 @@ impl std::fmt::Display for DirError {
 
 /// Key -> home DC. Every method must be safe to call concurrently.
 pub trait Directory: Send + Sync + 'static {
+    /// The directory's name, without `;`. A recorded home move carries it: the
+    /// move commits in the directory it was made with, so a mover with another
+    /// one must not end it. A tool that moves keys with a directory of its own
+    /// gives it another name.
+    fn name(&self) -> &'static str {
+        "app"
+    }
+
     /// The home of a key. A key without an entry has the implementation's
     /// default home (an implementation may home new keys in the DC that
     /// created them).

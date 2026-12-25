@@ -142,7 +142,7 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
         if self.cluster.restored_as(from) == self.cluster.restored_as(to) {
             return Err(format!("group {} is being restored: its vshards go to group {}", from.0, self.cluster.restored_as(from).0));
         }
-        let mut intent = MoveIntent { unit, from, to, epoch: e.0, dcs: None, object: None };
+        let mut intent = MoveIntent { unit, from, to, epoch: e.0, dcs: None, dir: String::new(), object: None };
         let ikey = self.keys.move_key(unit);
         let created = self.map.cas(&ikey, None, &intent_value(&intent)).await.map_err(|e| e.to_string())?;
         if !created {
@@ -475,7 +475,7 @@ mod tests {
         // The recovering mover's abort lands just before the commit swap.
         let m = mover();
         put_entry(&m, V, 1, 5).await;
-        let mut intent = MoveIntent { unit: U, from: A, to: B, epoch: 5, dcs: None, object: None };
+        let mut intent = MoveIntent { unit: U, from: A, to: B, epoch: 5, dcs: None, dir: String::new(), object: None };
         m.map.put(&m.keys.move_key(U), &intent_value(&intent)).await.unwrap();
         m.prepare(&mut intent).await.unwrap();
         m.map.race_next_cas(&m.keys.map_key(V), "1:6");
@@ -485,7 +485,7 @@ mod tests {
         // The committing mover's swap lands just before the abort swap.
         let m = mover();
         put_entry(&m, V, 1, 5).await;
-        let intent = MoveIntent { unit: U, from: A, to: B, epoch: 5, dcs: None, object: None };
+        let intent = MoveIntent { unit: U, from: A, to: B, epoch: 5, dcs: None, dir: String::new(), object: None };
         m.map.put(&m.keys.move_key(U), &intent_value(&intent)).await.unwrap();
         m.map.race_next_cas(&m.keys.map_key(V), "2:6");
         assert_eq!(m.resolve(&intent).await, Ok(Outcome::Moved(MapEpoch(6))));
@@ -576,7 +576,7 @@ mod tests {
     async fn unknown_swap_result_leaves_the_intent() {
         let m = mover();
         put_entry(&m, V, 1, 5).await;
-        let mut intent = MoveIntent { unit: U, from: A, to: B, epoch: 5, dcs: None, object: None };
+        let mut intent = MoveIntent { unit: U, from: A, to: B, epoch: 5, dcs: None, dir: String::new(), object: None };
         m.map.put(&m.keys.move_key(U), &intent_value(&intent)).await.unwrap();
         m.prepare(&mut intent).await.unwrap();
         // The map swap fails with an error: its result is unknown.
@@ -893,9 +893,9 @@ mod tests {
     async fn a_late_resolve_keeps_a_newer_moves_intent() {
         let m = mover();
         put_entry(&m, V, 2, 6).await;
-        let newer = MoveIntent { unit: U, from: B, to: A, epoch: 6, dcs: None, object: None };
+        let newer = MoveIntent { unit: U, from: B, to: A, epoch: 6, dcs: None, dir: String::new(), object: None };
         m.map.put(&m.keys.move_key(U), &intent_value(&newer)).await.unwrap();
-        let late = MoveIntent { unit: U, from: A, to: B, epoch: 5, dcs: None, object: None };
+        let late = MoveIntent { unit: U, from: A, to: B, epoch: 5, dcs: None, dir: String::new(), object: None };
         // The map is (B, 6): the late mover finishes its own move again
         // (idempotent steps), then removes only its own intent.
         assert_eq!(m.resolve(&late).await, Ok(Outcome::Moved(MapEpoch(6))));
@@ -913,7 +913,7 @@ mod tests {
     async fn forget_intent_removes_only_the_moves_own_epoch() {
         let m = mover();
         forget_intent(&m.map, &m.keys, U, 5).await.unwrap();
-        let mut i = MoveIntent { unit: U, from: A, to: B, epoch: 5, dcs: None, object: None };
+        let mut i = MoveIntent { unit: U, from: A, to: B, epoch: 5, dcs: None, dir: String::new(), object: None };
         i.object = Some(crate::cluster::fake::export_object("move/2/v7/6"));
         m.map.put(&m.keys.move_key(U), &intent_value(&i)).await.unwrap();
         forget_intent(&m.map, &m.keys, U, 4).await.unwrap();
@@ -940,7 +940,7 @@ mod tests {
     #[tokio::test]
     async fn recover_ignores_home_moves_and_reports_etcd_errors() {
         let m = mover();
-        m.map.put("/plinth/moves/u5", "from=1;to=2;epoch=3;fromdc=1;todc=2").await.unwrap();
+        m.map.put("/plinth/moves/u5", "from=1;to=2;epoch=3;fromdc=1;todc=2;dir=app").await.unwrap();
         assert!(m.recover().await.is_empty());
         m.map.set_down(true);
         assert!(m.recover().await[0].1.is_err());

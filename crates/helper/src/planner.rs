@@ -2398,7 +2398,7 @@ pub(crate) mod tests {
         assert!(log.len() == 1 && log[0].starts_with("Move") && log[0].contains("failed"), "{log:?}");
         assert_eq!(d.mover.read_map(VShardId(1)).await, Ok(Some((dc1(2), MapEpoch(2)))), "swapped: only group 2 may serve it now");
         // An operator moves another vshard beside the planner.
-        let theirs = MoveIntent { unit: MoveUnit::VShard(VShardId(9)), from: dc1(1), to: dc1(2), epoch: 1, dcs: None, object: None };
+        let theirs = MoveIntent { unit: MoveUnit::VShard(VShardId(9)), from: dc1(1), to: dc1(2), epoch: 1, dcs: None, dir: String::new(), object: None };
         d.mover.map.put(&d.mover.keys.move_key(theirs.unit), &intent_value(&theirs)).await.unwrap();
         let ours = d.mover.keys.move_key(unit);
         d.round(110_000).await.unwrap();
@@ -2429,7 +2429,7 @@ pub(crate) mod tests {
         d.round(0).await.unwrap();
         let unit = MoveUnit::VShard(V);
         let key = d.mover.keys.move_key(unit);
-        let theirs = |epoch| MoveIntent { unit, from: dc1(1), to: dc1(2), epoch, dcs: None, object: None };
+        let theirs = |epoch| MoveIntent { unit, from: dc1(1), to: dc1(2), epoch, dcs: None, dir: String::new(), object: None };
         let limit = cfg().lock_ttl_ms;
         d.mover.map.put(&key, &intent_value(&theirs(3))).await.unwrap();
         d.round(1_000).await.unwrap();
@@ -2464,7 +2464,7 @@ pub(crate) mod tests {
         let (_tx, rx) = plinth_directory::static_view(view_for(&c));
         let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(4) };
         put_map(&m, &[(1, 1, 1)]).await;
-        let left = MoveIntent { unit, from: dc1(1), to: dc1(2), epoch: 1, dcs: None, object: None };
+        let left = MoveIntent { unit, from: dc1(1), to: dc1(2), epoch: 1, dcs: None, dir: String::new(), object: None };
         m.map.put(&m.keys.move_key(unit), &intent_value(&left)).await.unwrap();
         let mut d = Driver::new(m, rx, NodeId(7), cfg());
         // etcd is away: the takeover is not done, the next round is one.
@@ -2520,7 +2520,7 @@ pub(crate) mod tests {
         c.voters.insert(dc1(2), vec![NodeId(1), NodeId(2), NodeId(3)]);
         lock(&c.leader).insert(dc1(2), NodeId(1));
         let (tx, mut d) = with_a_key_gone(c).await;
-        let intent = MoveIntent { unit: MoveUnit::Key(GONE.key), from: dc1(1), to: GroupId(9), epoch: 3, dcs: Some((DcId(1), DcId(2))), object: None };
+        let intent = MoveIntent { unit: MoveUnit::Key(GONE.key), from: dc1(1), to: GroupId(9), epoch: 3, dcs: Some((DcId(1), DcId(2))), dir: "app".into(), object: None };
         let record = d.mover.keys.move_key(intent.unit);
         d.mover.map.put(&record, &intent_value(&intent)).await.unwrap();
         round_at(&mut d, 1, 1, 100).await;
@@ -2599,7 +2599,7 @@ pub(crate) mod tests {
         lock(&d.mover.cluster.refuse).clear();
 
         // A move of it is recorded: its mover ends that first.
-        let open = MoveIntent { unit, from: dc1(2), to: dc1(1), epoch: 7, dcs: None, object: None };
+        let open = MoveIntent { unit, from: dc1(2), to: dc1(1), epoch: 7, dcs: None, dir: String::new(), object: None };
         d.unfinished.clear();
         d.mover.map.put(&d.mover.keys.move_key(unit), &intent_value(&open)).await.unwrap();
         d.round(1_000).await.unwrap();
@@ -2637,7 +2637,7 @@ pub(crate) mod tests {
         let m = Mover { cluster: fake(), map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
         m.map.put(m.keys.planner_lock(), "7 1").await.unwrap();
         put_map(&m, &[(1, 1, 1)]).await;
-        let left = MoveIntent { unit: MoveUnit::VShard(VShardId(1)), from: dc1(1), to: dc1(2), epoch: 1, dcs: None, object: None };
+        let left = MoveIntent { unit: MoveUnit::VShard(VShardId(1)), from: dc1(1), to: dc1(2), epoch: 1, dcs: None, dir: String::new(), object: None };
         m.map.put(&m.keys.move_key(left.unit), &intent_value(&left)).await.unwrap();
         let mut d = Driver::new(m, rx, NodeId(7), cfg());
         assert_eq!(d.round(1_000).await, Ok(vec![]));

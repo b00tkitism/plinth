@@ -865,7 +865,7 @@ mod tests {
 
     /// The move of `unit` from group 2 to `to`, from epoch 0, is recorded.
     async fn record_move(m: &Mover<FakeCluster, MemCoord>, unit: MoveUnit, to: GroupId) {
-        let intent = MoveIntent { unit, from: G2, to, epoch: 0, dcs: None, object: None };
+        let intent = MoveIntent { unit, from: G2, to, epoch: 0, dcs: None, dir: String::new(), object: None };
         m.map.put(&m.keys.move_key(unit), &intent_value(&intent)).await.unwrap();
     }
 
@@ -909,7 +909,7 @@ mod tests {
         for says in [None, Some("WrongDc"), Some("Moved { epoch: MapEpoch(3) }")] {
             let (mut m, v) = cluster().await;
             for (id, from, dcs) in [(1, G1, (1, 2)), (2, G2, (1, 2)), (3, G1, (2, 1))] {
-                let intent = MoveIntent { unit: key(id), from, to: GroupId(9), epoch: 6, dcs: Some((DcId(dcs.0), DcId(dcs.1))), object: None };
+                let intent = MoveIntent { unit: key(id), from, to: GroupId(9), epoch: 6, dcs: Some((DcId(dcs.0), DcId(dcs.1))), dir: "app".into(), object: None };
                 m.map.put(&m.keys.move_key(key(id)), &intent_value(&intent)).await.unwrap();
             }
             let freeze = Admin::Freeze { group: G3, unit: key(1), epoch: 7 };

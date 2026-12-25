@@ -162,7 +162,7 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
         if self.arrivals.get(&self.keys.move_key(unit)).await.map_err(|e| e.to_string())?.is_some() {
             return Err("the last move of this key is still recorded in the target DC; run recover there first".into());
         }
-        let mut intent = MoveIntent { unit, from, to, epoch: home.epoch.0, dcs: Some((self.src_dc, self.dst_dc)), object: None };
+        let mut intent = MoveIntent { unit, from, to, epoch: home.epoch.0, dcs: Some((self.src_dc, self.dst_dc)), dir: self.dir.name().into(), object: None };
         let created = self.intents.cas(&self.keys.move_key(unit), None, &intent_value(&intent)).await.map_err(|e| e.to_string())?;
         if !created {
             return Err("a move of this key is already recorded; run recover first".into());
@@ -305,6 +305,9 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
     /// Finish or abort a recorded home move according to the directory.
     pub async fn resolve(&self, intent: &MoveIntent) -> Result<Outcome, String> {
         let MoveUnit::Key(key) = intent.unit else { return Err("not a key move".into()) };
+        if intent.dir != self.dir.name() {
+            return Err(format!("the move was made with the directory {:?}, which tells how it ends, not with {:?}", intent.dir, self.dir.name()));
+        }
         let unit = intent.unit;
         let (from, to) = (intent.from, intent.to);
         let (e, next) = (DirEpoch(intent.epoch), DirEpoch(intent.epoch + 1));
@@ -452,7 +455,8 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
         cluster::step(&self.src, group, &Admin::Release { group, unit, home: self.dst_dc, epoch }, self.deadline()).await
     }
 
-    /// Resolve every recorded home move from this source DC to this target DC.
+    /// Resolve every recorded home move from this source DC to this target DC
+    /// that was made with this directory.
     pub async fn recover(&self) -> Vec<(MoveUnit, Result<Outcome, String>)> {
         let entries = match self.intents.get_prefix(self.keys.moves_prefix()).await {
             Ok(e) => e,
@@ -461,7 +465,7 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
         let mut out = Vec::new();
         for (k, v) in entries {
             if let Some(i) = self.keys.parse_intent(&k, &v) {
-                if i.dcs == Some((self.src_dc, self.dst_dc)) {
+                if i.dcs == Some((self.src_dc, self.dst_dc)) && i.dir == self.dir.name() {
                     let r = self.resolve(&i).await;
                     out.push((i.unit, r));
                 }
@@ -602,7 +606,7 @@ mod tests {
         m.dir.set(KEY, Home { dc: DcId(2), epoch: DirEpoch(3), moving: false });
         assert!(m.move_key(KEY, A, B).await.is_err());
         m.dir.set(KEY, Home { dc: DcId(1), epoch: DirEpoch(3), moving: false });
-        m.intents.put(&m.keys.move_key(U), "from=1;to=9;epoch=3;fromdc=1;todc=2").await.unwrap();
+        m.intents.put(&m.keys.move_key(U), "from=1;to=9;epoch=3;fromdc=1;todc=2;dir=app").await.unwrap();
         assert!(m.move_key(KEY, A, B).await.unwrap_err().contains("recover"));
         assert!(m.src.steps().is_empty());
     }
@@ -636,7 +640,7 @@ mod tests {
     async fn crashed(m: &HomeMover<FakeCluster, MemCoord, MemDirectory, MemStore>, dc: u16, epoch: u64) {
         m.dir.set(KEY, Home { dc: DcId(dc), epoch: DirEpoch(epoch), moving: true });
         for etcd in [&m.intents, &m.arrivals] {
-            etcd.put(&m.keys.move_key(U), "from=1;to=9;epoch=3;fromdc=1;todc=2").await.unwrap();
+            etcd.put(&m.keys.move_key(U), "from=1;to=9;epoch=3;fromdc=1;todc=2;dir=app").await.unwrap();
         }
     }
 
@@ -732,7 +736,7 @@ mod tests {
         m.src.says.push((FREEZE, "WrongDc".into()));
         m.dir.set(KEY, Home { dc: DcId(2), epoch: DirEpoch(4), moving: true });
         let o = export_object(&export_key(B, U, 4));
-        let intent = MoveIntent { unit: U, from: A, to: B, epoch: 3, dcs: Some((DcId(1), DcId(2))), object: Some(o.clone()) };
+        let intent = MoveIntent { unit: U, from: A, to: B, epoch: 3, dcs: Some((DcId(1), DcId(2))), dir: "app".into(), object: Some(o.clone()) };
         m.intents.put(&m.keys.move_key(U), &intent_value(&intent)).await.unwrap();
         let why = m.recover().await.remove(0).1.unwrap_err();
         assert!(why.starts_with("ALARM") && why.contains(&o.key), "{why}");
@@ -827,13 +831,13 @@ mod tests {
     #[tokio::test]
     async fn a_key_moves_on_only_when_its_last_move_is_over() {
         let m = mover("open");
-        let last = "from=9;to=1;epoch=2;fromdc=2;todc=1";
+        let last = "from=9;to=1;epoch=2;fromdc=2;todc=1;dir=app";
         m.arrivals.put(&m.keys.move_key(U), last).await.unwrap();
         let why = m.move_key(KEY, A, B).await.unwrap_err();
         assert!(why.contains("run recover there first"), "{why}");
         assert_eq!((m.src.steps(), m.dst.steps(), recorded(&m).await), (vec![], vec![], [false, true]));
         // Recorded there only now: this one is undone, and leaves it.
-        let mut intent = MoveIntent { unit: U, from: A, to: B, epoch: 3, dcs: Some((DcId(1), DcId(2))), object: None };
+        let mut intent = MoveIntent { unit: U, from: A, to: B, epoch: 3, dcs: Some((DcId(1), DcId(2))), dir: "app".into(), object: None };
         assert!(m.prepare(&mut intent, KEY).await.unwrap_err().contains("meanwhile"));
         m.forget(U, DirEpoch(3)).await.unwrap();
         assert_eq!(m.arrivals.get(&m.keys.move_key(U)).await.unwrap().as_deref(), Some(last));
@@ -914,8 +918,8 @@ mod tests {
     async fn a_late_resolve_keeps_a_newer_moves_intent() {
         let m = mover("late");
         crashed(&m, 2, 4).await;
-        let late = m.keys.parse_intent(&m.keys.move_key(U), "from=1;to=9;epoch=3;fromdc=1;todc=2").expect("intent");
-        let newer = "from=9;to=1;epoch=4;fromdc=2;todc=1";
+        let late = m.keys.parse_intent(&m.keys.move_key(U), "from=1;to=9;epoch=3;fromdc=1;todc=2;dir=app").expect("intent");
+        let newer = "from=9;to=1;epoch=4;fromdc=2;todc=1;dir=app";
         m.intents.put(&m.keys.move_key(U), newer).await.unwrap();
         assert_eq!(m.resolve(&late).await, Ok(Outcome::Moved(DirEpoch(4))));
         assert_eq!(m.intents.get(&m.keys.move_key(U)).await.unwrap().as_deref(), Some(newer));
@@ -924,9 +928,25 @@ mod tests {
     #[tokio::test]
     async fn recover_skips_other_dc_pairs_and_vshard_moves() {
         let m = mover("skip");
-        m.intents.put(&m.keys.move_key(U), "from=1;to=9;epoch=3;fromdc=2;todc=1").await.unwrap();
+        m.intents.put(&m.keys.move_key(U), "from=1;to=9;epoch=3;fromdc=2;todc=1;dir=app").await.unwrap();
         m.intents.put("/plinth/moves/v3", "from=1;to=2;epoch=3").await.unwrap();
         assert!(m.recover().await.is_empty());
+    }
+
+    /// A move that a tool makes with a directory of its own is under way: this
+    /// mover's directory has the key at the epoch the move started from, which
+    /// would look like a move that never committed.
+    #[tokio::test]
+    async fn a_move_made_with_another_directory_is_left_alone() {
+        let m = mover("tool");
+        let theirs = "from=1;to=9;epoch=3;fromdc=1;todc=2;dir=tool";
+        m.intents.put(&m.keys.move_key(U), theirs).await.unwrap();
+        assert!(m.recover().await.is_empty());
+        let intent = m.keys.parse_intent(&m.keys.move_key(U), theirs).expect("intent");
+        assert!(m.resolve(&intent).await.unwrap_err().contains("\"tool\""));
+        assert_eq!((m.src.steps(), m.dst.steps()), (vec![], vec![]), "nothing was asked of either DC");
+        assert_eq!(m.dir.home(KEY).await.unwrap(), Home { dc: DcId(1), epoch: DirEpoch(3), moving: false });
+        assert_eq!(m.intents.get(&m.keys.move_key(U)).await.unwrap().as_deref(), Some(theirs));
     }
 
     /// `bytes` as the export, already copied to the target S3.
