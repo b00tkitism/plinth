@@ -2861,9 +2861,11 @@ impl<E: NodeEngine> Leader<E> {
         for a in acts.drain(..) {
             match a {
                 InAction::Load { stream, key } => self.delivery_unit(stream, key, raw, env, sink),
-                InAction::Propose { stream, seq, cmd } => {
+                InAction::Propose { stream, seq, mut cmd } => {
                     self.stats.delivers += 1;
                     self.stats.delivered += cmd.delivery().map_or(1, |d| d.count());
+                    // A delivery may send others on in its turn.
+                    fill_groups(&self.state, &mut cmd, env.routing, &self.retargeting);
                     self.propose(cmd, Waiter::Deliver { stream, seq }, raw, env, sink)
                 }
                 // Always sent: a duplicate's re-ack replaces an ack the
@@ -4597,9 +4599,9 @@ fn conflict_retries<E: NodeEngine>(cmds: &[E::Cmd], results: &[E::Reply]) -> Vec
     cmds.iter().zip(results).enumerate().filter_map(|(i, (cmd, reply))| E::retry_request(cmd, reply).map(|req| (i, req))).collect()
 }
 
-/// Add each destination's group, from the DC maps, to a prepared write or
-/// a fired schedule (the copies go out at once instead of waiting in
-/// held). `None`: the map does not name one; apply holds the entry until
+/// Add each destination's group, from the DC maps, to a prepared write, a
+/// fired schedule or a delivery that sends others on (they go out at once
+/// instead of waiting in held). `None`: the map does not name one; apply holds the entry until
 /// the leader's `Requeue` names it. O(1) per destination.
 #[inline]
 fn fill_groups<E: NodeEngine>(state: &State<E>, cmd: &mut E::Cmd, routing: &crate::routing::Routing, retargeting: &[(GroupId, GroupId)]) {

@@ -505,6 +505,7 @@ fn prepare_delivery_now<M: KvMode>(state: &StateOf<M>, stream: StreamKey, entry:
         unblocks: entry.unblocks,
         acked: StreamSeq(0),
         unresolved,
+        back: None,
     })
 }
 
@@ -609,8 +610,10 @@ impl<M: KvMode> LeaderEngine for KvOf<M> {
     }
 
     fn dest_keys(_state: &StateOf<M>, cmd: &mut KvCmd, mut f: impl FnMut(KeyAt, &mut Option<GroupId>)) {
-        if let KvCmd::Debit { to, group, .. } = cmd {
-            f(*to, group);
+        match cmd {
+            KvCmd::Debit { to, group, .. } => f(*to, group),
+            KvCmd::Deliver { item: KvItem::Credit { from, .. }, back, .. } => f(*from, back),
+            _ => {}
         }
     }
 

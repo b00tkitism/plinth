@@ -1,7 +1,7 @@
 //! Applying the engine's commands (`ShellEngine::apply_cmd`).
 
 use plinth_core::engine::{CoreError, StreamEntry};
-use plinth_core::{KeyAt, Key, StreamKey, StreamSeq};
+use plinth_core::{GroupId, KeyAt, Key, StreamKey, StreamSeq};
 use plinth_state::core_apply::Ctx;
 use plinth_state::store::{bkey, UnitStatus};
 use plinth_state::{Effects, Shell};
@@ -13,9 +13,13 @@ pub(crate) fn apply<M: KvMode>(sh: &mut Shell<KvOf<M>>, _ctx: Ctx, cmd: &KvCmd, 
     match cmd {
         KvCmd::Put { key, value, if_version } => put(sh, *key, *value, *if_version),
         KvCmd::Debit { from, to, group, amount } => debit(sh, *from, *to, *group, *amount, fx),
-        KvCmd::Deliver { stream, seq, key, item, unblocks, acked, unresolved } => {
+        KvCmd::Deliver { stream, seq, key, item, unblocks, acked, unresolved, back } => {
             let entry = StreamEntry { seq: *seq, key: *key, item: item.clone(), unblocks: *unblocks };
-            deliver(sh, *stream, entry, *acked, *unresolved, fx)
+            // Unless the leader's map names the group of a credit's sender,
+            // the one that sent the credit: if the debited key moved since,
+            // that group's stream bounce (as for any entry) carries the
+            // refund on to the key's new home.
+            deliver(sh, *stream, entry, *acked, *unresolved, back.or(Some(stream.src_group)), fx)
         }
         KvCmd::Ack(a) => {
             let moved_home = |b: Key| a.moved.iter().find(|m| m.key == b).map(|m| m.home);
@@ -61,7 +65,7 @@ fn put<M: KvMode>(sh: &mut Shell<KvOf<M>>, key: Key, value: u64, if_version: Opt
     })
 }
 
-fn debit<M: KvMode>(sh: &mut Shell<KvOf<M>>, from: Key, to: KeyAt, group: Option<plinth_core::GroupId>, amount: u64, fx: &mut Effects<KvOf<M>>) -> KvReply {
+fn debit<M: KvMode>(sh: &mut Shell<KvOf<M>>, from: Key, to: KeyAt, group: Option<GroupId>, amount: u64, fx: &mut Effects<KvOf<M>>) -> KvReply {
     if !writable(sh, from) {
         return moved(sh);
     }
@@ -79,10 +83,10 @@ fn debit<M: KvMode>(sh: &mut Shell<KvOf<M>>, from: Key, to: KeyAt, group: Option
 /// One entry of `stream`: the shell keeps the stream's
 /// marks, blocks and bounces (`Shell::apply_inbound`); an entry it hands
 /// over is taken here, or bounces while its key is not writable here or it
-/// was prepared unresolved.
-fn deliver<M: KvMode>(sh: &mut Shell<KvOf<M>>, stream: StreamKey, entry: StreamEntry<KvItem>, acked: StreamSeq, unresolved: bool, fx: &mut Effects<KvOf<M>>) -> KvReply {
+/// was prepared unresolved. A refund goes to `back`.
+fn deliver<M: KvMode>(sh: &mut Shell<KvOf<M>>, stream: StreamKey, entry: StreamEntry<KvItem>, acked: StreamSeq, unresolved: bool, back: Option<GroupId>, fx: &mut Effects<KvOf<M>>) -> KvReply {
     let take_it = |sh: &mut Shell<KvOf<M>>, e: &StreamEntry<KvItem>, fx: &mut Effects<KvOf<M>>| {
-        (!unresolved && writable(sh, e.key)).then(|| take(sh, stream, e.key, &e.item, fx))
+        (!unresolved && writable(sh, e.key)).then(|| take(sh, e.key, &e.item, back, fx))
     };
     match sh.apply_inbound(stream, entry.seq, acked, std::iter::once(&entry), fx, take_it) {
         Ok(last) => last.unwrap_or(KvReply::Done { version: 0 }),
@@ -92,18 +96,15 @@ fn deliver<M: KvMode>(sh: &mut Shell<KvOf<M>>, stream: StreamKey, entry: StreamE
 
 /// An entry this group takes: a credit to an existing key (one put at
 /// least once) adds to its balance, to a missing one goes back as a
-/// refund to the group that sent it; a refund adds; a stamp sets an
+/// refund to the group its sender is in; a refund adds; a stamp sets an
 /// existing key's value.
-fn take<M: KvMode>(sh: &mut Shell<KvOf<M>>, stream: StreamKey, key: Key, item: &KvItem, fx: &mut Effects<KvOf<M>>) -> KvReply {
+fn take<M: KvMode>(sh: &mut Shell<KvOf<M>>, key: Key, item: &KvItem, back: Option<GroupId>, fx: &mut Effects<KvOf<M>>) -> KvReply {
     match item {
         KvItem::Credit { from, amount } => {
             // A unit may stand for a key never put (a move or freeze makes
             // a blank one): only a put creates the key.
             if sh.units.get(&bkey(key)).is_none_or(|u| u.version == 0) {
-                // Back to the group that sent the credit. If the debited key
-                // moved since, that group's stream bounce (as for any entry)
-                // carries the refund on to the key's new home.
-                sh.outbox.enqueue(key, *from, Some(stream.src_group), KvItem::Refund { amount: *amount }, &mut fx.outbox);
+                sh.outbox.enqueue(key, *from, back, KvItem::Refund { amount: *amount }, &mut fx.outbox);
                 return KvReply::Done { version: 0 };
             }
             sh.units.edit(bkey(key), |u| {

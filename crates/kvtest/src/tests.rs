@@ -97,7 +97,7 @@ struct D {
 impl D {
     fn cmd(self) -> KvCmd {
         let D { stream, seq, key, item, unblocks, acked, unresolved } = self;
-        KvCmd::Deliver { stream, seq: StreamSeq(seq), key, item, unblocks, acked: StreamSeq(acked), unresolved }
+        KvCmd::Deliver { stream, seq: StreamSeq(seq), key, item, unblocks, acked: StreamSeq(acked), unresolved, back: None }
     }
 }
 
@@ -1312,14 +1312,14 @@ fn a_sender_behind_the_restored_mark_resends_and_each_entry_applies_once() {
     };
     // The old group applies 1..=3, the sender records only 1.
     for e in entries(&sender, sk(OTHER, G), 1).into_iter().take(3) {
-        old.one(KvCmd::Deliver { stream: sk(OTHER, G), seq: e.seq, key: e.key, item: e.item, unblocks: false, acked: StreamSeq(0), unresolved: false });
+        old.one(KvCmd::Deliver { stream: sk(OTHER, G), seq: e.seq, key: e.key, item: e.item, unblocks: false, acked: StreamSeq(0), unresolved: false, back: None });
     }
     sender.one(ack(sk(OTHER, G), 1, 0));
     let mut new = restored_as(&mut old, NEW);
     // The sender learns of the restore and resends what is not acknowledged.
     assert_eq!(sender.one(retarget(G, NEW)).1.outbox, vec![(sk(OTHER, NEW), StreamSeq(4))]);
     for e in entries(&sender, sk(OTHER, NEW), 2) {
-        new.one(KvCmd::Deliver { stream: sk(OTHER, NEW), seq: e.seq, key: e.key, item: e.item, unblocks: false, acked: StreamSeq(1), unresolved: false });
+        new.one(KvCmd::Deliver { stream: sk(OTHER, NEW), seq: e.seq, key: e.key, item: e.item, unblocks: false, acked: StreamSeq(1), unresolved: false, back: None });
     }
     assert_eq!(new.s.inbound_applied(sk(OTHER, NEW)), StreamSeq(4));
     assert_eq!(new.get(2), value(1, 1, INITIAL_BALANCE + 4), "each of the four once: {sent:?}");

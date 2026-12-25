@@ -188,6 +188,9 @@ pub enum KvCmd {
         acked: StreamSeq,
         /// Prepared while the key was not served: it bounces.
         unresolved: bool,
+        /// A credit: the group its sender's key is in now, for a refund
+        /// (filled in by the leader, as a debit's `group`).
+        back: Option<GroupId>,
     },
     /// A destination's answer to this group's stream.
     Ack(DeliveryAck<KvItem>),
@@ -473,7 +476,7 @@ impl Wire for KvCmd {
                 group.encode(out);
                 amount.encode(out);
             }
-            KvCmd::Deliver { stream, seq, key, item, unblocks, acked, unresolved } => {
+            KvCmd::Deliver { stream, seq, key, item, unblocks, acked, unresolved, back } => {
                 put_tag(out, 3);
                 stream.encode(out);
                 seq.encode(out);
@@ -482,6 +485,7 @@ impl Wire for KvCmd {
                 unblocks.encode(out);
                 acked.encode(out);
                 unresolved.encode(out);
+                back.encode(out);
             }
             KvCmd::Ack(a) => {
                 put_tag(out, 4);
@@ -511,6 +515,7 @@ impl Wire for KvCmd {
                 unblocks: r.bool()?,
                 acked: StreamSeq::decode(r)?,
                 unresolved: r.bool()?,
+                back: Option::decode(r)?,
             },
             4 => KvCmd::Ack(DeliveryAck::decode(r)?),
             5 => KvCmd::Merge(IndexMerge::decode(r)?),

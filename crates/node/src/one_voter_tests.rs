@@ -2075,6 +2075,39 @@ fn a_frame_of_the_restored_group_is_refused_after_the_handover() {
     assert!(c.w.nodes[2].groups.get(&G1).is_none() && !g3.names_group(G1));
 }
 
+/// A delivery that sends one on in its turn names the group from the map, as
+/// a client's write does: the refund of a credit nobody takes goes to the
+/// sender's key where it is now, not by way of the group that sent the credit.
+#[test]
+fn what_a_delivery_sends_on_goes_to_the_group_in_the_map() {
+    use plinth_core::engine::StreamEntry;
+    use plinth_core::{KeyAt, StreamKey, StreamSeq};
+    type PeerMsg = plinth_core::peer::PeerMsg<plinth_kvtest::KvItem>;
+    let (sender, nobody) = (key(1), key(2));
+    let mut c = Lone::new(2, |cfg| cfg);
+    for (i, g, k) in [(0, G1, sender), (1, G2, nobody)] {
+        assert_eq!(c.step(i, create(g, &[i as u64 + 1], &[])), Ok(()));
+        c.wait_serving(i, g, 5_000);
+        assert_eq!(c.step(i, Admin::Activate { group: g, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    }
+    c.map = vec![(sender.vshard(), G1, MapEpoch(1)), (nobody.vshard(), G2, MapEpoch(1))];
+    c.epoch = MapEpoch(c.epoch.0 + 1);
+    for h in c.helpers.clone() {
+        c.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    }
+    assert!(matches!(c.ask(0, 1, send(sender, 1)), KvReply::Done { .. }));
+    let before = balance(&mut c, 0, 2, sender);
+    let p = c.w.connect_test(1, Listener::Peer);
+    c.w.send_test(p, &to_bytes(&PeerMsg::Hello { node: nid(9), addr: String::new() }));
+    // The credit's group is gone: only the map names the sender's group.
+    let stream = StreamKey { src_dc: DcId(1), src_group: GroupId(77), dst_dc: DcId(1), dst_group: G2 };
+    let item = plinth_kvtest::KvItem::Credit { from: KeyAt { key: sender, dc: DcId(1) }, amount: 5 };
+    let entries = vec![StreamEntry { seq: StreamSeq(1), key: nobody, item, unblocks: false }];
+    c.w.send_test(p, &to_bytes(&PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries, skipped: Vec::new(), restores: Vec::new() }));
+    c.run_until(500, |_, _| false);
+    assert_eq!(balance(&mut c, 0, 3, sender), before + 5, "{}", c.w.describe());
+}
+
 /// The applied-change feed of a lone voter's group, and of a restored one.
 mod feed_info;
 mod feed_reads;

@@ -2594,7 +2594,7 @@ mod tests {
         fn prepare(&self, stream: StreamKey, e: DeliveryEntry) -> Prep<Dst> {
             let mut s = self.script.borrow_mut();
             if s.is_empty() {
-                Prep::Command(KvCmd::Deliver { stream, seq: e.seq, key: e.key, item: e.item, unblocks: e.unblocks, acked: StreamSeq(0), unresolved: false })
+                Prep::Command(KvCmd::Deliver { stream, seq: e.seq, key: e.key, item: e.item, unblocks: e.unblocks, acked: StreamSeq(0), unresolved: false, back: None })
             } else {
                 s.remove(0)
             }
@@ -2806,7 +2806,7 @@ mod tests {
         assert_eq!(i.rebased(SK, 3, StreamSeq(0)), Some(NodeId(7)));
         acts.clear();
         // The old read comes back: dropped, not proposed.
-        let cmd = KvCmd::Deliver { stream: SK, seq: StreamSeq(1), key: key(9), item: KvItem::Refund { amount: 1 }, unblocks: false, acked: StreamSeq(0), unresolved: false };
+        let cmd = KvCmd::Deliver { stream: SK, seq: StreamSeq(1), key: key(9), item: KvItem::Refund { amount: 1 }, unblocks: false, acked: StreamSeq(0), unresolved: false, back: None };
         i.resolved(SK, StreamSeq(1), Prep::Command(cmd.clone()), &d, &mut acts);
         assert!(proposed(&acts).is_empty());
         // The stream goes on: a new entry of the epoch is proposed.
@@ -2847,7 +2847,7 @@ mod tests {
         i.on_deliveries(SK, StreamSeq(0), 3, &[], vec![refund(1)], Vec::new(), NodeId(7), &d, &mut acts);
         assert!(matches!(acts[..], [InAction::Read { .. }]));
         acts.clear();
-        let cmd = KvCmd::Deliver { stream: SK, seq: StreamSeq(1), key: key(9), item: KvItem::Refund { amount: 1 }, unblocks: false, acked: StreamSeq(0), unresolved: false };
+        let cmd = KvCmd::Deliver { stream: SK, seq: StreamSeq(1), key: key(9), item: KvItem::Refund { amount: 1 }, unblocks: false, acked: StreamSeq(0), unresolved: false, back: None };
         i.resolved(SK, StreamSeq(1), Prep::Command(cmd), &d, &mut acts);
         assert_eq!(proposed(&acts), vec![1], "a read of the new epoch is not stale");
     }
@@ -3154,7 +3154,7 @@ mod tests {
             }
         }
         fn prepare(&self, stream: StreamKey, e: DeliveryEntry) -> Prep<RunDst> {
-            Prep::Command(KvCmd::Deliver { stream, seq: e.seq, key: e.key, item: e.item, unblocks: e.unblocks, acked: StreamSeq(0), unresolved: false })
+            Prep::Command(KvCmd::Deliver { stream, seq: e.seq, key: e.key, item: e.item, unblocks: e.unblocks, acked: StreamSeq(0), unresolved: false, back: None })
         }
     }
 

@@ -1263,8 +1263,8 @@ impl<E: LeaderEngine> State<E> {
         E::due_continue(self, cont, data)
     }
 
-    /// Fill in the group of each destination of a prepared write or a
-    /// fired timer: `f` gets each destination and its group's slot (the
+    /// Fill in the group of each destination of a prepared write, a fired
+    /// timer or a delivery that sends others on: `f` gets each destination and its group's slot (the
     /// slot holds `None`; `f` leaves it `None` if the map names no group).
     /// The groups go into the log, so apply routes the same way
     /// on every replica. A timer whose target is gone has none.
