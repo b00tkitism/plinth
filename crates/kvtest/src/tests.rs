@@ -1292,3 +1292,44 @@ fn a_key_that_left_is_not_blocked_for_ever() {
     h.one(skip(3, 3, 2));
     assert_eq!(slice_at(&mut h, 3 * WEEK_MS), [false, true]);
 }
+
+/// While a group is away the positions of the entries for it stay. A slice
+/// does not walk them all each time: the walks cost about what the entries
+/// consumed meanwhile did. What those leave goes all the same, at the same
+/// slice in a state loaded from a snapshot.
+#[test]
+fn slices_do_not_walk_a_backlog_over_and_over() {
+    use plinth_state::streams::POSITIONS_WALKED;
+    const BACKLOG: u64 = 50_000;
+    const STEPS: u64 = 200;
+    let mut h = H::new();
+    let send = |h: &mut H, to: u64, group: GroupId| {
+        let to = KeyAt { key: key(to), dc: DC };
+        h.s.sh.outbox.enqueue(key(1), to, Some(group), KvItem::Refund { amount: 1 }, &mut Vec::new());
+    };
+    let busy = GroupId(3);
+    (0..BACKLOG).for_each(|i| send(&mut h, 1_000 + i, OTHER));
+    // From a slice at 100 s on, each the next ms.
+    h.s.apply(LogIndex(100), 1, LogTime(100_000), &[slice()], &mut Effects::default());
+    h.index = 100;
+    let step = |h: &mut H, n: u64| {
+        send(h, 1_000_000 + n, busy);
+        h.one(ack(sk(G, busy), h.s.outbox_last(sk(G, busy)).0, 0));
+        h.s.sh.time = LogTime(100_000 + n);
+        h.one(slice());
+        h.s.sh.outbox.streams.pending.len() as u64
+    };
+    POSITIONS_WALKED.set(0);
+    (0..STEPS).for_each(|n| assert!(step(&mut h, n) <= BACKLOG + n + 1));
+    assert!(POSITIONS_WALKED.get() as u64 <= 4 * STEPS, "{} positions walked", POSITIONS_WALKED.get());
+    let mut loaded = restored_as(&mut h, G);
+    for h in [&mut h, &mut loaded] {
+        assert!(step(h, STEPS) > BACKLOG);
+        // A minute later the dead ones go, the live ones stay.
+        assert_eq!(step(h, 70_000 + STEPS), BACKLOG, "a minute later");
+        // The group is back.
+        h.one(ack(sk(G, OTHER), BACKLOG, 0));
+        assert_eq!(step(h, 70_001 + STEPS), 0);
+    }
+    assert_eq!(h.s.sh.outbox.streams, loaded.s.sh.outbox.streams);
+}

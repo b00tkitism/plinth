@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, VecDeque};
 use plinth_core::cmd::HeldKey;
 use plinth_core::engine::{Item, StreamEntry};
 use plinth_core::limits::DAY_MS;
-use plinth_core::{KeyAt, Key, DcId, FastMap, GroupId, LogIndex, LogTime, MoveUnit, StreamKey, StreamSeq};
+use plinth_core::{KeyAt, Key, DcId, FastMap, FastSet, GroupId, LogIndex, LogTime, MoveUnit, StreamKey, StreamSeq};
 #[cfg(any(test, feature = "testkit"))]
 use plinth_core::VShardId;
 use plinth_wire::DecodeError;
@@ -378,6 +378,17 @@ pub struct InStream<I> {
 /// the key's new home, so nothing here says when the last of them came.
 const BLOCK_KEEP_MS: u64 = 7 * DAY_MS;
 
+/// A prune over no more than this is done at every slice (`prune_due`).
+const PRUNE_FREE: u64 = 4_096;
+/// A prune is due after this long, however little was consumed.
+const PRUNE_EVERY_MS: u64 = 60_000;
+
+#[cfg(any(test, feature = "testkit"))]
+thread_local! {
+    /// Positions the prunes of this thread walked, for tests of their cost.
+    pub static POSITIONS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<I> Default for InStream<I> {
     fn default() -> Self {
         Self { applied: StreamSeq(0), bounced: Vec::new(), blocked: BTreeMap::new(), epoch: 0 }
@@ -484,6 +495,11 @@ pub struct Streams<I> {
     pub pending: FastMap<Key, (DcId, GroupId, StreamSeq)>,
     /// Per frozen unit: the freeze it stands under.
     pub marks: BTreeMap<MoveUnit, Mark>,
+    /// Entries destinations consumed since the last prune: each may have
+    /// left a dead position.
+    pub consumed: u64,
+    /// When the last prune was.
+    pub pruned_at: LogTime,
     /// Keys in every inbound stream's `blocked` (derived, for RAM).
     pub blocked_keys: usize,
     /// This group's source epoch (`StreamEpoch::Start`): frames carry it,
@@ -503,6 +519,8 @@ impl<I> Default for Streams<I> {
             held: BTreeMap::new(),
             pending: FastMap::default(),
             marks: BTreeMap::new(),
+            consumed: 0,
+            pruned_at: LogTime(0),
             blocked_keys: 0,
             epoch: 0,
             replaced: BTreeMap::new(),
@@ -720,18 +738,48 @@ impl<I> Streams<I> {
             + self.marks.len() * marks
     }
 
-    /// Drop what no longer matters: consumed `pending` positions and
-    /// consumed marks. `me` is this group. O(entries of the two maps); run
-    /// by every `Slice`.
-    pub(crate) fn prune(&mut self, me: Dst) {
-        let mut pending = std::mem::take(&mut self.pending);
-        pending.retain(|k, at| self.unfinished(me, *k, *at));
-        self.pending = pending;
+    /// Drop what no longer matters: consumed marks, and consumed `pending`
+    /// positions if a walk over them is due (`prune_due`; returned).
+    /// `me` is this group, `held` the held entries. Run by every `Slice`.
+    pub(crate) fn prune(&mut self, me: Dst, held: u64, now: LogTime) -> bool {
         let out = &self.out;
         let live = |k: &StreamKey, seq: StreamSeq| out.get(k).is_some_and(|s| s.applied < seq);
         for m in self.marks.values_mut() {
             m.at.retain(|(k, seq)| live(k, *seq));
         }
+        if !self.prune_due(held, now) {
+            return false;
+        }
+        self.consumed = 0;
+        self.pruned_at = now;
+        #[cfg(any(test, feature = "testkit"))]
+        POSITIONS_WALKED.set(POSITIONS_WALKED.get() + self.pending.len());
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.retain(|k, at| self.unfinished(me, *k, *at));
+        self.pending = pending;
+        true
+    }
+
+    /// True if walking every position, held entry and blocked key pays at
+    /// `now`: once about as many entries were consumed as it looks at.
+    /// While a destination is away all of them stay, and walking them at
+    /// each slice would cost more the longer it lasts. Decided by
+    /// replicated state alone: a dead position still counts until it goes.
+    fn prune_due(&self, held: u64, now: LogTime) -> bool {
+        let walk = (self.pending.len() as u64).saturating_add(self.blocked_keys as u64).saturating_add(held);
+        walk <= self.consumed.saturating_mul(2).saturating_add(PRUNE_FREE) || now >= self.pruned_at.plus_ms(PRUNE_EVERY_MS)
+    }
+
+    /// The units held entries may be of: `None` if one's source key is not
+    /// known (any unit). O(held entries).
+    pub(crate) fn held_sources(held: &BTreeMap<HeldKey, Held<I>>) -> Option<FastSet<MoveUnit>> {
+        let mut units = FastSet::default();
+        for e in held.values().flat_map(Held::iter) {
+            let src = e.src?;
+            units.insert(MoveUnit::Key(src));
+            units.insert(MoveUnit::VShard(src.vshard()));
+        }
+        Some(units)
     }
 
     /// Encoding (snapshots). Maps in key order.
@@ -795,6 +843,8 @@ impl<I> Streams<I> {
                 put_u64(o, seq.0);
             });
         }
+        put_u64(out, self.consumed);
+        put_time(out, self.pruned_at);
         put_u64(out, self.epoch);
         put_len(out, self.replaced.len());
         for (from, to) in &self.replaced {
@@ -844,6 +894,8 @@ impl<I> Streams<I> {
             let at = d.vec("mark list", STREAM_KEY_BYTES + 8, |d| Ok((get_stream_key(d)?, StreamSeq(d.u64()?))))?;
             s.marks.insert(unit, Mark { epoch, at });
         }
+        s.consumed = d.u64()?;
+        s.pruned_at = get_time(d)?;
         s.epoch = d.u64()?;
         s.replaced = d.vec("replaced groups", 16, |d| Ok((GroupId(d.u64()?), GroupId(d.u64()?))))?.into_iter().collect();
         Ok(s)
@@ -997,6 +1049,8 @@ pub fn pin_sample<I: Clone>(item: I) -> Streams<I> {
     s.held.insert(HeldKey::Src(MoveUnit::VShard(VShardId(4))), Held { from: Some(GroupId(5)), ..Held::default() });
     s.pending.insert(Key::new(0, 6), (DcId(2), GroupId(2), StreamSeq(1)));
     s.marks.insert(MoveUnit::VShard(VShardId(8)), Mark { epoch: 4, at: vec![(key(3), StreamSeq(5))] });
+    s.consumed = 3;
+    s.pruned_at = LogTime(70);
     s.epoch = 8;
     s
 }
@@ -1069,12 +1123,12 @@ mod tests {
         assert_eq!(back.pending, s.pending, "the dead position too");
         // Prune: the dead position goes, the live one and the live mark
         // stay.
-        s.prune(ME);
+        s.prune(ME, 0, LogTime(0));
         assert_eq!(s.pending.len(), 1);
         assert_eq!(s.marks[&MoveUnit::VShard(VShardId(8))].at.len(), 1);
         // Once consumed, the mark list empties.
         s.out.get_mut(&key(3)).unwrap().applied = StreamSeq(5);
-        s.prune(ME);
+        s.prune(ME, 0, LogTime(0));
         assert!(s.marks[&MoveUnit::VShard(VShardId(8))].at.is_empty());
     }
 
