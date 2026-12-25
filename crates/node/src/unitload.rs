@@ -1,6 +1,6 @@
 //! Reads a RAM cache's units (`Unit::EVICT`) back from the group's local
 //! snapshot files: one read of a page span per unit, one open per file
-//! (kept open while the leadership lasts). The whole snapshot's merge
+//! (kept open until a newer base replaces it). The whole snapshot's merge
 //! reads go the same way.
 //!
 //! Each read holds one of the node's disk read slots (`Lane::Units`)
@@ -68,7 +68,7 @@ struct SidecarRead {
 /// The reads of one leadership.
 pub(crate) struct UnitLoads {
     group: GroupId,
-    /// Files opened, kept open.
+    /// Files opened, kept open (`close_below`).
     files: FastMap<SnapFileId, FileId>,
     /// Opens in flight: seq -> file.
     opening: FastMap<u64, SnapFileId>,
@@ -322,6 +322,26 @@ impl UnitLoads {
         out
     }
 
+    /// The oldest file a read asked for and not back yet needs. O(such
+    /// reads).
+    pub fn oldest_read(&self) -> Option<LogIndex> {
+        let asked = self.waiting.iter().chain(&self.parked).chain(self.reads.values());
+        asked.map(|(_, read)| read.file.index).min()
+    }
+
+    /// Close the files below `floor`, which nothing reads any more: the
+    /// helper deletes them, and an open one would keep its disk space.
+    /// O(files open).
+    pub fn close_below(&mut self, floor: LogIndex, sink: &mut IoSink) {
+        self.files.retain(|id, file| {
+            let needed = id.index >= floor;
+            if !needed {
+                sink.out.push(Output::CloseFile { file: *file });
+            }
+            needed
+        });
+    }
+
     /// The leadership ended: close the files.
     pub fn close_all(&mut self, disk: &mut DiskReads, sink: &mut IoSink) {
         for (_, file) in self.files.drain() {
@@ -422,6 +442,40 @@ mod tests {
         let done = l.on_input(open.seq, Input::Opened { token: open, result: Err(IoError::NotFound) }, &mut d, &mut s);
         assert!(matches!(done[..], [Loaded::NoSidecar(LogIndex(41), _)]));
         assert!(l.sidecar(LogIndex(42), &mut s), "free again");
+    }
+
+    #[test]
+    fn files_below_the_floor_are_closed_and_a_read_asked_for_keeps_its_own() {
+        let mut l = UnitLoads::new(GroupId(3));
+        let mut s = sink();
+        let mut d = DiskReads::with_bounds(8, 2);
+        let span = |file| SpanRead { file, offset: 0, len: 1 };
+        let base = SnapFileId { index: LogIndex(9), base: true };
+        assert_eq!(l.oldest_read(), None);
+        // Asked for: its open in flight, then its read.
+        l.unit(bk(1), span(base), Asker::Admitted, &mut d, &mut s);
+        l.unit(bk(2), span(file(4)), Asker::Admitted, &mut d, &mut s);
+        assert_eq!(l.oldest_read(), Some(LogIndex(4)));
+        let opens: Vec<Token> = s.out.drain(..).map(|o| token_of(&o)).collect();
+        for (open, id) in opens.into_iter().zip([90, 40]) {
+            l.on_input(open.seq, Input::Opened { token: open, result: Ok((FileId(id), 6)) }, &mut d, &mut s);
+        }
+        assert_eq!(l.oldest_read(), Some(LogIndex(4)));
+        // Waiting for a disk read slot.
+        l.unit(bk(3), span(file(2)), Asker::Admitted, &mut d, &mut s);
+        assert_eq!(l.oldest_read(), Some(LogIndex(2)));
+        let reads: Vec<Token> = s.out.drain(..).map(|o| token_of(&o)).collect();
+        for read in reads {
+            l.on_input(read.seq, Input::Read { token: read, result: Ok(vec![1]) }, &mut d, &mut s);
+        }
+        l.close_below(LogIndex(4), &mut s);
+        assert!(s.out.is_empty(), "each still needed: {:?}", s.out);
+        l.close_below(LogIndex(9), &mut s);
+        assert!(matches!(s.out[..], [Output::CloseFile { file: FileId(40) }]), "{:?}", s.out);
+        s.out.clear();
+        l.close_all(&mut d, &mut s);
+        assert!(matches!(s.out[..], [Output::CloseFile { file: FileId(90) }]), "closed once: {:?}", s.out);
+        assert_eq!(l.oldest_read(), None);
     }
 
     #[test]

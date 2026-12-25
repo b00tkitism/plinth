@@ -9,6 +9,7 @@
 //! Every operation is O(1) (hash lookups and an intrusive list). The
 //! engine is one thread: nothing here is shared with another core.
 
+use crate::downloads::Downloads;
 use crate::sink::IoSink;
 use plinth_core::control::FromEngine;
 use plinth_core::io::{FileId, Output};
@@ -543,7 +544,8 @@ impl ReadSlots {
     }
 
     /// Take `units` reads whether they fit or not: admitted work that must
-    /// not wait behind a full queue (a RAM cache's apply gate).
+    /// not wait behind a full queue (a RAM cache's apply gate; reads whose
+    /// download came, bounded by `Downloads`).
     pub fn force(&mut self, units: usize) {
         self.in_flight += units;
     }
@@ -652,6 +654,8 @@ pub(crate) struct DiskReads {
     /// Index reads at immutable locations, kept (off until the node
     /// sets its budget).
     pub index: crate::cache::IndexCache,
+    /// Files not on the local disk, coming from S3.
+    pub downloads: Downloads,
     /// The damaged files named to the helper, and when.
     pub damaged: Vec<(String, Mono)>,
     /// The step that runs (`begin_step`): `bad_records` before it, and its
@@ -672,9 +676,17 @@ impl DiskReads {
         Self::with_bounds(FD_CACHE_MAX, READS_IN_FLIGHT_MAX)
     }
 
-    /// At most `handles` cached handles and `reads` disk reads in flight.
+    /// At most `handles` cached handles, `reads` disk reads in flight and as
+    /// many waiting for downloads.
     pub fn with_bounds(handles: usize, reads: usize) -> Self {
-        Self { fds: FdCache::new(handles), slots: ReadSlots::new(reads, READ_QUEUE_MAX), index: crate::cache::IndexCache::default(), damaged: Vec::new(), step: None }
+        Self {
+            fds: FdCache::new(handles),
+            slots: ReadSlots::new(reads, READ_QUEUE_MAX),
+            index: crate::cache::IndexCache::default(),
+            downloads: Downloads::new(reads),
+            damaged: Vec::new(),
+            step: None,
+        }
     }
 
     /// A read of `path` found damage: the helper is to check it and put a
@@ -707,9 +719,11 @@ impl DiskReads {
     }
 
     /// `path` was removed, replaced or is being rewritten: drop its read
-    /// handle (`FdCache::invalidate`) and its kept index reads.
+    /// handle (`FdCache::invalidate`), its downloaded copy and its kept
+    /// index reads.
     pub fn invalidate(&mut self, path: &str, out: &mut Vec<Output>) {
         self.fds.invalidate(path, out);
+        self.downloads.forget(path);
         self.index.forget(path);
     }
 }

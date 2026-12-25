@@ -1564,9 +1564,12 @@ impl<E: NodeEngine> Group<E> {
                 raw.transfer_leader(to_raft(self.id, to));
             }
         }
-        if let Some(leader) = self.leader.as_mut().filter(|_| !env.fenced) {
-            leader.set_disk_full(env.disks.too_full(self.id, raw.raft.prs()));
-            leader.tick(raw, trim_due, env, sink);
+        if let Some(leader) = self.leader.as_mut() {
+            leader.expire_downloads(raw, env, sink);
+            if !env.fenced {
+                leader.set_disk_full(env.disks.too_full(self.id, raw.raft.prs()));
+                leader.tick(raw, trim_due, env, sink);
+            }
         }
         self.follower_tick(env, sink);
         if !env.fenced {
@@ -1962,6 +1965,14 @@ impl<E: NodeEngine> Group<E> {
         match (self.leader.as_mut().or(self.follower.as_deref_mut()), &mut self.store) {
             (Some(leader), Store::Running(raw)) => leader.on_fetched(request, result, covers, raw, env, sink),
             _ => false,
+        }
+    }
+
+    /// A file reads of this group waited for came, or did not
+    /// (`Downloads::ended`).
+    pub fn on_downloaded(&mut self, path: &str, copy: &Result<String, String>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if let (Some(leader), Store::Running(raw)) = (self.leader.as_mut().or(self.follower.as_deref_mut()), &mut self.store) {
+            leader.on_downloaded(path, copy, raw, env, sink);
         }
     }
 

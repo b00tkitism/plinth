@@ -45,6 +45,7 @@ mod peers;
 mod raft_id;
 mod learned;
 mod leave;
+mod downloads;
 mod routing;
 mod load;
 mod sink;
@@ -1918,6 +1919,10 @@ impl<E: NodeEngine> Node<E> {
             }
             ToEngine::Fetched { request, result, covers } => {
                 let Some(id) = self.uploads.fetched(request) else { return };
+                if let Some((path, waiting)) = self.disk.downloads.ended(request, &result, sink.now) {
+                    self.file_came(&path, &result, waiting, sink);
+                    return;
+                }
                 self.dirty.insert(id);
                 let (mut env, groups) = self.env();
                 if let Some(g) = groups.get_mut(&id) {
@@ -1965,6 +1970,18 @@ impl<E: NodeEngine> Node<E> {
                         l.base_merged(index, sink);
                     }
                 }
+            }
+        }
+    }
+
+    /// The download of `path` ended (`copy`: where its copy is): the reads
+    /// of the groups `waiting` for it go on.
+    fn file_came(&mut self, path: &str, copy: &Result<String, String>, waiting: Vec<GroupId>, sink: &mut Sink<E>) {
+        for id in waiting {
+            self.dirty.insert(id);
+            let (mut env, groups) = self.env();
+            if let Some(g) = groups.get_mut(&id) {
+                g.on_downloaded(path, copy, &mut env, sink);
             }
         }
     }

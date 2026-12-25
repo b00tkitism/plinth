@@ -615,6 +615,71 @@ fn a_feed_read_that_waited_too_long_for_a_disk_slot_is_answered_retry_later() {
     assert!(late.as_ref().is_some_and(retry_later), "{late:?}");
 }
 
+/// The answers on `clients`, waiting `ms` for them with silent helpers.
+fn answers_within(c: &mut Lone, ms: u64, clients: &[u64]) -> Vec<KvReply> {
+    let mut got = Vec::new();
+    c.w.run_until(ms, |w| {
+        got.extend(clients.iter().flat_map(|x| client_replies(w, *x)).map(|(_, r)| r));
+        got.len() == clients.len()
+    });
+    got
+}
+
+/// A segment is only in S3, which does not answer: every reader of it is
+/// told "retry later" in time (also by an engine that fenced itself while
+/// they waited), a read of the local disk does not wait behind them, and
+/// one download serves them all once it comes.
+#[test]
+fn readers_of_a_segment_s3_is_slow_to_give_are_answered_in_time() {
+    for fenced in [false, true] {
+        let (mut c, _) = lone_with_snapshot(&[key(42)]);
+        // A record per slice, and each snapshot closes a segment.
+        for n in 4..24 {
+            assert!(matches!(c.ask(0, n, send(key(42), n)), KvReply::Done { .. }));
+            c.run_until(300, |_, _| false);
+        }
+        let mut r = Reader::default();
+        follow(&mut c, 0, FeedPos::start(G1), &mut r);
+        // With a record after it in its segment, and in a later one.
+        let local = r.afters.windows(2).find(|w| w[0].seg == w[1].seg).expect("two records")[0];
+        let away = *r.afters.iter().find(|p| p.seg > local.seg).expect("another segment");
+        c.w.disks[0].files.remove(&plinth_state::warm::segment_path(G1, away.seg)).expect("on disk");
+        c.w.nodes[0].set_disk_bounds(64, 4);
+        if fenced {
+            c.w.control(c.helpers[0], &ToEngine::KeepAlive { silence_ms: 100 });
+        }
+        let readers: Vec<u64> = (0..4).map(|n| send_on_new(&mut c, 0, 1 + n, read_feed(vec![at(away)], 0))).collect();
+        c.w.run_until(20, |_| false);
+        if !fenced {
+            // One record: the read ends before the helper is asked for the
+            // next segment.
+            let other = send_on_new(&mut c, 0, 9, read_feed_in(vec![at(local)], 0, 1));
+            let got = answers_within(&mut c, 50, &[other]);
+            assert!(matches!(&got[..], [KvReply::Feed { .. }]), "a local read waits for S3: {got:?}");
+        }
+        let got = answers_within(&mut c, 700, &readers);
+        assert!(got.len() == 4 && got.iter().all(retry_later), "fenced {fenced}: {got:?}");
+        assert_eq!(c.w.nodes[0].fenced, fenced);
+        if fenced {
+            continue;
+        }
+        // The helper answers now: what was asked for serves the next ask.
+        let asked = c.w.take_frames(c.helpers[0]);
+        let fetches: Vec<&Vec<u8>> = asked.iter().filter(|f| matches!(plinth_wire::from_bytes(f), Ok(FromEngine::Fetch { .. }))).collect();
+        assert_eq!(fetches.len(), 1, "one download");
+        let Ok(FromEngine::Fetch { request, .. }) = plinth_wire::from_bytes(fetches[0]) else { panic!("a fetch") };
+        let bytes = c.s3[&format!("warm/{}/{:020}", G1.0, away.seg.0)].clone();
+        let copy = format!("fetch/{request}");
+        c.w.disks[0].make_parents(&copy);
+        c.w.disks[0].files.insert(copy.clone(), bytes);
+        c.w.control(c.helpers[0], &ToEngine::Fetched { request, result: Ok(copy), covers: None });
+        let mut rest = Reader::default();
+        follow(&mut c, 0, away, &mut rest);
+        let after = r.afters.iter().position(|p| *p == away).expect("read before") + 1;
+        assert_eq!(rest.afters, r.afters[after..]);
+    }
+}
+
 /// The `ReadFeed` refusals group `g` of node `i` counted since the last
 /// call (`Refusal::ReadFeed`, its leader's included).
 fn feed_refusals(c: &mut Lone, i: usize, g: GroupId) -> u64 {

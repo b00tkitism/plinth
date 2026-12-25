@@ -1503,11 +1503,21 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
+    /// Every tick: the sweep asks again for what found no descriptor.
+    fn retry_sweep(&mut self, sink: &mut Sink<E>) {
+        if let Some(sw) = self.sweep.as_mut() {
+            sw.retry(&|p| self.writer.holds(p), sink);
+        }
+    }
+
     /// The sweep of stale segments answered `input`; serve once it is done.
     fn on_sweep(&mut self, input: Input, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let Some(sw) = self.sweep.as_mut() else { return };
         let writer = &self.writer;
         let busy = |p: &str| writer.holds(p);
+        if let Input::Listed { result: Err(e), .. } | Input::Opened { result: Err(e), .. } = &input {
+            files::shed_if_out_of_fds(e, env.disk, sink);
+        }
         match input {
             Input::Listed { result, .. } => sw.on_listed(result, &busy, sink),
             Input::Opened { token, result } => sw.on_opened(token.seq, result, &busy, sink),
@@ -2210,12 +2220,14 @@ impl<E: NodeEngine> Leader<E> {
             Ok(d) => d,
             Err(why) => {
                 // Busy and Expired are load (the engine's read queue is
-                // full or past capacity, or no descriptor came free):
-                // counted, not logged; the client waits about as long as
-                // the queue holds a job before asking again.
+                // full or past capacity, or no descriptor came free), Away
+                // a file on its way from S3: counted, not logged; the
+                // client waits about as long as the queue holds a job
+                // before asking again.
                 let (refusal, retry_ms) = match why {
                     ReadFail::Busy => (Refusal::ReadQueue, READ_QUEUE_WAIT_MS),
                     ReadFail::Expired => (Refusal::ReadExpired, READ_QUEUE_WAIT_MS),
+                    ReadFail::Away => (Refusal::Download, READ_QUEUE_WAIT_MS),
                     ReadFail::Io(why) => {
                         warn!(self.log, "disk read failed"; "group" => self.group.0, "error" => why);
                         (Refusal::ReadFailed, env.cfg.tune.admission_budget_ms)
@@ -2245,7 +2257,7 @@ impl<E: NodeEngine> Leader<E> {
                             // made the source time out and move away from
                             // a healthy leader; `Resume` would resend at
                             // once into the same full queue.
-                            let msg = if matches!(refusal, Refusal::ReadQueue | Refusal::ReadExpired) {
+                            let msg = if matches!(refusal, Refusal::ReadQueue | Refusal::ReadExpired | Refusal::Download) {
                                 PeerMsg::Paused { stream, ms: outbox::LOAD_PAUSE_MS }
                             } else {
                                 PeerMsg::Resume { stream, applied, epoch: self.state.inbound_epoch(stream) }
@@ -2700,7 +2712,7 @@ impl<E: NodeEngine> Leader<E> {
         let bytes = match result {
             Ok(mut data) => data.pop(),
             // The outbox reads again later either way.
-            Err(ReadFail::Busy | ReadFail::Expired) => None,
+            Err(ReadFail::Busy | ReadFail::Expired | ReadFail::Away) => None,
             Err(ReadFail::Io(why)) => {
                 warn!(self.log, "outbox read failed"; "group" => self.group.0, "error" => why);
                 None
@@ -2726,6 +2738,7 @@ impl<E: NodeEngine> Leader<E> {
     /// once per second.
     pub fn tick(&mut self, raw: &mut Raw, trim_due: bool, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         self.retry_fetches(sink);
+        self.retry_sweep(sink);
         self.writer.retry_opens(sink);
         self.prepares.retry_opens(&self.writer, env.disk, sink);
         self.writes.retry_opens(&self.writer, env.disk, sink);
@@ -2772,11 +2785,27 @@ impl<E: NodeEngine> Leader<E> {
         if trim_due {
             self.trim_check(raw, env, sink);
             self.send_index_merges(env, sink);
+            self.close_replaced_files(sink);
         }
         // A bounded slice per tick (it goes round), not every stream at once.
         self.inbound.forget_idle();
         self.kick_writer(raw, env, sink);
         self.pump(env, sink);
+    }
+
+    /// Requests that waited too long for a file from S3 are answered "retry
+    /// later". Every tick, also of a fenced engine: the helper it hears
+    /// nothing from is the one that downloads.
+    pub fn expire_downloads(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let mut late = self.prepares.expire_downloads(env.disk, sink.now);
+        late.extend(self.writes.expire_downloads(env.disk, sink.now));
+        for d in late {
+            self.read_done(d, raw, env, sink);
+        }
+        for d in self.spill_reads.expire_downloads(env.disk, sink.now) {
+            self.spill_done(d, env, sink);
+        }
+        self.feed_expire_downloads(env, sink);
     }
 
     /// Inbound work the tick retries: proposals held under load
@@ -3765,25 +3794,21 @@ impl<E: NodeEngine> Leader<E> {
                 return true;
             }
         }
-        if self.prepares.owns_fetch(request) {
-            if let Some(done) = self.prepares.on_fetched(request, result, env.disk, sink) {
-                self.read_done(done, raw, env, sink);
-            }
-            return true;
+        false
+    }
+
+    /// The download of `path` ended (`copy`: where its copy is): the reads
+    /// waiting for it go on.
+    pub fn on_downloaded(&mut self, path: &str, copy: &Result<String, String>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let mut done = self.prepares.on_downloaded(path, copy, env.disk, sink);
+        done.extend(self.writes.on_downloaded(path, copy, env.disk, sink));
+        for d in done {
+            self.read_done(d, raw, env, sink);
         }
-        if self.writes.owns_fetch(request) {
-            if let Some(done) = self.writes.on_fetched(request, result, env.disk, sink) {
-                self.read_done(done, raw, env, sink);
-            }
-            return true;
+        for d in self.spill_reads.on_downloaded(path, copy, env.disk, sink) {
+            self.spill_done(d, env, sink);
         }
-        if self.spill_reads.owns_fetch(request) {
-            if let Some(done) = self.spill_reads.on_fetched(request, result, env.disk, sink) {
-                self.spill_done(done, env, sink);
-            }
-            return true;
-        }
-        self.feed_fetched(request, result, env, sink)
+        self.feed_downloaded(path, copy, env, sink);
     }
 
     // ----- import staging -----------------------------------------------

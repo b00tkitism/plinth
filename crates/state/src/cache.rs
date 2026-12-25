@@ -24,6 +24,7 @@
 
 use plinth_core::{FastMap, FastSet, Key, LogIndex, VShardId};
 use plinth_wire::DecodeError;
+use std::collections::VecDeque;
 
 use crate::codec::{put_len, put_u32, put_u64, put_u8, Dec, FRAME_HEADER};
 use crate::store::BKey;
@@ -359,6 +360,14 @@ struct Slot {
     filter: Option<KeyFilter>,
 }
 
+impl Slot {
+    /// Nothing is read through its tables any more.
+    fn free_tables(&mut self) {
+        self.pages = Pages::default();
+        self.filter = None;
+    }
+}
+
 /// A key out of RAM (`out`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Out {
@@ -388,7 +397,10 @@ pub(crate) struct Cache {
     ring: Vec<Key>,
     hand: usize,
     pub(crate) out: FastMap<Key, Out>,
-    slots: Vec<Slot>,
+    /// The slots from id `first` on. Those before it are gone: the base
+    /// holds every record they held, and their ids stand for it.
+    slots: VecDeque<Slot>,
+    first: u32,
     /// The adopted base: the newest whole file every older slot aliases to.
     base: Option<u32>,
     /// Sum of `Res::ram`.
@@ -466,28 +478,39 @@ impl Cache {
         }
     }
 
+    fn slot(&self, s: u32) -> Option<&Slot> {
+        self.slots.get(s.checked_sub(self.first)? as usize)
+    }
+
+    fn slot_mut(&mut self, s: u32) -> Option<&mut Slot> {
+        self.slots.get_mut(s.checked_sub(self.first)? as usize)
+    }
+
     /// The slot `s` resolves to.
     fn alias(&self, s: u32) -> u32 {
-        self.slots.get(s as usize).map_or(NO_FILE, |slot| slot.alias)
+        if s < self.first {
+            return self.base.unwrap_or(NO_FILE);
+        }
+        self.slot(s).map_or(NO_FILE, |slot| slot.alias)
     }
 
     /// True if slot `s` is complete on disk.
     pub(crate) fn durable(&self, s: u32) -> bool {
-        self.slots.get(self.alias(s) as usize).is_some_and(|slot| slot.state == SlotState::Durable)
+        self.slot(self.alias(s)).is_some_and(|slot| slot.state == SlotState::Durable)
     }
 
     /// A new file slot.
     pub(crate) fn open(&mut self, file: SnapFileId, state_durable: bool) -> u32 {
-        let id = u32::try_from(self.slots.len()).unwrap_or(NO_FILE);
+        let id = u32::try_from(self.slots.len()).map_or(NO_FILE, |n| n.saturating_add(self.first));
         let state = if state_durable { SlotState::Durable } else { SlotState::Writing };
-        self.slots.push(Slot { file, alias: id, state, pages: Pages::default(), filter: None });
+        self.slots.push_back(Slot { file, alias: id, state, pages: Pages::default(), filter: None });
         id
     }
 
     /// Note a record of `k` at `offset` in slot `s` (and its key in the
     /// filter of a whole file).
     pub(crate) fn note(&mut self, s: u32, k: BKey, offset: u64, filter: bool) {
-        if let Some(slot) = self.slots.get_mut(s as usize) {
+        if let Some(slot) = self.slot_mut(s) {
             slot.pages.note(k, offset);
             if filter {
                 slot.filter.get_or_insert_with(KeyFilter::default).insert(k.1);
@@ -497,14 +520,14 @@ impl Cache {
 
     /// The key records of slot `s` end at `offset`.
     pub(crate) fn note_end(&mut self, s: u32, offset: u64) {
-        if let Some(slot) = self.slots.get_mut(s as usize) {
+        if let Some(slot) = self.slot_mut(s) {
             slot.pages.end(offset);
         }
     }
 
     /// Slot `s` is complete on disk.
     pub(crate) fn complete(&mut self, s: u32) {
-        if let Some(slot) = self.slots.get_mut(s as usize) {
+        if let Some(slot) = self.slot_mut(s) {
             if slot.state == SlotState::Writing {
                 slot.state = SlotState::Durable;
                 self.dry = false;
@@ -514,35 +537,38 @@ impl Cache {
 
     /// Slot `s` will never be complete.
     pub(crate) fn aborted(&mut self, s: u32) {
-        if let Some(slot) = self.slots.get_mut(s as usize) {
+        if let Some(slot) = self.slot_mut(s) {
             slot.state = SlotState::Aborted;
+            slot.free_tables();
         }
     }
 
     /// The slot of `file`, if open.
     pub(crate) fn slot_of(&self, file: SnapFileId) -> Option<u32> {
         let i = self.slots.iter().rposition(|s| s.file == file)?;
-        u32::try_from(i).ok()
+        u32::try_from(i).ok().map(|i| i + self.first)
     }
 
     /// Make the whole file in slot `b` the base: every older slot aliases to
-    /// it (it holds the newest record of every key at or below its index),
-    /// and with `index_only`, the `out` entries it covers are dropped.
-    /// O(slots + out).
+    /// it (it holds the newest record of every key at or below its index)
+    /// and goes, and with `index_only`, the `out` entries it covers are
+    /// dropped. O(slots + out).
     pub(crate) fn adopt(&mut self, b: u32, index_only: bool) {
-        let Some(at) = self.slots.get(b as usize).map(|s| s.file.index) else { return };
-        for s in self.slots.iter_mut() {
-            if s.file.index <= at && s.state != SlotState::Aborted {
+        let Some(at) = self.slot(b).map(|s| s.file.index) else { return };
+        for (s, id) in self.slots.iter_mut().zip(self.first..) {
+            if id != b && s.file.index <= at {
                 s.alias = b;
+                s.free_tables();
             }
         }
-        if let Some(slot) = self.slots.get_mut(b as usize) {
-            slot.alias = b;
-        }
         self.base = Some(b);
+        while self.first != b && self.slots.front().is_some_and(|s| s.alias == b) {
+            self.slots.pop_front();
+            self.first += 1;
+        }
         if index_only {
-            let slots = &self.slots;
-            let covered = |s: u32| slots.get(s as usize).is_some_and(|sl| sl.file.index <= at);
+            let (slots, first) = (&self.slots, self.first);
+            let covered = |s: u32| s.checked_sub(first).is_none_or(|i| slots.get(i as usize).is_some_and(|sl| sl.alias == b));
             self.out.retain(|_, o| match *o {
                 Out::In(s) | Out::Gone(s) => !covered(s),
             });
@@ -551,7 +577,7 @@ impl Cache {
 
     /// Give slot `s` an index and filter built elsewhere (a `.pidx`).
     pub(crate) fn set_index(&mut self, s: u32, pages: Pages, filter: KeyFilter) {
-        if let Some(slot) = self.slots.get_mut(s as usize) {
+        if let Some(slot) = self.slot_mut(s) {
             slot.pages = pages;
             slot.filter = Some(filter);
         }
@@ -559,8 +585,7 @@ impl Cache {
 
     /// The span read for `k` in slot `s` (`None`: the file has no page for it).
     pub(crate) fn read_in(&self, s: u32, k: BKey) -> Option<SpanRead> {
-        let s = self.alias(s);
-        let slot = self.slots.get(s as usize)?;
+        let slot = self.slot(self.alias(s))?;
         let (offset, len) = slot.pages.span(k)?;
         Some(SpanRead { file: slot.file, offset, len })
     }
@@ -568,7 +593,7 @@ impl Cache {
     /// Where `k` might be in the base: `None` if the base surely lacks it.
     pub(crate) fn read_in_base(&self, k: BKey) -> Option<SpanRead> {
         let b = self.base?;
-        let slot = self.slots.get(b as usize)?;
+        let slot = self.slot(b)?;
         if !slot.filter.as_ref().is_some_and(|f| f.maybe(k.1)) {
             return None;
         }
@@ -582,12 +607,12 @@ impl Cache {
 
     /// The file of slot `s` after aliasing.
     pub(crate) fn file_of(&self, s: u32) -> Option<SnapFileId> {
-        self.slots.get(self.alias(s) as usize).map(|slot| slot.file)
+        self.slot(self.alias(s)).map(|slot| slot.file)
     }
 
     /// The read of vshard `v`'s records in the base, if it has any.
     pub(crate) fn base_vshard_span(&self, v: VShardId) -> Option<SpanRead> {
-        let slot = self.slots.get(self.base? as usize)?;
+        let slot = self.slot(self.base?)?;
         let (start, end) = slot.pages.vshard_span(v);
         let len = u32::try_from(end - start).ok()?;
         (len > 0).then_some(SpanRead { file: slot.file, offset: start, len })
@@ -596,14 +621,14 @@ impl Cache {
     /// The base: its file, slot, and the span of its key records.
     pub(crate) fn base_extent(&self) -> Option<(SnapFileId, u32, u64, u64)> {
         let b = self.base?;
-        let slot = self.slots.get(b as usize)?;
+        let slot = self.slot(b)?;
         let start = slot.pages.first.first().map_or(slot.pages.keys_end, |e| e.1);
         Some((slot.file, b, start, slot.pages.keys_end))
     }
 
     /// The oldest file a read may still need: local files below it may go.
     pub(crate) fn floor(&self) -> Option<LogIndex> {
-        self.slots.iter().enumerate().filter(|(i, s)| s.alias as usize == *i && s.state == SlotState::Durable).map(|(_, s)| s.file.index).min()
+        self.slots.iter().zip(self.first..).filter(|(s, id)| s.alias == *id && s.state == SlotState::Durable).map(|(s, _)| s.file.index).min()
     }
 
     /// The next unit the CLOCK hand drops while over the budget, looking
@@ -643,7 +668,7 @@ impl Cache {
     pub(crate) fn ram(&self) -> usize {
         let entry = std::mem::size_of::<Key>() + 8;
         (self.res.len() + self.ring.len() + self.out.len()) * entry
-            + self.slots.iter().map(|s| s.pages.ram() + s.filter.as_ref().map_or(0, KeyFilter::ram)).sum::<usize>()
+            + self.slots.iter().map(|s| std::mem::size_of::<Slot>() + s.pages.ram() + s.filter.as_ref().map_or(0, KeyFilter::ram)).sum::<usize>()
     }
 }
 
@@ -704,6 +729,38 @@ mod tests {
         let before = (VShardId(0), Key::new(0, 0));
         assert!(before < keys[0]);
         assert_eq!(p.span(before), None, "below the first key: absent");
+    }
+
+    /// A restore opens the newest file first: a delta newer than a merged
+    /// base stays, whatever goes behind it, and every id stands for the
+    /// file that holds its records.
+    #[test]
+    fn a_replaced_file_goes_and_its_id_stands_for_the_base() {
+        let mut c = Cache::default();
+        let open = |c: &mut Cache, index| {
+            let s = c.open(SnapFileId { index: LogIndex(index), base: false }, true);
+            c.note(s, bk(1), 0, true);
+            c.note_end(s, 100);
+            s
+        };
+        let file_index = |c: &Cache, s| c.file_of(s).map(|f| f.index.0);
+        let delta = open(&mut c, 30);
+        let first = open(&mut c, 10);
+        c.adopt(first, true);
+        let one = c.ram();
+        let second = open(&mut c, 20);
+        c.adopt(second, true);
+        assert_eq!([delta, first, second].map(|s| file_index(&c, s)), [Some(30), Some(20), Some(20)]);
+        assert_eq!((c.floor(), c.slots.len()), (Some(LogIndex(20)), 3));
+        assert_eq!(c.ram(), one + std::mem::size_of::<Slot>(), "the first base's tables are freed");
+        let third = open(&mut c, 40);
+        c.adopt(third, true);
+        assert_eq!([delta, first, second, third].map(|s| file_index(&c, s)), [Some(40); 4]);
+        assert!(c.durable(delta) && c.read_in(delta, bk(1)).is_some());
+        assert_eq!((c.floor(), c.slots.len(), c.base()), (Some(LogIndex(40)), 1, Some(third)));
+        let next = open(&mut c, 50);
+        assert_eq!((next, c.slot_of(SnapFileId { index: LogIndex(50), base: false })), (third + 1, Some(third + 1)));
+        assert_eq!(c.slot_of(SnapFileId { index: LogIndex(10), base: false }), None);
     }
 
     #[test]

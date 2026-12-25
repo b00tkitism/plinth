@@ -180,9 +180,23 @@ pub struct Disk {
     /// Reads of this file at or behind this offset fail, until it is
     /// written there.
     pub bad_from: Option<(String, u64)>,
+    /// Listings and opens under this prefix find no descriptor free
+    /// (EMFILE), this many times.
+    pub no_fds: Option<(String, u32)>,
 }
 
 impl Disk {
+    /// True if a listing or an open of `path` finds no descriptor free.
+    fn short_of_fds(&mut self, path: &str) -> bool {
+        match &mut self.no_fds {
+            Some((under, left)) if *left > 0 && path.starts_with(under.as_str()) => {
+                *left -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Rename a directory with everything in it; one with files at `to` is
     /// not replaced.
     pub fn rename_dir(&mut self, from: &str, to: &str) -> Result<(), IoError> {
@@ -481,6 +495,7 @@ impl<E: NodeEngine> World<E> {
                 }
                 Input::Closed { conn }
             }
+            Output::Open { token, path, .. } if disk.short_of_fds(&path) => Input::Opened { token, result: Err(IoError::Os(24)) },
             Output::Open { token, path, create } => Input::Opened { token, result: disk.open(&path, create) },
             Output::Write { token, file, offset, data } => {
                 let full = disk.open.get(&file.0).zip(disk.full_under.as_ref()).is_some_and(|(p, pre)| p.starts_with(pre.as_str()));
@@ -533,6 +548,7 @@ impl<E: NodeEngine> World<E> {
                 disk.open.remove(&file.0);
                 return;
             }
+            Output::List { token, path } if disk.short_of_fds(&path) => Input::Listed { token, result: Err(IoError::Os(24)) },
             Output::List { token, path } => Input::Listed { token, result: disk.list(&path) },
             Output::Remove { token, path } => {
                 let result = if disk.files.remove(&path).is_some() || disk.dirs.remove(&path) { Ok(()) } else { Err(IoError::NotFound) };
