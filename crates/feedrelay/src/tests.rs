@@ -2355,3 +2355,226 @@ fn only_so_many_reads_ask_s3_at_once() {
         }
     }
 }
+
+/// Overflow healthy led groups omitted from both `infos` and `not_leader` when
+/// a leader hits the `FeedInfo` frame budget must be re-enqueued cleanly
+/// without resetting or backing off, and ordered fairly so higher-ID groups
+/// are not starved by lower-ID refreshes.
+#[test]
+fn truncated_feed_info_requeues_omitted_groups_without_reset_or_backoff() {
+    const G3: GroupId = GroupId(3);
+    let mut r = relay(&[(G1, None), (G2, None), (G3, None)]);
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    // Leader returns at most one `FeedInfo` per reply, omitting the rest from
+    // both `infos` and `not_leader`.
+    let out = asks(&mut r, 0, 1, &[p(G1, 5), p(G2, 5), p(G3, 5)], 0);
+    let got = drive(&mut r, 0, out, &mut |o| match o {
+        Out::Info { ask, groups, .. } => {
+            let first = groups[0];
+            Some(In::Info { ask: *ask, result: Ok((vec![info_of(first)], vec![])) })
+        }
+        o => l.answer(o),
+    });
+    assert_eq!(got.len(), 1, "all three groups must resolve across truncated replies: {got:?}");
+    assert_eq!(chunks(&got[0].1).len(), 3);
+    assert_eq!((r.stats().resets, r.stats().failures), (0, 0), "truncation must not reset or back off");
+    // Steady-state refresh: G1, G2, G3 all refresh at INFO_REFRESH_MS; while
+    // G2's round is in flight, G1 becomes due for refresh again. Deferred G3
+    // must be requested ahead of G1 so higher-ID groups cannot starve.
+    let mut now = INFO_REFRESH_MS;
+    let out = asks(&mut r, now, 2, &[p(G1, 6), p(G2, 6), p(G3, 6)], 0);
+    let [Out::Info { ask: ask1, groups: g1, .. }] = &out[..] else {
+        panic!("expected first refresh info ask, got {out:?}");
+    };
+    assert_eq!(g1, &[G1, G2, G3]);
+    let mut out = Vec::new();
+    r.handle(In::Info { ask: *ask1, result: Ok((vec![info_of(G1)], vec![])) }, now, &mut out);
+    let ask2 = out
+        .iter()
+        .find_map(|o| match o {
+            Out::Info { ask, groups, .. } => {
+                assert_eq!(groups, &[G2, G3]);
+                Some(*ask)
+            }
+            _ => None,
+        })
+        .expect("second info ask for omitted G2, G3");
+    now += INFO_REFRESH_MS;
+    let mut out = asks(&mut r, now, 3, &[p(G1, 7)], 0);
+    assert!(!out.iter().any(|o| matches!(o, Out::Info { .. })), "ask2 still in flight on info lane");
+    r.handle(In::Info { ask: ask2, result: Ok((vec![info_of(G2)], vec![])) }, now, &mut out);
+    let next_groups = out
+        .iter()
+        .find_map(|o| match o {
+            Out::Info { groups, .. } => Some(groups.clone()),
+            _ => None,
+        })
+        .expect("third info ask must follow for omitted G3");
+    assert_eq!(next_groups[0], G3, "deferred G3 must precede newly queued G1: {next_groups:?}");
+    assert_eq!((r.stats().resets, r.stats().failures), (0, 0));
+}
+
+/// If a `FeedInfo` reply returns `infos = []` and omits requested groups, the
+/// relay must treat them as failed and back off instead of spinning tightly or
+/// leaving them stuck forever.
+#[test]
+fn empty_feed_info_reply_backs_off_omitted_groups() {
+    let mut r = relay(&[(G1, None)]);
+    let out = asks(&mut r, 0, 1, &[p(G1, 5)], 0);
+    let [Out::Info { ask, groups, .. }] = &out[..] else {
+        panic!("expected info ask, got {out:?}");
+    };
+    assert_eq!(groups, &[G1]);
+    let mut out = Vec::new();
+    r.handle(In::Info { ask: *ask, result: Ok((vec![], vec![])) }, 0, &mut out);
+    assert!(!out.iter().any(|o| matches!(o, Out::Info { .. })), "empty info reply must back off, not spin: {out:?}");
+    assert_eq!(r.stats().failures, 1);
+    let out = tick(&mut r, BACKOFF_MIN_MS);
+    assert!(out.iter().any(|o| matches!(o, Out::Info { groups, .. } if groups == &[G1])), "must retry after backoff: {out:?}");
+}
+
+/// After a sole followed group expires (`tail_gen` bumps) and is re-followed
+/// via `Lane::Back` before the old long-poll `Lane::Tail` ask returns,
+/// `send_tails` must not reuse the stale tail ask and its late reply must not
+/// set `tail_ends = true`.
+#[test]
+fn stale_long_poll_tail_ask_is_not_reused_after_unfollow_and_refollow() {
+    let mut r = relay(&[(G1, None)]);
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    let out = asks(&mut r, 0, 1, &[p(G1, 10)], 5_000);
+    assert!(drive(&mut r, 0, out, &mut |o| l.answer(o)).is_empty());
+    let (ask1, _) = l.tail.take().expect("initial long-poll tail ask");
+    let mut out = Vec::new();
+    r.handle(In::Closed { conn: 1 }, 1, &mut out);
+    let t = 2 * u64::from(plinth_core::feed::FEED_WAIT_MS_MAX) + 1;
+    let out = tick(&mut r, t);
+    assert!(out.is_empty(), "no followed groups remain: {out:?}");
+    let out = asks(&mut r, t + 1, 2, &[p(G1, 10)], 0);
+    let mut back_ask = None;
+    assert!(drive(&mut r, t + 1, out, &mut |o| match o {
+        Out::Read { ask, lane: Lane::Back, .. } => {
+            back_ask = Some(*ask);
+            None
+        }
+        o => l.answer(o),
+    })
+    .is_empty());
+    let back_ask = back_ask.expect("back ask for G1@10");
+    l.ends.push(20);
+    l.written = 20;
+    let mut out = Vec::new();
+    r.handle(In::Read { ask: back_ask, result: Ok((vec![end(G1, p(G1, 10))], vec![], vec![])) }, t + 2, &mut out);
+    let new_tail = out.iter().find_map(|o| match o {
+        Out::Read { ask, lane: Lane::Tail(0), .. } => Some(*ask),
+        _ => None,
+    });
+    assert!(new_tail.is_some_and(|a| a != ask1), "send_tails must not reuse stale ask1: {out:?}");
+    let mut out = Vec::new();
+    r.handle(In::Read { ask: ask1, result: Ok((vec![end(G1, p(G1, 10))], vec![], vec![])) }, t + 3, &mut out);
+    let out = asks(&mut r, t + 4, 3, &[p(G1, 10)], 0);
+    assert!(!out.iter().any(|o| matches!(o, Out::Answer { conn: 3, .. })), "stale tail reply must not set tail_ends: {out:?}");
+    let got = drive(&mut r, t + 4, out, &mut |o| l.answer(o));
+    assert_eq!(chunks(&got[0].1), [records_to(G1, &[20], 20, true)]);
+}
+
+/// An in-flight `wait_ms = 0` tail `look` ask kept as `active` across a
+/// group's unfollow (`tail_gen` bump) and re-follow must not set
+/// `tail_ends = true` when its stale reply arrives.
+#[test]
+fn stale_look_tail_ask_does_not_set_tail_ends_after_unfollow_and_refollow() {
+    let mut r = relay(&[(G1, None)]);
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    let out = asks(&mut r, 0, 1, &[p(G1, 5)], 0);
+    assert_eq!(drive(&mut r, 0, out, &mut |o| l.answer(o)).len(), 1);
+    let out = asks(&mut r, 1, 2, &[p(G1, 10)], 0);
+    let [Out::Read { ask: look_ask1, lane: Lane::Tail(0), wait_ms: 0, .. }] = &out[..] else {
+        panic!("expected look tail ask, got {out:?}");
+    };
+    let look_ask1 = *look_ask1;
+    let mut out = Vec::new();
+    r.handle(In::Closed { conn: 2 }, 2, &mut out);
+    let t = 2 * u64::from(plinth_core::feed::FEED_WAIT_MS_MAX) + 2;
+    let out = tick(&mut r, t);
+    assert!(out.is_empty(), "tail expired while look_ask1 stays active: {out:?}");
+    l.ends.push(20);
+    l.written = 20;
+    // Conn 3 re-follows G1@10 via Hit::AtEnd, then disconnects while look_ask1 is still active.
+    assert_eq!(asks(&mut r, t + 1, 3, &[p(G1, 10)], 0), vec![]);
+    let mut out = Vec::new();
+    r.handle(In::Closed { conn: 3 }, t + 2, &mut out);
+    // Delayed reply to stale look_ask1 arrives with active == true.
+    let mut out1 = Vec::new();
+    r.handle(In::Read { ask: look_ask1, result: Ok((vec![end(G1, p(G1, 10))], vec![], vec![])) }, t + 3, &mut out1);
+    let out2 = asks(&mut r, t + 4, 4, &[p(G1, 10)], 0);
+    assert!(!out2.iter().any(|o| matches!(o, Out::Answer { conn: 4, .. })), "stale look reply must not set tail_ends: {out2:?}");
+    out1.extend(out2);
+    let got = drive(&mut r, t + 4, out1, &mut |o| l.answer(o));
+    assert_eq!(chunks(&got[0].1), [records_to(G1, &[20], 20, false)]);
+}
+
+/// A non-`look` (`wait_ms > 0`) tail reply carrying records with `at_end: true`
+/// must not set `tail_ends = true` while a newer consumer is parked, whether
+/// the tail ask was superseded or is still active.
+#[test]
+fn non_look_tail_chunk_with_newer_parked_consumer_does_not_set_tail_ends() {
+    // Case A: non-look tail ask superseded by a newer consumer's look ask.
+    {
+        let mut r = relay(&[(G1, None)]);
+        let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+        let out = asks(&mut r, 0, 1, &[p(G1, 10)], 5_000);
+        assert!(drive(&mut r, 0, out, &mut |o| l.answer(o)).is_empty());
+        let (ask1, _) = l.tail.take().expect("long-poll tail ask");
+        l.ends.extend([20, 30]);
+        l.written = 30;
+        let out = asks(&mut r, 3, 2, &[p(G1, 10)], 0);
+        let ask2 = out
+            .iter()
+            .find_map(|o| match o {
+                Out::Read { ask, lane: Lane::Tail(0), wait_ms: 0, .. } if *ask != ask1 => Some(*ask),
+                _ => None,
+            })
+            .expect("fresh look ask superseding ask1");
+        let mut out = Vec::new();
+        r.handle(In::Read { ask: ask1, result: Ok((vec![records_to(G1, &[20], 20, true)], vec![], vec![])) }, 4, &mut out);
+        let got: BTreeMap<u64, Answer> = out
+            .into_iter()
+            .filter_map(|o| match o {
+                Out::Answer { conn, answer, .. } => Some((conn, answer)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(chunks(&got[&1]), [records_to(G1, &[20], 20, true)]);
+        if let Some(a) = got.get(&2) {
+            assert_eq!(chunks(a), [records_to(G1, &[20], 20, false)]);
+        } else {
+            let mut out = Vec::new();
+            r.handle(In::Read { ask: ask2, result: Ok((vec![records_to(G1, &[20, 30], 30, true)], vec![], vec![])) }, 5, &mut out);
+            let got2: BTreeMap<u64, Answer> = drive(&mut r, 5, out, &mut |o| l.answer(o)).into_iter().collect();
+            assert_eq!(chunks(&got2[&2]), [records_to(G1, &[20, 30], 30, true)]);
+        }
+    }
+    // Case B: active non-look tail ask while a newer consumer parked on tail_ends = true.
+    {
+        let mut r = relay(&[(G1, None)]);
+        let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+        let out = asks(&mut r, 0, 1, &[p(G1, 5)], 0);
+        assert_eq!(drive(&mut r, 0, out, &mut |o| l.answer(o)).len(), 1);
+        let out = asks(&mut r, 1, 1, &[p(G1, 10)], 5_000);
+        assert!(drive(&mut r, 1, out, &mut |o| l.answer(o)).is_empty());
+        let (ask1, _) = l.tail.take().expect("active long-poll tail ask");
+        l.ends.extend([20, 30]);
+        l.written = 30;
+        assert_eq!(asks(&mut r, 3, 2, &[p(G1, 10)], 5_000), vec![], "parks behind active ask1");
+        let mut out = Vec::new();
+        r.handle(In::Read { ask: ask1, result: Ok((vec![records_to(G1, &[20], 20, true)], vec![], vec![])) }, 4, &mut out);
+        let got: BTreeMap<u64, Answer> = out
+            .into_iter()
+            .filter_map(|o| match o {
+                Out::Answer { conn, answer, .. } => Some((conn, answer)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(chunks(&got[&1]), [records_to(G1, &[20], 20, true)]);
+        assert_eq!(chunks(&got[&2]), [records_to(G1, &[20], 20, false)]);
+    }
+}

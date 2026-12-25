@@ -1197,6 +1197,177 @@ mod tests {
         assert_eq!(relay.stats().resets, resets_after_loss, "orphaned ask1 triggered a delayed reset");
     }
 
+    /// The relay must cap concurrent consumer connections instead of accepting
+    /// sockets without bound, and release slots when existing consumers close.
+    #[tokio::test]
+    async fn consumer_connection_cap_rejects_excess_connections() {
+        use plinth_kvtest::{KvReply, KvRequest};
+        let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let dir = std::env::temp_dir().join(format!("feedrelay-cap-{}", std::process::id()));
+        let cfg = ShellConfig {
+            listen: listen.clone(),
+            dc: DcId(1),
+            relay: Config { asks_max: 4, ..Config::default() },
+            cache_dir: dir.clone(),
+            files_max: 4,
+        };
+        let (_view_tx, view_rx) = watch::channel(Arc::default());
+        let relay = tokio::spawn(run::<KvCodec, _>(cfg, view_rx, Arc::new(MemStore::new(DcId(1)))));
+        let first = loop {
+            match TcpStream::connect(&listen).await {
+                Ok(c) => break c,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        };
+        let mut kept = vec![first];
+        for _ in 0..3 {
+            kept.push(TcpStream::connect(&listen).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Excess connections beyond the cap must be closed promptly.
+        for i in 0..4 {
+            let mut extra = TcpStream::connect(&listen).await.unwrap();
+            let mut b = [0u8; 1];
+            let closed = tokio::time::timeout(Duration::from_secs(1), extra.read(&mut b)).await;
+            assert!(
+                matches!(closed, Ok(Ok(0)) | Ok(Err(_))),
+                "excess consumer {i} was not rejected: {closed:?}"
+            );
+        }
+        // Dropping one held connection frees a slot for a new consumer.
+        kept.pop();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut replacement = TcpStream::connect(&listen).await.unwrap();
+        let other = KvRequest::Core(CoreRequest::FeedInfo { groups: vec![GroupId(4)] });
+        replacement.write_all(&framed::<KvCodec>(&ClientFrame::Request { id: 1, request: other })).await.unwrap();
+        let mut frames = FrameReader::new(plinth_core::limits::CLIENT_FRAME_MAX);
+        let got = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut replacement, &mut frames)).await.expect("answered");
+        assert!(matches!(got, Some(ClientFrame::Reply { id: 1, reply: KvReply::Err(_) })), "{got:?}");
+        relay.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A consumer that stops reading while pipelining large cached replies
+    /// must be disconnected instead of growing an unbounded outbound queue,
+    /// without deadlocking or stalling healthy consumers.
+    #[tokio::test]
+    async fn slow_consumer_is_disconnected_instead_of_queuing_unbounded_replies() {
+        use plinth_core::feed::{FeedChunk, FeedFrom, FeedInfo, FeedItem, FeedMark, FeedPos, FeedRecord};
+        use plinth_directory::keys::GroupMembers;
+        use plinth_kvtest::{KvReply, KvRequest};
+        let g = GroupId(4);
+        let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut view = ClusterView::default();
+        view.groups.insert(g, GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
+        view.clients.insert(NodeId(1), up.local_addr().unwrap().to_string());
+        let next_pos = FeedPos { group: g, seg: LogIndex(1), offset: 1, last: FeedMark { index: LogIndex(1), term: 1 } };
+        let records = plinth_wire::feed_records(&[FeedRecord {
+            mark: FeedMark { index: LogIndex(1), term: 1 },
+            closing: false,
+            after: next_pos,
+            items: vec![FeedItem { bytes: vec![7u8; 900 << 10], attached: vec![] }],
+        }]);
+        let leader_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = up.accept().await else { return };
+                let records = records.clone();
+                tokio::spawn(async move {
+                    let mut frames = FrameReader::new(plinth_core::limits::CLIENT_FRAME_MAX);
+                    while let Some(f) = read_frame(&mut sock, &mut frames).await {
+                        let ClientFrame::Request { id, request: KvRequest::Core(request) } = f else { return };
+                        let reply = match request {
+                            CoreRequest::FeedInfo { groups } => KvReply::FeedInfo {
+                                infos: groups.iter().map(|g| FeedInfo { group: *g, term: 1, applied: LogIndex(10), terms: vec![(LogIndex(1), 1)], ..FeedInfo::default() }).collect(),
+                                not_leader: vec![],
+                            },
+                            CoreRequest::ReadFeed { from, .. } => {
+                                let chunks = from
+                                    .iter()
+                                    .map(|f| FeedChunk { group: f.pos.group, records: records.clone(), next: next_pos, at_end: false })
+                                    .collect();
+                                KvReply::Feed { chunks, not_leader: vec![], rewound: vec![] }
+                            }
+                            _ => return,
+                        };
+                        if sock.write_all(&framed::<KvCodec>(&ClientFrame::Reply { id, reply })).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let dir = std::env::temp_dir().join(format!("feedrelay-slow-{}", std::process::id()));
+        let cfg = ShellConfig { listen: listen.clone(), dc: DcId(1), relay: Config::default(), cache_dir: dir.clone(), files_max: 4 };
+        let (_view_tx, view_rx) = watch::channel(Arc::new(view));
+        let relay = tokio::spawn(run::<KvCodec, _>(cfg, view_rx, Arc::new(MemStore::new(DcId(1)))));
+        let mut healthy = loop {
+            match TcpStream::connect(&listen).await {
+                Ok(c) => break c,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        };
+        let req = KvRequest::Core(CoreRequest::ReadFeed {
+            from: vec![FeedFrom { pos: FeedPos::start(g), checkpoints: vec![] }],
+            wait_ms: 0,
+            max_bytes: 2 << 20,
+        });
+        // Warm the relay cache with the 1 MiB chunk.
+        healthy.write_all(&framed::<KvCodec>(&ClientFrame::Request { id: 1, request: req.clone() })).await.unwrap();
+        let mut hframes = FrameReader::new(plinth_core::limits::CLIENT_FRAME_MAX);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), read_frame(&mut healthy, &mut hframes)).await,
+            Ok(Some(ClientFrame::Reply { id: 1, reply: KvReply::Feed { .. } }))
+        ));
+        // Slow consumer shrinks its receive buffer, pipelines 64 cached 1 MiB
+        // requests (64 MiB of replies), and stops reading.
+        let mut slow = TcpStream::connect(&listen).await.unwrap();
+        let _ = socket2::SockRef::from(&slow).set_recv_buffer_size(8192);
+        const BATCH: usize = 64;
+        let items: Vec<(u64, KvRequest)> = (1..=BATCH as u64).map(|id| (id, req.clone())).collect();
+        slow.write_all(&framed::<KvCodec>(&ClientFrame::RequestBatch { items })).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Healthy consumer stays responsive.
+        healthy.write_all(&framed::<KvCodec>(&ClientFrame::Request { id: 2, request: req })).await.unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), read_frame(&mut healthy, &mut hframes)).await,
+            Ok(Some(ClientFrame::Reply { id: 2, reply: KvReply::Feed { .. } }))
+        ));
+        // Slow consumer must have been disconnected before all 64 replies were queued.
+        let mut received = 0usize;
+        let mut sframes = FrameReader::new(plinth_core::limits::CLIENT_FRAME_MAX);
+        while received < BATCH {
+            match tokio::time::timeout(Duration::from_secs(5), read_frame(&mut slow, &mut sframes)).await {
+                Ok(Some(_)) => received += 1,
+                Ok(None) => break,
+                Err(_) => panic!("timed out waiting for slow consumer EOF after {received} replies"),
+            }
+        }
+        assert!(received < BATCH, "slow consumer received all {received} replies instead of being disconnected");
+        relay.abort();
+        leader_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Running the shell with an already-closed cluster view channel must
+    /// return an error without wiping `cache_dir`.
+    #[tokio::test]
+    async fn closed_cluster_view_returns_error_without_wiping_cache_dir() {
+        let dir = std::env::temp_dir().join(format!("feedrelay-closed-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seg = segment_file(&dir, GroupId(4), LogIndex(3));
+        std::fs::write(&seg, b"keep").unwrap();
+        let (view_tx, view_rx) = watch::channel(Arc::default());
+        drop(view_tx);
+        let cfg = ShellConfig { listen: "127.0.0.1:0".into(), dc: DcId(1), relay: Config::default(), cache_dir: dir.clone(), files_max: 4 };
+        let res = run::<KvCodec, _>(cfg, view_rx, Arc::new(MemStore::new(DcId(1)))).await;
+        let kept = seg.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(res.is_err(), "closed cluster view must return Err, got {res:?}");
+        assert!(kept, "cache_dir must not be wiped before rejecting a closed view");
+    }
+
     /// Run the futures at once on this task, results in order.
     async fn futures_join<F: std::future::Future>(fs: impl Iterator<Item = F>) -> Vec<F::Output> {
         let mut set = Vec::new();
