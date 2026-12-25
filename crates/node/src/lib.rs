@@ -275,6 +275,11 @@ pub struct Node<E: NodeEngine> {
     /// Groups whose step asked to be stepped again, marked dirty once the
     /// settle round ends (reused).
     woken: Vec<GroupId>,
+    /// The group that took in the last bytes the settle before allowed
+    /// (`IoSink::catch_up_left`): the next one begins with the group after it.
+    caught_up_last: Option<GroupId>,
+    /// `sink::CATCH_UP_BYTES` (less in tests).
+    catch_up_bytes: usize,
     /// Spare-time work: copies with a backlog they apply only with spare
     /// time (`FollowerApply::Spare`), and given-up copies to build again.
     spare_work: SpareQueues,
@@ -400,6 +405,8 @@ impl<E: NodeEngine> Node<E> {
             load_seq: None,
             wake_all: false,
             woken: Vec::new(),
+            caught_up_last: None,
+            catch_up_bytes: sink::CATCH_UP_BYTES,
             spare_work: SpareQueues::default(),
             copies_behind: false,
             next_status: Mono(0),
@@ -2342,18 +2349,29 @@ impl<E: NodeEngine> Node<E> {
     /// (or `SETTLE_ROUNDS_MAX` rounds; what is left gets the next wake).
     fn settle(&mut self, sink: &mut Sink<E>) {
         self.stats.settles += 1;
+        sink.catch_up_left = self.catch_up_bytes;
+        let after = self.caught_up_last.take();
+        let mut caught_up_last = None;
         let mut woken = std::mem::take(&mut self.woken);
         let mut spare = Vec::new();
         let budget_ns = self.cfg.tune.admission_budget_ms.saturating_mul(1_000_000);
         for _ in 0..SETTLE_ROUNDS_MAX {
             let mut dirty = std::mem::take(&mut self.dirty_scratch);
             self.dirty.take_into(self.groups.keys().copied(), &mut dirty);
+            if let Some(after) = after {
+                // The groups that load or are behind take turns.
+                let next = dirty.partition_point(|id| *id <= after);
+                dirty.rotate_left(next);
+            }
             {
                 let earlier = std::mem::take(&mut sink.wake);
                 let (mut env, groups) = self.env();
                 for id in &dirty {
                     if let Some(g) = groups.get_mut(id) {
                         g.step(&mut env, sink);
+                        if sink.catch_up_left == 0 {
+                            caught_up_last.get_or_insert(*id);
+                        }
                         // It stopped early to keep the turn short: step it
                         // (alone) on the next wake, not in this settle.
                         if std::mem::take(&mut sink.wake) {
@@ -2381,6 +2399,7 @@ impl<E: NodeEngine> Node<E> {
             self.dirty.insert(id);
         }
         self.woken = woken;
+        self.caught_up_last = caught_up_last;
         for (id, fresh) in spare {
             self.spare_work.queue(id, fresh);
         }

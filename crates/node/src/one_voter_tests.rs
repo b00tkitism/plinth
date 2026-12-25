@@ -1753,6 +1753,88 @@ fn a_restarted_lone_voter_announces_the_closed_segments_its_snapshot_covers() {
     assert_eq!(lacking(&c, stored + 1), Vec::<u64>::new(), "snapshot {stored} in S3 past segments S3 lacks");
 }
 
+/// `n` groups on one engine, each with 100 writes of its own key.
+fn many_written(n: u64, tune: impl Fn(EngineConfig) -> EngineConfig) -> Lone {
+    let mut c = Lone::new(1, tune);
+    c.epoch = MapEpoch(2);
+    for g in 1..=n {
+        assert_eq!(c.step(0, create(GroupId(g), &[1], &[])), Ok(()));
+        c.wait_serving(0, GroupId(g), 5_000);
+        c.map[usize::from(key(g).vshard().0)] = (key(g).vshard(), GroupId(g), c.epoch);
+    }
+    c.w.control(c.helpers[0], &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    for g in 1..=n {
+        assert_eq!(c.step(0, Admin::Activate { group: GroupId(g), unit: MoveUnit::VShard(key(g).vshard()), epoch: 2 }), Ok(()));
+        for v in 1..=100 {
+            assert!(matches!(c.ask(0, v, send(key(g), v)), KvReply::Done { .. }), "{}", c.w.describe());
+        }
+    }
+    c
+}
+
+/// Many groups that replay their logs at once share what the engine takes in
+/// per turn, so that the ticks of its other groups are not late, and take
+/// turns. So do groups that restore snapshots, a slice at a time.
+#[test]
+fn groups_that_start_together_share_the_bytes_of_a_turn() {
+    use crate::sink::CAUGHT_UP;
+    const GROUPS: u64 = 12;
+    // The largest entry and the largest snapshot here are smaller than that.
+    const PIECE: usize = 1 << 9;
+    // Few election timeouts to choose from: several groups lead at once.
+    let quick = |cfg: EngineConfig, tune: Tune| EngineConfig { voters: Voters::ONE, tune: Tune { election_ms: 75, ..tune }, ..cfg };
+    let from_ram = |cfg| quick(cfg, Tune::default());
+    let from_disk = |cfg| quick(cfg, Tune { log_ram_bytes: 1 << 12, ..Tune::default() });
+    let restored = |cfg| quick(cfg, Tune { slice_ms: 200, snapshot_interval_ms: 2_000, ..Tune::default() });
+    type Tuned<'a> = &'a dyn Fn(EngineConfig) -> EngineConfig;
+    let cases: [(&str, usize, Tuned); 3] = [("log in RAM", 1 << 10, &from_ram), ("log on disk", 1 << 10, &from_disk), ("snapshots", 1, &restored)];
+    for (what, budget, tune) in cases {
+        let mut c = many_written(GROUPS, tune);
+        if what == "snapshots" {
+            let here = |w: &TestWorld<Kv>, g| w.disks[0].files.keys().any(|p| p.starts_with(&format!("snap/{g}/")) && p.ends_with(".snap"));
+            assert!(c.run_until(20_000, |w, _| (1..=GROUPS).all(|g| here(w, g))), "no snapshots");
+        }
+        c.restart(0, tune(config(1)));
+        c.w.nodes[0].catch_up_bytes = budget;
+        let start = CAUGHT_UP.get();
+        let (mut settles, mut at, mut most) = (0, start, 0);
+        // What each leader had applied at the last settles.
+        let mut seen: Vec<BTreeMap<u64, u64>> = Vec::new();
+        assert!(c.run_until(30_000, |w, _| {
+            let node = &w.nodes[0];
+            most = most.max(CAUGHT_UP.get() - at);
+            if node.stats.settles != settles {
+                (settles, at) = (node.stats.settles, CAUGHT_UP.get());
+                seen.push(node.groups.values().map(|g| g.status()).filter(|s| s.role == Role::Leader).map(|s| (s.group.0, s.applied.0)).collect());
+            }
+            (1..=GROUPS).all(|g| serves(w, 0, GroupId(g)))
+        }), "{what}: not all serve: {}", c.w.describe());
+        let all = CAUGHT_UP.get() - start;
+        // In a settle, and before it what the one before had left.
+        let limit = 2 * (budget + PIECE);
+        assert!(all > 4 * limit, "{what}: only {all} bytes in all");
+        assert!(most <= limit, "{what}: {most} of {all} bytes in one turn");
+        if what != "snapshots" {
+            assert!(took_turns(&seen, 2 + 100), "{what}: {seen:?}");
+        }
+    }
+}
+
+/// Whether the leaders that had not applied entry `end` yet took turns: some
+/// were behind at once, and none went on for four settles while another one
+/// stood still. `seen`: what each had applied at every settle.
+fn took_turns(seen: &[BTreeMap<u64, u64>], end: u64) -> bool {
+    let mut together = false;
+    let fair = seen.windows(5).all(|w| {
+        let behind: Vec<u64> = w[0].iter().filter(|(g, a)| **a < end && w[4][*g] < end).map(|(g, _)| *g).collect();
+        together |= behind.len() > 1;
+        let went = |g: &&u64| w.windows(2).all(|p| p[1][*g] > p[0][*g]);
+        let stood = |g: &&u64| w[0][*g] == w[4][*g];
+        behind.iter().filter(went).count() == 0 || behind.iter().filter(stood).count() == 0
+    });
+    together && fair
+}
+
 /// As above, with no descriptor free when the new process lists its
 /// segments and opens the first: that says nothing about them, so it asks
 /// again before it serves, and each is announced whole.

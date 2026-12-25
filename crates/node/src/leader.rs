@@ -475,6 +475,9 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// What is left of the chunk being applied, from the entry that waits
     /// (`apply_chunk`).
     chunk_rest: VecDeque<Entry>,
+    /// A slice of the snapshot being loaded that came when enough was taken
+    /// in for one turn (`IoSink::catch_up_left`): its read's token and bytes.
+    load_rest: Option<(u64, Vec<u8>)>,
     staging: Option<Staging>,
     map: Option<(MapEpoch, Vec<VShardId>)>,
     batcher: Batcher<E>,
@@ -703,6 +706,7 @@ impl<E: NodeEngine> Leader<E> {
             apply_read: None,
             ahead: None,
             chunk_rest: VecDeque::new(),
+            load_rest: None,
             staging: None,
             map: None,
             batcher: Batcher::new(tune.batch_close_bytes, LogTime(0)),
@@ -1135,11 +1139,29 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
+    /// Restore the slice of the snapshot that waits, if any (every step).
+    pub fn go_on_loading(&mut self, env: &Env<'_, E>, sink: &mut Sink<E>) {
+        if self.load_rest.is_none() {
+            return;
+        }
+        if sink.catch_up_left == 0 {
+            sink.wake = true;
+            return;
+        }
+        let (Some((seq, bytes)), LoadStep::Feeding(feed, ..)) = (self.load_rest.take(), &mut self.load) else { return };
+        // The read of a load given up since is not this feed's.
+        let ev = feed.owns(seq).then(|| feed.on_read(Ok(bytes), sink)).flatten();
+        if let Some(ev) = ev {
+            self.on_feed_event(ev, env, sink);
+        }
+    }
+
     fn on_feed_event(&mut self, mut ev: FeedEvent, env: &Env<'_, E>, sink: &mut Sink<E>) {
         loop {
             let LoadStep::Feeding(feed, index, chain) = &mut self.load else { return };
             let (index, chain) = (*index, *chain);
-            if let FeedEvent::Chunk(_) = &ev {
+            if let FeedEvent::Chunk(bytes) = &ev {
+                sink.catch_up(bytes.len());
                 // A RAM cache's restore learns where each file starts.
                 let opened = feed.opened().min(self.restore_files.len());
                 for f in self.restore_files.get(self.restore_opened..opened).unwrap_or(&[]) {
@@ -1255,6 +1277,9 @@ impl<E: NodeEngine> Leader<E> {
             if self.spare_gives_up_on_log() {
                 return;
             }
+            if sink.catch_up_left == 0 {
+                break;
+            }
             let entries = match self.take_ahead() {
                 Some(Ahead { request, entries, .. }) if entries.is_empty() => {
                     self.apply_read = Some(request);
@@ -1357,17 +1382,22 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// Apply a chunk of the log, its slices without waiting: this member is
-    /// behind. False if apply waits for something else: the rest of the
-    /// chunk is kept, and `apply` goes on with it.
+    /// behind. False if apply waits for something else, or enough was taken
+    /// in this turn: the rest of the chunk is kept, and `apply` goes on with
+    /// it.
     fn apply_chunk(&mut self, mut entries: VecDeque<Entry>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
         let earlier = sink.slice_applied;
         while let Some(e) = entries.pop_front() {
             sink.slice_applied = false;
-            if !self.apply_entry(&e, raw, env, sink) {
-                entries.push_front(e);
-                self.chunk_rest = entries;
-                return false;
+            if sink.catch_up_left == 0 {
+                sink.wake = true;
+            } else if self.apply_entry(&e, raw, env, sink) {
+                sink.catch_up(e.data.len());
+                continue;
             }
+            entries.push_front(e);
+            self.chunk_rest = entries;
+            return false;
         }
         sink.slice_applied |= earlier;
         true
@@ -3472,6 +3502,10 @@ impl<E: NodeEngine> Leader<E> {
             if feed.owns(seq) {
                 let ev = match input {
                     Input::Opened { result, .. } => feed.on_opened(result, sink),
+                    Input::Read { result: Ok(bytes), .. } if sink.catch_up_left == 0 => {
+                        self.load_rest = Some((seq, bytes));
+                        None
+                    }
                     Input::Read { result, .. } => feed.on_read(result, sink),
                     _ => None,
                 };

@@ -1220,6 +1220,9 @@ impl<E: NodeEngine> Group<E> {
             self.update_follower(env, sink);
         }
         let Store::Running(raw) = &mut self.store else { return };
+        if let Some(l) = self.leader.as_mut().or(self.follower.as_deref_mut()) {
+            l.go_on_loading(env, sink);
+        }
         if let Some(leader) = self.leader.as_mut() {
             leader.apply(raw, self.raft_applied, APPLY_SLICE_BYTES, env, sink);
         }

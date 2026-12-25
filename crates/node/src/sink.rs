@@ -42,6 +42,11 @@ pub(crate) enum Class {
 /// engines: control bytes on top of full bulk), and capacity counts too.
 const SEND_START_BYTES: usize = 256;
 
+/// Snapshot and log bytes taken in per settle by groups that load or are
+/// behind (`IoSink::catch_up_left`): some milliseconds of work, so that the
+/// ticks and heartbeats of the engine's other groups go out in between.
+pub(crate) const CATCH_UP_BYTES: usize = 1 << 20;
+
 /// A bulk send this large takes no more frames: the next one starts another.
 /// The runtime drops a bulk buffer whole at its cap (`SEND_QUEUE_MAX`), so the
 /// appends of many groups in one buffer would all be lost, every time again.
@@ -136,6 +141,12 @@ impl<E: Engine> std::ops::DerefMut for Sink<E> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes taken in from snapshots and the log (`IoSink::catch_up`).
+    pub(crate) static CAUGHT_UP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The IO, Raft and helper outputs of one `handle` call.
 pub(crate) struct IoSink {
     /// Monotonic time of the input.
@@ -164,6 +175,10 @@ pub(crate) struct IoSink {
     /// A `Slice` was applied in this call: another group's waits for the
     /// next wake (`Leader::apply_entry`).
     pub slice_applied: bool,
+    /// Bytes of snapshots and log the groups that load or are behind may
+    /// still take in before the next settle (`CATCH_UP_BYTES`, for all of
+    /// them together): with many at once, a turn stays short.
+    pub catch_up_left: usize,
     seq: u64,
     /// Per connection and class, the index in `out` of its latest `Send`
     /// (or `SendBulk`), which later frames to it join (one buffer per
@@ -190,10 +205,19 @@ impl IoSink {
             wake: false,
             fatal: None,
             slice_applied: false,
+            catch_up_left: CATCH_UP_BYTES,
             seq,
             sends: Vec::new(),
             disk: DiskBytes::default(),
         }
+    }
+
+    /// Take `bytes` in from a snapshot or the log. A chunk may go past what
+    /// is left: the next one then waits.
+    pub fn catch_up(&mut self, bytes: usize) {
+        self.catch_up_left = self.catch_up_left.saturating_sub(bytes.max(1));
+        #[cfg(test)]
+        CAUGHT_UP.set(CAUGHT_UP.get() + bytes);
     }
 
     /// Reuse this sink for the next call (its emptied vectors keep their

@@ -24,6 +24,14 @@ receive and send, log appends and syncs, file reads and timers. Inside the loop
 there are no locks and no shared state. Data is plain owned values, so the
 request path never waits on another thread.
 
+A turn of the loop has to stay far shorter than an election timeout, whatever
+came at once: the ticks and heartbeats of every group here go out between turns.
+So the loop stops working off inputs after 10 ms, unless 1,024 or more are left,
+and goes on after the timers, the sends and the completions. And the groups that
+restore snapshots or replay their logs, many at once after another machine died,
+share 1 MiB per step of the engine and take turns; the rest of a chunk waits in
+RAM.
+
 Besides the loop there is one `syncfs` thread in the periodic sync mode
 (io_uring has no opcode for it) and the kernel's io-wq workers for file work
 io_uring cannot finish inline, capped by `iowq_bounded_workers` (32).
