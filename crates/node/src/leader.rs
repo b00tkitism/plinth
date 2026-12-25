@@ -1561,14 +1561,16 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
-    /// Every tick: the sweep asks again for what found no descriptor.
-    fn retry_sweep(&mut self, sink: &mut Sink<E>) {
+    /// Every tick: the sweep asks again for what found no descriptor. If
+    /// the writer holds all of that by now, the sweep ends here.
+    fn retry_sweep(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         if let Some(sw) = self.sweep.as_mut() {
             sw.retry(&|p| self.writer.holds(p), sink);
+            self.end_sweep(env, sink);
         }
     }
 
-    /// The sweep of stale segments answered `input`; serve once it is done.
+    /// The sweep of stale segments answered `input`.
     fn on_sweep(&mut self, input: Input, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let Some(sw) = self.sweep.as_mut() else { return };
         let writer = &self.writer;
@@ -1583,9 +1585,12 @@ impl<E: NodeEngine> Leader<E> {
             Input::Done { token, .. } => sw.on_done(token.seq, &busy, sink),
             _ => {}
         }
-        if !sw.done() || self.phase == Phase::Serving {
-            return;
-        }
+        self.end_sweep(env, sink);
+    }
+
+    /// Serve once the sweep is done.
+    fn end_sweep(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let Some(sw) = self.sweep.as_ref().filter(|sw| self.phase != Phase::Serving && sw.done()) else { return };
         if !sw.removed().is_empty() {
             warn!(self.log, "stale warm segments removed"; "group" => self.group.0, "files" => format!("{:?}", sw.removed()));
         }
@@ -2799,7 +2804,7 @@ impl<E: NodeEngine> Leader<E> {
     /// once per second.
     pub fn tick(&mut self, raw: &mut Raw, trim_due: bool, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         self.retry_fetches(sink);
-        self.retry_sweep(sink);
+        self.retry_sweep(env, sink);
         self.writer.retry_opens(sink);
         self.prepares.retry_opens(&self.writer, env.disk, sink);
         self.writes.retry_opens(&self.writer, env.disk, sink);

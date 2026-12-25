@@ -385,7 +385,7 @@ impl<E: NodeEngine> Leader<E> {
     /// applied, in time.
     pub fn follower_tick(&mut self, hint: Option<NodeId>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         self.retry_fetches(sink);
-        self.retry_sweep(sink);
+        self.retry_sweep(env, sink);
         self.writer.retry_opens(sink);
         self.prepares.retry_opens(&self.writer, env.disk, sink);
         self.writes.retry_opens(&self.writer, env.disk, sink);
