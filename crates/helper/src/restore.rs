@@ -428,19 +428,19 @@ const NO_DELTA: &str = "found an import without its delta";
 /// restored from group `from`'s newest snapshot S (this DC's prefix of the
 /// first store), in every store, with `from`'s side part at S; returns S and
 /// the term of `from`'s entry there.
-/// Repeatable:
-/// a base of `to` already stored fixes S (`from`'s chain up to it gives
-/// the same bytes). A group with no snapshot is refused: there is nothing
-/// to restore from.
+/// Repeatable while nothing runs from the base: the same S gives the same
+/// bytes, and a base of `to` at another S goes first. It is of an attempt
+/// that stopped, and `from` lived on since and has a newer snapshot. A group
+/// with no snapshot is refused: there is nothing to restore from.
 pub async fn store_base<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, from: GroupId, to: GroupId, replaces: Option<GroupId>) -> Result<SnapEnd, String> {
     let home = stores.first().ok_or("no store")?;
     if let Some(old) = replaces {
         drop_group_objects(stores, old).await?;
     }
-    let index = match newest(home.as_ref(), to, &[Kind::Base]).await? {
-        Some(i) => i,
-        None => newest(home.as_ref(), from, &[Kind::Base, Kind::Snap]).await?.ok_or_else(|| format!("group {} has no snapshot: nothing to restore from", from.0))?,
-    };
+    let index = newest(home.as_ref(), from, &[Kind::Base, Kind::Snap]).await?.ok_or_else(|| format!("group {} has no snapshot: nothing to restore from", from.0))?;
+    if newest(home.as_ref(), to, &[Kind::Base]).await?.is_some_and(|i| i != index) {
+        drop_group_objects(stores, to).await?;
+    }
     let (merged, base, side) = (tmp_path(data_dir, "restore-chain"), tmp_path(data_dir, "restore-base"), tmp_path(data_dir, "restore-side"));
     let result = async {
         merge_chain(home.as_ref(), data_dir, from, index, &merged).await.map_err(|e| e.to_string())?;
@@ -1074,8 +1074,15 @@ mod tests {
             assert_eq!(s.get(&key(G3, Kind::Base, 5)), Some(want.clone()));
             assert_eq!(s.get(&side_key(G3, LogIndex(5), plinth_core::LogTime(77))), Some(b"side".to_vec()));
         }
+        assert_eq!(store_base(&stores, &data, G1, G3, None).await, Ok((LogIndex(5), 2)), "repeated");
+        // That attempt stopped there, and the group lived on for a while.
         home.insert(&key(G1, Kind::Snap, 6), whole(&mut st, 6));
-        assert_eq!(store_base(&stores, &data, G1, G3, None).await, Ok((LogIndex(5), 2)), "the stored base fixes the index");
+        assert_eq!(store_base(&stores, &data, G1, G3, None).await, Ok((LogIndex(6), 3)), "nothing written since is left out");
+        for s in [&home, &backup] {
+            let bases: Vec<String> = s.keys().into_iter().filter(|k| k.starts_with(&object_prefix(G3, Kind::Base))).collect();
+            assert_eq!(bases, vec![key(G3, Kind::Base, 6)]);
+            assert_eq!(s.get(&side_key(G3, LogIndex(5), plinth_core::LogTime(77))), None);
+        }
         backup.insert(&key(dc1(4), Kind::Base, 6), b"other".to_vec());
         assert!(store_base(&stores, &data, G1, dc1(4), None).await.unwrap_err().contains("ALARM"));
         assert!(store_base(&stores, &data, dc1(9), dc1(10), None).await.unwrap_err().contains("nothing to restore from"));
