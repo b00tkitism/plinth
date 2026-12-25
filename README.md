@@ -199,9 +199,14 @@ Look at these before the first start:
   store of another DC here. Added later, it gets only what is still on the local
   disks: copy the home bucket into it first, the objects' metadata too. So also
   before `[home_s3]` names another bucket.
-- `admin_addr`, `engine_client_addr` and `engine_peer_addr` (helper): where the
-  other servers and the clients reach this one, not where it listens. With more
-  than one server none is `127.0.0.1`.
+- `admin_addr` (helper): where this helper both listens for the planner and
+  admin tools and registers itself in etcd for the other helpers to reach it —
+  so a local interface address reachable by the other servers, not `0.0.0.0`,
+  not a non-local NAT address, and with more than one server not `127.0.0.1`.
+- `engine_client_addr` and `engine_peer_addr` (helper): where clients and other
+  servers reach this engine, registered in etcd (not where the engine listens,
+  which is set in the engine's config). With more than one server neither is
+  `127.0.0.1`.
 - The same on every helper of a DC: `[home_s3]`, `[backup_s3]`, `[planner]`
   (the helper that holds the lock plans for all), `[discovery] claim` and
   `feed_relay`.

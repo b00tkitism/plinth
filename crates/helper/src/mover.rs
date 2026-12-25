@@ -405,8 +405,12 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
     async fn in_no_group(&self, intent: &MoveIntent) -> String {
         let _ = forget_intent(&self.map, &self.keys, intent.unit, intent.epoch).await;
         let key = export_key(intent.to, intent.unit, intent.epoch + 1);
+        let objects = match &intent.object {
+            Some(base) => format!("as {} (and any delta under prefix {key}d-)", base.key),
+            None => format!("under prefixes {key}b- and {key}d-"),
+        };
         format!(
-            "ALARM: {} is in no group: neither {} nor {} has it, one was restored from an older copy; what was moved is in S3 as {key}b and {key}d; left unserved",
+            "ALARM: {} is in no group: neither {} nor {} has it, one was restored from an older copy; what was moved is in S3 {objects}; left unserved",
             unit_name(intent.unit), intent.from.0, intent.to.0
         )
     }

@@ -451,8 +451,11 @@ impl Behind {
             let Some((_, leads, has)) = leader(members) else { continue };
             for node in has.voters.iter().chain(&has.learners) {
                 let at = (*group, *node);
-                let tells = members.iter().find(|(n, _)| n == node).map(|(_, s)| s.commit);
-                if tells >= Some(leads.commit) {
+                let status = members.iter().find(|(n, _)| n == node).map(|(_, s)| *s);
+                let tells = status.map(|s| s.commit);
+                // A member that still guards a lost or joining tail is not
+                // caught up (`GroupView::new`) even at the leader's commit.
+                if tells >= Some(leads.commit) && !status.is_some_and(|s| s.tail_guard) {
                     continue;
                 }
                 // An engine that ends at every write is away now, and then reads
