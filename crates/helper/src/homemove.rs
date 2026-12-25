@@ -15,7 +15,7 @@
 
 use crate::cluster::{self, Cluster};
 use crate::coord::Coord;
-use crate::files::{closed_segment, export_key, object_key, tmp_path, Kind};
+use crate::files::{closed_segment, export_key, export_prefix, object_key, tmp_path, Kind};
 use crate::mover::forget_intent;
 use crate::restore::NOT_HELD;
 use crate::store::{verifies, ObjectStore};
@@ -142,8 +142,11 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
         let freeze = Admin::Freeze { group: intent.from, unit, epoch };
         cluster::step(&self.src, intent.from, &freeze, self.deadline()).await?;
         let export = Admin::Export { group: intent.from, unit, epoch };
-        let object = cluster::export(&self.src, intent.from, &export, &export_key(unit, epoch), self.deadline()).await?;
-        self.copy(&object, false).await?;
+        // Each DC keeps its copy for its own group (`export_key`).
+        let exported = cluster::export(&self.src, intent.from, &export, &export_key(intent.from, unit, epoch), self.deadline()).await?;
+        let key = exported.key.replacen(&export_prefix(intent.from), &export_prefix(intent.to), 1);
+        let object = ObjectRef { key, ..exported.clone() };
+        self.copy(&exported, &object, false).await?;
         self.copy_blocks(unit, &object).await?;
         let before = intent_value(intent);
         intent.object = Some(object.clone());
@@ -151,14 +154,14 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
         cluster::step(&self.dst, intent.to, &Admin::Import { group: intent.to, unit, object }, self.deadline()).await
     }
 
-    /// Make sure the target DC's S3 holds a verified copy of `o` (the
-    /// export, which a retried move replaces; block files create-only).
-    async fn copy(&self, o: &ObjectRef, create_only: bool) -> Result<(), String> {
-        if self.on_target(o).await? {
+    /// Make sure the target DC's S3 holds a verified copy of `from`, as `to`
+    /// (the export, which a retried move replaces; block files create-only).
+    async fn copy(&self, from: &ObjectRef, to: &ObjectRef, create_only: bool) -> Result<(), String> {
+        if self.on_target(to).await? {
             return Ok(());
         }
-        let tmp = self.download(self.src_store.as_ref(), o).await?;
-        let result = self.upload(o, &tmp, create_only).await;
+        let tmp = self.download(self.src_store.as_ref(), from).await?;
+        let result = self.upload(to, &tmp, create_only).await;
         let _ = tokio::fs::remove_file(&tmp).await;
         result
     }
@@ -177,8 +180,8 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
         let keys = (self.reader.files)(unit, &bytes?).map_err(|e| format!("export {}: {e}", export.key))?;
         let blocks: BTreeSet<FileId> = keys.iter().flat_map(|b| b.blocks.iter().copied()).collect();
         let segments: BTreeSet<(GroupId, LogIndex)> = keys.iter().flat_map(|b| b.segments.iter().copied()).collect();
-        for id in &blocks {
-            self.copy(&object_of(id), true).await?;
+        for o in blocks.iter().map(object_of) {
+            self.copy(&o, &o, true).await?;
         }
         for &(group, seg) in &segments {
             self.copy_segment(group, seg).await?;
@@ -440,7 +443,7 @@ mod tests {
     }
 
     fn put_export(m: &HomeMover<FakeCluster, MemCoord, MemDirectory, MemStore>, bytes: &[u8]) -> ObjectRef {
-        let o = ObjectRef { key: export_key(U, 4), len: bytes.len() as u64, crc: crc32c::crc32c(bytes) };
+        let o = ObjectRef { key: export_key(A, U, 4), len: bytes.len() as u64, crc: crc32c::crc32c(bytes) };
         m.src_store.insert(&o.key, bytes.to_vec());
         o
     }
@@ -449,16 +452,16 @@ mod tests {
     async fn copy_moves_verified_objects_only() {
         let m = mover("copy");
         let o = put_export(&m, b"exported");
-        m.copy(&o, false).await.unwrap();
+        m.copy(&o, &o, false).await.unwrap();
         assert_eq!(m.dst_store.get(&o.key).unwrap(), b"exported");
         // Already there: no second transfer needed.
-        m.copy(&o, false).await.unwrap();
+        m.copy(&o, &o, false).await.unwrap();
         let bad = ObjectRef { key: o.key.clone(), len: o.len, crc: o.crc ^ 1 };
         let m2 = mover("copybad");
         m2.src_store.insert(&bad.key, b"exported".to_vec());
-        assert!(m2.copy(&bad, false).await.is_err());
+        assert!(m2.copy(&bad, &bad, false).await.is_err());
         let missing = ObjectRef { key: "move/u42/99".into(), len: 1, crc: 1 };
-        assert!(m2.copy(&missing, false).await.is_err());
+        assert!(m2.copy(&missing, &missing, false).await.is_err());
     }
 
     #[tokio::test]
@@ -487,9 +490,8 @@ mod tests {
     #[tokio::test]
     async fn successful_move_with_object_already_in_target() {
         let m = mover("ok");
-        // The backup DC's S3 already got it from the source helper (its key
-        // has no block).
-        let o = export_object(&export_key(U, 4));
+        // An earlier try copied it (its key has no block).
+        let o = export_object(&export_key(B, U, 4));
         m.dst_store.insert(&o.key, EXPORT_BYTES.to_vec());
         assert_eq!(m.move_key(KEY, A, B).await, Ok(Outcome::Moved(DirEpoch(4))));
         let h = m.dir.home(KEY).await.unwrap();
@@ -573,7 +575,7 @@ mod tests {
         m.dst.says.push((activate, "Invalid(\"activate needs an imported key and a higher epoch\")".into()));
         m.src.says.push((FREEZE, "WrongDc".into()));
         m.dir.set(KEY, Home { dc: DcId(2), epoch: DirEpoch(4), moving: true });
-        let o = export_object(&export_key(U, 4));
+        let o = export_object(&export_key(B, U, 4));
         let intent = MoveIntent { unit: U, from: A, to: B, epoch: 3, dcs: Some((DcId(1), DcId(2))), object: Some(o.clone()) };
         m.intents.put(&m.keys.move_key(U), &intent_value(&intent)).await.unwrap();
         let why = m.recover().await.remove(0).1.unwrap_err();
@@ -648,7 +650,7 @@ mod tests {
 
     /// `bytes` as the export, already copied to the target S3.
     fn export_in_target(m: &HomeMover<FakeCluster, MemCoord, MemDirectory, MemStore>, bytes: &[u8]) -> ObjectRef {
-        let o = ObjectRef { key: export_key(U, 4), len: bytes.len() as u64, crc: crc32c::crc32c(bytes) };
+        let o = ObjectRef { key: export_key(B, U, 4), len: bytes.len() as u64, crc: crc32c::crc32c(bytes) };
         m.dst_store.insert(&o.key, bytes.to_vec());
         o
     }
@@ -743,8 +745,8 @@ mod tests {
     async fn a_move_copies_the_boxs_files_before_the_import() {
         let mut m = mover("moveblocks");
         m.reader = BlockReader { files: one_key };
-        let o = export_object(&export_key(U, 4));
-        m.src_store.insert(&o.key, EXPORT_BYTES.to_vec());
+        let exported = export_object(&export_key(A, U, 4));
+        m.src_store.insert(&exported.key, EXPORT_BYTES.to_vec());
         m.src_store.insert(&head_file().key(), b"..HEAD..".to_vec());
         m.src_store.insert(&page_file().key(), b"page file".to_vec());
         // The segment is missing: the move aborts before the import.
@@ -753,7 +755,7 @@ mod tests {
         // With it, the target holds every file when it imports.
         let mut m2 = mover("moveblocks2");
         m2.reader = m.reader;
-        m2.src_store.insert(&o.key, EXPORT_BYTES.to_vec());
+        m2.src_store.insert(&exported.key, EXPORT_BYTES.to_vec());
         m2.src_store.insert(&head_file().key(), b"..HEAD..".to_vec());
         m2.src_store.insert(&page_file().key(), b"page file".to_vec());
         m2.src_store.insert(&seg_key(4), crate::files::sealed(b"slice"));
@@ -761,6 +763,9 @@ mod tests {
         assert_eq!(m2.dst_store.get(&head_file().key()).unwrap(), b"..HEAD..");
         assert_eq!(m2.dst_store.get(&page_file().key()).unwrap(), b"page file");
         assert!(m2.dst_store.get(&seg_key(4)).is_some());
+        // Its own copy, which goes with the target group's old snapshots.
+        let o = export_object(&export_key(B, U, 4));
+        assert_eq!(m2.dst_store.get(&o.key).unwrap(), EXPORT_BYTES);
         assert_eq!(m2.dst.steps()[0], Admin::Import { group: B, unit: U, object: o });
     }
 }

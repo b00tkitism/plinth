@@ -62,14 +62,16 @@ pub fn parse_object_key(prefix: &str, key: &str) -> Option<LogIndex> {
 }
 
 /// S3 key of a move export without its contents (`Core::upload_key`):
-/// `move/<unit>/<epoch>`.
-pub fn export_key(unit: MoveUnit, epoch: u64) -> String {
-    format!("{}{epoch}", export_prefix(unit))
+/// `move/<group>/<unit>/<epoch>`. The group is the one whose old snapshots
+/// it is deleted with (`jobs::prune_stored`): the importing one wherever
+/// that reads it.
+pub fn export_key(group: GroupId, unit: MoveUnit, epoch: u64) -> String {
+    format!("{}{}/{epoch}", export_prefix(group), unit_name(unit))
 }
 
-/// S3 prefix of every export of a unit.
-pub fn export_prefix(unit: MoveUnit) -> String {
-    format!("move/{}/", unit_name(unit))
+/// S3 prefix of every export kept for `group`.
+pub fn export_prefix(group: GroupId) -> String {
+    format!("move/{}/", group.0)
 }
 
 /// Local path (relative) of a group's file of `kind` at `index`.
@@ -299,8 +301,8 @@ mod tests {
 
     #[test]
     fn export_keys() {
-        assert_eq!(export_key(MoveUnit::VShard(VShardId(3)), 9), "move/v3/9");
-        assert_eq!(export_prefix(MoveUnit::Key(Key::new(0, 5))), "move/u5/");
+        assert_eq!(export_key(GroupId(2), MoveUnit::VShard(VShardId(3)), 9), "move/2/v3/9");
+        assert_eq!(export_key(GroupId(2), MoveUnit::Key(Key::new(0, 5)), 9), "move/2/u5/9");
     }
 
     #[test]

@@ -36,10 +36,12 @@ pub struct ObjectMeta {
     pub len: u64,
     /// CRC32C from our metadata, if present.
     pub crc: Option<u32>,
+    /// When it was stored, by the store's clock (ms since 1970), if told.
+    pub modified_ms: Option<u64>,
 }
 
 /// An S3-like store. The core deletes only engine objects: old
-/// snapshots with their side parts and move exports a target has covered.
+/// snapshots with their side parts and the move exports from before them.
 pub trait ObjectStore: Send + Sync + 'static {
     /// The DC this store is in.
     fn dc(&self) -> DcId;
@@ -92,11 +94,17 @@ pub fn verifies(meta: Option<ObjectMeta>, len: u64, crc: u32) -> bool {
     matches!(meta, Some(m) if m.len == len && m.crc == Some(crc))
 }
 
-fn parse_meta(len: Option<i64>, crc: Option<&String>) -> ObjectMeta {
+fn parse_meta(len: Option<i64>, crc: Option<&String>, modified_ms: Option<i64>) -> ObjectMeta {
     ObjectMeta {
         len: len.and_then(|l| u64::try_from(l).ok()).unwrap_or(0),
         crc: crc.and_then(|c| c.parse().ok()),
+        modified_ms: modified_ms.and_then(|t| u64::try_from(t).ok()),
     }
+}
+
+/// Now, in ms since 1970.
+fn unix_ms() -> Option<u64> {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().and_then(|d| u64::try_from(d.as_millis()).ok())
 }
 
 /// An in-memory store (tests, and fault injection in them).
@@ -134,8 +142,15 @@ impl MemStore {
 
     /// Put bytes directly (test setup).
     pub fn insert(&self, key: &str, bytes: Vec<u8>) {
-        let meta = ObjectMeta { len: bytes.len() as u64, crc: Some(crc32c::crc32c(&bytes)) };
+        let meta = ObjectMeta { len: bytes.len() as u64, crc: Some(crc32c::crc32c(&bytes)), modified_ms: unix_ms() };
         lock(&self.objects).insert(key.to_string(), (bytes, meta));
+    }
+
+    /// Say when the object at `key` was stored (test setup).
+    pub fn stored_at(&self, key: &str, modified_ms: Option<u64>) {
+        if let Some((_, meta)) = lock(&self.objects).get_mut(key) {
+            meta.modified_ms = modified_ms;
+        }
     }
 
     /// Bytes of an object.
@@ -177,13 +192,13 @@ impl ObjectStore for MemStore {
         // Conditional create, like `If-None-Match: *`: checked and written
         // under one lock.
         if !(create_only && objects.contains_key(key)) {
-            objects.insert(key.to_string(), (bytes, ObjectMeta { len, crc: Some(crc) }));
+            objects.insert(key.to_string(), (bytes, ObjectMeta { len, crc: Some(crc), modified_ms: unix_ms() }));
         }
         Ok(())
     }
 
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, StoreError> {
-        Ok(lock(&self.objects).get(key).map(|(b, m)| ObjectMeta { len: b.len() as u64, crc: m.crc }))
+        Ok(lock(&self.objects).get(key).map(|(b, m)| ObjectMeta { len: b.len() as u64, ..*m }))
     }
 
     async fn get_to_file(&self, key: &str, path: &Path) -> Result<Option<Downloaded>, StoreError> {
@@ -330,7 +345,10 @@ impl ObjectStore for S3Store {
 
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, StoreError> {
         match self.client.head_object().bucket(&self.bucket).key(key).send().await {
-            Ok(out) => Ok(Some(parse_meta(out.content_length(), out.metadata().and_then(|m| m.get(META_CRC))))),
+            Ok(out) => {
+                let modified = out.last_modified().and_then(|t| t.to_millis().ok());
+                Ok(Some(parse_meta(out.content_length(), out.metadata().and_then(|m| m.get(META_CRC)), modified)))
+            }
             Err(e) => {
                 if e.as_service_error().is_some_and(|s| s.is_not_found()) {
                     Ok(None)
@@ -404,7 +422,7 @@ mod tests {
 
     #[test]
     fn verify_needs_len_and_crc() {
-        let m = |len, crc| Some(ObjectMeta { len, crc });
+        let m = |len, crc| Some(ObjectMeta { len, crc, modified_ms: None });
         assert!(verifies(m(3, Some(7)), 3, 7));
         assert!(!verifies(m(3, Some(8)), 3, 7));
         assert!(!verifies(m(4, Some(7)), 3, 7));
@@ -477,10 +495,10 @@ mod tests {
     #[test]
     fn meta_parsing() {
         let crc = "42".to_string();
-        assert_eq!(parse_meta(Some(5), Some(&crc)), ObjectMeta { len: 5, crc: Some(42) });
+        assert_eq!(parse_meta(Some(5), Some(&crc), Some(9)), ObjectMeta { len: 5, crc: Some(42), modified_ms: Some(9) });
         let bad = "x".to_string();
-        assert_eq!(parse_meta(Some(-1), Some(&bad)), ObjectMeta { len: 0, crc: None });
-        assert_eq!(parse_meta(None, None), ObjectMeta { len: 0, crc: None });
+        assert_eq!(parse_meta(Some(-1), Some(&bad), Some(-9)), ObjectMeta { len: 0, crc: None, modified_ms: None });
+        assert_eq!(parse_meta(None, None, None), ObjectMeta { len: 0, crc: None, modified_ms: None });
     }
 
     #[tokio::test]

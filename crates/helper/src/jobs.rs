@@ -5,7 +5,7 @@
 
 use crate::core::{FetchJob, Reindexed, UploadJob, UploadWhat};
 use crate::files::{
-    closed_segment, file_crc, local_path, object_key, object_prefix, parse_object_key, parse_side_key, parse_snap_name, parse_warm_name, publish,
+    closed_segment, export_prefix, file_crc, local_path, object_key, object_prefix, parse_object_key, parse_side_key, parse_snap_name, parse_warm_name, publish,
     resolve, side_index_prefix, sync_dir, tmp_path, Kind,
 };
 use crate::store::{verifies, ObjectMeta, ObjectStore, StoreError};
@@ -570,7 +570,8 @@ pub async fn fetch_side<S: ObjectStore>(
 ///   reads from that base on, one that asks for less gets it (`fetch_base`).
 ///   Without such a base nothing goes. Deltas first, newest first, so what is
 ///   left at any point still restores;
-/// - the side parts more than `SIDE_PART_KEEP_MS` older.
+/// - the side parts more than `SIDE_PART_KEEP_MS` older;
+/// - the group's move exports from before that base (`old_exports`).
 ///
 /// No snapshot at or above `floor` goes, nor what it is restored from
 /// (`GroupStatus::snap_floor`: damaged here, it is read again from S3).
@@ -593,6 +594,11 @@ pub async fn prune_stored<S: ObjectStore>(
             old = list_until(store, &object_prefix(group, Kind::Snap), None, Some(&end(Kind::Snap, start))).await?;
             old.reverse();
             old.extend(bases.into_iter().rev().skip(1));
+            // A base without its part became the oldest long ago, and its
+            // exports went then.
+            if let Some((_, _, base_time)) = sides.iter().find(|(_, i, _)| *i == start) {
+                old.extend(old_exports(store, group, *base_time).await?);
+            }
         }
     }
     old.extend(sides.into_iter().filter(|(_, _, t)| older(*t, SIDE_PART_KEEP_MS)).map(|(key, ..)| key));
@@ -600,6 +606,26 @@ pub async fn prune_stored<S: ObjectStore>(
         store.delete(key).await.map_err(|e| format!("delete {key}: {e}"))?;
     }
     Ok(old.len())
+}
+
+/// A move's import commits within this long of the store getting its export:
+/// the mover gives up long before. It also covers the difference between the
+/// store's clock and the log's.
+const IMPORT_WITHIN_MS: u64 = plinth_core::limits::DAY_MS;
+
+/// The move exports kept for `group` in `store` that no replay reads any
+/// more: the import of each is below the oldest snapshot kept there, of log
+/// time `oldest`. Whoever loads the group starts at that one or later, so
+/// what is stored decides, and nobody has to remember a move.
+async fn old_exports<S: ObjectStore>(store: &S, group: GroupId, oldest: LogTime) -> Result<Vec<String>, String> {
+    let mut old = Vec::new();
+    for key in list_all(store, &export_prefix(group), None).await? {
+        let meta = store.head(&key).await.map_err(|e| format!("head {key}: {e}"))?;
+        if meta.and_then(|m| m.modified_ms).is_some_and(|t| t.saturating_add(IMPORT_WITHIN_MS) < oldest.0) {
+            old.push(key);
+        }
+    }
+    Ok(old)
 }
 
 /// `group`'s side parts in `store` up to the first that is not `old`: log
@@ -3495,6 +3521,37 @@ mod tests {
         assert_eq!(pruned(&s, 6, 0, None).await, Ok(2));
         assert_eq!(left(&s), [vec![(Kind::Base, 5), (Kind::Snap, 5), (Kind::Snap, 6)], sides(6)].concat());
         assert_eq!(pruned(&s, 6, 0, None).await, Ok(0));
+    }
+
+    /// An export goes with the snapshots from before its import, whoever
+    /// leads and whatever a helper remembers: while a snapshot is kept that
+    /// may be older, a member that starts there replays the import.
+    #[tokio::test]
+    async fn a_moves_exports_go_once_every_kept_snapshot_is_past_their_import() {
+        let chain: Vec<(Kind, u64)> = (1..=60).map(|i| (Kind::Snap, i)).chain([(Kind::Base, 10), (Kind::Base, 40), (Kind::Base, 60)]).collect();
+        let s = stored(&chain);
+        let export = |group, epoch| crate::files::export_key(GroupId(group), plinth_core::MoveUnit::VShard(plinth_core::VShardId(3)), epoch);
+        // Stored at hours 5, 14, 15 and 16; another group's at hour 1.
+        for (key, hour) in [(export(1, 4), 5), (export(1, 6), 14), (export(1, 7), 15), (export(1, 8), 16), (export(2, 4), 1)] {
+            s.insert(&key, vec![1]);
+            s.stored_at(&key, Some(hour * H));
+        }
+        let exports = |s: &MemStore| s.keys().into_iter().filter(|k| k.starts_with("move/")).collect::<Vec<_>>();
+        let all = exports(&s);
+        // The base at 10 is kept: it may be from before each import.
+        pruned(&s, 45, 6 * H, None).await.unwrap();
+        assert!(left(&s).contains(&(Kind::Base, 10)));
+        assert_eq!(exports(&s), all);
+        // The one at 40 is the oldest: a day and more after hours 5 to 15.
+        pruned(&s, 60, 18 * H, None).await.unwrap();
+        assert!(!left(&s).contains(&(Kind::Base, 10)));
+        assert_eq!(exports(&s), [export(1, 8), export(2, 4)]);
+        // One without a known time stays.
+        let s = stored(&chain);
+        s.insert(&export(1, 4), vec![1]);
+        s.stored_at(&export(1, 4), None);
+        pruned(&s, 60, 0, None).await.unwrap();
+        assert_eq!(exports(&s), [export(1, 4)]);
     }
 
     #[tokio::test]

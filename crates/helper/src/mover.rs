@@ -167,7 +167,7 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
         // Every step of this move carries its epoch: a late step of
         // an older move is refused by the engine.
         let epoch = intent.epoch + 1;
-        let key = export_key(unit, epoch);
+        let key = export_key(to, unit, epoch);
         let export = |base| Admin::ExportLive { group: from, unit, epoch, base };
         let base = cluster::export(&self.cluster, from, &export(None), &format!("{key}b"), self.deadline()).await?;
         let before = intent_value(intent);
@@ -291,7 +291,7 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
     /// The move ends without a group that has the vshard.
     async fn in_no_group(&self, intent: &MoveIntent) -> String {
         let _ = forget_intent(&self.map, &self.keys, intent.unit, intent.epoch).await;
-        let key = export_key(intent.unit, intent.epoch + 1);
+        let key = export_key(intent.to, intent.unit, intent.epoch + 1);
         format!(
             "ALARM: {} is in no group: neither {} nor {} has it, one was restored from an older copy; what was moved is in S3 as {key}b and {key}d; left unserved",
             unit_name(intent.unit), intent.from.0, intent.to.0
@@ -488,8 +488,8 @@ mod tests {
         assert_eq!(m.move_vshard(V, B).await, Ok(Outcome::Moved(MapEpoch(6))));
         assert_eq!(map_of(&m).await, entry(B, 6));
         // Item 38: the base is copied before the freeze; only the delta after.
-        let base = crate::cluster::fake::export_object("move/v7/6b");
-        let delta = crate::cluster::fake::export_object("move/v7/6d");
+        let base = crate::cluster::fake::export_object("move/2/v7/6b");
+        let delta = crate::cluster::fake::export_object("move/2/v7/6d");
         assert_eq!(
             m.cluster.steps(),
             vec![
@@ -509,7 +509,7 @@ mod tests {
     async fn failed_import_aborts_and_unfreezes() {
         let m = mover();
         put_entry(&m, V, 1, 5).await;
-        lock(&m.cluster.refuse).push(Admin::Import { group: B, unit: U, object: crate::cluster::fake::export_object("move/v7/6b") });
+        lock(&m.cluster.refuse).push(Admin::Import { group: B, unit: U, object: crate::cluster::fake::export_object("move/2/v7/6b") });
         assert_eq!(m.move_vshard(V, B).await, Ok(Outcome::Aborted(MapEpoch(6))));
         assert_eq!(map_of(&m).await, entry(A, 6));
         let steps = m.cluster.steps();
@@ -523,7 +523,7 @@ mod tests {
     async fn a_refused_delta_aborts_and_unfreezes() {
         let m = mover();
         put_entry(&m, V, 1, 5).await;
-        let base = crate::cluster::fake::export_object("move/v7/6b");
+        let base = crate::cluster::fake::export_object("move/2/v7/6b");
         lock(&m.cluster.refuse).push(Admin::ExportLive { group: A, unit: U, epoch: 6, base: Some(base) });
         assert_eq!(m.move_vshard(V, B).await, Ok(Outcome::Aborted(MapEpoch(6))));
         assert_eq!(map_of(&m).await, entry(A, 6));
@@ -631,7 +631,7 @@ mod tests {
             m.cluster.says.push((unfreeze(source, epoch), NONE.into()));
             crashed_at(&m, (source.0, epoch)).await;
             let why = m.recover().await.remove(0).1.unwrap_err();
-            assert!(why.starts_with("ALARM") && why.contains(&format!("{}b", export_key(U, 6))), "{why}");
+            assert!(why.starts_with("ALARM") && why.contains(&format!("{}b", export_key(B, U, 6))), "{why}");
             assert_eq!(m.cluster.steps(), vec![Admin::DropImport { group: B, unit: U, epoch }]);
             assert_eq!(map_of(&m).await, Some((source, MapEpoch(epoch))));
             assert_eq!(m.map.get(&m.keys.move_key(U)).await.unwrap(), None);
@@ -691,7 +691,7 @@ mod tests {
         m.cluster.says.push((asks, "Invalid(\"unknown vshard\")".into()));
         crashed_at(&m, (2, 6)).await;
         let why = m.recover().await.remove(0).1.unwrap_err();
-        assert!(why.starts_with("ALARM") && why.contains(&format!("{}b", export_key(U, 6))), "{why}");
+        assert!(why.starts_with("ALARM") && why.contains(&format!("{}b", export_key(B, U, 6))), "{why}");
         assert_eq!((m.cluster.steps(), map_of(&m).await), (vec![], Some((C, MapEpoch(7)))));
         assert_eq!(m.map.get(&m.keys.move_key(U)).await.unwrap(), None);
     }
@@ -799,7 +799,7 @@ mod tests {
         let m = mover();
         forget_intent(&m.map, &m.keys, U, 5).await.unwrap();
         let mut i = MoveIntent { unit: U, from: A, to: B, epoch: 5, dcs: None, object: None };
-        i.object = Some(crate::cluster::fake::export_object("move/v7/6"));
+        i.object = Some(crate::cluster::fake::export_object("move/2/v7/6"));
         m.map.put(&m.keys.move_key(U), &intent_value(&i)).await.unwrap();
         forget_intent(&m.map, &m.keys, U, 4).await.unwrap();
         assert!(m.map.get(&m.keys.move_key(U)).await.unwrap().is_some(), "another epoch stays");

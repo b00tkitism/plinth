@@ -314,12 +314,6 @@ pub enum Action {
         /// Its log time.
         time: LogTime,
     },
-    /// Delete a move export from every store: its import is covered by a
-    /// verified snapshot of the importing group (`Core::export_gc_due`).
-    DeleteExport {
-        /// S3 key.
-        key: String,
-    },
     /// Remove local snapshot files superseded by this base (after the grace time).
     Cleanup {
         /// Group.
@@ -415,14 +409,6 @@ pub struct Core {
     export_waits: BTreeMap<(GroupId, MoveUnit), BTreeSet<LogIndex>>,
     /// Exports verified in the home store, waiting for `export_waits`.
     held_exports: BTreeMap<(GroupId, MoveUnit), ObjectRef>,
-    /// The exports each running move imported here (the base, its delta).
-    imports: BTreeMap<MoveUnit, Vec<ObjectRef>>,
-    /// Exports whose import here was activated or dropped, to delete from
-    /// the stores once the group's log is trimmed past the import (a
-    /// verified snapshot covers it): their keys and the group's applied
-    /// index seen in the first leader status after the move's last step
-    /// here (`None` until then).
-    export_gc: BTreeMap<(GroupId, MoveUnit), (Vec<String>, Option<LogIndex>)>,
     statuses: Vec<GroupStatus>,
     /// Ticks since then; none since the engine connected: `None`.
     status_age: Option<u32>,
@@ -479,8 +465,6 @@ impl Core {
             home_warm: BTreeSet::new(),
             export_waits: BTreeMap::new(),
             held_exports: BTreeMap::new(),
-            imports: BTreeMap::new(),
-            export_gc: BTreeMap::new(),
             statuses: Vec::new(),
             status_age: None,
             uploads_in_flight: vec![0; stores],
@@ -656,7 +640,7 @@ impl Core {
             FromEngine::Discover { dc, fresh } => vec![Action::Discover { dc, fresh }],
             FromEngine::Status(mut list) => {
                 carry_dead_lists(&self.statuses, &mut list);
-                let mut out = self.export_gc_due(&list);
+                let mut out = Vec::new();
                 self.statuses = list.clone();
                 self.status_age = Some(0);
                 for s in &list {
@@ -733,7 +717,7 @@ impl Core {
             // end the key: leaders asked in turn for one step never write
             // each other's object.
             Uploaded::Export { unit } => {
-                let step = self.export_keys.get(&(group, *unit)).cloned().unwrap_or_else(|| format!("{}x", export_prefix(*unit)));
+                let step = self.export_keys.get(&(group, *unit)).cloned().unwrap_or_else(|| format!("{}{}/x", export_prefix(group), unit_name(*unit)));
                 format!("{step}-{len}-{crc}")
             }
         }
@@ -922,15 +906,6 @@ impl Core {
                     let _ = reply.send(AdminReply::Done(Err(e)));
                     return vec![];
                 }
-                if let Admin::Import { unit, object, .. } | Admin::ImportDelta { unit, object, .. } = &admin {
-                    // A repeat that comes after its move ended here may
-                    // still reach the log: nothing of that move is deleted.
-                    self.export_gc.retain(|_, (keys, _)| !keys.contains(&object.key));
-                    let objects = self.imports.entry(*unit).or_default();
-                    if !objects.contains(object) {
-                        objects.push(object.clone());
-                    }
-                }
                 self.pending.push_back((admin.clone(), Pending::Done(reply)));
                 vec![Action::ToEngine(ToEngine::Admin(admin))]
             }
@@ -1034,13 +1009,6 @@ impl Core {
                 if let (Admin::ChangeMembers { group, voters, learners }, Ok(())) = (admin, &result) {
                     self.members_changed(*group, voters, learners);
                 }
-                if let (Admin::Activate { group, unit, .. } | Admin::DropImport { group, unit, .. }, Ok(())) = (admin, &result) {
-                    if let Some(objects) = self.imports.remove(unit) {
-                        let (keys, mark) = self.export_gc.entry((*group, *unit)).or_default();
-                        keys.extend(objects.into_iter().map(|o| o.key));
-                        *mark = None;
-                    }
-                }
                 let _ = r.send(AdminReply::Done(result.map_err(admin_error_text)));
             }
             (Pending::ThenExport(_, _, r), Err(e)) => {
@@ -1061,28 +1029,6 @@ impl Core {
             },
         }
         vec![]
-    }
-
-    /// The exports whose import a verified snapshot of the importing group
-    /// now covers: its log is trimmed past the index applied when the
-    /// `Activate` or `DropImport` was answered (the import is below it), and
-    /// trimming waits for a verified snapshot. Nothing reads an export
-    /// after that.
-    fn export_gc_due(&mut self, list: &[GroupStatus]) -> Vec<Action> {
-        let mut out = Vec::new();
-        self.export_gc.retain(|(group, _), (keys, mark)| {
-            let Some(s) = list.iter().find(|s| s.group == *group) else { return true };
-            match mark {
-                None if s.role == Role::Leader && !s.loading => *mark = Some(s.applied),
-                Some(m) if s.first_index > *m => {
-                    out.extend(keys.drain(..).map(|key| Action::DeleteExport { key }));
-                    return false;
-                }
-                _ => {}
-            }
-            true
-        });
-        out
     }
 
     /// A home warm upload of `group` ended: exports waiting only for it go out.
@@ -1660,71 +1606,20 @@ mod tests {
         assert_eq!((job.side, job.base, job.keys.len()), (Some((GroupId(2), LogIndex(9))), None, 0));
     }
 
+    /// A move is over and the leader trimmed its log past the import. Another
+    /// member may still have to replay it: nothing here deletes the export.
     #[test]
-    fn an_activated_imports_export_is_deleted_once_a_verified_snapshot_covers_it() {
+    fn a_moves_export_outlives_the_leaders_trim() {
         let mut c = core();
-        let object = ObjectRef { key: "move/v4/6".into(), len: 1, crc: 2 };
-        call(&mut c, AdminRequest::Engine(Admin::Import { group: GroupId(2), unit: V, object }));
-        let activate = Admin::Activate { group: GroupId(2), unit: V, epoch: 6 };
-        call(&mut c, AdminRequest::Engine(activate.clone()));
-        let st = |c: &mut Core, role, applied, first| c.handle(CoreEvent::Engine(FromEngine::Status(vec![group_status(2, role, applied, first)])));
-        // Before the Activate is answered nothing is due.
-        assert_eq!(st(&mut c, Role::Leader, 40, 100).len(), 1);
-        c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: activate, result: Ok(()) }));
-        // The first leader status marks the applied index; a keeper's does not.
-        assert_eq!(st(&mut c, Role::Keeper, 0, 1).len(), 1);
-        assert_eq!(st(&mut c, Role::Leader, 50, 10).len(), 1);
-        // Trimmed up to the mark only: not yet.
-        assert_eq!(st(&mut c, Role::Leader, 60, 50).len(), 1);
-        let due = st(&mut c, Role::Keeper, 0, 51);
-        assert_eq!(due[0], Action::DeleteExport { key: "move/v4/6".into() });
-        assert_eq!(st(&mut c, Role::Leader, 70, 70).len(), 1, "once");
-        // A refused Activate deletes nothing.
-        let mut c = core();
-        let object = ObjectRef { key: "move/v4/7".into(), len: 1, crc: 2 };
-        call(&mut c, AdminRequest::Engine(Admin::Import { group: GroupId(2), unit: V, object }));
-        let activate = Admin::Activate { group: GroupId(2), unit: V, epoch: 7 };
-        call(&mut c, AdminRequest::Engine(activate.clone()));
-        c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: activate, result: Err(AdminError::Refused("no".into())) }));
-        assert_eq!(st(&mut c, Role::Leader, 50, 10).len(), 1);
-        assert_eq!(st(&mut c, Role::Leader, 60, 60).len(), 1);
-    }
-
-    /// Every export a move imported here goes once a verified snapshot
-    /// covers it: the base and the delta of a finished move, and those of
-    /// an aborted one.
-    #[test]
-    fn the_delta_and_an_aborted_moves_exports_are_deleted_too() {
         let (group, unit) = (GroupId(2), V);
-        let ends = [Admin::Activate { group, unit, epoch: 6 }, Admin::DropImport { group, unit, epoch: 6 }];
-        for end in ends {
-            let mut c = core();
-            let object = |key: &str| ObjectRef { key: key.into(), len: 1, crc: 2 };
-            let base = Admin::Import { group, unit, object: object("move/v4/6") };
-            let delta = Admin::ImportDelta { group, unit, object: object("move/v4/6d"), epoch: 6 };
-            let send = |c: &mut Core, step: &Admin| {
-                call(c, AdminRequest::Engine(step.clone()));
-                c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: step.clone(), result: Ok(()) }));
-            };
-            let deleted = |c: &mut Core, applied, first| -> Vec<String> {
-                let out = c.handle(CoreEvent::Engine(FromEngine::Status(vec![group_status(2, Role::Leader, applied, first)])));
-                out.into_iter().filter_map(|a| if let Action::DeleteExport { key } = a { Some(key) } else { None }).collect()
-            };
-            // The mover sends a step again until it is answered.
-            for step in [&base, &base, &delta, &delta, &end] {
-                send(&mut c, step);
-            }
-            assert!(deleted(&mut c, 50, 10).is_empty());
-            assert!(deleted(&mut c, 60, 50).is_empty(), "{end:?}: a replay of the log still reads them");
-            assert_eq!(deleted(&mut c, 70, 51), ["move/v4/6", "move/v4/6d"], "{end:?}");
-            assert!(deleted(&mut c, 80, 80).is_empty(), "once");
-            // A repeat of the import that comes after its move ended is in
-            // the log again: its export stays.
-            for step in [&base, &end, &base] {
-                send(&mut c, step);
-            }
-            assert!(deleted(&mut c, 90, 80).is_empty());
-            assert!(deleted(&mut c, 95, 91).is_empty(), "{end:?}: the late import still names it");
+        let object = ObjectRef { key: "move/2/v4/6b".into(), len: 1, crc: 2 };
+        for step in [Admin::Import { group, unit, object }, Admin::Activate { group, unit, epoch: 6 }] {
+            call(&mut c, AdminRequest::Engine(step.clone()));
+            c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: step, result: Ok(()) }));
+        }
+        for (applied, first_index) in [(50, 10), (60, 51), (70, 70)] {
+            let a = c.handle(CoreEvent::Engine(FromEngine::Status(vec![group_status(2, Role::Leader, applied, first_index)])));
+            assert!(matches!(a.as_slice(), [Action::Statuses(_)]), "first index {first_index}: {a:?}");
         }
     }
 
@@ -1732,7 +1627,7 @@ mod tests {
     fn unrequested_export_gets_a_content_key() {
         let c = core();
         let k = c.upload_key(GroupId(1), &Uploaded::Export { unit: V }, (10, 11));
-        assert_eq!(k, "move/v4/x-10-11");
+        assert_eq!(k, "move/1/v4/x-10-11");
     }
 
     /// A key frozen for a move whose record is gone is served again. While it

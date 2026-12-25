@@ -15,7 +15,7 @@
 //! - keeps keepers' and learners' local copies of their groups' objects;
 //! - removes local warm segments once archived and covered by blocks or
 //!   past the warm window, and dead block files (GC; S3 keeps those);
-//! - deletes old snapshots from S3;
+//! - deletes old snapshots and move exports from S3;
 //! - serves admin requests (moves) for the admin CLI.
 //!
 //! IO-free decisions live in [`core`]; IO jobs in [`jobs`]; etcd and S3 are
@@ -558,16 +558,6 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                     let Ok(_slot) = slots.acquire().await else { return };
                     if let Err(e) = jobs::prune_stored(s.as_ref(), group, (index, time), keep, floor).await {
                         eprintln!("plinth-helper: deleting old snapshots of group {} in store {store}: {e}", group.0);
-                    }
-                });
-            }
-            Action::DeleteExport { key } => {
-                let stores = self.stores.clone();
-                tokio::spawn(async move {
-                    for (i, s) in stores.iter().enumerate() {
-                        if let Err(e) = s.delete(&key).await {
-                            eprintln!("plinth-helper: deleting export {key} in store {i}: {e}");
-                        }
                     }
                 });
             }

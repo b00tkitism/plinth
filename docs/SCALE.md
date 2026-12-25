@@ -213,7 +213,7 @@ uses.
 ## S3 keys
 
 Every object of a group is `<dc>/<group>/<kind>/<index>`, with the DC taken
-from the group id. A fetch reads one key, never a search over DCs. A fetch
+from the group id; a move export is `move/<group>/<unit>/<epoch>`. A fetch reads one key, never a search over DCs. A fetch
 this DC's stores cannot serve falls back to the store of the DC its key
 names: the helper reads that DC's discovery entry again for each such
 fetch (rare, and slower than one etcd read; with discovery down the cached

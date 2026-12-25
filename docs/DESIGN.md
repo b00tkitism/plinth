@@ -746,7 +746,11 @@ newest first, then bases, so what is left at any point still restores. That
 base stays however old it is, and so does everything after it: the newest
 complete set is never touched, and the state of any moment of the last 7 days
 can be restored. Nothing goes that a RAM-cache leader may still read, and side
-parts go after 8 days. A member that needs an older snapshot than the oldest
+parts go after 8 days. A move's exports are named after the group that imports
+them (`move/<group>/<unit>/<epoch>`) and go in the same pass, once the oldest
+snapshot kept is a day younger than they are: their import is below it then.
+What is stored decides this, not a helper's memory. A key that moves to another
+DC has a copy in each DC, named after that DC's group. A member that needs an older snapshot than the oldest
 base gets that base: a leader's log reaches past every stored snapshot, and a
 follower's copy waits for the entries. A helper that starts brings none of the
 deleted ones back.
@@ -1088,7 +1092,9 @@ An abort is the swap `(A, e) -> (A, e+1)`, then `Unfreeze` on A and
 carries its epoch and is refused once the unit holds that epoch, so a stale
 mover changes nothing. An export still being written for a given-up move
 refuses the next move's, which asks again: the old file may lack writes the
-unit took between the two. A new mover resolves a crashed one from its intent key
+unit took between the two. An export stays in S3 as long as a kept snapshot of
+the importing group may be older than its import (see the snapshots' deletion):
+a member that starts there replays the import. A new mover resolves a crashed one from its intent key
 and `v`'s map key: `(A, e)` means abort, `(B, e+1)` means finish, `(A, e+1)`
 means the abort committed. Exactly one swap from `(A, e)` can succeed, so `v`
 is never active in two groups. The planner does the same every round with a
