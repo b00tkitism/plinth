@@ -48,6 +48,21 @@ fn config_path(args: &[String]) -> Result<&str, String> {
     }
 }
 
+/// The file in the data folder that counts the syncs that failed.
+const FAILED_SYNCS: &str = "FAILED-SYNCS";
+
+/// How many syncs failed in this data folder (0 without the file).
+fn failed_syncs(dir: &Path) -> u64 {
+    std::fs::read_to_string(dir.join(FAILED_SYNCS)).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0)
+}
+
+/// A sync failed: writes since the last one may be gone, as after a power
+/// loss, so the next start counts as one in another boot. The count itself
+/// need not survive a power loss: that is another boot.
+fn count_failed_sync(dir: &Path) -> std::io::Result<()> {
+    std::fs::write(dir.join(FAILED_SYNCS), format!("{}\n", failed_syncs(dir) + 1))
+}
+
 /// This machine boot (`EngineConfig::boot_id`): the first 16 hex digits of
 /// the kernel's boot id.
 fn boot_id() -> Result<u64, String> {
@@ -72,11 +87,11 @@ fn run<E: NodeEngine>() -> Result<(), String> {
     let path = config_path(&args)?;
     let text = std::fs::read_to_string(path).map_err(|e| format!("reading {}: {}", path, e))?;
     let mut cfg = parse_config(&text)?;
-    cfg.boot_id = boot_id()?;
     let dir = Path::new(&cfg.data_dir);
     std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {}", cfg.data_dir, e))?;
     // Held until the process exits: one engine per data folder.
     let _lock = lock::lock_data_dir(dir)?;
+    cfg.boot_id = boot_id()?.wrapping_add(failed_syncs(dir));
     if let Some(core) = cfg.core {
         uring::pin_to_core(core).map_err(|e| format!("pinning to core {}: {}", core, e))?;
     }

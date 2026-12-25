@@ -1141,6 +1141,9 @@ pub struct Executor<M: Machine + StatsSource> {
     /// on a kernel before 6.0.
     #[cfg(test)]
     refuse_multishot: bool,
+    /// Test only: every fsync ends in `EIO`.
+    #[cfg(test)]
+    fail_syncs: bool,
     /// Bytes per receive buffer.
     recv_bytes: usize,
     machine: M,
@@ -1263,6 +1266,8 @@ impl<M: Machine + StatsSource> Executor<M> {
             multishot: Multishot::Unproven,
             #[cfg(test)]
             refuse_multishot: false,
+            #[cfg(test)]
+            fail_syncs: false,
             recv_bytes: recv.buffer_bytes.max(1),
             machine,
             data_dir: data_dir.to_path_buf(),
@@ -1627,6 +1632,24 @@ impl<M: Machine + StatsSource> Executor<M> {
         // ring (dropped after it); `fd` is its `done` eventfd, likewise.
         unsafe { self.push(e, Op::Syncfs { token })? };
         self.syncer.ask()
+    }
+
+    /// A sync ended. After one that failed the kernel keeps what it could
+    /// not write as if it were on disk, and tells nobody again: a restarted
+    /// engine would read it and count it as stored. So the files' pages go
+    /// from memory (the engine stops on this error), and the next start
+    /// knows (`count_failed_sync`).
+    fn synced(&mut self, token: Token, result: Result<(), IoError>) {
+        if result.is_err() {
+            for f in self.files.values() {
+                // SAFETY: plain advice on an open descriptor; no memory is passed.
+                unsafe { libc::posix_fadvise(f.fd.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+            }
+            if let Err(e) = crate::count_failed_sync(&self.data_dir) {
+                eprintln!("ERROR a sync failed, and that could not be noted for the next start: {e}");
+            }
+        }
+        self.inputs.push_back(Input::Synced { token, result });
     }
 
     /// Test only: make the syncfs thread run `call` instead of `syncfs`.
@@ -2389,12 +2412,14 @@ impl<M: Machine + StatsSource> Executor<M> {
                 }
             }
             Op::Fsync { token } => {
-                let result = if res < 0 { Err(err()) } else { Ok(()) };
-                self.inputs.push_back(Input::Synced { token, result });
+                #[cfg(test)]
+                let res = if self.fail_syncs { -libc::EIO } else { res };
+                let result = if res < 0 { Err(io_error(-res)) } else { Ok(()) };
+                self.synced(token, result);
             }
             Op::Syncfs { token } => {
                 let result = self.syncer.answered(res).map_err(io_error);
-                self.inputs.push_back(Input::Synced { token, result });
+                self.synced(token, result);
             }
             Op::Allocate { token } => {
                 let result = if res < 0 { Err(err()) } else { Ok(()) };
@@ -3851,7 +3876,11 @@ mod tests {
 
     /// An executor running `Spinner` (never run here) with no listeners.
     fn idle_executor(name: &str, recv: RecvRingSize) -> (Executor<Spinner>, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("plinth-runtime-{}-{}", name, std::process::id()));
+        idle_executor_in(&std::env::temp_dir(), name, recv)
+    }
+
+    fn idle_executor_in(root: &Path, name: &str, recv: RecvRingSize) -> (Executor<Spinner>, PathBuf) {
+        let dir = root.join(format!("plinth-runtime-{}-{}", name, std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
         let exec = Executor::new(Spinner { timers: 0, opened: false }, &dir, &[], [0, 0], recv, 0, usize::MAX).expect("executor");
         (exec, dir)
@@ -4117,7 +4146,48 @@ mod tests {
         let (mut exec, dir) = idle_executor("syncfs-error", RecvRingSize { buffers: 0, buffer_bytes: 1 << 10 });
         exec.replace_syncfs(Box::new(|_| Err(io::Error::from_raw_os_error(libc::EIO))));
         exec.exec(Output::SyncFs { token: syncfs_token(1) }).expect("exec");
+        assert_eq!(crate::failed_syncs(&dir), 0);
         assert_eq!(next_synced(&mut exec), (syncfs_token(1), Err(IoError::Os(libc::EIO))));
+        assert_eq!(crate::failed_syncs(&dir), 1, "the next start knows");
+        drop(exec);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The kernel keeps what a failed sync could not write, and counts it
+    /// as on disk: nothing may read it back.
+    #[test]
+    fn a_failed_sync_leaves_nothing_in_memory() {
+        let disk = Path::new("/var/tmp");
+        let root = if disk.is_dir() { disk.to_path_buf() } else { std::env::temp_dir() };
+        let (mut exec, dir) = idle_executor_in(&root, "failed-sync", RecvRingSize { buffers: 0, buffer_bytes: 1 << 10 });
+        std::fs::write(dir.join("log"), vec![7u8; 100_000]).expect("write");
+        let f = std::fs::File::options().read(true).write(true).open(dir.join("log")).expect("open");
+        let id = exec.files.insert(File { fd: f.try_clone().expect("fd").into(), memory: false, nowait: true }).expect("room");
+        let sync = |exec: &mut Executor<Spinner>, seq| {
+            exec.exec(Output::Sync { token: syncfs_token(seq), file: FileId(id) }).expect("exec");
+            next_synced(exec).1
+        };
+        // How much of the file is in memory (`None`: not to be asked here).
+        let cached = || {
+            let mut buf = vec![0u8; 100_000];
+            let iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+            // SAFETY: one live buffer of the length given; the call ends here.
+            let n = unsafe { libc::preadv2(f.as_raw_fd(), &iov, 1, 0, libc::RWF_NOWAIT) };
+            match (n, io::Error::last_os_error().raw_os_error()) {
+                (-1, Some(libc::EAGAIN)) => Some(0),
+                (-1, _) => None,
+                _ => Some(n),
+            }
+        };
+        let asked = !on_memory_fs(f.as_raw_fd()) && cached().is_some();
+        assert_eq!(sync(&mut exec, 1), Ok(()));
+        assert!(!asked || cached() == Some(100_000));
+        assert_eq!(crate::failed_syncs(&dir), 0);
+        exec.fail_syncs = true;
+        assert_eq!(sync(&mut exec, 2), Err(IoError::Os(libc::EIO)));
+        assert!(!asked || cached() == Some(0), "{:?}", cached());
+        assert_eq!(sync(&mut exec, 3), Err(IoError::Os(libc::EIO)));
+        assert_eq!(crate::failed_syncs(&dir), 2, "each start is told apart");
         drop(exec);
         let _ = std::fs::remove_dir_all(&dir);
     }
