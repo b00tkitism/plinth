@@ -103,7 +103,7 @@ fn parse_meta(len: Option<i64>, crc: Option<&String>, modified_ms: Option<i64>) 
 }
 
 /// Now, in ms since 1970.
-fn unix_ms() -> Option<u64> {
+pub(crate) fn unix_ms() -> Option<u64> {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().and_then(|d| u64::try_from(d.as_millis()).ok())
 }
 
@@ -150,6 +150,13 @@ impl MemStore {
     pub fn stored_at(&self, key: &str, modified_ms: Option<u64>) {
         if let Some((_, meta)) = lock(&self.objects).get_mut(key) {
             meta.modified_ms = modified_ms;
+        }
+    }
+
+    /// Change a byte of the object at `key`; its metadata stays (test setup).
+    pub fn damage(&self, key: &str) {
+        if let Some(b) = lock(&self.objects).get_mut(key).and_then(|(bytes, _)| bytes.first_mut()) {
+            *b ^= 0xff;
         }
     }
 

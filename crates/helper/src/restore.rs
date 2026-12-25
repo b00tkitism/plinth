@@ -48,14 +48,14 @@
 
 use crate::cluster::{self, Cluster};
 use crate::coord::Coord;
-use crate::files::{file_crc, object_key, object_prefix, parse_object_key, parse_side_key, side_index_prefix, side_key, tmp_path, Kind};
-use crate::jobs::{list_all, merge_chain, put_and_verify, Put, PutRule};
+use crate::files::{file_crc, object_key, object_prefix, parse_object_key, parse_side_key, side_key, tmp_path, Kind};
+use crate::jobs::{list_all, merge_chain, put_and_verify, side_is_over, stored_side, Put, PutRule};
 use crate::mover::Mover;
 use crate::planner::{next_group_id, placement, servers_of};
 use crate::proto::SnapEnd;
-use crate::store::{verifies, ObjectStore};
+use crate::store::{unix_ms, verifies, ObjectStore};
 use plinth_core::control::{Admin, Role};
-use plinth_core::{GroupId, LeftKey, LogIndex, MapEpoch, MoveUnit, NodeId, VShardId};
+use plinth_core::{GroupId, LeftKey, LogIndex, LogTime, MapEpoch, MoveUnit, NodeId, VShardId};
 use plinth_directory::keys::{group_value, join_nodes, node_key, parse_group_value, parse_restore_value, restore_value, EtcdKeys, GroupMembers, MoveIntent, RestoreRecord};
 use plinth_directory::ClusterView;
 use std::collections::{BTreeMap, BTreeSet};
@@ -513,7 +513,8 @@ impl<K: Coord> Claim<'_, K> {
 
 /// On the new group's engine's helper: store the base of group `to`,
 /// restored from group `from`'s newest snapshot S (this DC's prefix of the
-/// first store), in every store, with `from`'s side part at S; returns S and
+/// first store; from another store if an object it is made of is damaged or
+/// lost there), in every store, with `from`'s side part at S; returns S and
 /// the term of `from`'s entry there. The base names the keys `left` that moved
 /// home to other DCs: S may be from before `from` let them go.
 /// Repeatable while nothing runs from the base: the same S and `left` give the
@@ -521,7 +522,9 @@ impl<K: Coord> Claim<'_, K> {
 /// that stopped, and `from` lived on since. This one may be the late one, held
 /// up while the restore went on elsewhere: then `claim` does not wait for it, and
 /// what `to` has stored stays. A group
-/// with no snapshot is refused: there is nothing to restore from.
+/// with no snapshot is refused: there is nothing to restore from. So is one
+/// whose newest side part every store lost while its entries count: an
+/// operator decides (docs/DESIGN.md, "Damaged files").
 pub async fn store_base<S: ObjectStore, K: Coord>(
     stores: &[Arc<S>],
     data_dir: &str,
@@ -537,11 +540,8 @@ pub async fn store_base<S: ObjectStore, K: Coord>(
     let index = newest(home.as_ref(), from, &[Kind::Base, Kind::Snap]).await?.ok_or_else(|| format!("group {} {NO_SNAPSHOT}", from.0))?;
     let (merged, base, side) = (tmp_path(data_dir, "restore-chain"), tmp_path(data_dir, "restore-base"), tmp_path(data_dir, "restore-side"));
     let result = async {
-        merge_chain(home.as_ref(), data_dir, from, index, &merged).await.map_err(|e| e.to_string())?;
+        merge_from_any(stores, data_dir, (from, index), &merged).await?;
         let end = tokio::task::block_in_place(|| regroup(&merged, to, left, &base)).map_err(|e| format!("regroup of group {}'s snapshot at {}: {e}", from.0, index.0))?;
-        if end.0 != index {
-            return Err(format!("group {}'s snapshot at {} says it ends at {}", from.0, index.0, end.0 .0));
-        }
         let key = object_key(to, Kind::Base, index);
         if let Some(stored) = newest(home.as_ref(), to, &[Kind::Base]).await? {
             let (len, crc) = file_crc(&base).await.map_err(|e| format!("{}: {e}", base.display()))?;
@@ -553,15 +553,10 @@ pub async fn store_base<S: ObjectStore, K: Coord>(
             }
         }
         put_everywhere(stores, &key, &base).await?;
-        let prefix = side_index_prefix(from, index);
-        let part = home.list(&prefix, None, 1).await.map_err(|e| format!("list {prefix}: {e}"))?.into_iter().next();
-        if let Some((key, (_, time))) = part.and_then(|k| parse_side_key(&object_prefix(from, Kind::Sec), &k).map(|p| (k, p))) {
-            match home.get_to_file(&key, &side).await.map_err(|e| format!("{key}: {e}"))? {
-                Some(d) if d.intact() => {}
-                Some(d) => return Err(format!("{key}: CRC {} does not match {:?}", d.crc, d.meta_crc)),
-                None => return Err(format!("{key} vanished")),
-            }
-            put_everywhere(stores, &side_key(to, index, time), &side).await?;
+        match fetch_side_part(stores, (from, index), &side).await? {
+            Some(time) => put_everywhere(stores, &side_key(to, index, time), &side).await?,
+            None if tokio::task::block_in_place(|| side_is_over(&merged, LogTime(unix_ms().unwrap_or(0)))) => {}
+            None => return Err(format!("ALARM: no store has the side part of group {}'s snapshot at {} (docs/DESIGN.md, \"Damaged files\")", from.0, index.0)),
         }
         Ok(end)
     }
@@ -570,6 +565,45 @@ pub async fn store_base<S: ObjectStore, K: Coord>(
         let _ = tokio::fs::remove_file(tmp).await;
     }
     result
+}
+
+/// `group`'s chain up to its snapshot at `index` merged into `to`, from the
+/// first store that has all of it whole; else what is wrong in the first.
+async fn merge_from_any<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, (group, index): (GroupId, LogIndex), to: &Path) -> Result<(), String> {
+    let mut failed = None;
+    for store in stores {
+        let merged = merge_chain(store.as_ref(), data_dir, group, index, to).await.map_err(|e| e.to_string());
+        let end = merged.and_then(|()| tokio::task::block_in_place(|| ends_at(to)).map_err(|e| format!("group {}'s snapshot at {}: {e}", group.0, index.0)));
+        let e = match end {
+            Ok(end) if end == index => return Ok(()),
+            Ok(end) => format!("group {}'s snapshot at {} says it ends at {}", group.0, index.0, end.0),
+            Err(e) => e,
+        };
+        failed.get_or_insert(e);
+    }
+    Err(failed.unwrap_or_else(|| "no store".to_string()))
+}
+
+/// Where the snapshot file at `path` ends. Blocking.
+fn ends_at(path: &Path) -> std::io::Result<LogIndex> {
+    plinth_state::snapfile::end(&mut std::io::BufReader::new(std::fs::File::open(path)?)).map(|end| end.0)
+}
+
+/// The side part of `group`'s snapshot at `index` into `to`, from the first
+/// store that has it whole, and the log time in its name. `None`: no store
+/// has it.
+async fn fetch_side_part<S: ObjectStore>(stores: &[Arc<S>], (group, index): (GroupId, LogIndex), to: &Path) -> Result<Option<LogTime>, String> {
+    let mut failed = None;
+    for store in stores {
+        let Some(key) = stored_side(store.as_ref(), group, index).await? else { continue };
+        let Some((_, time)) = parse_side_key(&object_prefix(group, Kind::Sec), &key) else { return Err(format!("{key} is no side part's key")) };
+        failed = Some(match store.get_to_file(&key, to).await.map_err(|e| format!("{key}: {e}"))? {
+            Some(d) if d.intact() => return Ok(Some(time)),
+            Some(d) => format!("{key}: CRC {} does not match {:?}", d.crc, d.meta_crc),
+            None => format!("{key} vanished"),
+        });
+    }
+    failed.map_or(Ok(None), Err)
 }
 
 /// Delete every base and side part of `group` (a replaced claim's new
@@ -1370,7 +1404,55 @@ mod tests {
             assert!(s.keys().iter().all(|k| !k.starts_with(&object_prefix(G3, Kind::Base)) && !k.starts_with(&object_prefix(G3, Kind::Sec))), "{:?}", s.keys());
             assert!(s.get(&key(dc1(6), Kind::Base, 6)).is_some());
         }
+        // Snapshot 6's side part is lost from every store. While its entries
+        // count no base is made without it; one that a store has is enough.
+        let now = unix_ms().unwrap();
+        let mut recent = plinth_state::State::<plinth_kvtest::Kv>::new(dc1(7), DcId(1), &plinth_core::config::Tune::default());
+        recent.apply(LogIndex(6), 1, LogTime(now), &[], &mut plinth_state::Effects::default());
+        recent.snapshot_begin().unwrap();
+        home.insert(&key(dc1(7), Kind::Snap, 6), std::iter::from_fn(|| recent.snapshot_next(1 << 20)).flatten().collect());
+        assert!(store_base(&stores, &data, dc1(7), dc1(11), None, &[]).await.unwrap_err().contains("side part"));
+        assert!(home.keys().iter().all(|k| !k.starts_with(&object_prefix(dc1(11), Kind::Sec))));
+        backup.insert(&side_key(dc1(7), LogIndex(6), LogTime(now)), b"part".to_vec());
+        assert_eq!(store_base(&stores, &data, dc1(7), dc1(11), None, &[]).await, Ok((LogIndex(6), 1)));
+        assert_eq!(home.get(&side_key(dc1(11), LogIndex(6), LogTime(now))), Some(b"part".to_vec()));
         assert_eq!(std::fs::read_dir(d.join(crate::files::TMP_DIR)).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The home store damaged a file of the chain, or the side part: the
+    /// other store's serves. With none whole the error names the object.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn store_base_takes_what_the_home_store_damaged_from_another() {
+        let d = std::env::temp_dir().join(format!("plinth-restore-damaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        crate::files::reset_tmp(&d.to_string_lossy()).await.unwrap();
+        let data = d.to_string_lossy().to_string();
+        let stores = [1, 2].map(|dc| Arc::new(crate::store::MemStore::new(DcId(dc))));
+        let mut st = plinth_state::State::<plinth_kvtest::Kv>::new(G1, DcId(1), &plinth_core::config::Tune::default());
+        let mut files = Vec::new();
+        for at in [4, 5] {
+            st.apply(LogIndex(at), 1, LogTime(at), &[], &mut plinth_state::Effects::default());
+            st.snapshot_begin().unwrap();
+            files.push((object_key(G1, Kind::Snap, LogIndex(at)), std::iter::from_fn(|| st.snapshot_next(1 << 20)).flatten().collect::<Vec<u8>>()));
+        }
+        files.push((side_key(G1, LogIndex(5), LogTime(5)), b"side".to_vec()));
+        for (damaged, _) in &files {
+            for (key, bytes) in &files {
+                stores.iter().for_each(|s| s.insert(key, bytes.clone()));
+            }
+            stores[0].damage(damaged);
+            assert_eq!(store_base(&stores, &data, G1, G3, None, &[]).await, Ok((LogIndex(5), 1)), "{damaged}");
+            assert_eq!(stores[0].get(&side_key(G3, LogIndex(5), LogTime(5))), Some(b"side".to_vec()));
+            stores[1].damage(damaged);
+            let e = store_base(&stores, &data, G1, G3, None, &[]).await.unwrap_err();
+            assert!(e.contains(damaged.as_str()), "{e}");
+        }
+        // Lost in the other store too: the first store's trouble is told.
+        stores[1].delete(&files[1].0).await.unwrap();
+        stores[0].damage(&files[1].0);
+        let e = store_base(&stores, &data, G1, G3, None, &[]).await.unwrap_err();
+        assert!(e.contains(files[1].0.as_str()), "{e}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -7,6 +7,7 @@
 //! S3.
 
 use crate::heal;
+use crate::heal::Gap;
 use crate::jobs::FetchFailed;
 use crate::files::{export_prefix, local_path, object_key, object_prefix, safe_relative, side_key, Kind};
 use crate::proto::{AdminCall, AdminReply, AdminRequest, SnapEnd};
@@ -93,10 +94,12 @@ pub enum CoreEvent {
         /// Relative path.
         path: String,
         /// Result.
-        result: Result<(), String>,
+        result: Result<(), FetchFailed>,
     },
-    /// The files of this group are stored again (`Action::StoreAgain`).
-    StoredAgain(GroupId),
+    /// The keeper found these in the store.
+    Gaps(BTreeSet<Gap>),
+    /// `Action::StoreAgain` ended.
+    StoredAgain(Gap),
     /// `Action::StoreHistory` ended; the engine asks again if not `stored`.
     HistoryStored {
         /// The engine's question.
@@ -121,8 +124,8 @@ pub enum CoreEvent {
         group: GroupId,
         /// Result.
         result: Result<Reindexed, String>,
-        /// The groups of files it lacked that S3 lost (`jobs::Unread`).
-        lost: BTreeSet<GroupId>,
+        /// The files it lacked that S3 does not give (`jobs::Unread`).
+        lost: BTreeSet<Gap>,
     },
     /// The move `epoch` a key is frozen for was undone (`Action::FindMove`).
     MoveUndone {
@@ -273,12 +276,13 @@ pub enum Action {
         /// Relative path.
         path: String,
     },
-    /// The store lacks a file of this group: ask the group's helpers, this
-    /// one too, to store again what they hold of it.
-    AskMembers(GroupId),
-    /// Send the stores what they lack of this group's files here
-    /// (`heal::store_again`).
-    StoreAgain(GroupId),
+    /// The store does not give a file of a group: ask the group's helpers,
+    /// this one too, to store again what they hold.
+    AskMembers(Gap),
+    /// Send the stores what they lack of the group's files here
+    /// (`heal::store_again`), or replace the damaged object
+    /// (`heal::replace_damaged`).
+    StoreAgain(Gap),
     /// Send every store what it lacks of the history files here of a group
     /// this engine left (`heal::store_history`).
     StoreHistory {
@@ -383,7 +387,8 @@ impl Pending {
 
 /// After a store lacked a file of a group, its helpers are asked to store
 /// its files again at most this often (`CoreEvent::Tick`s, a second each): each
-/// lists what the store holds of the group.
+/// lists what the store holds of the group. The same for each damaged object,
+/// which each reads.
 const ASK_AGAIN_TICKS: u32 = 30;
 
 /// An engine sends its status every second. After this many ticks without one
@@ -426,11 +431,11 @@ pub struct Core {
     fetching: BTreeMap<u64, Option<GroupId>>,
     /// Files being checked (`Action::Heal`).
     healing: BTreeSet<String>,
-    /// Groups whose helpers were asked to store files again, and for how
-    /// many more ticks they are not asked again.
-    asked: BTreeMap<GroupId, u32>,
-    /// Groups whose files are being stored again (`Action::StoreAgain`).
-    storing: BTreeSet<GroupId>,
+    /// What a group's helpers were asked to store again, and for how many
+    /// more ticks they are not asked again.
+    asked: BTreeMap<Gap, u32>,
+    /// What is being stored again (`Action::StoreAgain`).
+    storing: BTreeSet<Gap>,
     /// Groups with an `Action::StoreHistory` under way.
     leaving: BTreeSet<GroupId>,
     merging: BTreeMap<GroupId, ()>,
@@ -503,10 +508,10 @@ impl Core {
             CoreEvent::FetchDone { request, result } => {
                 let owner = self.fetching.remove(&request).flatten();
                 let covers = result.as_ref().ok().and_then(|(_, covers)| *covers);
-                let lost = matches!(result, Err(FetchFailed::Missing(_)));
+                let gap = owner.zip(result.as_ref().err()).and_then(|(group, why)| Gap::of(group, why));
                 let result = result.map(|(path, _)| path).map_err(|e| e.to_string());
                 let mut out = vec![Action::ToEngine(ToEngine::Fetched { request, result, covers })];
-                out.extend(owner.filter(|_| lost).and_then(|group| self.ask_members(group)));
+                out.extend(gap.and_then(|gap| self.ask_members(gap)));
                 out
             }
             CoreEvent::HealDone { path, result } => {
@@ -514,13 +519,15 @@ impl Core {
                 match result {
                     Ok(()) => vec![file_changed(path)],
                     Err(why) => {
-                        let ask = heal::group_of(&path).and_then(|group| self.ask_members(group));
-                        std::iter::once(Action::ToEngine(ToEngine::NotHealed { path, why })).chain(ask).collect()
+                        let gap = heal::group_of(&path).map(|group| Gap::of(group, &why).unwrap_or(Gap::lost(group)));
+                        let ask = gap.and_then(|gap| self.ask_members(gap));
+                        std::iter::once(Action::ToEngine(ToEngine::NotHealed { path, why: why.to_string() })).chain(ask).collect()
                     }
                 }
             }
-            CoreEvent::StoredAgain(group) => {
-                self.storing.remove(&group);
+            CoreEvent::Gaps(gaps) => gaps.into_iter().filter_map(|gap| self.ask_members(gap)).collect(),
+            CoreEvent::StoredAgain(gap) => {
+                self.storing.remove(&gap);
                 vec![]
             }
             CoreEvent::HistoryStored { request, group, stored } => {
@@ -530,7 +537,7 @@ impl Core {
             CoreEvent::MergeDone { group, result } => self.on_merge_done(group, result),
             CoreEvent::ReindexDone { group, result, lost } => {
                 let mut out = self.on_reindex_done(group, result);
-                out.extend(lost.into_iter().filter_map(|group| self.ask_members(group)));
+                out.extend(lost.into_iter().filter_map(|gap| self.ask_members(gap)));
                 out
             }
             CoreEvent::DrainKeysDone { group, keys } => {
@@ -589,14 +596,14 @@ impl Core {
         (heal::group_of(&path).is_some() && self.healing.insert(path.clone())).then_some(Action::Heal { path })
     }
 
-    /// Ask the group's helpers to store its files again, unless they were
-    /// asked a moment ago.
-    fn ask_members(&mut self, group: GroupId) -> Option<Action> {
-        if self.asked.contains_key(&group) {
+    /// Ask the group's helpers to store again what the store does not give,
+    /// unless they were asked a moment ago.
+    fn ask_members(&mut self, gap: Gap) -> Option<Action> {
+        if self.asked.contains_key(&gap) {
             return None;
         }
-        self.asked.insert(group, ASK_AGAIN_TICKS);
-        Some(Action::AskMembers(group))
+        self.asked.insert(gap.clone(), ASK_AGAIN_TICKS);
+        Some(Action::AskMembers(gap))
     }
 
     fn engine_down(&mut self) {
@@ -794,7 +801,7 @@ impl Core {
                 // the store has it.
                 if matches!(job.what, UploadWhat::Engine(Uploaded::Warm { .. } | Uploaded::Snapshot { .. } | Uploaded::Side { .. })) {
                     out.extend(self.check_file(job.path));
-                    out.extend(self.ask_members(job.group));
+                    out.extend(self.ask_members(Gap::lost(job.group)));
                 }
                 return out;
             }
@@ -908,10 +915,10 @@ impl Core {
                 vec![Action::ToEngine(ToEngine::Admin(admin))]
             }
             AdminRequest::Export { step, key } => self.export(step, key, reply),
-            AdminRequest::StoreAgain { group } => {
+            AdminRequest::StoreAgain(gap) => {
                 let _ = reply.send(AdminReply::Done(Ok(())));
-                match self.storing.insert(group) {
-                    true => vec![Action::StoreAgain(group)],
+                match self.storing.insert(gap.clone()) {
+                    true => vec![Action::StoreAgain(gap)],
                     false => vec![],
                 }
             }
@@ -1554,6 +1561,7 @@ mod tests {
             keep_warm: vec![],
             warm_floor: None,
             snap_floor: None,
+            snap_whole: None,
             dead_blocks: None,
             trim_stopped: false,
             tail_guard: false,
@@ -1657,6 +1665,7 @@ mod tests {
             keep_warm: vec![],
             warm_floor: None,
             snap_floor: None,
+            snap_whole: None,
             dead_blocks: None,
             trim_stopped: false,
             tail_guard: false,
@@ -1729,6 +1738,7 @@ mod tests {
             keep_warm: vec![],
             warm_floor: Some(LogIndex(4)),
             snap_floor: None,
+            snap_whole: None,
             dead_blocks: dead,
             trim_stopped: false,
             tail_guard: false,
@@ -1984,10 +1994,15 @@ mod tests {
         // to give the store theirs, not again for a while.
         for ask in [true, false] {
             assert_eq!(damaged(&mut c, &path), vec![Action::Heal { path: path.clone() }]);
-            let mut done = c.handle(CoreEvent::HealDone { path: path.clone(), result: Err("in no store".into()) });
+            let mut done = c.handle(CoreEvent::HealDone { path: path.clone(), result: Err(FetchFailed::Missing("in no store".into())) });
             assert_eq!(done.remove(0), Action::ToEngine(ToEngine::NotHealed { path: path.clone(), why: "in no store".into() }));
-            assert_eq!(done, if ask { vec![Action::AskMembers(GroupId(1))] } else { vec![] });
+            assert_eq!(done, if ask { vec![Action::AskMembers(Gap::lost(GroupId(1)))] } else { vec![] });
         }
+        // Damaged there too: the members are asked for that object.
+        damaged(&mut c, &path);
+        let result = Err(FetchFailed::Damaged { key: "k".into(), why: "its CRC".into() });
+        let done = c.handle(CoreEvent::HealDone { path, result });
+        assert_eq!(done[1..], [Action::AskMembers(Gap { group: GroupId(1), damaged: Some("k".into()) })]);
     }
 
     /// The engine found a closed segment damaged at its start: once the
@@ -2035,36 +2050,45 @@ mod tests {
         };
         let missing = || FetchFailed::Missing("none".into());
         assert_eq!(missed(&mut c, 1, warm(1), FetchFailed::Failed("timeout".into())), vec![], "the store may have it");
-        assert_eq!(missed(&mut c, 2, warm(1), missing()), vec![Action::AskMembers(GroupId(1))]);
+        assert_eq!(missed(&mut c, 2, warm(1), missing()), vec![Action::AskMembers(Gap::lost(GroupId(1)))]);
         assert_eq!(missed(&mut c, 3, warm(1), missing()), vec![], "asked a moment ago");
-        assert_eq!(missed(&mut c, 4, warm(2), missing()), vec![Action::AskMembers(GroupId(2))]);
+        assert_eq!(missed(&mut c, 4, warm(2), missing()), vec![Action::AskMembers(Gap::lost(GroupId(2)))]);
         // A block file's group is in its name; nobody holds an export.
         let (g9, any) = (GroupId(9), Uploaded::Warm { index: LogIndex(0) });
-        assert_eq!(missed(&mut c, 5, (g9, any, named(block.key())), missing()), vec![Action::AskMembers(GroupId(3))]);
+        assert_eq!(missed(&mut c, 5, (g9, any, named(block.key())), missing()), vec![Action::AskMembers(Gap::lost(GroupId(3)))]);
         assert_eq!(missed(&mut c, 6, (g9, Uploaded::Export { unit: V }, named("move/v4/3".into())), missing()), vec![]);
         for _ in 0..ASK_AGAIN_TICKS {
             assert_eq!(missed(&mut c, 7, warm(1), missing()), vec![]);
             c.handle(CoreEvent::Tick);
         }
-        assert_eq!(missed(&mut c, 8, warm(1), missing()), vec![Action::AskMembers(GroupId(1))], "again");
+        assert_eq!(missed(&mut c, 8, warm(1), missing()), vec![Action::AskMembers(Gap::lost(GroupId(1)))], "again");
+        // A damaged object: each has its own question, by its key.
+        let damaged = |key: &str| FetchFailed::Damaged { key: key.into(), why: "its CRC".into() };
+        let ask = |key: &str| vec![Action::AskMembers(Gap { group: GroupId(1), damaged: Some(key.into()) })];
+        assert_eq!(missed(&mut c, 9, warm(1), damaged("a")), ask("a"));
+        assert_eq!(missed(&mut c, 10, warm(1), damaged("b")), ask("b"));
+        assert_eq!(missed(&mut c, 11, warm(1), damaged("a")), vec![]);
+        // The keeper met one.
+        let met = ["b", "c"].map(|key| Gap { group: GroupId(1), damaged: Some(key.into()) });
+        assert_eq!(c.handle(CoreEvent::Gaps(met.into())), ask("c"));
         // A reindex job lacked files of two groups.
-        let lost = BTreeSet::from([GroupId(1), GroupId(5)]);
+        let lost = [1, 5].map(|g| Gap::lost(GroupId(g))).into();
         let mut out = c.handle(CoreEvent::ReindexDone { group: GroupId(9), result: Err("no key built".into()), lost });
         assert!(matches!(out.remove(0), Action::Log(_)));
-        assert_eq!(out, vec![Action::AskMembers(GroupId(5))], "1 was asked a moment ago");
+        assert_eq!(out, vec![Action::AskMembers(Gap::lost(GroupId(5)))], "1 was asked a moment ago");
     }
 
     #[test]
     fn a_groups_files_are_stored_again_by_one_job_at_a_time() {
         let mut c = core();
         let ask = |c: &mut Core| {
-            let (a, mut rx) = call(c, AdminRequest::StoreAgain { group: GroupId(1) });
+            let (a, mut rx) = call(c, AdminRequest::StoreAgain(Gap::lost(GroupId(1))));
             assert_eq!(rx.try_recv(), Ok(AdminReply::Done(Ok(()))));
             a
         };
-        assert_eq!(ask(&mut c), vec![Action::StoreAgain(GroupId(1))]);
+        assert_eq!(ask(&mut c), vec![Action::StoreAgain(Gap::lost(GroupId(1)))]);
         assert_eq!(ask(&mut c), vec![], "it runs");
-        c.handle(CoreEvent::StoredAgain(GroupId(1)));
-        assert_eq!(ask(&mut c), vec![Action::StoreAgain(GroupId(1))]);
+        c.handle(CoreEvent::StoredAgain(Gap::lost(GroupId(1))));
+        assert_eq!(ask(&mut c), vec![Action::StoreAgain(Gap::lost(GroupId(1)))]);
     }
 }

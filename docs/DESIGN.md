@@ -215,6 +215,13 @@ disk while S3 is away, as when one machine that ran both the leader and S3 lost
 its power. It waits a minute at most, and not at all on a disk that is `Low`:
 then it needs S3 for a takeover until its helper has caught up.
 
+A leader that needs S3 to load asks the voters once a fetch fails, or gets no
+answer for a minute, whether one of them can load from its own disk
+(`PeerMsg::LoadAsk`). One whose snapshot, side part and log fit together says so
+and gets the leadership. A local chain that a restore refused as damaged does
+not count again, so two members never pass the leadership back and forth. If
+nobody can, or the group has one voter, the leader goes on asking S3.
+
 ## Durability modes
 
 `sync_on_commit` is a top-level setting in each engine's config.
@@ -805,6 +812,16 @@ step the snapshot begins in, the outbox entries in RAM among it. An engine may
 add a side part to each snapshot; the core frames it and checks its place in the
 chain.
 
+A delta follows only a snapshot of this leadership that the stores verified, so
+a stored chain has no gap. A due one waits for that, 60 s at most, then it is
+written whole. While the stores are away the wait doubles with each whole one,
+up to an hour. A RAM cache full of changed units waits only the 60 s, as they
+leave RAM with a snapshot. Every minute the helper removes the local files below
+the newest snapshot a restore can start at: one the log is trimmed past, or the
+newest whole one the leader wrote (`GroupStatus::snap_whole`), stored or not. So
+in a long outage the disk holds two whole states at most, beside the log and the
+files that wait for their upload.
+
 The helper uploads and verifies each file. A snapshot's upload waits until
 every warm segment at or below its index is verified, so no loadable snapshot
 points at a segment that lived only on a dead leader's disk. The helper merges
@@ -825,7 +842,7 @@ newest first, then bases, so what is left at any point still restores. That
 base stays however old it is, and so does everything after it: the newest
 complete set is never touched, and the state of any moment of the last 7 days
 can be restored. Nothing goes that a RAM-cache leader may still read, and side
-parts go after 8 days. A move's exports are named after the group that imports
+parts go after 8 days, or a day after `snapshot_keep_ms` if that is longer. A move's exports are named after the group that imports
 them (`move/<group>/<unit>/<epoch>`) and go in the same pass, once the oldest
 snapshot kept is a day younger than they are: their import is below it then.
 What is stored decides this, not a helper's memory. A key that moves to another
@@ -1171,7 +1188,10 @@ running time; a stop of the whole group counts as 10 minutes of it. The leader's
 helper also leaves a small marker in S3 for each dead file, and for the file of a
 job that never applied. The other members' helpers look for the marker of every
 block file they hold, after a start and once a day, so a member that was away for
-longer than the list reaches back still drops its copies.
+longer than the list reaches back still drops its copies. A file's name starts
+with the last log entry its leader had applied, which is past the empty entry
+that every leadership begins with. So a job of an earlier leader, whose helper
+may end it late and mark its file, never has the name of a later leader's file.
 
 Local warm segments are removed once they are verified in S3 and either
 nothing live refers to them (below the engine's `warm_floor`) or they are
@@ -1616,20 +1636,37 @@ With no copy in S3 the file is one that never got there, or one S3 lost:
   group. The same happens when a fetch or a reindex finds that S3 lacks a file,
   which may be another group's: then that group's helpers are asked. Each helper
   lists what S3 holds once and uploads only what is missing.
+- A download whose bytes do not match the CRC in the object's metadata names the
+  object in that request, at most every 30 s for each. A helper that holds the
+  same file whole reads the object back and, if it is damaged, replaces it.
+  Meanwhile a follower's mirror passes over it, and a leader that needs a
+  snapshot takes the next whole base. Damage that nobody reads is not looked
+  for: a member removes an old segment once the object's length and metadata
+  match its own.
 - A member that is about to remove a dead block file asks S3 for it first, and
   stores its copy again if it is not there: a unit that moved to another group
   may still refer to the file. An engine that left a group does the same with
   every segment and block file it held.
+- A side part is needed for 8 days: all that was queued by then is taken or has
+  expired. A restore whose snapshot is older takes a missing part as empty. Of
+  a younger one the part was lost: the members are asked for it, and a leader
+  takes a newer snapshot if there is one, or its log from the start if it has
+  all of it. A snapshot whose part is lost is not stored again.
 - If no member has it either, it is gone. A read that needs it, and a feed
   reader that comes to it, are answered "retry later" and the `ALARM` repeats:
   no one is told that the data does not exist.
 
 Damage in a snapshot that the RAM cache reads units from ends the engine, as the
 unit is part of the state: its next start refuses the damaged chain and takes
-the base from S3. One case is left to the operator: a group of one voter whose
-file is damaged before S3 has it. Its writes go on, its log is not trimmed
+the base from S3. Two cases are left to the operator. One is a group of one
+voter whose file is damaged before S3 has it. Its writes go on, its log is not trimmed
 meanwhile and the `ALARM` repeats. Stop the engine, remove `snap/<group>` and
 start it: the state comes from S3 and the log, which writes the file again.
+The other is a side part that S3 and every member lost within its 8 days: the
+group is not loaded, or restored, without what was queued in it, and the
+`ALARM` repeats. To give the queue up, store an empty object as
+`<dc>/<group>/sec/<index>-<log time in ms>` (20 digits each) with the metadata
+`plinth-len=0` and `plinth-crc32c=0`.
 
 ## Testing
 

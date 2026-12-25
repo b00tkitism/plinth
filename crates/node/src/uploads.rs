@@ -2,10 +2,13 @@
 //! helper answers, so both survive a helper reconnect (the helper drops its
 //! queues when the link breaks), a refusal and a change of leader.
 //!
-//! - **Uploads** stay pending until `Verified` in this DC's S3. After the
-//!   helper's `Hello` they are sent again (the helper deduplicates), a batch
-//!   per tick: after a long outage they are more than one connection's send
-//!   queue takes at once.
+//! - **Uploads** stay pending until `Verified` in this DC's S3, however long
+//!   it is away: a segment that is given up stops the trims of its group for
+//!   good. The disk bounds them: every one is a file there, and the log of its
+//!   group is not trimmed while it waits.
+//! - **Reconnects**: after the helper's `Hello` they are sent again (the
+//!   helper deduplicates), a batch per tick: after a long outage they are more
+//!   than one connection's send queue, or one tick, takes at once.
 //! - **Retries**: the helper refuses an upload while its queue is full,
 //!   a failed one ends without an answer, and an answer may be dropped
 //!   when the link's backlog is full. So every pending upload and fetch is
@@ -38,20 +41,15 @@
 
 use plinth_core::control::{FromEngine, Uploaded};
 use plinth_core::{DcId, GroupId, LogIndex, Mono, MoveUnit};
-use std::collections::BTreeMap;
-
-/// Most uploads and fetches tracked per process. Far above normal use
-/// (a few files per group per minute, answered within seconds); hitting it
-/// means the helper has been gone for very long, and the oldest entries are
-/// dropped (they are only re-announcements).
-pub(crate) const TRACKED_MAX: usize = 1 << 20;
+use std::collections::{BTreeMap, VecDeque};
 
 /// First wait before an unanswered upload or fetch is sent again: well
 /// above a normal upload's time, so a retry is rare when all is well.
 pub(crate) const RETRY_MIN_MS: u64 = 10_000;
 /// Longest wait between two sends of one upload or fetch.
 pub(crate) const RETRY_MAX_MS: u64 = 120_000;
-/// Most messages sent again in one tick; the rest wait for the next.
+/// Most messages sent again, or dropped, in one tick; the rest wait for the
+/// next.
 pub(crate) const RETRY_BATCH: usize = 256;
 
 /// An uploaded object, ordered (the core type has no order).
@@ -107,6 +105,14 @@ struct Sent {
     timer: Timer,
 }
 
+/// What is still to be sent again since the helper's link came back.
+#[derive(Default)]
+struct Resend {
+    fetches: VecDeque<u64>,
+    /// The uploads left, by their order.
+    uploads: std::ops::Range<u64>,
+}
+
 /// A fetch or segment lookup waiting for its answer.
 struct Asked {
     group: GroupId,
@@ -127,6 +133,10 @@ pub(crate) struct Uploads {
     fetches: BTreeMap<u64, Asked>,
     /// Retry timers of `sent` and `fetches`, earliest first: one per entry.
     due: BTreeMap<(Mono, u64), Tracked>,
+    /// `sent` by `Sent::order`.
+    by_order: BTreeMap<u64, (GroupId, Obj)>,
+    resend: Resend,
+    /// Of the next upload.
     order: u64,
     /// Tie-breaker of timers set at the same instant.
     timers: u64,
@@ -142,6 +152,8 @@ impl Uploads {
             held_exports: BTreeMap::new(),
             fetches: BTreeMap::new(),
             due: BTreeMap::new(),
+            by_order: BTreeMap::new(),
+            resend: Resend::default(),
             order: 0,
             timers: 0,
         }
@@ -154,20 +166,17 @@ impl Uploads {
             FromEngine::Upload { group, object, .. } => {
                 let (group, obj) = (*group, Obj::of(object));
                 if let Obj::Snapshot(index) = obj {
-                    if self.snapshot_waits(group, index) || self.held.keys().any(|(g, _)| *g == group) {
-                        self.make_room();
+                    if self.snapshot_waits(group, index) || self.first_held(group).is_some() {
                         self.held.insert((group, index), msg);
                         return None;
                     }
                 }
                 if let Obj::Export(unit) = obj {
                     if self.warm_pending(group, LogIndex(u64::MAX)) {
-                        self.make_room();
                         self.held_exports.insert((group, unit), msg);
                         return None;
                     }
                 }
-                self.make_room();
                 self.track_upload(group, obj, msg.clone(), now);
                 Some(msg)
             }
@@ -175,7 +184,6 @@ impl Uploads {
             // request, and sent again after the helper's link comes back.
             FromEngine::Fetch { request, group, .. } | FromEngine::NextSegment { request, group, .. } => {
                 let (request, group) = (*request, *group);
-                self.make_room();
                 self.untrack(Tracked::Fetch(request));
                 let timer = self.set_timer(Tracked::Fetch(request), now, 0);
                 self.fetches.insert(request, Asked { group, msg: msg.clone(), timer });
@@ -188,10 +196,19 @@ impl Uploads {
     /// Start tracking an upload sent at `now` (replacing an older one of
     /// the same object).
     fn track_upload(&mut self, group: GroupId, obj: Obj, msg: FromEngine, now: Mono) {
-        self.untrack(Tracked::Upload(group, obj));
-        self.order += 1;
+        self.drop_upload(group, obj);
         let timer = self.set_timer(Tracked::Upload(group, obj), now, 0);
+        self.by_order.insert(self.order, (group, obj));
         self.sent.insert((group, obj), Sent { order: self.order, msg, home: false, elsewhere: false, timer });
+        self.order += 1;
+    }
+
+    /// Track an upload no more, if it is.
+    fn drop_upload(&mut self, group: GroupId, obj: Obj) {
+        if let Some(s) = self.sent.remove(&(group, obj)) {
+            self.due.remove(&s.timer.at);
+            self.by_order.remove(&s.order);
+        }
     }
 
     /// `Verified` from the helper at `now`. Returns snapshots and exports
@@ -207,8 +224,7 @@ impl Uploads {
                 s.elsewhere = true;
             }
             if s.home && (s.elsewhere || !wanted_elsewhere) {
-                self.untrack(Tracked::Upload(key.0, key.1));
-                self.sent.remove(&key);
+                self.drop_upload(key.0, key.1);
             }
         }
         if dc != self.my_dc {
@@ -256,42 +272,58 @@ impl Uploads {
         Some(asked.group)
     }
 
-    /// The helper's link (re)connected at `now`: everything is due again
-    /// (`due`, which bounds what goes at once), and then waits from the
-    /// shortest wait on. First the pending fetches, as readers wait for
-    /// them, then the unsettled uploads in their original order.
-    pub fn resend(&mut self, now: Mono) {
-        let mut ups: Vec<(u64, (GroupId, Obj))> = self.sent.iter().map(|(k, s)| (s.order, *k)).collect();
-        ups.sort_unstable();
-        let fetches: Vec<Tracked> = self.fetches.keys().map(|r| Tracked::Fetch(*r)).collect();
-        for what in fetches.into_iter().chain(ups.into_iter().map(|(_, (group, obj))| Tracked::Upload(group, obj))) {
-            self.untrack(what);
-            let timer = self.timer_at(what, now, 0);
-            if let Some(t) = self.timer_mut(what) {
-                *t = timer;
+    /// The helper's link (re)connected: everything tracked goes out again
+    /// (`due`, a batch at a time), and then waits from the shortest wait on.
+    /// First the pending fetches, as readers wait for them, then the
+    /// unsettled uploads in their original order.
+    pub fn resend(&mut self) {
+        self.resend = Resend { fetches: self.fetches.keys().copied().collect(), uploads: 0..self.order };
+    }
+
+    /// The next message to send again since the link came back.
+    fn next_resend(&mut self) -> Option<Tracked> {
+        while let Some(request) = self.resend.fetches.pop_front() {
+            if self.fetches.contains_key(&request) {
+                return Some(Tracked::Fetch(request));
             }
+        }
+        let next = self.by_order.range(self.resend.uploads.clone()).next().map(|(order, key)| (*order, *key));
+        let Some((order, (group, obj))) = next else {
+            self.resend.uploads = 0..0;
+            return None;
+        };
+        self.resend.uploads.start = order + 1;
+        Some(Tracked::Upload(group, obj))
+    }
+
+    /// The next message whose timer ran out by `now`, and which retry it is.
+    fn next_due(&mut self, now: Mono) -> Option<(Tracked, u32)> {
+        loop {
+            let (&at, &what) = self.due.first_key_value().filter(|(at, _)| at.0 <= now)?;
+            if let Some(timer) = self.timer_of(what) {
+                return Some((what, timer.next));
+            }
+            // A timer without its entry: never left behind, but never a
+            // reason to spin either.
+            self.due.remove(&at);
         }
     }
 
-    /// Uploads and fetches whose timer ran out by `now`, at most
-    /// `RETRY_BATCH`, to send again; each waits longer before the next
-    /// time. An upload verified here that `wanted_elsewhere` no longer
-    /// wants (its group's leader trims without it, or left) is dropped
-    /// instead, and so is an `unwanted` one (a superseded snapshot with its
-    /// side part, a dead export).
+    /// Uploads and fetches to send again at `now`: all once the link came
+    /// back, then those whose timer ran out, `RETRY_BATCH` looked at in one
+    /// call; each waits longer before the next time. An upload verified here
+    /// that `wanted_elsewhere` no longer wants (its group's leader trims
+    /// without it, or left) is dropped instead, and so is an `unwanted` one
+    /// (a superseded snapshot with its side part, a dead export).
     pub fn due(&mut self, now: Mono, wanted_elsewhere: impl Fn(GroupId, &Uploaded) -> bool, unwanted: impl Fn(GroupId, &Uploaded) -> bool) -> Vec<FromEngine> {
         let mut out = Vec::new();
-        while out.len() < RETRY_BATCH {
-            let Some((&at, &what)) = self.due.first_key_value() else { break };
-            if at.0 > now {
-                break;
-            }
+        for _ in 0..RETRY_BATCH {
+            let Some((what, attempt)) = self.next_resend().map(|what| (what, 0)).or_else(|| self.next_due(now)) else { break };
             if let Tracked::Upload(group, obj) = what {
                 let asks = |s: &Sent, wants: &dyn Fn(GroupId, &Uploaded) -> bool| matches!(&s.msg, FromEngine::Upload { object, .. } if wants(group, object));
                 let (dead, settled) = self.sent.get(&(group, obj)).map_or((false, false), |s| (asks(s, &unwanted), s.home && !asks(s, &wanted_elsewhere)));
                 if dead || settled {
-                    self.untrack(what);
-                    self.sent.remove(&(group, obj));
+                    self.drop_upload(group, obj);
                     if let (true, Obj::Side(index)) = (dead, obj) {
                         // Its snapshot waited for it, and later ones behind.
                         self.held.remove(&(group, index));
@@ -300,15 +332,7 @@ impl Uploads {
                     continue;
                 }
             }
-            let attempt = self.timer_of(what).map_or(0, |t| t.next);
-            match self.rearm(what, now, attempt) {
-                Some(msg) => out.push(msg),
-                // A timer without its entry: never left behind, but never
-                // a reason to spin either.
-                None => {
-                    self.due.remove(&at);
-                }
-            }
+            out.extend(self.rearm(what, now, attempt));
         }
         out
     }
@@ -318,8 +342,7 @@ impl Uploads {
     /// that waited behind it.
     pub fn give_up(&mut self, group: GroupId, index: LogIndex, now: Mono) -> Vec<FromEngine> {
         for obj in [Obj::Snapshot(index), Obj::Side(index)] {
-            self.untrack(Tracked::Upload(group, obj));
-            self.sent.remove(&(group, obj));
+            self.drop_upload(group, obj);
         }
         self.held.remove(&(group, index));
         let mut out = Vec::new();
@@ -331,6 +354,7 @@ impl Uploads {
     /// more.
     pub fn forget(&mut self, group: GroupId) {
         self.sent.retain(|(g, _), _| *g != group);
+        self.by_order.retain(|_, (g, _)| *g != group);
         self.held.retain(|(g, _), _| *g != group);
         self.held_exports.retain(|(g, _), _| *g != group);
         self.fetches.retain(|_, a| a.group != group);
@@ -368,24 +392,12 @@ impl Uploads {
         }
     }
 
-    fn timer_mut(&mut self, what: Tracked) -> Option<&mut Timer> {
-        match what {
-            Tracked::Upload(group, obj) => self.sent.get_mut(&(group, obj)).map(|s| &mut s.timer),
-            Tracked::Fetch(request) => self.fetches.get_mut(&request).map(|a| &mut a.timer),
-        }
-    }
-
     /// A timer for `what` after retry number `attempt`'s wait from `now`.
     fn set_timer(&mut self, what: Tracked, now: Mono, attempt: u32) -> Timer {
-        self.timer_at(what, now.plus_ms(backoff_ms(attempt)), attempt.saturating_add(1))
-    }
-
-    /// A timer for `what` at `at`; wait number `next` follows.
-    fn timer_at(&mut self, what: Tracked, at: Mono, next: u32) -> Timer {
         self.timers += 1;
-        let at = (at, self.timers);
+        let at = (now.plus_ms(backoff_ms(attempt)), self.timers);
         self.due.insert(at, what);
-        Timer { at, next }
+        Timer { at, next: attempt.saturating_add(1) }
     }
 
     /// Clear the timer of `what`, if it has one.
@@ -408,20 +420,6 @@ impl Uploads {
 
     fn warm_pending(&self, group: GroupId, index: LogIndex) -> bool {
         self.sent.range((group, Obj::Warm(LogIndex(0)))..=(group, Obj::Warm(index))).any(|(_, s)| !s.home)
-    }
-
-    fn make_room(&mut self) {
-        if self.len() < TRACKED_MAX {
-            return;
-        }
-        // Drop the oldest re-announcement; a fetch is asked again by its
-        // owner's retry timer.
-        if let Some(key) = self.sent.iter().min_by_key(|(_, s)| s.order).map(|(k, _)| *k) {
-            self.untrack(Tracked::Upload(key.0, key.1));
-            self.sent.remove(&key);
-        } else if let Some(request) = self.fetches.keys().next().copied() {
-            self.fetched(request);
-        }
     }
 
     /// The group and path of each upload not verified in this DC, held ones
@@ -575,11 +573,11 @@ mod tests {
         u.verified(G, &warm(3), DC, false, T0);
         let f = FromEngine::Fetch { request: 9, group: G, object: snap(1), key: None };
         u.outgoing(f.clone(), T0);
-        u.resend(T0);
+        u.resend();
         assert_eq!(u.due(T0, never, never), vec![f, up(warm(2)), up(warm(1))]);
         assert_eq!(u.fetched(9), Some(G));
         assert_eq!(u.fetched(9), None);
-        u.resend(T0);
+        u.resend();
         assert_eq!(u.due(T0, never, never), vec![up(warm(2)), up(warm(1))]);
     }
 
@@ -743,11 +741,74 @@ mod tests {
         // Next retry would be 20 s later; a reconnect resends and waits
         // the shortest wait again.
         let again = at_ms(RETRY_MIN_MS + 1_000);
-        u.resend(again);
+        u.resend();
         assert_eq!(u.due(again, |_, _| false, never), vec![up(warm(1))]);
         assert!(u.due(again.plus_ms(RETRY_MIN_MS - 1), |_, _| false, never).is_empty());
         assert_eq!(u.due(again.plus_ms(RETRY_MIN_MS), |_, _| false, never), vec![up(warm(1))]);
         assert_eq!(u.due.len(), 1);
+    }
+
+    /// However much an outage left waiting, nothing is given up: the first
+    /// segment and the snapshot behind the last one still go out. A tick
+    /// takes a batch, right after a reconnect too.
+    #[test]
+    fn a_long_outage_loses_nothing_and_a_reconnect_costs_a_batch() {
+        const FILES: u64 = (1 << 20) + 1;
+        let mut u = Uploads::new(DC);
+        for i in 1..=FILES {
+            u.outgoing(up(warm(i)), T0);
+        }
+        assert!(u.outgoing(up(snap(FILES)), T0).is_none());
+        assert_eq!(u.waiting().len() as u64, FILES + 1);
+        let back = at_ms(1);
+        u.resend();
+        let mut told = u.due(back, never, never);
+        let touched = u.sent.values().filter(|s| s.timer.at.0 != at_ms(RETRY_MIN_MS)).count();
+        assert_eq!((told.len(), touched), (RETRY_BATCH, RETRY_BATCH), "in one tick");
+        while (told.len() as u64) < FILES {
+            told.extend(u.due(back, never, never));
+        }
+        assert!(told.iter().zip(1..).all(|(m, i)| *m == up(warm(i))), "in their order, each once");
+        assert!(u.due(back, never, never).is_empty());
+        for i in 1..FILES {
+            assert!(u.verified(G, &warm(i), DC, false, back).is_empty());
+        }
+        assert_eq!(u.verified(G, &warm(FILES), DC, false, back), vec![up(snap(FILES))]);
+        u.verified(G, &snap(FILES), DC, false, back);
+        assert_eq!((u.len(), u.due.len(), u.by_order.len()), (0, 0, 0));
+    }
+
+    /// What is settled, dropped or sent anew while the reconnect's round
+    /// runs is not sent twice, and what is dropped counts for the batch.
+    #[test]
+    fn a_reconnects_round_follows_what_changes_meanwhile() {
+        let mut u = Uploads::new(DC);
+        let n = RETRY_BATCH as u64;
+        for i in 1..=2 * n {
+            u.outgoing(up(warm(i)), T0);
+        }
+        let ask = |request| FromEngine::Fetch { request, group: G, object: snap(1), key: None };
+        u.outgoing(ask(1), T0);
+        u.outgoing(ask(2), T0);
+        u.resend();
+        u.fetched(1);
+        let first = u.due(T0, never, never);
+        assert_eq!((first.len() as u64, &first[0]), (n, &ask(2)));
+        // The next are answered, sent anew to the new link, or not wanted.
+        u.verified(G, &warm(n), DC, false, T0);
+        u.outgoing(up(warm(n + 1)), T0);
+        u.outgoing(up(warm(2 * n + 1)), T0);
+        let up_to = |o: &Uploaded, last| matches!(o, Uploaded::Warm { index } if index.0 <= last);
+        let rest = u.due(T0, never, |_, o| up_to(o, n + 3));
+        assert_eq!(rest, (n + 4..=2 * n).map(|i| up(warm(i))).collect::<Vec<_>>());
+        assert!(u.due(T0, never, never).is_empty());
+        assert_eq!(u.due(at_ms(RETRY_MIN_MS), never, |_, _| true), vec![ask(2)]);
+        assert_eq!(u.len() as u64, (2 * n + 1) - 3 - (n - 1) + 1, "dropped a batch at a time too");
+        // A second reconnect in the middle of a round starts it again.
+        u.resend();
+        u.due(at_ms(RETRY_MIN_MS), never, never);
+        u.resend();
+        assert_eq!(u.due(at_ms(RETRY_MIN_MS), never, never)[0], ask(2));
     }
 
     #[test]

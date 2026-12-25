@@ -263,6 +263,18 @@ pub enum PeerMsg<I> {
         /// From the ask.
         ctx: u64,
     },
+    /// A leader that needs the stores to load, which are away or lack a file
+    /// -> the voters: who has all it needs on its own disk?
+    LoadAsk {
+        /// Group.
+        group: GroupId,
+    },
+    /// A voter -> the leader that asked: this one can lead without the
+    /// stores (one that cannot says nothing).
+    LoadsAlone {
+        /// Group.
+        group: GroupId,
+    },
     /// Leader -> voters: the group's follower setting, and in periodic-sync
     /// mode the index a quorum holds on disk (a follower writes no warm
     /// file past it). Sent when either changes and about once a second.

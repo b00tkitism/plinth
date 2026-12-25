@@ -307,7 +307,7 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
     let data = cfg.data_dir.clone();
     let home = stores[0].clone();
     let every = Duration::from_millis(cfg.upload.keeper_sync_ms.max(100));
-    let gc_statuses = statuses.clone();
+    let (gc_statuses, prune_statuses) = (statuses.clone(), statuses.clone());
     let keeper_events = events.clone();
     let keeper_window = Duration::from_millis(cfg.warm_window_ms);
     tokio::spawn(async move {
@@ -323,6 +323,10 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
             }
             // Also after an error: files written before it count.
             tell_changed(&keeper_events, keeper.take_changed()).await;
+            let gaps = keeper.take_gaps();
+            if !gaps.is_empty() {
+                let _ = keeper_events.send(CoreEvent::Gaps(gaps)).await;
+            }
         }
     });
 
@@ -342,6 +346,22 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
                 eprintln!("plinth-helper: {line}");
             }
             tell_changed(&gc_events, removed).await;
+        }
+    });
+
+    // On its own too: the other loops wait for the stores, which may be
+    // away or hang, and the disk must not fill meanwhile.
+    let data = cfg.data_dir.clone();
+    let prune_events = events.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(PRUNE_EVERY).await;
+            let list = prune_statuses.borrow().clone();
+            let (removed, lines) = tokio::task::block_in_place(|| jobs::prune_pass(&data, &list));
+            for line in lines {
+                eprintln!("plinth-helper: {line}");
+            }
+            tell_changed(&prune_events, removed).await;
         }
     });
 
@@ -377,6 +397,9 @@ async fn tell_changed(events: &mpsc::Sender<CoreEvent>, paths: Vec<String>) {
 
 /// Opens the client of another DC's store from its entry's config.
 type OpenRemote<S> = fn(config::S3Config) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<S, String>> + Send>>;
+
+/// How often snapshot files no restore reads any more are removed.
+const PRUNE_EVERY: Duration = Duration::from_secs(60);
 
 /// Damaged files checked at once (each is read whole).
 const HEAL_JOBS_MAX: usize = 2;
@@ -465,21 +488,27 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                     let _ = events.send(CoreEvent::HealDone { path, result }).await;
                 });
             }
-            Action::AskMembers(group) => {
+            Action::AskMembers(gap) => {
                 let members = self.members.clone();
-                tokio::spawn(async move { members.store_again(group).await });
+                tokio::spawn(async move { members.store_again(gap).await });
             }
-            Action::StoreAgain(group) => {
+            Action::StoreAgain(gap) => {
                 let (cfg, events, stores) = (self.cfg.clone(), self.events.clone(), self.stores.clone());
-                let (uploads, slots) = (self.upload_slots.clone(), self.store_slots.clone());
+                let slots = if gap.damaged.is_some() { &self.heal_slots } else { &self.store_slots };
+                let (uploads, slots) = (self.upload_slots.clone(), slots.clone());
                 tokio::spawn(async move {
                     let Ok(_slot) = slots.acquire_owned().await else { return };
-                    match heal::store_again::<F, S>(&stores, &cfg.data_dir, group, backoff(&cfg), &uploads).await {
+                    let group = gap.group;
+                    let stored = match &gap.damaged {
+                        Some(key) => heal::replace_damaged::<F, S>(&stores, &cfg.data_dir, group, key, &uploads).await,
+                        None => heal::store_again::<F, S>(&stores, &cfg.data_dir, group, backoff(&cfg), &uploads).await,
+                    };
+                    match stored {
                         Ok(0) => {}
-                        Ok(n) => eprintln!("plinth-helper: ALARM: S3 lacked {n} files of group {}, stored again", group.0),
+                        Ok(n) => eprintln!("plinth-helper: ALARM: S3 lacked {n} files of group {}, or had them damaged; stored again", group.0),
                         Err(e) => eprintln!("plinth-helper: storing files of group {} again: {e}", group.0),
                     }
-                    let _ = events.send(CoreEvent::StoredAgain(group)).await;
+                    let _ = events.send(CoreEvent::StoredAgain(gap)).await;
                 });
             }
             Action::StoreHistory { request, group } => {
@@ -775,7 +804,7 @@ mod tests {
 
     /// Storing files again waits as long as a store refuses them (it is full,
     /// say). A damaged file whose good copy is in the other store is replaced
-    /// meanwhile.
+    /// meanwhile, and so is a damaged object whose good copy is here.
     #[tokio::test]
     async fn a_store_that_refuses_writes_never_stops_the_repair_of_files() {
         use plinth_core::cold::FileId;
@@ -798,7 +827,7 @@ mod tests {
         stores[0].insert(&damaged, b"whole".to_vec());
         let (rt, mut reported) = runtime(&dir, stores.to_vec()).await;
         files::reset_tmp(&dir.to_string_lossy()).await.unwrap();
-        rt.execute(Action::StoreAgain(GroupId(1)));
+        rt.execute(Action::StoreAgain(heal::Gap::lost(GroupId(1))));
         rt.execute(Action::StoreHistory { request: 1, group: GroupId(2) });
         while *store::lock(&stores[1].fail_puts) > u32::MAX - 2 {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -806,7 +835,13 @@ mod tests {
         rt.execute(Action::Heal { path: damaged.clone() });
         let healed = tokio::time::timeout(Duration::from_secs(5), reported.recv()).await;
         let now = std::fs::read(dir.join(&damaged)).unwrap();
+        stores[0].damage(&damaged);
+        let gap = heal::Gap { group: GroupId(3), damaged: Some(damaged.clone()) };
+        rt.execute(Action::StoreAgain(gap.clone()));
+        let mended = tokio::time::timeout(Duration::from_secs(5), reported.recv()).await;
         std::fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(&mended, Ok(Some(CoreEvent::StoredAgain(done))) if *done == gap), "not mended in time");
+        assert_eq!(stores[0].get(&damaged), Some(b"whole".to_vec()));
         assert!(matches!(&healed, Ok(Some(CoreEvent::HealDone { path, result: Ok(()) })) if *path == damaged), "not repaired in time");
         assert_eq!(now, b"whole");
     }

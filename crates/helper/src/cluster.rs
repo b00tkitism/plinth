@@ -1,6 +1,7 @@
 //! How admin tools reach engines: through each node's helper (admin
 //! protocol), behind a trait so movers and promotion are tested with fakes.
 
+use crate::heal::Gap;
 use crate::proto::{self, AdminReply, AdminRequest, SnapEnd};
 use plinth_directory::keys::unit_name;
 use plinth_directory::ClusterView;
@@ -75,15 +76,15 @@ impl HelperCluster {
         self.view.borrow().helpers.get(&node).cloned().ok_or_else(|| format!("no helper registered for node {}", node.0))
     }
 
-    /// Ask the helpers of `group`'s voters to store its files again
-    /// (`AdminRequest::StoreAgain`). One that does not answer is asked with
-    /// the next file found missing.
-    pub async fn store_again(&self, group: GroupId) {
+    /// Ask the helpers of the group's voters to store again what the store
+    /// does not give (`AdminRequest::StoreAgain`). One that does not answer
+    /// is asked with the next file found missing.
+    pub async fn store_again(&self, gap: Gap) {
         // Of a restored group, the engine with its last copy still has files.
-        for node in self.voters(self.restored_as(group)) {
+        for node in self.voters(self.restored_as(gap.group)) {
             let Ok(addr) = self.addr(node) else { continue };
-            if let Err(e) = proto::call(&addr, &AdminRequest::StoreAgain { group }, self.timeout).await {
-                eprintln!("plinth-helper: asking node {} for files of group {}: {e}", node.0, group.0);
+            if let Err(e) = proto::call(&addr, &AdminRequest::StoreAgain(gap.clone()), self.timeout).await {
+                eprintln!("plinth-helper: asking node {} for files of group {}: {e}", node.0, gap.group.0);
             }
         }
     }
@@ -532,9 +533,9 @@ mod tests {
         view.helpers = [(NodeId(2), "127.0.0.1:1".to_string()), (NodeId(3), addr.clone()), (NodeId(4), addr)].into();
         let (_keep, view) = watch::channel(Arc::new(view));
         let c = HelperCluster::new(view, Duration::from_secs(2));
-        let asked = tokio::spawn(async move { c.store_again(GroupId(1)).await });
+        let asked = tokio::spawn(async move { c.store_again(Gap::lost(GroupId(1))).await });
         let (request, reply) = rx.recv().await.unwrap();
-        assert_eq!(request, AdminRequest::StoreAgain { group: GroupId(1) });
+        assert_eq!(request, AdminRequest::StoreAgain(Gap::lost(GroupId(1))));
         reply.send(AdminReply::Done(Ok(()))).unwrap();
         asked.await.unwrap();
         assert!(rx.try_recv().is_err(), "node 4 is no voter");

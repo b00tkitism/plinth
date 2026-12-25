@@ -3,11 +3,12 @@
 //!   it is damaged;
 //! - [`store_again`]: send the stores the files of a group that they lost
 //!   and this helper still holds;
+//! - [`replace_damaged`]: replace an object that a store damaged;
 //! - [`store_history`]: the same before an engine that left a group removes
 //!   its files.
 
-use crate::files::{closed_segment, file_crc, local_path, object_key, object_prefix, parse_object_key, parse_side_key, parse_snap_name, parse_warm_name, resolve, Kind};
-use crate::jobs::{self, Backoff, PutRule};
+use crate::files::{closed_segment, file_crc, local_path, object_key, object_prefix, parse_object_key, parse_side_key, parse_snap_name, parse_warm_name, resolve, tmp_path, Kind};
+use crate::jobs::{self, Backoff, FetchFailed, PutRule};
 use crate::store::ObjectStore;
 use plinth_core::cold::FileId;
 use plinth_core::engine::EngineFiles;
@@ -16,6 +17,34 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
+
+/// A file of a group that the stores do not give: its members are asked to
+/// store it again (`Action::AskMembers`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Gap {
+    /// The group.
+    pub group: GroupId,
+    /// The S3 key of an object that is damaged there; `None`: it is lost,
+    /// and a listing tells what else is.
+    pub damaged: Option<String>,
+}
+
+impl Gap {
+    /// Files of `group` are lost.
+    pub fn lost(group: GroupId) -> Self {
+        Self { group, damaged: None }
+    }
+
+    /// What `why`, a failed fetch of a file of `group`, says of the stores;
+    /// `None` if they may have it whole.
+    pub fn of(group: GroupId, why: &FetchFailed) -> Option<Self> {
+        match why {
+            FetchFailed::Missing(_) => Some(Self::lost(group)),
+            FetchFailed::Damaged { key, .. } => Some(Self { group, damaged: Some(key.clone()) }),
+            FetchFailed::Failed(_) => None,
+        }
+    }
+}
 
 /// The disk could not read the bytes (`errno`).
 const EIO: i32 = 5;
@@ -44,6 +73,18 @@ impl LocalFile {
             _ => return None,
         };
         (local_path(group, kind, index) == rel).then_some(Self::Object(group, kind, index))
+    }
+
+    /// The file of `group` stored under `key`.
+    fn stored_as(group: GroupId, key: &str) -> Option<Self> {
+        if let Some(id) = FileId::parse(key) {
+            return Some(Self::Block(id));
+        }
+        let index = |kind| match kind {
+            Kind::Sec => parse_side_key(&object_prefix(group, kind), key).map(|(index, _)| index),
+            _ => parse_object_key(&object_prefix(group, kind), key),
+        };
+        [Kind::Warm, Kind::Snap, Kind::Base, Kind::Sec].into_iter().find_map(|kind| Some(Self::Object(group, kind, index(kind)?)))
     }
 
     /// Its path under the data directory.
@@ -104,7 +145,7 @@ pub fn group_of(rel: &str) -> Option<GroupId> {
 /// whole and, if it is damaged, put the first intact copy of `stores` in its
 /// place. True if it was replaced; false if it is whole or gone (the engine
 /// fetches a missing file by itself). An error if no copy was found.
-pub async fn heal<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, rel: &str) -> Result<bool, String> {
+pub async fn heal<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, rel: &str) -> Result<bool, FetchFailed> {
     let file = LocalFile::parse(rel).ok_or_else(|| format!("{rel} is no file to heal"))?;
     let path = resolve(data_dir, rel)?;
     match file.is_whole::<F>(&path).await {
@@ -113,7 +154,7 @@ pub async fn heal<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], data_dir: &
         Ok(false) => eprintln!("plinth-helper: ALARM: {rel} is damaged"),
         Err(e) => eprintln!("plinth-helper: ALARM: {rel} is damaged: {e}"),
     }
-    let mut last = "in no store".to_string();
+    let mut last = FetchFailed::Missing("in no store".to_string());
     for store in stores {
         let key = file.key();
         let got = match file {
@@ -129,9 +170,9 @@ pub async fn heal<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], data_dir: &
                 eprintln!("plinth-helper: {rel} replaced by its copy in S3");
                 return Ok(true);
             }
-            Ok(true) => last = "damaged in S3 too".to_string(),
+            Ok(true) => last = last.or(FetchFailed::Failed("damaged before it was stored".to_string())),
             Ok(false) => {}
-            Err(e) => last = e,
+            Err(e) => last = last.or(e),
         }
     }
     Err(last)
@@ -150,18 +191,18 @@ pub async fn heal_snapshots<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], d
 }
 
 /// [`heal`] `rel` and add it to `replaced` if it was; a failure is logged
-/// (the job that needs the file runs again). False if it is damaged and no
-/// copy was found.
-pub(crate) async fn heal_into<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, rel: String, replaced: &mut Vec<String>) -> bool {
+/// (the job that needs the file runs again), and what the stores lack
+/// returned.
+pub(crate) async fn heal_into<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, rel: String, replaced: &mut Vec<String>) -> Option<Gap> {
     match heal::<F, S>(stores, data_dir, &rel).await {
         Ok(true) => replaced.push(rel),
         Ok(false) => {}
         Err(e) => {
             eprintln!("plinth-helper: {rel} not replaced: {e}");
-            return false;
+            return group_of(&rel).map(|group| Gap::of(group, &e).unwrap_or(Gap::lost(group)));
         }
     }
-    true
+    None
 }
 
 /// A store lost files of `group` that it had confirmed, or never got them:
@@ -201,6 +242,32 @@ pub async fn store_again<F: EngineFiles, S: ObjectStore>(
     let lacking: Vec<_> = lacking.into_iter().collect();
     let open = jobs::newest_warm(files.into_iter());
     Ok(n + jobs::sweep_files::<F, S>(stores, data_dir, &lacking, &open, backoff, slots).await)
+}
+
+/// A download found the object `key` of `group` damaged: replace it in every
+/// store where it is, if the file here is whole and the one its uploader sent.
+/// It is read back first, as only that download may have failed. Returns how
+/// many stores got it.
+pub async fn replace_damaged<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, group: GroupId, key: &str, slots: &[Semaphore]) -> Result<usize, String> {
+    let file = LocalFile::stored_as(group, key).ok_or_else(|| format!("{key} is no file of group {}", group.0))?;
+    let path = resolve(data_dir, &file.path())?;
+    if !file.is_whole::<F>(&path).await.unwrap_or(false) {
+        return Ok(0);
+    }
+    let (len, crc) = file_crc(&path).await.map_err(|e| format!("{}: {e}", file.path()))?;
+    let mut n = 0;
+    for (store, slots) in stores.iter().zip(slots) {
+        let _slot = slots.acquire().await.map_err(|_| "upload slots closed".to_string())?;
+        let tmp = tmp_path(data_dir, key);
+        let stored = store.get_to_file(key, &tmp).await;
+        let _ = tokio::fs::remove_file(&tmp).await;
+        let stored = stored.map_err(|e| format!("{key}: {e}"))?;
+        if stored.is_some_and(|d| !d.intact() && d.meta_crc == Some(crc)) {
+            store.put_file(key, &path, len, crc, false).await.map_err(|e| format!("{key}: {e}"))?;
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 /// This engine left `group` and is to remove its files: send every store
@@ -251,7 +318,7 @@ mod tests {
     use crate::store::MemStore;
     use plinth_core::cmd::{RunFile, RunRef};
     use plinth_core::DcId;
-    use plinth_core::Key;
+    use plinth_core::{Key, LogTime};
     use std::time::Duration;
 
     type Files = plinth_kvtest::Kv;
@@ -305,7 +372,14 @@ mod tests {
         bad
     }
 
-    /// One whole file of each kind: its local path, S3 key and bytes.
+    /// A side part of the test engine and its index.
+    fn side_part() -> (LogIndex, Vec<u8>) {
+        let mut st = plinth_state::State::<Files>::new(G, DcId(1), &plinth_core::config::Tune::default());
+        let (index, _) = st.side_begin();
+        (index, std::iter::from_fn(|| st.side_next(1 << 20)).flatten().collect())
+    }
+
+    /// One whole file of each kind but a side part: its local path, S3 key and bytes.
     fn one_of_each() -> Vec<(String, String, Vec<u8>)> {
         let block = FileId::of(G, LogIndex(5), b"a block file");
         let object = |kind, index, bytes| (local_path(G, kind, LogIndex(index)), object_key(G, kind, LogIndex(index)), bytes);
@@ -383,9 +457,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_damaged_side_part_has_no_copy() {
         let d = Dir::new("side").await;
-        let mut st = plinth_state::State::<Files>::new(G, DcId(1), &plinth_core::config::Tune::default());
-        let (index, _) = st.side_begin();
-        let part: Vec<u8> = std::iter::from_fn(|| st.side_next(1 << 20)).flatten().collect();
+        let (index, part) = side_part();
         let rel = local_path(G, Kind::Sec, index);
         assert_eq!(group_of(&rel), Some(G));
         d.put(&rel, &part);
@@ -428,6 +500,93 @@ mod tests {
             assert!(files.iter().all(|(_, key, bytes)| s.get(key).as_ref() == Some(bytes)));
         }
         assert_eq!(store_again::<Files, _>(&stores, &d.0, G, B, &SLOTS).await, Ok(0), "nothing is missing now");
+    }
+
+    /// A store damaged an object: the member that has the file whole puts it
+    /// in its place, and whoever needs it gets it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_damaged_object_is_replaced_by_a_members_file() {
+        let (here, other) = (Dir::new("mend").await, Dir::new("mendother").await);
+        let mut files = one_of_each();
+        let (index, part) = side_part();
+        files.push((local_path(G, Kind::Sec, index), crate::files::side_key(G, index, LogTime(9)), part));
+        for (path, key, bytes) in files {
+            let stores = vec![stores().remove(0)];
+            stores[0].insert(&key, bytes.clone());
+            stores[0].damage(&key);
+            let job = |request| crate::core::FetchJob { request, keys: vec![key.clone()], expect: None, base: None, side: None };
+            let failed = jobs::fetch(&stores, &[], &other.0, &job(1)).await.unwrap_err();
+            assert_eq!(Gap::of(G, &failed), Some(Gap { group: G, damaged: Some(key.clone()) }), "{failed}");
+            assert_eq!(replace_damaged::<Files, _>(&stores, &here.0, G, &key, &SLOTS).await, Ok(0), "{path}: not here");
+            here.put(&path, &flipped(&bytes));
+            assert_eq!(replace_damaged::<Files, _>(&stores, &here.0, G, &key, &SLOTS).await, Ok(0), "{path}: damaged here");
+            here.put(&path, &bytes);
+            assert_eq!(replace_damaged::<Files, _>(&stores, &here.0, G, &key, &SLOTS).await, Ok(1), "{path}");
+            assert_eq!(replace_damaged::<Files, _>(&stores, &here.0, G, &key, &SLOTS).await, Ok(0), "{path}: whole now");
+            assert_eq!(stores[0].get(&key), Some(bytes.clone()));
+            assert_eq!(jobs::fetch(&stores, &[], &other.0, &job(2)).await, Ok(("fetch/2".into(), None)));
+            assert_eq!(other.get("fetch/2"), bytes);
+        }
+    }
+
+    /// What a member holds under the same name is no copy of the object if it
+    /// is not what the uploader sent, and a store that fails is an error.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_the_same_file_replaces_a_damaged_object() {
+        let d = Dir::new("mendsame").await;
+        let stores = vec![stores().remove(0)];
+        let (path, key, _) = one_of_each().remove(1);
+        stores[0].insert(&key, sealed(b"other records"));
+        stores[0].damage(&key);
+        let was = stores[0].get(&key);
+        d.put(&path, &sealed(b"records"));
+        assert_eq!(replace_damaged::<Files, _>(&stores, &d.0, G, &key, &SLOTS).await, Ok(0));
+        assert_eq!(stores[0].get(&key), was);
+        assert_eq!(replace_damaged::<Files, _>(&stores, &d.0, G, "dc1/1/warm/x", &SLOTS).await.unwrap_err(), "dc1/1/warm/x is no file of group 1");
+        d.put(&path, &sealed(b"other records"));
+        *crate::store::lock(&stores[0].fail_puts) = 1;
+        assert!(replace_damaged::<Files, _>(&stores, &d.0, G, &key, &SLOTS).await.unwrap_err().contains("injected put"));
+        *crate::store::lock(&stores[0].fail_gets) = 1;
+        assert!(replace_damaged::<Files, _>(&stores, &d.0, G, &key, &SLOTS).await.unwrap_err().contains("injected get"));
+        assert_eq!(replace_damaged::<Files, _>(&stores, &d.0, G, &key, &SLOTS).await, Ok(1));
+    }
+
+    /// Damaged here and in the store: the failure names the object, so that
+    /// a member that has the file whole mends it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_damaged_here_and_in_the_store_names_the_object() {
+        let d = Dir::new("both").await;
+        for (path, key, bytes) in one_of_each() {
+            let stores = stores();
+            stores[0].insert(&key, bytes.clone());
+            stores[0].damage(&key);
+            d.put(&path, &flipped(&bytes));
+            let failed = heal::<Files, _>(&stores, &d.0, &path).await.unwrap_err();
+            let gap = Gap { group: G, damaged: Some(key) };
+            assert_eq!(Gap::of(G, &failed).as_ref(), Some(&gap), "{failed}");
+            assert_eq!(heal_into::<Files, _>(&stores, &d.0, path, &mut Vec::new()).await, Some(gap));
+        }
+    }
+
+    /// The stores lost a snapshot and its side part, and only the snapshot
+    /// is here: without the part it does not go, or a restore would find it
+    /// and no part. With the part in the store it does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_snapshot_whose_side_part_is_lost_is_not_stored_again() {
+        let d = Dir::new("lostside").await;
+        let mut st = plinth_kvtest::State::new(G, DcId(1), &plinth_core::config::Tune::default());
+        let now = LogTime(crate::store::unix_ms().unwrap());
+        st.apply(LogIndex(8), 1, now, &[], &mut plinth_state::Effects::default());
+        st.snapshot_begin().unwrap();
+        d.put(&local_path(G, Kind::Snap, LogIndex(8)), &std::iter::from_fn(|| st.snapshot_next(1 << 20)).flatten().collect::<Vec<u8>>());
+        let stores = stores();
+        let part = crate::files::side_key(G, LogIndex(8), now);
+        stores[1].insert(&part, b"part".to_vec());
+        assert_eq!(store_again::<Files, _>(&stores, &d.0, G, B, &SLOTS).await, Ok(1));
+        assert_eq!(stores[0].keys(), Vec::<String>::new());
+        let mut got = stores[1].keys();
+        got.sort();
+        assert_eq!(got, [part, object_key(G, Kind::Snap, LogIndex(8))]);
     }
 
     /// The engine left a group: what a store lost of its history and is
@@ -515,10 +674,10 @@ mod tests {
         // Damaged here, and the stores lost it.
         d.put(&path, &flipped(&bytes));
         stores[0].delete(&object_key(G, Kind::Warm, hurt)).await.unwrap();
-        assert_eq!(job(&[run(G, hurt)]).await, (vec![], vec![G]));
+        assert_eq!(job(&[run(G, hurt)]).await, (vec![], vec![Gap::lost(G)]));
         // Another group's, which was never here: downloaded, then lost too.
         assert_eq!(job(&[run(other, fine)]).await, (vec![], vec![]));
         stores[0].delete(&object_key(other, Kind::Warm, fine)).await.unwrap();
-        assert_eq!(job(&[run(other, fine)]).await, (vec![], vec![other]));
+        assert_eq!(job(&[run(other, fine)]).await, (vec![], vec![Gap::lost(other)]));
     }
 }

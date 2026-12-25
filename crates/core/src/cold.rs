@@ -9,7 +9,8 @@ use crate::{GroupId, LogIndex};
 pub struct FileId {
     /// The group whose helper wrote it.
     pub group: GroupId,
-    /// The leader's applied index when it listed the job (orders the files).
+    /// The leader's last applied entry when it listed the job: orders the
+    /// files, and tells those of two leaderships apart.
     pub gen: LogIndex,
     /// crc32c of the whole file.
     pub crc: u32,

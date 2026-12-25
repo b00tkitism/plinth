@@ -99,12 +99,21 @@ const FORGET_STREAMS_AFTER_MS: u64 = 7 * 24 * 3_600 * 1_000;
 /// link holds far more); the rest goes with the next ack.
 const ACK_BOUNCED_BYTES_MAX: usize = 4 << 20;
 
-/// Longest a due snapshot waits for this leadership's previous one to be
+/// How long a due snapshot waits for this leadership's previous one to be
 /// verified in the stores before it is written whole instead. Without the
 /// wait, uploads that lag one interval (a busy S3) made every snapshot
 /// whole: the full state serialized each interval, and bigger uploads
 /// lagging further (item 30, 10 s snapshots: -17 % on the bench).
 const SNAPSHOT_VERIFY_WAIT_MS: u64 = 60_000;
+
+/// The wait doubles up to this with each whole snapshot written over an
+/// unverified one: while the stores are away a whole state is written ever
+/// more rarely, not once a minute.
+const SNAPSHOT_VERIFY_WAIT_MAX_MS: u64 = 3_600_000;
+
+/// How long a load waits for an answer of the stores before another voter
+/// may lead instead (`crate::handover`). A failed fetch does not wait.
+const STORES_LATE_MS: u64 = 60_000;
 
 /// Longest time a live move's base holds snapshots back (item 38): from
 /// the base's start to its delta. Past it snapshots go on and the delta is
@@ -464,6 +473,11 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// First index of this term; serving starts once it is applied.
     ready_at: u64,
     load: LoadStep,
+    /// When the load no longer waits for the stores alone (`None`: it asked
+    /// them for nothing yet).
+    stores_late_at: Option<Mono>,
+    /// `Leader::refused_chain`.
+    refused_chain: LogIndex,
     /// How the way to serving went, for the log.
     start: StartTimes,
     next_apply: u64,
@@ -554,8 +568,13 @@ pub(crate) struct Leader<E: NodeEngine> {
     last_snapshot_index: LogIndex,
     /// When this leadership wrote its last snapshot (`None`: none yet; the
     /// last one is a restored file). Until it is verified in the stores
-    /// the next one waits for it (`SNAPSHOT_VERIFY_WAIT_MS`).
+    /// the next one waits for it (`snapshot_wait_ms`).
     own_snapshot_at: Option<Mono>,
+    /// How long it waits: `SNAPSHOT_VERIFY_WAIT_MS`, and longer while the
+    /// stores verify none.
+    snapshot_wait_ms: u64,
+    /// `GroupStatus::snap_whole`.
+    whole_snapshot: Option<LogIndex>,
     /// The engine's timers being fired (resolving or proposed): one step
     /// per timer at a time.
     timers: FastSet<TimerId>,
@@ -708,6 +727,8 @@ impl<E: NodeEngine> Leader<E> {
             unserved_frames: 0,
             ready_at,
             load: LoadStep::Listing(token.seq),
+            stores_late_at: None,
+            refused_chain: LogIndex(0),
             next_apply: 1,
             handed: Handed::default(),
             apply_read: None,
@@ -749,6 +770,8 @@ impl<E: NodeEngine> Leader<E> {
             snapshot_past: None,
             last_snapshot_index: LogIndex(0),
             own_snapshot_at: None,
+            snapshot_wait_ms: SNAPSHOT_VERIFY_WAIT_MS,
+            whole_snapshot: None,
             timers: FastSet::default(),
             #[cfg(any(test, feature = "testkit"))]
             timer_steps: 0,
@@ -1082,23 +1105,37 @@ impl<E: NodeEngine> Leader<E> {
 
     /// Ask the helper for the side part of the snapshot at `index` (the
     /// chain `files` ends there), then restore. The helper answers an
-    /// empty file when no store has one: a part is deleted only once a
-    /// newer one is 8 days of log time younger, so the log replayed after
-    /// it brings the queues to the same state (every entry in it is swept
-    /// by then). A group with no snapshot needs none.
+    /// empty file for a snapshot older than 8 days that has none in the
+    /// stores: the log replayed after it brings the queues to the same state
+    /// (every entry in it is swept by then). A group with no snapshot needs
+    /// none.
     fn fetch_side(&mut self, files: Vec<String>, index: LogIndex, chain: Chain, env: &Env<'_, E>, sink: &mut Sink<E>) {
         if files.is_empty() {
             self.start_feed(files, index, chain, env, sink);
             return;
         }
+        self.stores_late_at.get_or_insert(sink.now.plus_ms(STORES_LATE_MS));
         let request = sink.fetch(self.group, Uploaded::Side { index, time: LogTime(0) }, None);
         self.load = LoadStep::FetchingSide { request, files, index, chain };
+    }
+
+    /// The side part of the snapshot at `index` did not come. The whole log
+    /// makes up for it, and a newer snapshot in the stores has its own part.
+    fn side_failed(&mut self, index: LogIndex, chain: Chain, why: String, sink: &mut Sink<E>) {
+        warn!(self.log, "side part fetch failed, looking for a newer snapshot"; "group" => self.group.0, "index" => index.0, "error" => why);
+        self.stores_late_at = Some(sink.now);
+        if chain == (Chain::Local { needed: LogIndex(0) }) {
+            self.restored(LogIndex(0), sink);
+        } else {
+            self.fetch_base(LogIndex(index.0 + 1), sink);
+        }
     }
 
     /// Ask the helper for a whole state covering at least `needed` (the
     /// log's entries start after it): it merges the group's S3 chain up to
     /// the first snapshot index at or above it and says which.
     fn fetch_base(&mut self, needed: LogIndex, sink: &mut Sink<E>) {
+        self.stores_late_at.get_or_insert(sink.now.plus_ms(STORES_LATE_MS));
         let request = sink.fetch(self.group, Uploaded::Snapshot { index: needed }, None);
         self.load = LoadStep::Fetching { request, needed };
     }
@@ -1118,7 +1155,7 @@ impl<E: NodeEngine> Leader<E> {
             }
             Err(e) => {
                 warn!(self.log, "snapshot fetch failed, retrying"; "group" => self.group.0, "error" => e);
-                self.load = LoadStep::Retry(sink.now.plus_ms(FETCH_RETRY_MS));
+                self.load_again(sink);
             }
         }
     }
@@ -1130,9 +1167,27 @@ impl<E: NodeEngine> Leader<E> {
             Ok(()) => self.fetch_side(vec![path], covered, Chain::Base, env, sink),
             Err(e) => {
                 warn!(self.log, "keeping the fetched snapshot failed, retrying"; "group" => self.group.0, "error" => format!("{:?}", e));
-                self.load = LoadStep::Retry(sink.now.plus_ms(FETCH_RETRY_MS));
+                self.load_again(sink);
             }
         }
+    }
+
+    /// What this load needs of the stores did not come: start over soon.
+    fn load_again(&mut self, sink: &mut Sink<E>) {
+        self.stores_late_at = Some(sink.now);
+        self.load = LoadStep::Retry(sink.now.plus_ms(FETCH_RETRY_MS));
+    }
+
+    /// True if this member cannot load from its own disk, and the stores
+    /// did not help it: better another voter leads, if one can load.
+    pub fn stores_fail(&self, now: Mono) -> bool {
+        let waits = matches!(self.load, LoadStep::Fetching { .. } | LoadStep::FetchingSide { .. } | LoadStep::Retry(_));
+        waits && self.stores_late_at.is_some_and(|at| now >= at)
+    }
+
+    /// The index of the local snapshot chain this load refused (0: none).
+    pub fn refused_chain(&self) -> LogIndex {
+        self.refused_chain
     }
 
     fn start_feed(&mut self, files: Vec<String>, index: LogIndex, chain: Chain, env: &Env<'_, E>, sink: &mut Sink<E>) {
@@ -1215,6 +1270,7 @@ impl<E: NodeEngine> Leader<E> {
             return;
         };
         warn!(self.log, "local snapshot chain refused"; "group" => self.group.0, "index" => index.0, "why" => why);
+        self.refused_chain = index;
         // The chunks fed so far are not a state to build on.
         self.state = State::new(self.group, env.cfg.dc, &env.cfg.tune);
         if self.follow.is_some() {
@@ -2508,6 +2564,8 @@ impl<E: NodeEngine> Leader<E> {
             | PeerMsg::MemberAsk { .. }
             | PeerMsg::Member { .. }
             | PeerMsg::NotMember { .. }
+            | PeerMsg::LoadAsk { .. }
+            | PeerMsg::LoadsAlone { .. }
             | PeerMsg::Follow { .. } => {}
         }
     }
@@ -3037,7 +3095,11 @@ impl<E: NodeEngine> Leader<E> {
     /// Hand the helper the reindex jobs that are due, if none is in flight
     /// (`FromEngine::IndexRuns`): per key, its
     /// block and slice runs, cut before the first run our writer has not
-    /// written yet, and to what fits in one job (`MERGE_JOB_BYTES`). `gen`, the applied index, orders the output files;
+    /// written yet, and to what fits in one job (`MERGE_JOB_BYTES`). `gen`, the
+    /// index of the last entry applied, orders the output files. It is past the
+    /// empty entry this leadership began with, which the state does not count,
+    /// so no two leaderships write a file of the same name: a job of an earlier
+    /// one that ends now has a file no state refers to (`remove_orphan`).
     /// `limits` bound the block's head and pages; `drain` names the
     /// draining files whose pages the jobs' blocks move out (computed after
     /// the cut, from the keys actually sent); `carry` the keys whose runs
@@ -3067,7 +3129,7 @@ impl<E: NodeEngine> Leader<E> {
             return;
         }
         self.merges.sent(sink.now, jobs.len());
-        let (gen, limits) = (self.state.applied(), self.state.block_limits());
+        let (gen, limits) = (self.applied(), self.state.block_limits());
         sink.helper.push(FromEngine::IndexRuns { group: self.group, gen, limits, drain, jobs, carry });
     }
 
@@ -3363,9 +3425,8 @@ impl<E: NodeEngine> Leader<E> {
     /// never has a gap: a delta's predecessor is always stored, and a new
     /// leader (whose restored chain may hold files never uploaded) starts
     /// with a whole file. While this leadership's previous snapshot is
-    /// still uploading, the due one waits for it (at most
-    /// `SNAPSHOT_VERIFY_WAIT_MS`), so lagging uploads never turn every
-    /// snapshot whole.
+    /// still uploading, the due one waits for it (`snapshot_wait_ms`), so
+    /// lagging uploads never turn every snapshot whole.
     fn maybe_snapshot(&mut self, raw: &Raw, env: &Env<'_, E>, sink: &mut Sink<E>) {
         let due = match self.snapshot_retry {
             Some((at, _)) => sink.now >= at,
@@ -3373,7 +3434,8 @@ impl<E: NodeEngine> Leader<E> {
         };
         // A RAM cache past its budget with only changed units left: a
         // snapshot makes them clean, so they may leave RAM.
-        let due = due || (Self::evicting() && self.state.sh.units.over_budget());
+        let cache_full = Self::evicting() && self.state.sh.units.over_budget();
+        let due = due || cache_full;
         // Asked for soon (not while a failed write waits out its retry),
         // once a batch past the index applied (`fill_past`).
         let soon = self.snapshot_past.is_some_and(|p| self.state.applied().0 >= p) && self.snapshot_retry.is_none();
@@ -3383,8 +3445,8 @@ impl<E: NodeEngine> Leader<E> {
             let verified = self.trim.snapshot_verified(self.last_snapshot_index, env.cfg.dc, backup);
             // Our own previous snapshot still uploading: its delta follows
             // once it is stored, rather than a whole one now.
-            let wait = SNAPSHOT_VERIFY_WAIT_MS.saturating_mul(1_000_000);
-            if !verified && self.own_snapshot_at.is_some_and(|at| sink.now.since(at) < wait) {
+            let wait = if cache_full { SNAPSHOT_VERIFY_WAIT_MS } else { self.snapshot_wait_ms };
+            if !verified && self.own_snapshot_at.is_some_and(|at| sink.now.since(at) < wait.saturating_mul(1_000_000)) {
                 return;
             }
             // An earlier leader may have written one at an index before our
@@ -3767,6 +3829,28 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
+    /// The snapshot at `index` is durable here.
+    fn snapshot_written(&mut self, index: LogIndex, now: Mono) {
+        self.state.snapshot_done(index);
+        if self.trim.wrote_snapshot(index) {
+            self.trim_tracker_full();
+        }
+        // Whole after one of ours: that one was not verified in time.
+        let unverified = self.snapshot_whole && self.own_snapshot_at.is_some();
+        self.snapshot_wait_ms = if unverified { self.snapshot_wait_ms.saturating_mul(2).min(SNAPSHOT_VERIFY_WAIT_MAX_MS) } else { SNAPSHOT_VERIFY_WAIT_MS };
+        if self.snapshot_whole {
+            self.whole_snapshot = Some(index);
+        }
+        self.last_snapshot_index = index;
+        self.own_snapshot_at = Some(now);
+        self.snapshot_retry = None;
+    }
+
+    /// `GroupStatus::snap_whole`.
+    pub fn whole_snapshot(&self) -> Option<LogIndex> {
+        self.whole_snapshot
+    }
+
     fn file_written(&mut self, res: Result<Written, WriteFailed>, sink: &mut Sink<E>) {
         if let Some(f) = self.follow.as_mut() {
             // A follower uploads nothing. Without a segment it cannot serve
@@ -3782,13 +3866,7 @@ impl<E: NodeEngine> Leader<E> {
             Ok(w) => {
                 let object = match &w.kind {
                     WriteKind::Snapshot => {
-                        self.state.snapshot_done(w.index);
-                        if self.trim.wrote_snapshot(w.index) {
-                            self.trim_tracker_full();
-                        }
-                        self.last_snapshot_index = w.index;
-                        self.own_snapshot_at = Some(sink.now);
-                        self.snapshot_retry = None;
+                        self.snapshot_written(w.index, sink.now);
                         Uploaded::Snapshot { index: w.index }
                     }
                     WriteKind::Side(time) => {
@@ -3882,10 +3960,7 @@ impl<E: NodeEngine> Leader<E> {
                     files.push(part);
                     self.start_feed(files, index, chain, env, sink);
                 }
-                Err(e) => {
-                    warn!(self.log, "side part fetch failed, retrying"; "group" => self.group.0, "index" => index.0, "error" => e);
-                    self.load = LoadStep::Retry(sink.now.plus_ms(FETCH_RETRY_MS));
-                }
+                Err(e) => self.side_failed(index, chain, e, sink),
             }
             return true;
         }

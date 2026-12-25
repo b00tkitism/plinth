@@ -4,6 +4,7 @@
 //! only from types `plinth-wire` already encodes, plus one tag byte.
 //! One request at a time per connection.
 
+use crate::heal::Gap;
 use plinth_core::cmd::ObjectRef;
 use plinth_core::control::{Admin, GroupStatus};
 use plinth_core::limits::CLIENT_FRAME_MAX;
@@ -42,13 +43,10 @@ pub enum AdminRequest {
         /// deleted first.
         replaces: Option<GroupId>,
     },
-    /// The store lost files of this group: store again what this helper
-    /// holds of it (`heal::store_again`). `Done` at once; it goes on in the
-    /// background.
-    StoreAgain {
-        /// The group.
-        group: GroupId,
-    },
+    /// The store does not give a file of a group: store again what this
+    /// helper holds (`Action::StoreAgain`). `Done` at once; it goes on in
+    /// the background.
+    StoreAgain(Gap),
 }
 
 /// A helper's answer.
@@ -105,9 +103,10 @@ impl Wire for AdminRequest {
                 to.encode(out);
                 replaces.encode(out);
             }
-            AdminRequest::StoreAgain { group } => {
+            AdminRequest::StoreAgain(Gap { group, damaged }) => {
                 out.push(4);
                 group.encode(out);
+                damaged.encode(out);
             }
         }
     }
@@ -118,7 +117,7 @@ impl Wire for AdminRequest {
             1 => Ok(AdminRequest::Export { step: Admin::decode(r)?, key: String::decode(r)? }),
             2 => Ok(AdminRequest::Status),
             3 => Ok(AdminRequest::RestoreBase { from: GroupId::decode(r)?, to: GroupId::decode(r)?, replaces: Option::<GroupId>::decode(r)? }),
-            4 => Ok(AdminRequest::StoreAgain { group: GroupId::decode(r)? }),
+            4 => Ok(AdminRequest::StoreAgain(Gap { group: GroupId::decode(r)?, damaged: Option::<String>::decode(r)? })),
             tag => Err(DecodeError::BadTag { what: "AdminRequest", tag }),
         }
     }
@@ -284,7 +283,8 @@ mod tests {
         round(AdminRequest::Export { step: Admin::ExportLive { group, unit, epoch: 3, base: None }, key: "move/v2/3b".into() });
         let base = Some(ObjectRef { key: "move/v2/3b".into(), len: 9, crc: 7 });
         round(AdminRequest::Export { step: Admin::ExportLive { group, unit, epoch: 3, base }, key: "move/v2/3d".into() });
-        round(AdminRequest::StoreAgain { group: GroupId(7) });
+        round(AdminRequest::StoreAgain(Gap::lost(GroupId(7))));
+        round(AdminRequest::StoreAgain(Gap { group: GroupId(7), damaged: Some("dc1/7/warm/1".into()) }));
         round(AdminRequest::RestoreBase { from: GroupId(1), to: GroupId(5), replaces: None });
         round(AdminRequest::RestoreBase { from: GroupId(1), to: GroupId(5), replaces: Some(GroupId(4)) });
         round(AdminRequest::Engine(Admin::RestoreGroup { group: GroupId(5), from: GroupId(1), index: LogIndex(9), term: 4 }));
@@ -313,6 +313,7 @@ mod tests {
             keep_warm: vec![],
             warm_floor: None,
             snap_floor: None,
+            snap_whole: None,
             dead_blocks: None,
             trim_stopped: false,
             tail_guard: false,

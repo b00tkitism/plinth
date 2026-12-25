@@ -1442,6 +1442,11 @@ pub mod snapfile {
         crate::snapshot::file_end(file)
     }
 
+    /// The log time a snapshot file was taken at.
+    pub fn time(file: &mut dyn Read) -> std::io::Result<plinth_core::LogTime> {
+        crate::snapshot::file_time(file)
+    }
+
     /// The newest unit record of each key in a chain read as `merge`
     /// reads it (the same files, checked the same way): `f(key, unit
     /// bytes)` in key order, the bytes as `Unit::encode` wrote them; a key

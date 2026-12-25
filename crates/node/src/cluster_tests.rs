@@ -1477,6 +1477,37 @@ fn a_reindex_job_fits_a_frame_whatever_is_due() {
     assert!(sent.into_iter().eq(due), "every run once, in order");
 }
 
+/// The leader of an idle group changes while a reindex job is due: the next
+/// leader's job has a later gen, so its file is not the one that the first
+/// leader's helper may still write, and then marks as nobody's.
+#[test]
+fn the_next_leader_never_names_its_reindex_file_as_the_last_one() {
+    use plinth_core::cmd::{RunFile, RunRef};
+    let (mut w, helpers, l) = serving_cluster();
+    let next = (l + 1) % 3;
+    let run = |n: u64| RunRef { file: RunFile::Warm { group: GROUP, seg: LogIndex(0) }, offset: n * 10, len: 10 };
+    let job = |w: &mut World, i: usize| {
+        let leader = w.nodes[i].groups.get_mut(&GROUP).and_then(|g| g.leader_mut()).expect("a leader");
+        leader.state_mut().eng.cold = vec![(key(1), vec![run(0), run(1)])];
+        let applied = leader.state_mut().applied();
+        let mut gen = None;
+        assert!(w.run_until(5_000, |w| {
+            gen = w.take_frames(helpers[i]).iter().find_map(|f| match from_bytes::<FromEngine>(f) {
+                Ok(FromEngine::IndexRuns { gen, .. }) => Some(gen),
+                _ => None,
+            });
+            gen.is_some()
+        }), "no job: {}", w.describe());
+        (gen, applied)
+    };
+    let (first, idle) = job(&mut w, l);
+    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(next as u64 + 1) }));
+    assert!(w.run_until(10_000, |w| w.serving(next)), "no transfer: {}", w.describe());
+    let (second, still) = job(&mut w, next);
+    assert_eq!(still, idle, "nothing was written meanwhile");
+    assert!(second > first, "{second:?} after {first:?}");
+}
+
 /// GC parts of the status: only a loaded leader knows its warm floor
 /// (others say unknown: delete nothing). The leader sends its full dead
 /// list (empty: no block file is dead yet) at once, then not until the
@@ -1948,6 +1979,50 @@ fn a_snapshot_waits_for_its_predecessors_upload_instead_of_going_whole() {
         announced.len() > 2
     }), "no snapshot after the wait: {}", w.describe());
     assert_eq!(since_of(&w, announced[2]), 0, "past the wait: whole");
+}
+
+/// The stores are away for hours, so no snapshot is verified. A whole one
+/// over an unverified one is written ever more rarely, not once a minute (the
+/// disk filled with them), and the helper hears which files it makes useless.
+/// With the stores back the next one is a delta at once.
+#[test]
+fn hours_without_the_stores_write_few_whole_snapshots() {
+    use plinth_core::control::Uploaded;
+    let tune = Tune { slice_ms: 200, snapshot_interval_ms: 10_000, ..Tune::default() };
+    let (mut w, helpers, l) = serving_cluster_with(tune);
+    let key = key(60);
+    activate(&mut w, helpers[l], key);
+    let client = w.connect_test(l, Listener::Client);
+    let mut n = 0;
+    let mut write_for = |w: &mut World, minutes: u64| -> BTreeSet<u64> {
+        let mut announced = BTreeSet::new();
+        for _ in 0..minutes {
+            n += 1;
+            assert!(matches!(ask(w, client, n, send(key, n)), KvReply::Done { .. }));
+            w.run_until(60_000, |w| {
+                announced.extend(verify_warm_only(w, helpers[l]));
+                false
+            });
+        }
+        announced
+    };
+    let whole = |w: &World| w.nodes[l].groups.get(&GROUP).and_then(|g| g.leader_side()).and_then(|l| l.whole_snapshot());
+    let announced = write_for(&mut w, 100);
+    assert!((5..=9).contains(&announced.len()), "{} whole snapshots in 100 minutes", announced.len());
+    let newest = LogIndex(*announced.last().expect("a snapshot"));
+    assert_eq!(whole(&w), Some(newest));
+    // The older ones are of no use, and are not sent again.
+    w.run_until(120_000, |_| false);
+    let again: BTreeSet<u64> = verify_warm_only(&mut w, helpers[l]).into_iter().collect();
+    assert_eq!(again, BTreeSet::from([newest.0]));
+    // The stores are back.
+    w.control(helpers[l], &ToEngine::Verified { group: GROUP, object: Uploaded::Snapshot { index: newest }, dc: DcId(1) });
+    let delta = write_for(&mut w, 1);
+    assert_eq!(delta.len(), 1, "the next snapshot does not wait");
+    assert_eq!(whole(&w), Some(newest), "and is a delta");
+    // And the first wait is short again.
+    assert_eq!(write_for(&mut w, 3).len(), 2, "the unverified delta again, and a whole one");
+    assert!(whole(&w) > Some(newest));
 }
 
 /// The gap behind sim seeds 4400026 and 4401792: a leader's delta started

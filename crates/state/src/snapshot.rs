@@ -37,7 +37,7 @@
 use std::io::{Read, Write};
 
 use plinth_core::config::{FollowerApply, GroupTune};
-use plinth_core::{DcId, DirEpoch, GroupId, Key, LeftKey, LogIndex, VShardId};
+use plinth_core::{DcId, DirEpoch, GroupId, Key, LeftKey, LogIndex, LogTime, VShardId};
 use plinth_wire::DecodeError;
 
 use crate::cache::{Evict, SnapFileId};
@@ -1017,6 +1017,14 @@ pub(crate) fn file_since(file: &mut dyn Read) -> std::io::Result<LogIndex> {
 pub(crate) fn file_end(file: &mut dyn Read) -> std::io::Result<(LogIndex, u64)> {
     let h = read_header(file)?;
     Ok((h.index, h.term))
+}
+
+/// The log time a snapshot file was taken at (the global part begins with it).
+pub(crate) fn file_time(file: &mut dyn Read) -> std::io::Result<LogTime> {
+    read_header(file)?;
+    let rec = read_record_io(file)?.ok_or_else(|| invalid("snapshot without a global record"))?;
+    let (_, piece) = global_part(&rec).map_err(bad)?;
+    get_time(&mut Dec::new(piece)).map_err(bad)
 }
 
 /// Check structure and checksums of one snapshot file (`snapfile::verify`).

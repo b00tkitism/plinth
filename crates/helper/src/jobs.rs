@@ -8,7 +8,8 @@ use crate::files::{
     closed_segment, export_prefix, file_crc, local_path, object_key, object_prefix, parse_object_key, parse_side_key, parse_snap_name, parse_warm_name, publish,
     resolve, side_index_prefix, sync_dir, tmp_path, Kind,
 };
-use crate::store::{verifies, ObjectMeta, ObjectStore, StoreError};
+use crate::heal::Gap;
+use crate::store::{unix_ms, verifies, Downloaded, ObjectMeta, ObjectStore, StoreError};
 use plinth_core::cmd::{KeyMerge, ObjectRef, PagesFreed, RunFile, RunRef};
 use plinth_core::control::{BlockLimits, GroupStatus, Role, Uploaded};
 use plinth_core::engine::{BlockDone, EngineFiles};
@@ -275,7 +276,9 @@ async fn present<S: ObjectStore>(store: &S, group: GroupId, index: LogIndex) -> 
 ///   has every local segment below I (a snapshot never points
 ///   at a segment S3 lacks).
 /// - nor do the snapshot files below a store's first base: it deleted them
-///   (`prune_stored`), and that base serves whoever asks for one.
+///   (`prune_stored`), and that base serves whoever asks for one;
+/// - nor does one whose side part is lost, while that still counts
+///   ([`side_is_over`]): a restore would find it, and no part.
 ///
 /// No `Verified` is sent: the engine re-announces unverified files after
 /// `Hello` and those uploads find the object already there. Returns how
@@ -312,12 +315,14 @@ pub(crate) async fn sweep_files<F: EngineFiles, S: ObjectStore>(
         }
     }
     // A snapshot's side part goes first, and a snapshot whose local part
-    // did not reach a store is not swept there (S3 never holds
-    // a snapshot without its part).
+    // did not reach a store is not swept there, nor one whose part is
+    // neither here nor there (S3 never holds a snapshot without its part).
     let mut snaps: Vec<(GroupId, LogIndex, bool, Kind)> =
         files.iter().filter(|(_, k, _)| *k != Kind::Warm).map(|&(g, k, i)| (g, i, k != Kind::Sec, k)).collect();
     snaps.sort();
     let mut parts_failed: BTreeSet<(usize, GroupId, LogIndex)> = BTreeSet::new();
+    let parts: BTreeSet<(GroupId, LogIndex)> = files.iter().filter(|(_, k, _)| *k == Kind::Sec).map(|&(g, _, i)| (g, i)).collect();
+    let now = LogTime(unix_ms().unwrap_or(0));
     // Per store: its first base of the group at hand (an error: none).
     let (mut at_hand, mut first_base) = (None, vec![None; stores.len()]);
     for (group, index, _, kind) in snaps {
@@ -342,6 +347,10 @@ pub(crate) async fn sweep_files<F: EngineFiles, S: ObjectStore>(
                 eprintln!("plinth-helper: snapshot {} of group {} not swept to store {i}: its side part is not there", index.0, group.0);
                 continue;
             }
+            if kind != Kind::Sec && !parts.contains(&(group, index)) && !side_stored(store.as_ref(), data_dir, group, index, now).await {
+                eprintln!("plinth-helper: snapshot {} of group {} not swept to store {i}: its side part is lost", index.0, group.0);
+                continue;
+            }
             match sweep_one::<F, S>(store.as_ref(), i, data_dir, (group, kind, index), &mut sum, backoff, slots).await {
                 Swept::Uploaded => n += 1,
                 Swept::Held => {}
@@ -353,6 +362,16 @@ pub(crate) async fn sweep_files<F: EngineFiles, S: ObjectStore>(
         }
     }
     n
+}
+
+/// Whether `store` has the side part of `group`'s snapshot at `index`, or
+/// needs none at `now`.
+async fn side_stored<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId, index: LogIndex, now: LogTime) -> bool {
+    match stored_side(store, group, index).await {
+        Ok(Some(_)) => true,
+        Ok(None) => tokio::task::block_in_place(|| local_side_is_over(data_dir, group, index, now)),
+        Err(_) => false,
+    }
 }
 
 /// What [`sweep_one`] did.
@@ -452,7 +471,8 @@ pub async fn fetch<S: ObjectStore>(
         return Ok((rel, Some(covers)));
     }
     if let Some((group, index)) = job.side {
-        return Ok((fetch_side(stores, data_dir, job.request, group, index).await?, None));
+        let now = LogTime(unix_ms().unwrap_or(0));
+        return Ok((fetch_side(stores, data_dir, job.request, (group, index), now).await?, None));
     }
     let keys = &job.keys;
     let rel = format!("fetch/{}", job.request);
@@ -463,7 +483,7 @@ pub async fn fetch<S: ObjectStore>(
                 match download_verified(store.as_ref(), data_dir, key, &rel, job.expect).await {
                     Ok(true) => return Ok((rel, None)),
                     Ok(false) => {}
-                    Err(e) => last = FetchFailed::Failed(e),
+                    Err(e) => last = last.or(e),
                 }
             }
         }
@@ -476,8 +496,33 @@ pub async fn fetch<S: ObjectStore>(
 pub enum FetchFailed {
     /// Every store answered, and none has it (or all it is made of).
     Missing(String),
+    /// The bytes of the object `key` are not those its uploader sent.
+    Damaged {
+        /// Its S3 key.
+        key: String,
+        /// What is wrong.
+        why: String,
+    },
     /// Anything else.
     Failed(String),
+}
+
+impl FetchFailed {
+    /// This failure in one store and `next` in another: a damaged object
+    /// counts most, as asking the members mends it.
+    pub(crate) fn or(self, next: Self) -> Self {
+        match self {
+            Self::Damaged { .. } => self,
+            _ => next,
+        }
+    }
+
+    /// The object `key`, downloaded as `d`, is damaged.
+    fn damaged(key: &str, d: &Downloaded) -> Self {
+        let why = format!("{key} in S3 is damaged: its CRC {} does not match {:?}", d.crc, d.meta_crc);
+        eprintln!("plinth-helper: ALARM: {why}");
+        Self::Damaged { key: key.to_string(), why }
+    }
 }
 
 impl From<String> for FetchFailed {
@@ -488,8 +533,14 @@ impl From<String> for FetchFailed {
 
 impl std::fmt::Display for FetchFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (Self::Missing(why) | Self::Failed(why)) = self;
+        let (Self::Missing(why) | Self::Damaged { why, .. } | Self::Failed(why)) = self;
         f.write_str(why)
+    }
+}
+
+impl From<FetchFailed> for String {
+    fn from(e: FetchFailed) -> Self {
+        e.to_string()
     }
 }
 
@@ -522,39 +573,59 @@ pub fn clean_fetched(data_dir: &str, keep: Duration, now: SystemTime) -> std::io
 /// in it is acknowledged or dropped by the 7-day rule.
 pub const SIDE_PART_KEEP_MS: u64 = 8 * plinth_core::limits::DAY_MS;
 
-/// The side part of `group`'s snapshot at `index` for the engine, at
-/// `fetch/<request>`: from the first store and DC prefix holding one, else
-/// (every store answered, none holds one) an empty file. A part is missing
-/// only once deleted (`prune_stored`): restoring without it and replaying
-/// the log gives the same queues. Any store error is an error (the engine
-/// asks again), never "none".
+/// Whether nothing in the side part of the snapshot file `snapshot` counts
+/// any more at `now`: that is `SIDE_PART_KEEP_MS` after the snapshot. Only
+/// then a part is deleted (`prune_stored`, or a rule of the bucket), and a
+/// restore without it gives the same queues. No for a file that does not read.
+pub(crate) fn side_is_over(snapshot: &Path, now: LogTime) -> bool {
+    let time = std::fs::File::open(snapshot).and_then(|f| plinth_state::snapfile::time(&mut std::io::BufReader::new(f)));
+    time.is_ok_and(|t| t.0.saturating_add(SIDE_PART_KEEP_MS) < now.0)
+}
+
+/// [`side_is_over`] for the part of `group`'s snapshot at `index`, here.
+fn local_side_is_over(data_dir: &str, group: GroupId, index: LogIndex, now: LogTime) -> bool {
+    [Kind::Snap, Kind::Base].iter().any(|kind| side_is_over(&Path::new(data_dir).join(local_path(group, *kind, index)), now))
+}
+
+/// The key of the side part of `group`'s snapshot at `index` in `store`.
+pub(crate) async fn stored_side<S: ObjectStore>(store: &S, group: GroupId, index: LogIndex) -> Result<Option<String>, String> {
+    let prefix = side_index_prefix(group, index);
+    let keys = store.list(&prefix, None, 1).await.map_err(|e| format!("list {prefix}: {e}"))?;
+    Ok(keys.into_iter().next())
+}
+
+/// The side part of `group`'s snapshot at `index`, which the engine has on
+/// its disk, at `fetch/<request>`: from the first store that has it. With no
+/// part in any store it is an empty file if nothing in it counts any more at
+/// `now`; else the stores lost it (`FetchFailed::Missing`), and the entries
+/// in it would be lost too. Any store error is an error (the engine asks
+/// again).
 pub async fn fetch_side<S: ObjectStore>(
     stores: &[Arc<S>],
     data_dir: &str,
     request: u64,
-    group: GroupId,
-    index: LogIndex,
-) -> Result<String, String> {
+    (group, index): (GroupId, LogIndex),
+    now: LogTime,
+) -> Result<String, FetchFailed> {
     let rel = format!("fetch/{request}");
-    let mut failed = None;
+    let mut failed: Option<FetchFailed> = None;
     for store in stores {
-        let prefix = side_index_prefix(group, index);
-        let key = match store.list(&prefix, None, 1).await {
-            Ok(keys) => keys.into_iter().next(),
-            Err(e) => {
-                failed = Some(format!("list {prefix}: {e}"));
-                continue;
-            }
+        let e = match stored_side(store.as_ref(), group, index).await {
+            Ok(None) => continue,
+            Ok(Some(key)) => match download_verified(store.as_ref(), data_dir, &key, &rel, None).await {
+                Ok(true) => return Ok(rel),
+                Ok(false) => FetchFailed::Failed(format!("{key} vanished")),
+                Err(e) => e,
+            },
+            Err(e) => FetchFailed::Failed(e),
         };
-        let Some(key) = key else { continue };
-        match download_verified(store.as_ref(), data_dir, &key, &rel, None).await {
-            Ok(true) => return Ok(rel),
-            Ok(false) => failed = Some(format!("{key} vanished")),
-            Err(e) => failed = Some(e),
-        }
+        failed = Some(failed.map_or(e.clone(), |f| f.or(e)));
     }
     if let Some(e) = failed {
         return Err(e);
+    }
+    if !tokio::task::block_in_place(|| local_side_is_over(data_dir, group, index, now)) {
+        return Err(FetchFailed::Missing(format!("ALARM: no store has the side part of group {}'s snapshot at {} (docs/DESIGN.md, \"Damaged files\")", group.0, index.0)));
     }
     let tmp = tmp_path(data_dir, &rel);
     tokio::fs::write(&tmp, b"").await.map_err(|e| format!("write {}: {e}", tmp.display()))?;
@@ -570,7 +641,8 @@ pub async fn fetch_side<S: ObjectStore>(
 ///   reads from that base on, one that asks for less gets it (`fetch_base`).
 ///   Without such a base nothing goes. Deltas first, newest first, so what is
 ///   left at any point still restores;
-/// - the side parts more than `SIDE_PART_KEEP_MS` older;
+/// - the side parts more than `SIDE_PART_KEEP_MS` older, but none before it
+///   named the snapshots to delete: a day after `keep_ms` at the earliest;
 /// - the group's move exports from before that base (`old_exports`).
 ///
 /// No snapshot at or above `floor` goes, nor what it is restored from
@@ -584,9 +656,10 @@ pub async fn prune_stored<S: ObjectStore>(
     floor: Option<LogIndex>,
 ) -> Result<usize, String> {
     let older = |t: LogTime, ms: u64| t.0.saturating_add(ms) < time.0;
-    let sides = old_sides(store, group, |i, t| i < index && older(t, keep_ms.min(SIDE_PART_KEEP_MS))).await?;
+    let side_keep_ms = SIDE_PART_KEEP_MS.max(keep_ms.saturating_add(plinth_core::limits::DAY_MS));
+    let sides = old_sides(store, group, |i, t| i < index && older(t, keep_ms)).await?;
     let mut old = Vec::new();
-    if let Some(cut) = sides.iter().filter(|(_, _, t)| older(*t, keep_ms)).map(|(_, i, _)| *i).max() {
+    if let Some(cut) = sides.last().map(|(_, i, _)| *i) {
         let cut = floor.map_or(cut, |f| cut.min(f));
         let end = |kind, i: LogIndex| object_key(group, kind, i);
         let bases = list_until(store, &object_prefix(group, Kind::Base), None, Some(&end(Kind::Base, LogIndex(cut.0.saturating_add(1))))).await?;
@@ -601,7 +674,7 @@ pub async fn prune_stored<S: ObjectStore>(
             }
         }
     }
-    old.extend(sides.into_iter().filter(|(_, _, t)| older(*t, SIDE_PART_KEEP_MS)).map(|(key, ..)| key));
+    old.extend(sides.into_iter().filter(|(_, _, t)| older(*t, side_keep_ms)).map(|(key, ..)| key));
     for key in &old {
         store.delete(key).await.map_err(|e| format!("delete {key}: {e}"))?;
     }
@@ -673,7 +746,7 @@ pub async fn fetch_base<S: ObjectStore>(
         match base_from(store.as_ref(), data_dir, group, needed, request).await {
             Ok(Some(found)) => return Ok(found),
             Ok(None) => {}
-            Err(e) => last = e,
+            Err(e) => last = last.or(e),
         }
     }
     Err(last)
@@ -689,26 +762,34 @@ async fn first_at<S: ObjectStore>(store: &S, group: GroupId, kind: Kind, needed:
 
 /// [`fetch_base`] from one store and DC prefix: the relative path written
 /// and the index it covers, or `None` if they hold no snapshot at or after
-/// `needed`.
+/// `needed`. If what the first of them is made of is damaged, or a part of
+/// it gone (`prune_stored`: a lone old delta), the first whole base after it.
 async fn base_from<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId, needed: LogIndex, request: u64) -> Result<Option<(String, LogIndex)>, FetchFailed> {
     let based = first_at(store, group, Kind::Base, needed).await?;
     let delta = first_at(store, group, Kind::Snap, needed).await?;
     let Some(index) = based.into_iter().chain(delta).min() else { return Ok(None) };
     let rel = format!("fetch/{request}");
-    if based == Some(index) {
-        let key = object_key(group, Kind::Base, index);
-        if download_verified(store, data_dir, &key, &rel, None).await? {
-            return Ok(Some((rel, index)));
+    let mut failed = None;
+    if based != Some(index) {
+        match merged_base(store, data_dir, group, index, &rel).await {
+            Ok(()) => return Ok(Some((rel, index))),
+            Err(e @ FetchFailed::Failed(_)) => return Err(e),
+            Err(e) => failed = Some(e),
         }
-        return Err(FetchFailed::Missing(format!("{key} vanished")));
     }
-    match (merged_base(store, data_dir, group, index, &rel).await, based) {
-        (Ok(()), _) => Ok(Some((rel, index))),
-        // A lone old delta: those before it are deleted (`prune_stored`), and
-        // a leader of that time stored its own again.
-        (Err(FetchFailed::Missing(_)), Some(base)) if download_verified(store, data_dir, &object_key(group, Kind::Base, base), &rel, None).await? => Ok(Some((rel, base))),
-        (Err(e), _) => Err(e),
+    let mut next = based;
+    while let Some(base) = next {
+        let key = object_key(group, Kind::Base, base);
+        let e = match download_verified(store, data_dir, &key, &rel, None).await {
+            Ok(true) => return Ok(Some((rel, base))),
+            Ok(false) => FetchFailed::Missing(format!("{key} vanished")),
+            Err(e @ FetchFailed::Failed(_)) => return Err(e),
+            Err(e) => e,
+        };
+        failed.get_or_insert(e);
+        next = first_at(store, group, Kind::Base, LogIndex(base.0.saturating_add(1))).await?;
     }
+    failed.map_or(Ok(None), Err)
 }
 
 /// The store's chain of `group` merged up to its snapshot at `index`, at
@@ -727,14 +808,14 @@ async fn merged_base<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId, 
 /// The base of `group` at exactly `index`, at `rel`: the stored one, or one
 /// merged again from the chain (a base merged for a fetch is not stored).
 /// False if the store has neither.
-pub(crate) async fn base_at<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId, index: LogIndex, rel: &str) -> Result<bool, String> {
+pub(crate) async fn base_at<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId, index: LogIndex, rel: &str) -> Result<bool, FetchFailed> {
     if download_verified(store, data_dir, &object_key(group, Kind::Base, index), rel, None).await? {
         return Ok(true);
     }
     if first_at(store, group, Kind::Snap, index).await? != Some(index) {
         return Ok(false);
     }
-    merged_base(store, data_dir, group, index, rel).await.map(|()| true).map_err(|e| e.to_string())
+    merged_base(store, data_dir, group, index, rel).await.map(|()| true)
 }
 
 /// Merge `group`'s chain under one store and DC prefix up to `index` (a
@@ -757,7 +838,7 @@ pub(crate) async fn merge_chain<S: ObjectStore>(store: &S, data_dir: &str, group
             files.push(tmp.clone());
             match store.get_to_file(key, &tmp).await.map_err(|e| format!("{key}: {e}"))? {
                 Some(d) if d.intact() => {}
-                Some(d) => return Err(FetchFailed::Failed(format!("{key}: CRC {} does not match {:?}", d.crc, d.meta_crc))),
+                Some(d) => return Err(FetchFailed::damaged(key, &d)),
                 None => return Err(FetchFailed::Missing(format!("{key} vanished"))),
             }
         }
@@ -816,14 +897,14 @@ pub fn drain_keys<F: EngineFiles>(data_dir: &str, group: GroupId, (files, after,
 /// Download `key` to `rel` if the store has it. Ok(false) = not there.
 /// One GET, no HEAD first: a cold read waits for one round trip. With
 /// `expect`, a copy of another length or CRC is refused.
-pub async fn download_verified<S: ObjectStore>(store: &S, data_dir: &str, key: &str, rel: &str, expect: Option<(u64, u32)>) -> Result<bool, String> {
+pub async fn download_verified<S: ObjectStore>(store: &S, data_dir: &str, key: &str, rel: &str, expect: Option<(u64, u32)>) -> Result<bool, FetchFailed> {
     let tmp = tmp_path(data_dir, key);
     let result = match store.get_to_file(key, &tmp).await {
         Ok(None) => Ok(false),
-        Ok(Some(d)) if !d.intact() => Err(format!("{key}: CRC {} does not match {:?}", d.crc, d.meta_crc)),
-        Ok(Some(d)) if expect.is_some_and(|e| e != (d.len, d.crc)) => Err(format!("{key}: len {} CRC {} are not what its name states", d.len, d.crc)),
-        Ok(Some(_)) => publish(&tmp, data_dir, rel).await.map(|()| true),
-        Err(e) => Err(e.to_string()),
+        Ok(Some(d)) if !d.intact() => Err(FetchFailed::damaged(key, &d)),
+        Ok(Some(d)) if expect.is_some_and(|e| e != (d.len, d.crc)) => Err(format!("{key}: len {} CRC {} are not what its name states", d.len, d.crc).into()),
+        Ok(Some(_)) => publish(&tmp, data_dir, rel).await.map(|()| true).map_err(FetchFailed::from),
+        Err(e) => Err(e.to_string().into()),
     };
     if result.is_err() {
         let _ = tokio::fs::remove_file(&tmp).await;
@@ -834,20 +915,20 @@ pub async fn download_verified<S: ObjectStore>(store: &S, data_dir: &str, key: &
 /// [`download_verified`] for a warm segment: published only if it is a
 /// closed segment. An S3 object without a valid trailer (written before
 /// segments had one, or damaged) is logged and skipped.
-pub async fn download_segment<S: ObjectStore>(store: &S, data_dir: &str, key: &str, rel: &str) -> Result<bool, String> {
+pub async fn download_segment<S: ObjectStore>(store: &S, data_dir: &str, key: &str, rel: &str) -> Result<bool, FetchFailed> {
     let tmp = tmp_path(data_dir, key);
     let result = match store.get_to_file(key, &tmp).await {
         Ok(None) => Ok(false),
-        Ok(Some(d)) if !d.intact() => Err(format!("{key}: CRC {} does not match {:?}", d.crc, d.meta_crc)),
+        Ok(Some(d)) if !d.intact() => Err(FetchFailed::damaged(key, &d)),
         Ok(Some(_)) => match closed_segment(&tmp).await {
-            Ok(Some(_)) => publish(&tmp, data_dir, rel).await.map(|()| true),
+            Ok(Some(_)) => publish(&tmp, data_dir, rel).await.map(|()| true).map_err(FetchFailed::from),
             Ok(None) => {
                 eprintln!("plinth-helper: ALARM: {key} in S3 is not a closed segment; not kept");
                 Ok(false)
             }
-            Err(e) => Err(format!("read {key}: {e}")),
+            Err(e) => Err(format!("read {key}: {e}").into()),
         },
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(e.to_string().into()),
     };
     if !matches!(result, Ok(true)) {
         let _ = tokio::fs::remove_file(&tmp).await;
@@ -886,10 +967,10 @@ pub struct Reindex<'a> {
 pub struct Unread {
     /// Damaged here and replaced by S3's copy: the engine must be told.
     pub replaced: Vec<String>,
-    /// The groups of those neither here nor in S3: another member may hold
-    /// them (`Action::AskMembers`), and no read of the engine's may come to
-    /// ask for them.
-    pub lost: BTreeSet<GroupId>,
+    /// Those neither here nor whole in S3: another member may hold them
+    /// (`Action::AskMembers`), and no read of the engine's may come to ask
+    /// for them.
+    pub lost: BTreeSet<Gap>,
 }
 
 /// A group's reindex job: build every key's new block
@@ -931,10 +1012,7 @@ pub async fn reindex<F: EngineFiles, S: ObjectStore>(
     unread.lost.append(&mut files.lost);
     files.clear().await;
     for path in suspects {
-        let group = crate::heal::group_of(&path);
-        if !crate::heal::heal_into::<F, S>(stores, data_dir, path, &mut unread.replaced).await {
-            unread.lost.extend(group);
-        }
+        unread.lost.extend(crate::heal::heal_into::<F, S>(stores, data_dir, path, &mut unread.replaced).await);
     }
     if let Some(first) = failed.first() {
         eprintln!("plinth-helper: reindex of group {}: {} of {} keys left out (first: {first})", job.group.0, failed.len(), job.jobs.len());
@@ -1102,8 +1180,8 @@ struct Inputs<'a, S> {
     budget: u64,
     /// The local files the current key read.
     paths: BTreeSet<String>,
-    /// The groups of files that are not here and that no store has.
-    lost: BTreeSet<GroupId>,
+    /// The files that are not here and that no store gives.
+    lost: BTreeSet<Gap>,
 }
 
 /// Why a key is left out that needs more than the job's `REINDEX_BYTES_MAX`.
@@ -1169,8 +1247,7 @@ impl<S: ObjectStore> Inputs<'_, S> {
     /// Download `path`'s file from the first store that has an intact copy.
     async fn fetch(&mut self, path: &str) -> Result<PathBuf, String> {
         let key = s3_key(path).ok_or_else(|| format!("{path} is not a segment or block file"))?;
-        let mut last = format!("{path} is not local and in no store");
-        let mut lost = true;
+        let mut last = FetchFailed::Missing(format!("{path} is not local and in no store"));
         for store in self.stores {
             let tmp = tmp_path(self.data_dir, &key);
             match store.get_to_file(&key, &tmp).await {
@@ -1179,14 +1256,13 @@ impl<S: ObjectStore> Inputs<'_, S> {
                     return Ok(tmp);
                 }
                 Ok(None) => continue,
-                Ok(Some(d)) => last = format!("{key}: CRC {} does not match {:?}", d.crc, d.meta_crc),
-                Err(e) => last = format!("{key}: {e}"),
+                Ok(Some(d)) => last = last.or(FetchFailed::damaged(&key, &d)),
+                Err(e) => last = last.or(FetchFailed::Failed(format!("{key}: {e}"))),
             }
-            lost = false;
             let _ = tokio::fs::remove_file(&tmp).await;
         }
-        self.lost.extend(crate::heal::group_of(path).filter(|_| lost));
-        Err(last)
+        self.lost.extend(crate::heal::group_of(path).and_then(|group| Gap::of(group, &last)));
+        Err(last.to_string())
     }
 
     /// Remove the downloaded copies.
@@ -1442,10 +1518,10 @@ fn is_whole(path: &Path) -> bool {
 }
 
 /// Remove the local snapshot files of `group` that a restore never reads
-/// again: those below the newest base or whole delta that the log is
-/// trimmed past (`first_index`, the log's first entry; S3 keeps every
-/// file). Without this, between merges a node keeps every delta and every
-/// earlier whole file (one per group per snapshot interval). Blocking.
+/// again: those below the newest base or whole delta before `replays`, the
+/// first log entry it needs to replay ([`replays_from`]). Without this,
+/// between merges a node keeps every delta and every earlier whole file
+/// (one per group per snapshot interval). Blocking.
 /// Returns the removed files' relative paths (the engine must be told).
 ///
 /// Deltas go newest first, then bases: stopped part way (a crash), what
@@ -1454,8 +1530,8 @@ fn is_whole(path: &Path) -> bool {
 /// makes the node refuse its chain and fetch a base.
 ///
 /// No snapshot file at or above `floor` goes (`GroupStatus::snap_floor`).
-pub fn prune_snapshots(data_dir: &str, group: GroupId, first_index: LogIndex, floor: Option<LogIndex>) -> Result<Vec<String>, String> {
-    let Some(limit) = first_index.0.checked_sub(1) else { return Ok(vec![]) };
+pub fn prune_snapshots(data_dir: &str, group: GroupId, replays: LogIndex, floor: Option<LogIndex>) -> Result<Vec<String>, String> {
+    let Some(limit) = replays.0.checked_sub(1) else { return Ok(vec![]) };
     let dir = resolve(data_dir, &format!("snap/{}", group.0))?;
     let (bases, deltas) = scan_snaps(&dir)?;
     let Some(start) = chain_start(&dir, &bases, &deltas, LogIndex(limit)) else { return Ok(vec![]) };
@@ -1478,6 +1554,33 @@ pub fn prune_snapshots(data_dir: &str, group: GroupId, first_index: LogIndex, fl
         std::fs::File::open(&dir).and_then(|d| d.sync_all()).map_err(|e| format!("sync {}: {e}", dir.display()))?;
     }
     Ok(removed)
+}
+
+/// The first log entry a restore of `s`'s group here needs to replay: the
+/// log's first (S3 has a snapshot of all before it), or the one after the
+/// newest whole snapshot this leader wrote.
+fn replays_from(s: &GroupStatus) -> LogIndex {
+    let after_whole = s.snap_whole.map_or(0, |w| w.0 + 1);
+    LogIndex(after_whole.max(s.first_index.0))
+}
+
+/// Prune the snapshot files of every group ([`prune_snapshots`]), but none
+/// of a loading one: its engine is reading them, and its first index is not
+/// final yet. Local files only, so it goes on while the stores are away.
+/// Blocking. Returns the files removed (the engine must be told) and the
+/// lines to log.
+pub fn prune_pass(data_dir: &str, statuses: &[GroupStatus]) -> (Vec<String>, Vec<String>) {
+    let (mut removed, mut lines) = (Vec::new(), Vec::new());
+    for s in statuses.iter().filter(|s| !s.loading) {
+        match prune_snapshots(data_dir, s.group, replays_from(s), s.snap_floor) {
+            Ok(files) => removed.extend(files),
+            Err(e) => lines.push(format!("prune: snapshots of group {}: {e}", s.group.0)),
+        }
+    }
+    if !removed.is_empty() {
+        lines.push(format!("prune: removed {} snapshot files", removed.len()));
+    }
+    (removed, lines)
 }
 
 /// Where a keeper without a cursor starts (inclusive) on a group's warm
@@ -1561,19 +1664,15 @@ fn newest_block(data_dir: &str, group: GroupId) -> Option<String> {
 }
 
 /// Download block file `id` to its path if the store has it. A copy that
-/// is not the file its name states (length and CRC) is never kept: an
-/// alarm, and `Ok(false)` so the pass moves on.
-async fn download_block<S: ObjectStore>(store: &S, data_dir: &str, id: &FileId) -> Result<bool, String> {
+/// is not the file its name states (length and CRC) is never kept.
+async fn download_block<S: ObjectStore>(store: &S, data_dir: &str, id: &FileId) -> Result<bool, FetchFailed> {
     let key = id.key();
     let tmp = tmp_path(data_dir, &key);
     let result = match store.get_to_file(&key, &tmp).await {
         Ok(None) => Ok(false),
-        Ok(Some(d)) if (d.len, d.crc) == (id.len, id.crc) => publish(&tmp, data_dir, &key).await.map(|()| true),
-        Ok(Some(d)) => {
-            eprintln!("plinth-helper: ALARM: {key} in S3 has len {} CRC {}, not what its name states; not kept", d.len, d.crc);
-            Ok(false)
-        }
-        Err(e) => Err(e.to_string()),
+        Ok(Some(d)) if (d.len, d.crc) == (id.len, id.crc) => publish(&tmp, data_dir, &key).await.map(|()| true).map_err(FetchFailed::from),
+        Ok(Some(d)) => Err(FetchFailed::damaged(&key, &d)),
+        Err(e) => Err(e.to_string().into()),
     };
     if !matches!(result, Ok(true)) {
         let _ = tokio::fs::remove_file(&tmp).await;
@@ -1758,7 +1857,9 @@ async fn mark_dead<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, id: &FileI
 
 /// Remove the local copy of block file `key`, written by a job that never
 /// applied, and mark it as dead, so that the members that mirrored it drop
-/// theirs. S3 keeps the file. `Ok(false)` if there is none here.
+/// theirs. No other leader's job writes a file of this name (`FileId::gen`),
+/// and one of the same leader comes later (`Action::RemoveOrphan`) and removes
+/// the mark. S3 keeps the file. `Ok(false)` if there is none here.
 pub async fn remove_orphan<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, key: &str) -> Result<bool, String> {
     let removed = remove_local(data_dir, key).await?;
     if let Some(id) = FileId::parse(key) {
@@ -1918,14 +2019,6 @@ pub async fn gc_pass<S: ObjectStore>(
         Ok(segments) => removed.extend(segments),
         Err(e) => lines.push(format!("gc: archive: {e}")),
     }
-    // A loading engine is reading its chain, and its first index is not
-    // final yet.
-    for s in statuses.iter().filter(|s| !s.loading) {
-        match tokio::task::block_in_place(|| prune_snapshots(data_dir, s.group, s.first_index, s.snap_floor)) {
-            Ok(snaps) => removed.extend(snaps),
-            Err(e) => lines.push(format!("gc: snapshots of group {}: {e}", s.group.0)),
-        }
-    }
     lines.extend(gc_lines(statuses, &removed));
     (removed, lines)
 }
@@ -1937,15 +2030,12 @@ pub async fn gc_pass<S: ObjectStore>(
 pub fn gc_lines(statuses: &[GroupStatus], removed: &[String]) -> Vec<String> {
     let mut blocks: BTreeMap<GroupId, usize> = BTreeMap::new();
     let mut segments: BTreeMap<GroupId, usize> = BTreeMap::new();
-    let mut snaps: BTreeMap<GroupId, usize> = BTreeMap::new();
     let group_under = |prefix: &str, path: &str| path.strip_prefix(prefix).and_then(|p| p.split_once('/')).and_then(|(g, _)| g.parse().ok()).map(GroupId);
     for path in removed {
         if let Some(id) = FileId::parse(path) {
             *blocks.entry(id.group).or_default() += 1;
         } else if let Some(group) = group_under("warm/", path) {
             *segments.entry(group).or_default() += 1;
-        } else if let Some(group) = group_under("snap/", path) {
-            *snaps.entry(group).or_default() += 1;
         }
     }
     let mut lines = Vec::new();
@@ -1956,13 +2046,13 @@ pub fn gc_lines(statuses: &[GroupStatus], removed: &[String]) -> Vec<String> {
             Floor::All => "all".to_string(),
             Floor::Below(f) => f.0.to_string(),
         };
-        let (b, sg, sn) = (blocks.remove(&s.group).unwrap_or(0), segments.remove(&s.group).unwrap_or(0), snaps.remove(&s.group).unwrap_or(0));
-        lines.push(format!("gc: group {} dead names {dead}, removed {b} blocks, {sg} segments, {sn} snapshots, floor {floor}", s.group.0));
+        let (b, sg) = (blocks.remove(&s.group).unwrap_or(0), segments.remove(&s.group).unwrap_or(0));
+        lines.push(format!("gc: group {} dead names {dead}, removed {b} blocks, {sg} segments, floor {floor}", s.group.0));
     }
     if lines.is_empty() {
         lines.push(format!("gc: no group led here ({} statuses)", statuses.len()));
     }
-    let others = blocks.values().chain(segments.values()).chain(snaps.values()).sum::<usize>();
+    let others = blocks.values().chain(segments.values()).sum::<usize>();
     if others > 0 {
         lines.push(format!("gc: removed {others} copies of groups not led here"));
     }
@@ -2035,6 +2125,8 @@ pub struct Keeper {
     floors: BTreeMap<GroupId, (ObjectMeta, Floor)>,
     /// Files created, replaced or removed since the last `take_changed`.
     changed: Vec<String>,
+    /// Damaged objects met since the last `take_gaps`.
+    gaps: BTreeSet<Gap>,
     /// True if this node leads a group now (the newest status, read live;
     /// `None`: only the pass's statuses count).
     leads: Option<Leads>,
@@ -2092,7 +2184,7 @@ impl BlockCursor {
 impl Keeper {
     /// A keeper with no cursors; `window` is the archive window.
     pub fn new(window: Duration) -> Self {
-        Self { window, cursors: BTreeMap::new(), blocks: BTreeMap::new(), dead_lists: BTreeMap::new(), marks: BTreeMap::new(), floors: BTreeMap::new(), changed: Vec::new(), leads: None }
+        Self { window, cursors: BTreeMap::new(), blocks: BTreeMap::new(), dead_lists: BTreeMap::new(), marks: BTreeMap::new(), floors: BTreeMap::new(), changed: Vec::new(), gaps: BTreeSet::new(), leads: None }
     }
 
     /// Check the newest status with `leads` before removing a group's
@@ -2106,6 +2198,25 @@ impl Keeper {
     /// replaced or removed, once each (the engine must be told).
     pub fn take_changed(&mut self) -> Vec<String> {
         std::mem::take(&mut self.changed)
+    }
+
+    /// The damaged objects the passes since the last call met: the members
+    /// must be asked to replace them.
+    pub fn take_gaps(&mut self) -> BTreeSet<Gap> {
+        std::mem::take(&mut self.gaps)
+    }
+
+    /// Whether a download for `group` brought its file. A damaged object is
+    /// passed over, or the group's later ones would wait for it: the members
+    /// replace it in the store, where whoever needs it finds it then.
+    fn got(&mut self, group: GroupId, result: Result<bool, FetchFailed>) -> Result<bool, String> {
+        match result {
+            Err(e @ FetchFailed::Damaged { .. }) => {
+                self.gaps.extend(Gap::of(group, &e));
+                Ok(false)
+            }
+            other => Ok(other?),
+        }
     }
 
     /// One pass over the groups this node does not lead. Returns how many
@@ -2141,47 +2252,29 @@ impl Keeper {
 
         // The newest base after it; older ones are never needed.
         let mut floor = start.unwrap_or(LogIndex(0));
-        let mut newest: Option<(LogIndex, String)> = None;
-        let mut listed = None;
         let prefix = object_prefix(group, Kind::Base);
         let keys = list_all(store, &prefix, self.cursors.get(&(group, Kind::Base)).cloned()).await?;
-        for k in &keys {
-            if let Some(i) = parse_object_key(&prefix, k) {
-                if i > floor && newest.as_ref().is_none_or(|(b, _)| i > *b) {
-                    newest = Some((i, k.clone()));
-                }
-            }
-        }
-        if let Some(last) = keys.last() {
-            listed = Some(last.clone());
-        }
-        if let Some((index, key)) = newest {
+        let mut newer: Vec<(LogIndex, &String)> = keys.iter().filter_map(|k| Some((parse_object_key(&prefix, k)?, k))).filter(|(i, _)| *i > floor).collect();
+        while let Some((index, key)) = newer.pop() {
             let rel = local_path(group, Kind::Base, index);
             // An error leaves the cursors where they were: the base is
             // listed again next pass, never skipped.
-            if !download_verified(store, data_dir, &key, &rel, None).await? {
+            let result = download_verified(store, data_dir, key, &rel, None).await;
+            if result == Ok(false) {
                 // Listed but gone: list again next pass.
                 self.cursors.remove(&(group, Kind::Base));
                 return Err(format!("{key} vanished"));
             }
-            n += 1;
-            self.changed.push(rel);
-            floor = index;
-            // The new base replaces older local snapshot files, but not the
-            // chain this pass began with (from `start`): a node made leader
-            // meanwhile (its status says so only up to a status interval
-            // later) restored from it, and a RAM cache reads its units
-            // there. `prune_snapshots` removes that chain later. None at all
-            // if the newest status says this node leads the group now.
-            let led = self.leads.as_ref().is_some_and(|leads| leads(group));
-            if !led {
-                if let Ok(removed) = tokio::task::block_in_place(|| cleanup_superseded(data_dir, group, index, start)) {
-                    self.changed.extend(removed);
-                }
+            if self.got(group, result)? {
+                n += 1;
+                self.changed.push(rel);
+                floor = index;
+                self.supersede(data_dir, group, index, start);
+                break;
             }
         }
-        if let Some(last) = listed {
-            self.cursors.insert((group, Kind::Base), last);
+        if let Some(last) = keys.last() {
+            self.cursors.insert((group, Kind::Base), last.clone());
         }
 
         // Every delta after the base that is not local.
@@ -2221,6 +2314,21 @@ impl Keeper {
         // written since, and the cursor would pass it for good.
         n += self.fetch_missing(store, data_dir, (group, Kind::Warm), after, |i| matches!(floor, Floor::Below(f) if i < f)).await?;
         Ok(n + self.sync_blocks(store, data_dir, group).await?)
+    }
+
+    /// The new base at `index` replaces older local snapshot files, but not
+    /// the chain this pass began with (from `start`): a node made leader
+    /// meanwhile (its status says so only up to a status interval later)
+    /// restored from it, and a RAM cache reads its units there.
+    /// `prune_snapshots` removes that chain later. None at all if the newest
+    /// status says this node leads the group now.
+    fn supersede(&mut self, data_dir: &str, group: GroupId, index: LogIndex, start: Option<LogIndex>) {
+        if self.leads.as_ref().is_some_and(|leads| leads(group)) {
+            return;
+        }
+        if let Ok(removed) = tokio::task::block_in_place(|| cleanup_superseded(data_dir, group, index, start)) {
+            self.changed.extend(removed);
+        }
     }
 
     /// The group's block files: drop the dead ones, download the new ones.
@@ -2335,9 +2443,12 @@ impl Keeper {
                 continue;
             }
             let missing = tokio::fs::metadata(resolve(data_dir, &key)?).await.is_err();
-            if missing && !is_dead(store, &id).await? && download_block(store, data_dir, &id).await? {
-                n += 1;
-                self.changed.push(key.clone());
+            if missing && !is_dead(store, &id).await? {
+                let result = download_block(store, data_dir, &id).await;
+                if self.got(group, result)? {
+                    n += 1;
+                    self.changed.push(key.clone());
+                }
             }
             self.blocks.entry(group).or_default().handle(&id, key);
         }
@@ -2370,11 +2481,14 @@ impl Keeper {
         if let Some((index, key)) = newest.filter(|(i, _)| local.last().is_none_or(|l| i > l)) {
             let rel = local_path(group, Kind::Sec, index);
             // An error leaves the cursors: listed again next pass.
-            if !download_verified(store, data_dir, &key, &rel, None).await? {
+            let result = download_verified(store, data_dir, &key, &rel, None).await;
+            if result == Ok(false) {
                 return Err(format!("{key} vanished"));
             }
-            self.changed.push(rel);
-            n = 1;
+            if self.got(group, result)? {
+                self.changed.push(rel);
+                n = 1;
+            }
         }
         if let Some(last) = listed {
             self.cursors.insert((group, Kind::Sec), last);
@@ -2409,12 +2523,12 @@ impl Keeper {
                     Ok(_) if kind == Kind::Warm => !matches!(closed_segment(&local).await, Ok(Some(_))),
                     Ok(_) => false,
                 };
-                let got = match (need, kind) {
-                    (false, _) => false,
-                    (true, Kind::Warm) => download_segment(store, data_dir, &key, &rel).await?,
-                    (true, _) => download_verified(store, data_dir, &key, &rel, None).await?,
+                let result = match (need, kind) {
+                    (false, _) => Ok(false),
+                    (true, Kind::Warm) => download_segment(store, data_dir, &key, &rel).await,
+                    (true, _) => download_verified(store, data_dir, &key, &rel, None).await,
                 };
-                if got {
+                if self.got(group, result)? {
                     n += 1;
                     self.changed.push(rel);
                 }
@@ -2949,6 +3063,7 @@ mod tests {
             keep_warm: vec![],
             warm_floor: None,
             snap_floor: None,
+            snap_whole: None,
             dead_blocks: None,
             trim_stopped: false,
             tail_guard: false,
@@ -3082,6 +3197,8 @@ mod tests {
         let mut g = Inputs { stores: &both, data_dir: &data, fetched: BTreeMap::new(), budget: 100, paths: BTreeSet::new(), lost: BTreeSet::new() };
         assert_eq!(g.read("warm/281474976710657/00000000000000000003.seg", 0, 4).await.unwrap(), b"BBBB");
         assert!(g.read("warm/281474976710657/00000000000000000005.seg", 0, 4).await.unwrap_err().contains("does not match"));
+        let damaged = object_key(GroupId(281474976710657), Kind::Warm, LogIndex(5));
+        assert_eq!(g.lost, [Gap { group: GroupId(281474976710657), damaged: Some(damaged) }].into());
         g.clear().await;
         assert_eq!(tmp_files(&data), 0);
 
@@ -3257,6 +3374,7 @@ mod tests {
             keep_warm: vec![],
             warm_floor: None,
             snap_floor: None,
+            snap_whole: None,
             dead_blocks: None,
             trim_stopped: false,
             tail_guard: false,
@@ -3385,6 +3503,37 @@ mod tests {
         assert_eq!(k.take_changed(), vec![lp(Kind::Base, 16), lp(Kind::Base, 10), lp(Kind::Snap, 12)]);
     }
 
+    /// A damaged object is passed over: what comes after it is mirrored, and
+    /// the members hear of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_damaged_object_does_not_stop_the_mirror() {
+        let (_d, data) = data("mirrordamage").await;
+        let s = MemStore::new(DcId(1));
+        let g = GroupId(1);
+        let mut damaged = BTreeSet::new();
+        let mut hurt = |key: String| {
+            s.damage(&key);
+            damaged.insert(Gap { group: g, damaged: Some(key) });
+        };
+        for (kind, i) in [(Kind::Snap, 2), (Kind::Base, 3), (Kind::Base, 5), (Kind::Snap, 6), (Kind::Snap, 7), (Kind::Warm, 1), (Kind::Warm, 2)] {
+            s.insert(&object_key(g, kind, LogIndex(i)), sealed(b"bytes"));
+        }
+        s.insert(&sec_key(7, 7), b"part".to_vec());
+        let (first, second) = (FileId::of(g, LogIndex(3), b"one"), FileId::of(g, LogIndex(4), b"two"));
+        s.insert(&first.key(), b"one".to_vec());
+        s.insert(&second.key(), b"two".to_vec());
+        for key in [object_key(g, Kind::Base, LogIndex(5)), object_key(g, Kind::Snap, LogIndex(6)), sec_key(7, 7), object_key(g, Kind::Warm, LogIndex(1)), first.key()] {
+            hurt(key);
+        }
+        let mut k = Keeper::new(HOUR);
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(4));
+        assert_eq!(k.take_changed(), vec![local_path(g, Kind::Base, LogIndex(3)), local_path(g, Kind::Snap, LogIndex(7)), local_path(g, Kind::Warm, LogIndex(2)), second.key()]);
+        assert_eq!(k.take_gaps(), damaged);
+        assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(0));
+        assert_eq!(k.take_gaps(), BTreeSet::new(), "not read again");
+        assert_eq!(tmp_files(&data), 0);
+    }
+
     /// Local chain of group 1: base 10, deltas 12 and 14; S3 has base 14.
     async fn chain_and_newer_base(name: &str) -> (Dir, String, MemStore) {
         let (d, data) = data(name).await;
@@ -3511,8 +3660,15 @@ mod tests {
         crate::files::side_key(GroupId(1), LogIndex(index), LogTime(time))
     }
 
-    #[tokio::test]
-    async fn a_side_part_fetch_takes_that_index_or_an_empty_file_when_none_is_stored() {
+    /// Group 1's snapshot file at `index`, taken at log time `time`.
+    fn snapshot_at(index: u64, time: LogTime) -> Vec<u8> {
+        let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        st.apply(LogIndex(index), 1, time, &[], &mut plinth_state::Effects::default());
+        empty_snapshot(&mut st)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_side_part_fetch_takes_that_index_or_an_empty_file_when_an_old_one_is_deleted() {
         let (_d, data) = data("fetch-side").await;
         let a = Arc::new(MemStore::new(DcId(1)));
         let b = Arc::new(MemStore::new(DcId(2)));
@@ -3523,6 +3679,7 @@ mod tests {
         assert_eq!(fetch(&stores, &[], &data, &job(1, 5)).await, Ok(("fetch/1".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/1")).unwrap(), b"part5");
         // None stored (deleted: old): an empty file.
+        put(&data, &local_path(GroupId(1), Kind::Snap, LogIndex(4)), &snapshot_at(4, LogTime(40)));
         assert_eq!(fetch(&stores, &[], &data, &job(2, 4)).await, Ok(("fetch/2".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/2")).unwrap(), b"");
         // A store error is an error, never "none".
@@ -3530,6 +3687,38 @@ mod tests {
         assert!(fetch(&stores, &[], &data, &job(3, 6)).await.is_err());
         assert_eq!(fetch(&stores, &[], &data, &job(3, 6)).await, Ok(("fetch/3".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/3")).unwrap(), b"part6");
+        assert_eq!(tmp_files(&data), 0);
+    }
+
+    /// The stores lost a part: no empty file stands for it while what it
+    /// holds counts, 8 days from its snapshot. The members may have it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_side_part_the_stores_lost_is_missing() {
+        let (_d, data) = data("lost-side").await;
+        let a = Arc::new(MemStore::new(DcId(1)));
+        let b = Arc::new(MemStore::new(DcId(2)));
+        for i in [3, 5] {
+            a.insert(&sec_key(i, i * DAY), b"part".to_vec());
+        }
+        let stores = vec![a.clone(), b.clone()];
+        let at = |request, index, day| fetch_side(&stores, &data, request, (GroupId(1), LogIndex(index)), LogTime(day * DAY));
+        put(&data, &local_path(GroupId(1), Kind::Base, LogIndex(4)), &snapshot_at(4, LogTime(4 * DAY)));
+        assert!(matches!(at(1, 4, 12).await, Err(FetchFailed::Missing(why)) if why.contains("side part")));
+        *lock(&b.fail_lists) = 1;
+        assert!(matches!(at(1, 4, 12).await, Err(FetchFailed::Failed(_))), "b may have it");
+        // Which snapshot it is of cannot be told: no reason to go on without.
+        assert!(matches!(at(1, 6, 99).await, Err(FetchFailed::Missing(_))));
+        assert_eq!(at(1, 4, 13).await, Ok("fetch/1".into()));
+        assert_eq!(std::fs::read(Path::new(&data).join("fetch/1")).unwrap(), b"");
+        // One store has it damaged: the members are asked, whatever the
+        // other says.
+        a.insert(&sec_key(4, 4 * DAY), b"part".to_vec());
+        a.damage(&sec_key(4, 4 * DAY));
+        *lock(&b.fail_lists) = 1;
+        assert!(matches!(at(1, 4, 13).await, Err(FetchFailed::Damaged { key, .. }) if key == sec_key(4, 4 * DAY)));
+        // An operator gives it up: an empty part.
+        b.insert(&sec_key(4, 4 * DAY), Vec::new());
+        assert_eq!(at(2, 4, 12).await, Ok("fetch/2".into()));
         assert_eq!(tmp_files(&data), 0);
     }
 
@@ -3612,6 +3801,28 @@ mod tests {
         assert_eq!(pruned(&s, 6, 0, None).await, Ok(2));
         assert_eq!(left(&s), [vec![(Kind::Base, 5), (Kind::Snap, 5), (Kind::Snap, 6)], sides(6)].concat());
         assert_eq!(pruned(&s, 6, 0, None).await, Ok(0));
+    }
+
+    /// The side parts name the log times of the snapshots, so they stay as
+    /// long as these: with any `keep_ms`, 30 days leave no more than it asks.
+    #[tokio::test]
+    async fn snapshots_kept_for_longer_than_side_parts_go_too() {
+        for keep_days in [7, 8, 10] {
+            let s = MemStore::new(DcId(1));
+            for day in 1..=30u64 {
+                for kind in [Kind::Snap, Kind::Base] {
+                    s.insert(&object_key(GroupId(1), kind, LogIndex(day)), vec![1]);
+                }
+                s.insert(&sec_key(day, day * DAY), vec![1]);
+                prune_stored(&s, GroupId(1), (LogIndex(day), LogTime(day * DAY)), keep_days * DAY, None).await.unwrap();
+            }
+            let oldest = |kind| s.keys().iter().filter_map(|k| parse_object_key(&object_prefix(GroupId(1), kind), k)).min();
+            // One older than the days kept, and what is newer.
+            let first = LogIndex(30 - keep_days - 1);
+            assert_eq!((oldest(Kind::Base), oldest(Kind::Snap)), (Some(first), Some(first)), "{keep_days} days");
+            let sides = s.keys().iter().filter(|k| parse_side_key(&object_prefix(GroupId(1), Kind::Sec), k).is_some()).count() as u64;
+            assert!(sides <= keep_days + 2, "{sides} side parts for {keep_days} days");
+        }
     }
 
     /// An export goes with the snapshots from before its import, whoever
@@ -3981,21 +4192,42 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn gc_prunes_snapshots_of_every_group_not_loading() {
+    async fn snapshots_of_every_group_not_loading_are_pruned() {
         let (_d, data) = data("gcprune").await;
-        let stores = vec![Arc::new(MemStore::new(DcId(1)))];
         let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
         let whole = empty_snapshot(&mut st);
         let old = local_path(GroupId(1), Kind::Snap, LogIndex(3));
         put(&data, &old, b"d3");
         put(&data, &local_path(GroupId(1), Kind::Snap, LogIndex(5)), &whole);
         let status = |loading| GroupStatus { first_index: LogIndex(9), loading, ..keeper_status().remove(0) };
-        let mut collector = Collector::default();
-        let (removed, _) = gc_pass(&mut collector, &stores, &data, HOUR, &[status(true)]).await;
-        assert!(removed.is_empty() && Path::new(&data).join(&old).exists(), "a loading engine reads its chain");
-        let (removed, lines) = gc_pass(&mut collector, &stores, &data, HOUR, &[status(false)]).await;
-        assert_eq!(removed, vec![old.clone()]);
-        assert_eq!(lines, vec!["gc: no group led here (1 statuses)".to_string(), "gc: removed 1 copies of groups not led here".into()]);
+        let nothing = (vec![], vec![]);
+        assert_eq!(prune_pass(&data, &[status(true)]), nothing, "a loading engine reads its chain");
+        assert!(Path::new(&data).join(&old).exists());
+        assert_eq!(prune_pass(&data, &[status(false)]), (vec![old], vec!["prune: removed 1 snapshot files".into()]));
+        assert_eq!(prune_pass(&data, &[status(false)]), nothing);
+    }
+
+    /// The stores are away: no snapshot is verified, so the leader's log is
+    /// not trimmed and its snapshots are whole ones. Only the newest stays,
+    /// with what a RAM cache still reads.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn older_files_go_below_the_leaders_newest_whole_snapshot() {
+        let (_d, data) = data("prunewhole").await;
+        let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        let whole = empty_snapshot(&mut st);
+        let path = |kind, i| local_path(GroupId(1), kind, LogIndex(i));
+        put(&data, &path(Kind::Base, 2), b"b2");
+        for i in [5, 6, 7] {
+            put(&data, &path(Kind::Sec, i), b"part");
+            put(&data, &path(Kind::Snap, i), &whole);
+        }
+        // Snapshot 7 may still be one the engine did not finish with.
+        let status = |snap_floor| GroupStatus { role: Role::Leader, first_index: LogIndex(1), snap_whole: Some(LogIndex(6)), snap_floor, ..keeper_status().remove(0) };
+        let (removed, _) = prune_pass(&data, &[status(Some(LogIndex(5)))]);
+        assert_eq!(removed, vec![path(Kind::Sec, 5), path(Kind::Base, 2)], "a RAM cache reads 5");
+        assert_eq!(prune_pass(&data, &[status(None)]).0, vec![path(Kind::Snap, 5)]);
+        let left = scan_snaps(&Path::new(&data).join("snap/1")).unwrap();
+        assert_eq!(left, (vec![], vec![LogIndex(6), LogIndex(7)]));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4054,6 +4286,38 @@ mod tests {
         // Through `fetch`, as the core asks.
         let j = FetchJob { request: 7, keys: vec![], expect: None, base: Some((GroupId(1), LogIndex(5))), side: None };
         assert_eq!(fetch(&stores, &[], &data, &j).await, Ok(("fetch/7".into(), Some(LogIndex(5)))));
+        assert_eq!(tmp_files(&data), 0);
+    }
+
+    /// A damaged base, or a chain with a damaged file: the next whole base
+    /// serves; with none the answer names the object.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_snapshot_fetch_goes_past_a_damaged_one() {
+        let (_d, data) = data("pastdamage").await;
+        let s = Arc::new(MemStore::new(DcId(1)));
+        let stores = vec![s.clone()];
+        let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        let whole = empty_snapshot(&mut st);
+        let key = |kind, i| object_key(GroupId(1), kind, LogIndex(i));
+        for (kind, i) in [(Kind::Base, 4), (Kind::Snap, 5), (Kind::Base, 6), (Kind::Base, 8)] {
+            s.insert(&key(kind, i), whole.clone());
+        }
+        s.damage(&key(Kind::Snap, 5));
+        s.damage(&key(Kind::Base, 6));
+        let fetch_at = |request, needed| fetch_base(&stores, &data, request, GroupId(1), LogIndex(needed));
+        assert_eq!(fetch_at(1, 5).await, Ok(("fetch/1".into(), LogIndex(8))));
+        assert_eq!(fetch_at(2, 6).await, Ok(("fetch/2".into(), LogIndex(8))));
+        s.damage(&key(Kind::Base, 8));
+        for (needed, first) in [(5, key(Kind::Snap, 5)), (6, key(Kind::Base, 6)), (7, key(Kind::Base, 8))] {
+            let e = fetch_at(3, needed).await.unwrap_err();
+            assert!(matches!(&e, FetchFailed::Damaged { key, .. } if *key == first), "{e}");
+        }
+        // The store does not answer: nothing newer is taken for that.
+        s.insert(&key(Kind::Base, 8), whole.clone());
+        *lock(&s.fail_gets) = 1;
+        assert!(matches!(fetch_at(4, 5).await, Err(FetchFailed::Failed(_))));
+        *lock(&s.fail_gets) = 1;
+        assert!(matches!(fetch_at(4, 6).await, Err(FetchFailed::Failed(_))));
         assert_eq!(tmp_files(&data), 0);
     }
 
@@ -4286,11 +4550,11 @@ mod tests {
         assert!(local(&live.key()).exists() && local(&seg(8)).exists() && local(&seg(9)).exists());
         assert_eq!(s.get(&dead_marker(&dead)), Some(vec![]));
         assert_eq!(s.get(&floor_key(GroupId(1))), Some(b"8".to_vec()));
-        assert_eq!(lines, vec!["gc: group 1 dead names 1, removed 1 blocks, 1 segments, 0 snapshots, floor 8".to_string()]);
+        assert_eq!(lines, vec!["gc: group 1 dead names 1, removed 1 blocks, 1 segments, floor 8".to_string()]);
         // The next pass has nothing to do and says so.
         let (removed, lines) = gc_pass(&mut collector, &stores, &data, HOUR, &list).await;
         assert!(removed.is_empty());
-        assert_eq!(lines, vec!["gc: group 1 dead names 1, removed 0 blocks, 0 segments, 0 snapshots, floor 8".to_string()]);
+        assert_eq!(lines, vec!["gc: group 1 dead names 1, removed 0 blocks, 0 segments, floor 8".to_string()]);
         assert_eq!(tmp_files(&data), 0);
     }
 
@@ -4304,15 +4568,13 @@ mod tests {
             local_path(GroupId(1), Kind::Warm, LogIndex(3)),
             FileId::of(GroupId(2), LogIndex(5), b"b").key(),
             local_path(GroupId(2), Kind::Warm, LogIndex(2)),
-            "snap/1/x".to_string(),
-            "snap/2/y".to_string(),
         ];
         assert_eq!(
             gc_lines(&[led, loading, keeper_status().remove(0)], &removed),
             vec![
-                "gc: group 1 dead names none, removed 1 blocks, 2 segments, 1 snapshots, floor all".to_string(),
-                "gc: group 3 dead names none, removed 0 blocks, 0 segments, 0 snapshots, floor unknown".into(),
-                "gc: removed 3 copies of groups not led here".into(),
+                "gc: group 1 dead names none, removed 1 blocks, 2 segments, floor all".to_string(),
+                "gc: group 3 dead names none, removed 0 blocks, 0 segments, floor unknown".into(),
+                "gc: removed 2 copies of groups not led here".into(),
             ]
         );
         assert_eq!(gc_lines(&keeper_status(), &[]), vec!["gc: no group led here (1 statuses)".to_string()]);

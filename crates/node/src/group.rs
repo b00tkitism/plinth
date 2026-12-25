@@ -14,6 +14,7 @@
 use crate::admission::UNAPPLIED_BYTES_MAX;
 use crate::env::{Env, Raw};
 use crate::fds::Lane;
+use crate::handover::OwnFiles;
 use crate::admission::MemoryLevel;
 use crate::leader::{ask_for_leader, ask_if_member, Leader, APPLY_SLICE_BYTES};
 use crate::{answer_reply, error_reply, NodeEngine};
@@ -27,7 +28,7 @@ use plinth_core::cmd::{Batch, EntryData, LogCmd};
 use plinth_core::engine::{CoreAnswer, CoreError};
 use plinth_core::config::{EngineConfig, FollowerApply, Tune, Voters};
 use plinth_core::control::{Admin, DiskSpace, GroupStatus, Members, Role, Uploaded};
-use plinth_core::io::Input;
+use plinth_core::io::{Input, IoError};
 use plinth_core::limits::CLIENT_FRAME_MAX;
 use plinth_core::peer::{DurableMark, PeerMsg};
 use crate::takeover::SnapEnd;
@@ -59,10 +60,10 @@ const INFLIGHT_MSGS: usize = 256;
 /// this: raft drops proposals while it catches up (up to an election
 /// timeout), so a balancer must not pick a lagging member.
 const TRANSFER_LAG_MAX: u64 = 1_000;
-/// A leader on a full disk asks another voter to take over at most this
-/// often: raft drops proposals while a hand-over runs, and one the voter
-/// does not take lasts an election timeout.
-const FULL_HAND_OVER_MS: u64 = 10_000;
+/// A leader on a full disk, or one that cannot load, asks another voter to
+/// take over at most this often: raft drops proposals while a hand-over runs,
+/// and one the voter does not take lasts an election timeout.
+const HAND_OVER_EVERY_MS: u64 = 10_000;
 
 /// A follower copy dropped (lag, memory, a failure) is built again only
 /// after a wait: this at first, doubled with each drop up to
@@ -452,8 +453,11 @@ pub(crate) struct Group<E: NodeEngine> {
     /// at every heartbeat, and at a restart, which forgets when the last
     /// one came.
     vote_fence_ticks: usize,
-    /// When a leader on a full disk may hand over next (`FULL_HAND_OVER_MS`).
+    /// When a leader that should not lead (its disk is full, or it cannot
+    /// load) may next try to hand over (`HAND_OVER_EVERY_MS`).
     next_hand_over: Mono,
+    /// What it can load without the stores, for a leader that cannot.
+    own_files: OwnFiles,
     /// Periodic-sync mode: a member
     /// restarted after a power loss may have lost writes it acknowledged,
     /// so its votes are weak (`raft.lost_tail`) until it caught up with a
@@ -525,6 +529,7 @@ impl<E: NodeEngine> Group<E> {
             stats: GroupStats::default(),
             vote_fence_ticks: 0,
             next_hand_over: Mono(0),
+            own_files: OwnFiles::default(),
             tail_guard_until: None,
             copy_to_end: None,
             tail_alone_until: Mono(0),
@@ -639,13 +644,15 @@ impl<E: NodeEngine> Group<E> {
 
     /// True if nobody needs `object`, a file made here, in the stores:
     /// - a snapshot, or its side part, below the one this member's log is
-    ///   trimmed past (the stores hold that one);
+    ///   trimmed past (the stores hold that one), or below a whole one this
+    ///   leader wrote (no chain needs it, and its file goes);
     /// - an export of a move that ended, or of a leadership that did (the
     ///   mover asks the next leader for its own).
     pub fn unwanted(&self, object: &Uploaded, now: Mono) -> bool {
         match object {
             Uploaded::Snapshot { index } | Uploaded::Side { index, .. } => {
-                self.raft_log().and_then(|l| l.first_index().ok()).is_some_and(|first| index.0 + 1 < first)
+                let whole = self.leader.as_ref().and_then(|l| l.whole_snapshot());
+                whole.is_some_and(|w| *index < w) || self.raft_log().and_then(|l| l.first_index().ok()).is_some_and(|first| index.0 + 1 < first)
             }
             Uploaded::Export { unit } => !self.leader.as_ref().is_some_and(|l| l.export_wanted(*unit, now)),
             Uploaded::Warm { .. } => false,
@@ -1570,7 +1577,7 @@ impl<E: NodeEngine> Group<E> {
         hand_over_if_removed(raw);
         if sink.now >= self.next_hand_over && env.disks.stops(self.me) {
             if let Some(to) = env.disks.successor(self.id, &raw.raft, TRANSFER_LAG_MAX) {
-                self.next_hand_over = sink.now.plus_ms(FULL_HAND_OVER_MS);
+                self.next_hand_over = sink.now.plus_ms(HAND_OVER_EVERY_MS);
                 info!(self.log, "leadership handed over: this engine's disk is full"; "group" => self.id.0, "to" => to.0);
                 raw.transfer_leader(to_raft(self.id, to));
             }
@@ -1585,7 +1592,22 @@ impl<E: NodeEngine> Group<E> {
         self.follower_tick(env, sink);
         if !env.fenced {
             self.trim_if_safe(env, sink);
+            self.ask_who_loads_alone(sink);
         }
+    }
+
+    /// The leader here cannot load, and the stores do not help it: ask the
+    /// voters which one can without them (`crate::handover`).
+    fn ask_who_loads_alone(&mut self, sink: &mut Sink<E>) {
+        let (Some(leader), Store::Running(raw)) = (&self.leader, &self.store) else { return };
+        if !leader.stores_fail(sink.now) || sink.now < self.next_hand_over {
+            return;
+        }
+        self.next_hand_over = sink.now.plus_ms(HAND_OVER_EVERY_MS);
+        self.own_files.refused(leader.refused_chain());
+        let voters = raw.raft.prs().conf().voters().ids();
+        let others = voters.iter().filter(|id| *id != raw.raft.id).map(|id| from_raft(self.id, id));
+        sink.peer.extend(others.map(|n| (n, PeerMsg::LoadAsk { group: self.id })));
     }
 
     /// Nobody tells a member that it was removed: one that hears no leader
@@ -1876,6 +1898,8 @@ impl<E: NodeEngine> Group<E> {
         match msg {
             PeerMsg::Member { ctx, term, .. } => return self.on_member(ctx, term, sink),
             PeerMsg::NotMember { ctx, .. } => return self.on_not_member(ctx),
+            PeerMsg::LoadAsk { group } => return self.own_files.asked(group, from, sink),
+            PeerMsg::LoadsAlone { .. } => return self.on_loads_alone(from, env.disks, sink.now),
             _ => {}
         }
         let hint = self.leader_hint();
@@ -1942,6 +1966,26 @@ impl<E: NodeEngine> Group<E> {
         }
     }
 
+    /// `from` can lead without the stores: it does, if this leader still
+    /// cannot.
+    fn on_loads_alone(&mut self, from: NodeId, disks: &Disks, now: Mono) {
+        let (Some(leader), Store::Running(raw)) = (&self.leader, &mut self.store) else { return };
+        let free = raw.raft.lead_transferee.is_none() && !disks.stops(from);
+        if leader.stores_fail(now) && free && transfer_check(raw, self.id, from).is_ok() {
+            info!(self.log, "leadership handed over: the stores do not give what this member needs to load"; "group" => self.id.0, "to" => from.0);
+            raw.transfer_leader(to_raft(self.id, from));
+        }
+    }
+
+    /// The listing of this member's snapshots for a leader that cannot load.
+    fn on_own_files(&mut self, result: Result<Vec<String>, IoError>, sink: &mut Sink<E>) {
+        let Store::Running(raw) = &self.store else { return };
+        let needed = LogIndex(raw.store().first_index().unwrap_or(1).saturating_sub(1));
+        if let Some(leader) = self.own_files.on_listed(self.id, result, needed) {
+            sink.peer.push((leader, PeerMsg::LoadsAlone { group: self.id }));
+        }
+    }
+
     /// A batch timer or other group timer.
     pub fn on_timer(&mut self, seq: u64, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         if let (Some(leader), Store::Running(raw)) = (self.leader.as_mut(), &mut self.store) {
@@ -1956,6 +2000,13 @@ impl<E: NodeEngine> Group<E> {
 
     /// A file completion with this group's token (not the log's).
     pub fn on_io(&mut self, input: Input, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
+        let input = match input {
+            Input::Listed { token, result } if self.own_files.owns(token.seq) => {
+                self.on_own_files(result, sink);
+                return true;
+            }
+            input => input,
+        };
         match (self.leader.as_mut().or(self.follower.as_deref_mut()), &mut self.store) {
             (Some(leader), Store::Running(raw)) => leader.on_io(input, raw, env, sink),
             _ => false,
@@ -2291,6 +2342,7 @@ impl<E: NodeEngine> Group<E> {
             keep_warm: Vec::new(),
             warm_floor: None,
             snap_floor: None,
+            snap_whole: None,
             dead_blocks: None,
             trim_stopped: self.leader.as_ref().is_some_and(|l| l.trim_stopped()),
             state_bytes: self.leader.as_ref().or(self.follower.as_deref()).map_or(0, |l| l.state_bytes()),
@@ -2334,6 +2386,7 @@ impl<E: NodeEngine> Group<E> {
             st.keep_warm = l.keep_warm();
             (st.warm_floor, st.dead_blocks) = l.gc_status(now, wall_ms);
             st.snap_floor = l.snap_floor();
+            st.snap_whole = l.whole_snapshot();
             st.frozen = l.frozen_keys();
             st.strays = l.strays();
         }
