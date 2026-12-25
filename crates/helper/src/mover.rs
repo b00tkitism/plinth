@@ -603,17 +603,18 @@ mod tests {
         assert!(m.cluster.steps().is_empty());
     }
 
-    /// A group that does not exist, that was lost, or whose restore did not
-    /// start it yet: neither command names it anywhere, so the right one can
+    /// A group that does not exist, that was lost, whose restore did not start
+    /// it yet, or whose record is damaged: neither command names it anywhere, so the right one can
     /// follow.
     #[tokio::test]
     async fn a_group_that_cannot_serve_is_refused_before_anything_is_written() {
         let lost = GroupMembers { voters: vec![], learners: vec![], restored: Some(B) };
         let claimed = GroupMembers { restored: None, ..lost.clone() };
-        for (record, why) in [(None, "does not exist"), (Some(lost), "goes on as group 2"), (Some(claimed), "has no voters")] {
+        let records = [(None, "does not exist"), (Some(group_value(&lost)), "goes on as group 2"), (Some(group_value(&claimed)), "has no voters"), (Some("garbage".into()), "unreadable")];
+        for (record, why) in records {
             let m = mover();
-            if let Some(r) = record {
-                m.map.put(&m.keys.group_key(GroupId(99)), &group_value(&r)).await.unwrap();
+            if let Some(text) = record {
+                m.map.put(&m.keys.group_key(GroupId(99)), &text).await.unwrap();
             }
             let e = m.assign(&[V], GroupId(99)).await.unwrap_err();
             assert!(e.contains(why), "{e}");

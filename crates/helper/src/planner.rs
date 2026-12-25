@@ -245,7 +245,6 @@ fn shared_groups(view: &ClusterView) -> impl Iterator<Item = (&GroupId, &GroupMe
 /// such one answered.
 fn unrecorded(view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)]) -> BTreeMap<GroupId, GroupMembers> {
     let told = copies::told(statuses);
-    let same = |a: &[NodeId], b: &[NodeId]| a.iter().collect::<BTreeSet<_>>() == b.iter().collect::<BTreeSet<_>>();
     let last_known = |id: &GroupId, m: &GroupMembers| {
         let (node, told) = (view.rescues.get(id)?.node, told.get(id)?);
         let mut others = m.voters.iter().filter(|n| **n != node && view.helpers.contains_key(n)).peekable();
@@ -256,9 +255,16 @@ fn unrecorded(view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)]) -> BT
     };
     shared_groups(view)
         .filter_map(|(id, m)| Some((*id, m, copies::leader(told.get(id)?).map(|l| l.2).or_else(|| last_known(id, m))?)))
-        .filter(|(_, m, has)| !same(&m.voters, &has.voters) || !same(&m.learners, &has.learners))
-        .map(|(id, _, has)| (id, GroupMembers { voters: has.voters.clone(), learners: has.learners.clone(), restored: None }))
+        .map(|(id, m, has)| (id, m, GroupMembers { voters: has.voters.clone(), learners: has.learners.clone(), restored: None }))
+        .filter(|(_, m, has)| !same_members(m, has))
+        .map(|(id, _, has)| (id, has))
         .collect()
+}
+
+/// Whether both name the same voters and learners, in any order.
+fn same_members(a: &GroupMembers, b: &GroupMembers) -> bool {
+    let set = |nodes: &[NodeId]| nodes.iter().copied().collect::<BTreeSet<_>>();
+    set(&a.voters) == set(&b.voters) && set(&a.learners) == set(&b.learners)
 }
 
 /// The engines with a copy, or a copy on its way to them, per etcd.
@@ -791,7 +797,7 @@ async fn start_group<C: Cluster, K: Coord>(mover: &Mover<C, K>, g: GroupId, m: &
 /// error says so and to run the same change again, which is idempotent
 /// (joins and a change already in effect answer done).
 pub async fn change_members<C: Cluster, K: Coord>(mover: &Mover<C, K>, g: GroupId, m: &GroupMembers, deadline: Instant) -> Result<(), String> {
-    let old = mover.cluster.voters(g);
+    let old = mover.record_of(g).await?.1.voters;
     let added: Vec<NodeId> = m.voters.iter().copied().filter(|n| !old.contains(n)).collect();
     // A read replica starts with the new members as its configuration. As a
     // learner it never votes on it. A start of a member that has the group
@@ -801,21 +807,26 @@ pub async fn change_members<C: Cluster, K: Coord>(mover: &Mover<C, K>, g: GroupI
     let change = Admin::ChangeMembers { group: g, voters: m.voters.clone(), learners: m.learners.clone() };
     // Started again in each round: one removed not long ago may hear only
     // now that it was, and remove its files.
-    loop {
+    let before = loop {
         cluster::step_each(&mover.cluster, &added, &Admin::JoinGroup { group: g }, deadline).await?;
         cluster::step_each(&mover.cluster, &replicas, &start, deadline).await?;
+        let (record, _) = mover.record_of(g).await?;
         match cluster::step(&mover.cluster, g, &change, Instant::now()).await {
-            Ok(()) => break,
+            Ok(()) => break record,
             Err(e) if Instant::now() + cluster::ROUND_PAUSE > deadline => return Err(e),
             Err(_) => tokio::time::sleep(cluster::ROUND_PAUSE).await,
         }
-    }
-    mover.map.put(&mover.keys.group_key(g), &group_value(m)).await.map_err(|e| {
-        format!(
+    };
+    match mover.map.cas(&mover.keys.group_key(g), Some(&before), &group_value(m)).await {
+        Ok(true) => Ok(()),
+        // A planner may have learned of this change from the leader.
+        Ok(false) if mover.record_of(g).await.is_ok_and(|(_, now)| same_members(&now, m)) => Ok(()),
+        Ok(false) => Err(format!("group {}'s members changed, and were changed by somebody else at the same time: see which it has now, and run the change again if they are wrong", g.0)),
+        Err(e) => Err(format!(
             "ALARM: group {}'s members changed in Raft but etcd was not updated ({e}); routing uses the old members until you run the same change again",
             g.0
-        )
-    })
+        )),
+    }
 }
 
 /// B5: move `v` into a group of its own. A group of the view that owns no
@@ -1350,6 +1361,12 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     }
 
     async fn execute(&self, d: &Decision, view: &ClusterView) -> Result<String, String> {
+        if let Decision::Move { vshard, from, .. } | Decision::Dedicate { vshard, from } | Decision::Split { vshard, from } = d {
+            let now = self.mover.read_map(*vshard).await?;
+            if now.map(|(g, _)| g) != Some(*from) {
+                return Err(format!("vshard {} changed groups meanwhile", vshard.0));
+            }
+        }
         let deadline = Instant::now() + self.mover.step_timeout;
         match d {
             Decision::Transfer { group, to } => {
@@ -1359,15 +1376,27 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             Decision::Dedicate { vshard, .. } => dedicate(&self.mover, view, *vshard, self.cfg.voters, deadline).await.map(|g| format!("now alone in group {}", g.0)),
             // An empty group, or a new one, as for B5; it then has room.
             Decision::Split { vshard, .. } => dedicate(&self.mover, view, *vshard, self.cfg.voters, deadline).await.map(|g| format!("moved to group {}", g.0)),
-            Decision::Replica { group, node, add } => {
-                let mut m = view.groups.get(group).cloned().ok_or_else(|| format!("group {} is not in the view", group.0))?;
-                m.learners.retain(|n| n != node);
-                if *add {
-                    m.learners.push(*node);
-                }
-                change_members(&self.mover, *group, &m, deadline).await.map(|()| "done".into())
-            }
+            Decision::Replica { group, node, add } => self.replica_step(*group, *node, *add, view).await.map(|()| "done".into()),
         }
+    }
+
+    /// Add the read replica of `group` on `node`, or remove it: once, as
+    /// `copy_step` does its steps. What fails is decided anew next round.
+    async fn replica_step(&self, group: GroupId, node: NodeId, add: bool, view: &ClusterView) -> Result<(), String> {
+        let mut m = view.groups.get(&group).cloned().ok_or("not recorded")?;
+        m.learners.retain(|n| *n != node);
+        if add {
+            m.learners.push(node);
+            // It starts with the new members as its configuration
+            // (`change_members`).
+            self.mover.cluster.step_on(node, Admin::CreateGroup { group, voters: m.voters.clone(), learners: m.learners.clone() }).await?;
+        }
+        // Read last: the start may take long, and so may what the round did
+        // before it.
+        let text = self.as_seen(group, view).await?;
+        let change = Admin::ChangeMembers { group, voters: m.voters.clone(), learners: m.learners.clone() };
+        cluster::step(&self.mover.cluster, group, &change, Instant::now()).await?;
+        self.record(group, &text, &m).await
     }
 
     /// Every recorded move, of vshards and of key homes.
@@ -2261,22 +2290,107 @@ pub(crate) mod tests {
         }
     }
 
+    /// Group 1 on engines 1, 2 and 3, recorded, and a change that puts 4 in
+    /// place of 3.
+    fn three_to_change() -> (Mover<FakeCluster, MemCoord>, GroupMembers, Admin) {
+        let m = Mover { cluster: fake(), map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        record_groups(&m, &view_for(&m.cluster));
+        let members = GroupMembers { voters: vec![NodeId(1), NodeId(2), NodeId(4)], learners: vec![], restored: None };
+        let change = Admin::ChangeMembers { group: dc1(1), voters: members.voters.clone(), learners: vec![] };
+        (m, members, change)
+    }
+
     #[tokio::test]
     async fn change_members_raft_first_then_etcd_and_says_when_they_differ() {
-        let mut c = fake();
-        c.voters.insert(dc1(1), vec![NodeId(1), NodeId(2), NodeId(3)]);
-        let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let members = GroupMembers { voters: vec![NodeId(1), NodeId(2), NodeId(4)], learners: vec![], restored: None };
+        let (m, members, change) = three_to_change();
         m.map.set_down(true);
-        let e = change_members(&m, dc1(1), &members, deadline).await.unwrap_err();
-        assert!(e.starts_with("ALARM") && e.contains("run the same change again"), "{e}");
-        let change = Admin::ChangeMembers { group: dc1(1), voters: members.voters.clone(), learners: vec![] };
-        assert_eq!(m.cluster.steps(), vec![Admin::JoinGroup { group: dc1(1) }, change.clone()], "only node 4 joins");
-        // Run again: done, and etcd follows.
+        assert!(change_members(&m, dc1(1), &members, deadline_in(1)).await.is_err());
+        assert_eq!(m.cluster.steps(), vec![], "nothing without etcd");
         m.map.set_down(false);
-        change_members(&m, dc1(1), &members, deadline).await.unwrap();
+        m.map.fail_next_cas(1);
+        let e = change_members(&m, dc1(1), &members, deadline_in(1)).await.unwrap_err();
+        assert!(e.starts_with("ALARM") && e.contains("run the same change again"), "{e}");
+        assert_eq!(m.cluster.steps(), vec![Admin::JoinGroup { group: dc1(1) }, change], "only node 4 joins");
+        // Run again: done, and etcd follows.
+        change_members(&m, dc1(1), &members, deadline_in(1)).await.unwrap();
         assert_eq!(m.map.get(&m.keys.group_key(dc1(1))).await.unwrap(), Some(group_value(&members)));
+    }
+
+    /// A planner records what it finds out from the leader, which may be this
+    /// change. A record of other members is not replaced: they came later.
+    #[tokio::test]
+    async fn change_members_keeps_a_record_that_came_meanwhile() {
+        let key = EtcdKeys::default().group_key(dc1(1));
+        let (m, members, _) = three_to_change();
+        m.map.race_next_cas(&key, "voters=4,2,1;learners=");
+        assert_eq!(change_members(&m, dc1(1), &members, deadline_in(1)).await, Ok(()));
+        let (m, members, _) = three_to_change();
+        m.map.race_next_cas(&key, "voters=1,2;learners=");
+        let e = change_members(&m, dc1(1), &members, deadline_in(1)).await.unwrap_err();
+        assert!(e.contains("changed by somebody else"), "{e}");
+        assert_eq!(m.map.get(&key).await.unwrap().as_deref(), Some("voters=1,2;learners="));
+    }
+
+    #[tokio::test]
+    async fn change_members_of_a_group_that_does_not_exist_starts_nothing() {
+        let (m, members, _) = three_to_change();
+        let e = change_members(&m, dc1(9), &members, deadline_in(1)).await.unwrap_err();
+        assert!(e.contains("does not exist"), "{e}");
+        assert_eq!(m.cluster.steps(), vec![]);
+        assert_eq!(m.map.get(&m.keys.group_key(dc1(9))).await.unwrap(), None);
+    }
+
+    /// The vshard went elsewhere since the round began: an operator wanted it
+    /// there.
+    #[tokio::test]
+    async fn a_vshard_that_was_moved_meanwhile_is_left_where_it_is() {
+        const V: VShardId = VShardId(1);
+        let mut c = fake();
+        for g in 2..=3 {
+            c.voters.insert(dc1(g), vec![NodeId(1), NodeId(2), NodeId(3)]);
+            lock(&c.leader).insert(dc1(g), NodeId(1));
+        }
+        let view = view_for(&c);
+        let (_tx, rx) = watch::channel(Arc::new(view.clone()));
+        let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        record_groups(&m, &view);
+        put_map(&m, &[(1, 3, 2), (2, 1, 1)]).await;
+        let d = Driver::new(m, rx, NodeId(7), cfg());
+        let from = dc1(1);
+        for decision in [Decision::Move { vshard: V, from, to: dc1(2) }, Decision::Dedicate { vshard: V, from }, Decision::Split { vshard: V, from }] {
+            let e = d.execute(&decision, &view).await.unwrap_err();
+            assert!(e.contains("changed groups meanwhile"), "{e}");
+        }
+        assert_eq!(d.mover.cluster.steps(), vec![]);
+        assert_eq!(d.mover.read_map(V).await, Ok(Some((dc1(3), MapEpoch(2)))));
+    }
+
+    /// A round lasts as long as its moves: an operator may have changed a
+    /// group's members since it began. Its replica then waits for the next
+    /// round, which knows them.
+    #[tokio::test]
+    async fn a_replica_change_does_not_undo_a_later_change_of_the_members() {
+        let mut view = view_for(&fake());
+        view.peers.insert(NodeId(11), "r1:1".into());
+        let (_tx, rx) = watch::channel(Arc::new(view.clone()));
+        let m = Mover { cluster: fake(), map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        record_groups(&m, &view);
+        let mut d = Driver::new(m, rx, NodeId(7), cfg());
+        let key = d.mover.keys.group_key(dc1(1));
+        let changed = |d: &Driver<FakeCluster, MemCoord>| d.mover.cluster.steps().iter().any(|s| matches!(s, Admin::ChangeMembers { .. }));
+        d.mover.map.put(&key, "voters=1,2,4;learners=").await.unwrap();
+        d.mover.cluster.voters.insert(dc1(1), vec![NodeId(1), NodeId(2), NodeId(4)]);
+        for add in [true, false] {
+            let e = d.execute(&Decision::Replica { group: dc1(1), node: NodeId(11), add }, &view).await.unwrap_err();
+            assert!(e.contains("changed meanwhile"), "{e}");
+            assert!(!changed(&d));
+        }
+        assert_eq!(d.mover.map.get(&key).await.unwrap().as_deref(), Some("voters=1,2,4;learners="));
+        // Decided from the members it has now, it is done.
+        view.groups.insert(dc1(1), GroupMembers { voters: vec![NodeId(1), NodeId(2), NodeId(4)], learners: vec![], restored: None });
+        d.execute(&Decision::Replica { group: dc1(1), node: NodeId(11), add: true }, &view).await.unwrap();
+        assert!(changed(&d));
+        assert_eq!(d.mover.map.get(&key).await.unwrap().as_deref(), Some("voters=1,2,4;learners=11"));
     }
 
     #[tokio::test]
