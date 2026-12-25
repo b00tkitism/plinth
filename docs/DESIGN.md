@@ -1262,7 +1262,9 @@ rules hold for that list:
   as the next is a whole one.
 - **The leader's helper** takes the newest list at its next GC pass, removes the
   local files that are not on it, each once every store holds it, and then
-  writes the list to S3 (`runs/<group>/kept`).
+  writes the list to S3 (`runs/<group>/kept`). It writes the dead list and the
+  warm floor again with it, so that no member waits longer for one that a store
+  lost or damaged.
 - **Every member's helper**, the leader's too, reads it from there after a start
   and once an hour. It fetches the files on it that are not here (not one on
   the dead list, which died since), and members that do not lead remove those

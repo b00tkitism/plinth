@@ -54,6 +54,9 @@ pub async fn upload<S: ObjectStore>(store: &S, data_dir: &str, job: &UploadJob, 
 pub enum PutRule {
     /// Written, or replaced if it differs (GC's floor and dead lists).
     Replace,
+    /// Written whatever is there: the metadata of a damaged object still
+    /// match.
+    Rewrite,
     /// Created once: an existing object must be identical, else nothing is
     /// written and the upload fails with an alarm. Snapshots, bases and
     /// exports (named by their contents).
@@ -194,9 +197,10 @@ pub(crate) enum Put {
 }
 
 pub(crate) async fn put_and_verify<S: ObjectStore>(store: &S, key: &str, path: &Path, len: u64, crc: u32, rule: PutRule) -> Result<Put, StoreError> {
-    let create_only = rule != PutRule::Replace;
+    let create_only = matches!(rule, PutRule::CreateOnly | PutRule::Segment);
+    let there = if rule == PutRule::Rewrite { None } else { store.head(key).await? };
     // Already there from an earlier attempt or helper run: nothing to send.
-    match store.head(key).await? {
+    match there {
         Some(m) if verifies(Some(m), len, crc) => return Ok(Put::Done),
         Some(m) if create_only => return Ok(Put::Differs(m)),
         _ => {}
@@ -1936,12 +1940,12 @@ async fn read_dead<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId) ->
 
 /// Put a small object once, over one with other contents (no retry loop:
 /// the caller's next pass tries again), through a temp file.
-async fn put_small<S: ObjectStore>(store: &S, data_dir: &str, key: &str, bytes: &[u8]) -> Result<(), String> {
+async fn put_small<S: ObjectStore>(store: &S, data_dir: &str, key: &str, bytes: &[u8], rule: PutRule) -> Result<(), String> {
     let tmp = tmp_path(data_dir, key);
     let result = async {
         tokio::fs::write(&tmp, bytes).await.map_err(|e| format!("write {key}: {e}"))?;
         let crc = crc32c::crc32c(bytes);
-        match put_and_verify(store, key, &tmp, bytes.len() as u64, crc, PutRule::Replace).await.map_err(|e| format!("{key}: {e}"))? {
+        match put_and_verify(store, key, &tmp, bytes.len() as u64, crc, rule).await.map_err(|e| format!("{key}: {e}"))? {
             Put::Done => Ok(()),
             Put::Differs(_) | Put::NotVisible => Err(format!("{key} not visible after the put")),
         }
@@ -2084,16 +2088,24 @@ impl Collector {
     }
 
     /// Remove the block files of `group` that are not in `keep`, each once
-    /// every store holds it, and give the keepers the list. What fails waits
-    /// for the next one. Returns how many local files were removed.
+    /// every store holds it, and give the keepers the list. What else they
+    /// read is written again with it, as a store may have lost or damaged it.
+    /// What fails waits for the next one. Returns how many local files were
+    /// removed.
     async fn drop_unkept<S: ObjectStore>(&mut self, stores: &[Arc<S>], data_dir: &str, group: GroupId, keep: &KeptBlocks) -> Result<usize, String> {
         let before = self.changed.len();
         for id in split_blocks(data_dir, group, keep).1 {
             drop_block(stores.iter().map(Arc::as_ref), data_dir, &id, &mut self.changed).await;
         }
-        let bytes = keep.encode();
+        let mut objects = vec![(kept_blocks_key(group), keep.encode())];
+        if let Some(c) = self.groups.get(&group) {
+            objects.extend(c.list.iter().map(|list| (dead_list_key(group), list.clone())));
+            objects.extend(c.floor.iter().map(|floor| (floor_key(group), floor.clone())));
+        }
         for store in stores {
-            put_small(store.as_ref(), data_dir, &kept_blocks_key(group), &bytes).await?;
+            for (key, bytes) in &objects {
+                put_small(store.as_ref(), data_dir, key, bytes, PutRule::Rewrite).await?;
+            }
         }
         Ok(self.changed.len() - before)
     }
@@ -2108,7 +2120,7 @@ impl Collector {
         let floor = Floor::for_keepers(s).encode();
         if let Some(bytes) = floor.filter(|b| c.floor.as_ref() != Some(b)) {
             for store in stores {
-                put_small(store.as_ref(), data_dir, &floor_key(s.group), &bytes).await?;
+                put_small(store.as_ref(), data_dir, &floor_key(s.group), &bytes, PutRule::Replace).await?;
             }
             c.floor = Some(bytes);
         }
@@ -2144,7 +2156,7 @@ impl Collector {
         }
         if c.list.as_ref() != Some(&bytes) {
             for store in stores {
-                put_small(store.as_ref(), data_dir, &dead_list_key(group), &bytes).await?;
+                put_small(store.as_ref(), data_dir, &dead_list_key(group), &bytes, PutRule::Replace).await?;
             }
             c.list = Some(bytes);
         }
@@ -4457,7 +4469,7 @@ mod tests {
         let s = MemStore::new(DcId(1));
         let status = |g, role| GroupStatus { group: GroupId(g), role, ..keeper_status().remove(0) };
         let leader = GroupStatus { warm_floor: Some(LogIndex(30)), keep_warm: vec![LogIndex(20)], ..status(1, Role::Leader) };
-        put_small(&s, &data, &floor_key(GroupId(2)), b"all").await.unwrap();
+        put_small(&s, &data, &floor_key(GroupId(2)), b"all", PutRule::Replace).await.unwrap();
         let rules = warm_rules(&s, &data, &[leader, status(2, Role::Keeper), status(3, Role::Learner)]).await;
         assert_eq!(rules[&GroupId(1)], WarmRule { floor: Floor::Below(LogIndex(30)), keep: BTreeSet::from([LogIndex(20)]) });
         assert_eq!(rules[&GroupId(2)], WarmRule { floor: Floor::All, keep: BTreeSet::new() });
@@ -4466,7 +4478,7 @@ mod tests {
         *lock(&s.fail_gets) = 1;
         assert!(read_floor(&s, &data, GroupId(2)).await.unwrap_err().contains("injected"));
         *lock(&s.corrupt_next) = true;
-        put_small(&s, &data, &floor_key(GroupId(4)), b"5").await.unwrap();
+        put_small(&s, &data, &floor_key(GroupId(4)), b"5", PutRule::Replace).await.unwrap();
         assert!(read_floor(&s, &data, GroupId(4)).await.unwrap_err().contains("CRC"));
         assert_eq!(warm_rules(&s, &data, &[status(4, Role::Keeper)]).await[&GroupId(4)], WarmRule::default());
         assert_eq!(tmp_files(&data), 0);
@@ -4858,10 +4870,10 @@ mod tests {
         assert!(remove_local(&data, "../x").await.is_err());
         let s = MemStore::new(DcId(1));
         *lock(&s.fail_puts) = 1;
-        assert!(put_small(&s, &data, "n", b"").await.unwrap_err().contains("injected"));
+        assert!(put_small(&s, &data, "n", b"", PutRule::Replace).await.unwrap_err().contains("injected"));
         assert_eq!(get_small(&s, &data, "n").await, Ok(None));
         for bytes in [&b"one"[..], b"other"] {
-            put_small(&s, &data, "n", bytes).await.unwrap();
+            put_small(&s, &data, "n", bytes, PutRule::Replace).await.unwrap();
             assert_eq!(get_small(&s, &data, "n").await, Ok(Some(bytes.to_vec())), "written over");
         }
         s.damage("n");
@@ -5250,6 +5262,35 @@ mod tests {
         s.insert(&kept_blocks_key(GroupId(1)), kept(6, &[&id]).encode());
         assert_eq!(Keeper::new(HOUR).sync(&*s, &data, &keeper_status()).await, Ok(1));
         assert!(held());
+    }
+
+    /// What the members read of a group stays readable, also if it takes no
+    /// writes: a store that lost or damaged it gets it again with the next
+    /// list of files to keep.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_keepers_read_is_written_again_with_every_list() {
+        let (_d, data) = data("rewritten").await;
+        let (stores, lists) = ([Arc::new(MemStore::new(DcId(1)))], KeptLists::default());
+        let s = &stores[0];
+        let [dead, live] = stored_blocks(s, [5, 6]);
+        let statuses = [GroupStatus { warm_floor: Some(LogIndex(20)), ..leader_with_dead(&[&dead]) }];
+        let mut c = Collector::new(lists.clone());
+        let mut pass = async |list: Option<KeptBlocks>| {
+            lock(&lists).extend(list.map(|list| (GroupId(1), list)));
+            assert_eq!(c.pass(&stores, &data, &statuses).await, Ok(0));
+        };
+        let keys = [kept_blocks_key, dead_list_key, floor_key].map(|key| key(GroupId(1)));
+        let list = || Some(kept(9, &[&live]));
+        pass(list()).await;
+        let written = keys.clone().map(|key| s.get(&key).unwrap());
+        for hurt in [MemStore::damage, MemStore::remove] {
+            keys.iter().for_each(|key| hurt(s, key));
+            pass(None).await;
+            pass(list()).await;
+            for (key, bytes) in keys.iter().zip(&written) {
+                assert_eq!(get_small(&**s, &data, key).await, Ok(Some(bytes.clone())), "{key}");
+            }
+        }
     }
 
     /// S3 is away for longer than the state lists a dead file. Afterwards it
