@@ -438,6 +438,13 @@ pub struct Behind(BTreeMap<(GroupId, NodeId), (LogIndex, u64)>);
 impl Behind {
     /// What the members say at `now_ms`.
     pub fn look(&mut self, told: &Told<'_>, now_ms: u64) {
+        self.look_at(told, &BTreeSet::new(), now_ms);
+    }
+
+    /// What the members say at `now_ms`, with the engines that `answered` (one
+    /// that answered without the group has no member of it, and gets no further
+    /// if its start keeps failing).
+    pub fn look_at(&mut self, told: &Told<'_>, answered: &BTreeSet<NodeId>, now_ms: u64) {
         let before = std::mem::take(&mut self.0);
         for (group, members) in told {
             // One that left the group may still have its files, and say so.
@@ -450,9 +457,10 @@ impl Behind {
                 }
                 // An engine that ends at every write is away now, and then reads
                 // its log: neither is a move. One that told nothing since it
-                // was not behind is only silent.
+                // was not behind is only silent, unless it answered without the group.
                 let same = before.get(&at).copied().filter(|(highest, _)| tells <= Some(*highest));
-                self.0.extend(same.or(tells.map(|c| (c, now_ms))).map(|since| (at, since)));
+                let absent = answered.contains(node).then_some(LogIndex(0));
+                self.0.extend(same.or(tells.or(absent).map(|c| (c, now_ms))).map(|since| (at, since)));
             }
         }
     }
@@ -622,7 +630,7 @@ pub fn plan(c: &Copies, even: bool) -> CopyPlan {
 
     let due = due(c, &place, ready().map(|(group, g, _)| (group, g, leaving(g))));
     for Due { group, view: g, out: voter, keep, refused } in &due {
-        if let Some(v) = voter.filter(|v| g.absent.contains(v) && !c.is_drained(*v)) {
+        if let Some(v) = voter.filter(|v| g.absent.contains(v) && !c.is_drained(*v) && !g.stuck.contains(v)) {
             // Never started, or not there any more.
             out.steps.push(CopyStep::Add { group: *group, node: v });
             continue;

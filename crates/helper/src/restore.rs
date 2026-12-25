@@ -328,10 +328,10 @@ pub async fn restore<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterVi
         rec.end.map_or(0, |(index, _)| index.0),
         if unserved.is_empty() { String::new() } else { format!("; vshards not in that state, left unserved: {unserved:?}") }
     );
-    rec.done = true;
+    let next = RestoreRecord { done: true, ..rec.clone() };
     // Etcd may have that, though its answer is lost: then nobody comes back here
     // to say this.
-    put_record(mover, from, &rec).await.map_err(|e| format!("{alarm}; etcd did not confirm that this is done: {e}"))?;
+    cas_record(mover, from, &rec, &next).await.map_err(|e| format!("{alarm}; etcd did not confirm that this is done: {e}"))?;
     Ok(alarm)
 }
 
@@ -353,8 +353,9 @@ async fn base<C: Cluster, K: Coord>(mover: &Mover<C, K>, from: GroupId, rec: &mu
             break asked.map_err(|e| format!("engine {}: {e}", rec.node.0))?;
         }
     };
-    rec.end = Some(end);
-    put_record(mover, from, rec).await?;
+    let next = RestoreRecord { end: Some(end), ..rec.clone() };
+    cas_record(mover, from, rec, &next).await?;
+    *rec = next;
     Ok(end)
 }
 
@@ -455,13 +456,14 @@ async fn claim<C: Cluster, K: Coord>(
         check_rescue(mover, view, from, lost, node).await?;
     }
     let pick = |refused: &Refused| lost.on.map_or_else(|| place(view, refused), Ok);
-    if let Some(mut rec) = old.clone().filter(|r| r.end.is_none()) {
+    if let Some(before) = old.as_ref().filter(|r| r.end.is_none()) {
+        let mut rec = before.clone();
         rec.at_ms = now_ms;
         rec.gone = lost.gone.clone();
         if lost.on.is_some() || !view.helpers.contains_key(&rec.node) || refused.to_restore(rec.node) {
             rec.node = pick(refused)?;
         }
-        put_record(mover, from, &rec).await?;
+        cas_record(mover, from, before, &rec).await?;
         return Ok(rec);
     }
     // A new claim, replacing `old` if that stored a base. A release the
@@ -561,8 +563,12 @@ async fn read_record<K: Coord>(etcd: &K, keys: &EtcdKeys, from: GroupId) -> Resu
     }
 }
 
-async fn put_record<C: Cluster, K: Coord>(mover: &Mover<C, K>, from: GroupId, rec: &RestoreRecord) -> Result<(), String> {
-    mover.map.put(&mover.keys.restore_key(from), &restore_value(rec)).await.map_err(|e| e.to_string())
+async fn cas_record<C: Cluster, K: Coord>(mover: &Mover<C, K>, from: GroupId, before: &RestoreRecord, after: &RestoreRecord) -> Result<(), String> {
+    let key = mover.keys.restore_key(from);
+    match mover.map.cas(&key, Some(&restore_value(before)), &restore_value(after)).await.map_err(|e| e.to_string())? {
+        true => Ok(()),
+        false => Err(format!("the restore record of group {} changed meanwhile", from.0)),
+    }
 }
 
 /// Set group `g`'s record to `new` if `before` accepts it now, and the keys
