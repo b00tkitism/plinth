@@ -1,14 +1,21 @@
 //! Tiny test stand-ins for an engine's types, so the shell's tests run
 //! without the engine.
 
+use plinth_core::cmd::{CoreCmd, CoreCmdRef, DeliveryAck, DeliverySpan, IndexMerge, LogCmd};
 use plinth_core::cold::FileId;
-use plinth_core::engine::Item;
-use plinth_core::{Key, GroupId};
+use plinth_core::config::Tune;
+use plinth_core::engine::{CoreAnswer, CoreReply, Cost, Engine, Item, ReplyClass, Route};
+use plinth_core::request::{ClientRequest, CoreRequest, CoreRequestRef};
+use plinth_core::{DcId, Key, GroupId, LogIndex, LogTime, StreamSeq};
 use plinth_wire::DecodeError;
 
-use crate::cache::Evict;
+use crate::cache::{Evict, SnapFileId};
 use crate::codec::{put_len, put_u32, put_u64, Dec, ItemCodec};
-use crate::store::{BKey, Unit, UnitStatus};
+use crate::core_apply::Ctx;
+use crate::hooks::{ShellEngine, SideTag};
+use crate::store::{BKey, Unit, UnitStatus, Units};
+use crate::warm::SegmentWriter;
+use crate::{Effects, Shell, State};
 
 /// A tiny item: a number, with no heap.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,4 +136,160 @@ impl<const M: u8> Unit for TinyOf<M> {
     fn cold_refs(&self, home: GroupId, mut f: impl FnMut(FileId, u64)) {
         self.files.iter().filter(|(file, _)| file.group == home).for_each(|(file, n)| f(*file, *n));
     }
+}
+
+/// Minimal client request for `TinyEngine`.
+pub(crate) struct TinyReq;
+
+impl From<CoreRequest> for TinyReq {
+    fn from(_: CoreRequest) -> Self {
+        Self
+    }
+}
+
+impl ClientRequest for TinyReq {
+    fn core(&self) -> Option<CoreRequestRef<'_>> {
+        None
+    }
+}
+
+/// Minimal log command for `TinyEngine`.
+pub(crate) enum TinyCmd {
+    Core(CoreCmd),
+    Other,
+}
+
+impl From<CoreCmd> for TinyCmd {
+    fn from(c: CoreCmd) -> Self {
+        Self::Core(c)
+    }
+}
+
+impl From<DeliveryAck<Note>> for TinyCmd {
+    fn from(_: DeliveryAck<Note>) -> Self {
+        Self::Other
+    }
+}
+
+impl From<IndexMerge> for TinyCmd {
+    fn from(_: IndexMerge) -> Self {
+        Self::Other
+    }
+}
+
+impl LogCmd for TinyCmd {
+    fn core(&self) -> Option<CoreCmdRef<'_>> {
+        match self {
+            Self::Core(c) => Some(c.by_ref()),
+            Self::Other => None,
+        }
+    }
+    fn in_change_stream(&self) -> bool {
+        false
+    }
+    fn delivery(&self) -> Option<DeliverySpan> {
+        None
+    }
+    fn set_delivery_acked(&mut self, _: StreamSeq) {}
+}
+
+/// Minimal `ShellEngine` over `TinyOf<M>` for testing `Shell` and `State`
+/// without a full engine crate.
+pub(crate) struct TinyEngine<const M: u8>;
+
+impl<const M: u8> Engine for TinyEngine<M> {
+    const NAME: &'static str = "tiny";
+    type Request = TinyReq;
+    type Reply = CoreReply;
+    type Cmd = TinyCmd;
+    type Item = Note;
+    type CacheEvent = ();
+    type Push = ();
+    fn route(_: &Self::Request) -> Route {
+        Route::Invalid("tiny")
+    }
+    fn cost(_: &Self::Request) -> Cost {
+        Cost { write: false }
+    }
+    fn reply_class(r: &Self::Reply) -> ReplyClass {
+        if r.is_ok() { ReplyClass::Ok } else { ReplyClass::Err }
+    }
+    fn kind_name(_: u8) -> Option<&'static str> {
+        None
+    }
+}
+
+impl<const M: u8> ItemCodec for TinyEngine<M> {
+    type Item = Note;
+    const MIN_BYTES: usize = Notes::MIN_BYTES;
+    fn put(item: &Note, out: &mut Vec<u8>) {
+        Notes::put(item, out);
+    }
+    fn get(d: &mut Dec<'_>) -> Result<Note, DecodeError> {
+        Notes::get(d)
+    }
+}
+
+impl<const M: u8> ShellEngine for TinyEngine<M> {
+    type Unit = TinyOf<M>;
+    const BLOCK_WINDOWS_MS: (u64, u64) = (0, 0);
+    fn new(_: GroupId, _: DcId, _: &Tune) -> Self {
+        Self
+    }
+    fn new_units(home: GroupId, _: &Tune) -> Units<Self::Unit> {
+        Units::new(home, TinyMarks::default())
+    }
+    fn core_reply(r: CoreReply) -> Self::Reply {
+        r
+    }
+    fn core_answer(_: CoreAnswer<Self::Cmd>) -> Self::Reply {
+        Ok(())
+    }
+    fn count_load(&mut self, _: &mut Shell<Self>, _: &Self::Cmd) {}
+    fn apply_cmd(&mut self, _: &mut Shell<Self>, _: Ctx, _: &Self::Cmd, _: &mut Effects<Self>) -> Self::Reply {
+        Ok(())
+    }
+    fn slice_pending(&self, _: &Shell<Self>) -> (bool, usize) {
+        (false, 0)
+    }
+    fn slice_timers_due(&self, _: &Shell<Self>, _: LogTime) -> bool {
+        false
+    }
+    fn slice_units(&mut self, _: &mut Shell<Self>, _: LogTime, _: &mut SegmentWriter, _: bool) -> bool {
+        false
+    }
+    fn slice_after(&mut self, _: &mut Shell<Self>, _: LogTime) {}
+    fn side_tag(_: u8) -> Option<SideTag> {
+        None
+    }
+    fn side_header(_: &mut Dec<'_>) -> Result<(GroupId, LogIndex), DecodeError> {
+        Err(DecodeError::Invalid("none"))
+    }
+    fn side_restore(&mut self, _: &mut Shell<Self>, _: u8, _: &mut Dec<'_>) -> Result<(), DecodeError> {
+        Ok(())
+    }
+    fn side_end(_: &mut Dec<'_>) -> Result<(LogIndex, u64), DecodeError> {
+        Err(DecodeError::Invalid("none"))
+    }
+    fn side_drop(&mut self) {}
+    fn restored(&mut self, _: &mut Shell<Self>) {}
+    fn unit_imported(&mut self, _: BKey, _: &Self::Unit) {}
+    fn unit_replaced(&mut self, _: BKey, _: &Self::Unit) {}
+    fn units_removed(&mut self, _: impl Fn(BKey) -> bool) {}
+}
+
+/// Write a snapshot of `state`'s units into the cache index so clean active
+/// units can be evicted from RAM.
+pub(crate) fn snapshot_units<const M: u8>(state: &mut State<TinyEngine<M>>, index: u64) {
+    let u = &mut state.sh.units;
+    let whole = u.snapshot_since() == LogIndex(0);
+    u.snapshot_start(LogIndex(index));
+    u.file_writing(SnapFileId { index: LogIndex(index), base: false }, whole);
+    let mut off = 0u64;
+    while let Some((k, p)) = u.snapshot_take_keyed() {
+        u.file_note(k, off);
+        off += p.len() as u64 + 8;
+    }
+    u.file_note_end(off);
+    u.snapshot_done(LogIndex(index));
 }

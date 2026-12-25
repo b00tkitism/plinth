@@ -1165,4 +1165,42 @@ mod tests {
         o.streams.encode::<Notes>(&mut out);
         assert_eq!(Streams::decode::<Notes>(&mut Dec::new(&out)).unwrap(), o.streams, "a valid list");
     }
+
+    /// Restores of a double-restored group (2 -> 3 -> 4) learned out of
+    /// order (`3 -> 4` before `2 -> 3`) and a stale retarget (`2 -> 3`
+    /// after `2 -> 4`) both leave every stream, pending position and new
+    /// entry pointing to the live group 4, never the dead group 3.
+    #[test]
+    fn out_of_order_and_stale_retargets_keep_the_newest_group() {
+        let me = (DcId(1), GroupId(1));
+        let to = KeyAt { key: Key::new(0, 7), dc: DcId(1) };
+        let stream = |g| stream_key(me, DcId(1), GroupId(g));
+        let from = |g| StreamKey { src_dc: DcId(1), src_group: GroupId(g), dst_dc: DcId(1), dst_group: GroupId(1) };
+
+        // Part A: 3 -> 4 applies before 2 -> 3 while an outbox stream to 2 is live.
+        let mut o = Outbox::<Note>::new(me);
+        let mut new = Vec::new();
+        o.enqueue(Key::new(0, 1), to, Some(GroupId(2)), Note(1), &mut new);
+        let mut moved = Vec::new();
+        o.retarget(GroupId(3), GroupId(4), 0, &mut moved).unwrap();
+        o.retarget(GroupId(2), GroupId(3), 0, &mut moved).unwrap();
+        assert_eq!(moved, vec![(stream(4), StreamSeq(1))]);
+        assert!(o.streams.out.contains_key(&stream(4)) && !o.streams.out.contains_key(&stream(3)));
+        new.clear();
+        o.enqueue(Key::new(0, 1), to, Some(GroupId(2)), Note(2), &mut new);
+        assert_eq!(new, vec![(stream(4), StreamSeq(2))]);
+        assert_eq!([2, 3, 4].map(|g| o.takes(&from(g)).is_ok()), [false, false, true]);
+        assert!(o.retarget(GroupId(4), GroupId(3), 0, &mut Vec::new()).is_err(), "resolved self-retarget is refused");
+
+        // Part B: 2 -> 4 applies directly, then a stale 2 -> 3 arrives.
+        let mut o2 = Outbox::<Note>::new(me);
+        let mut new2 = Vec::new();
+        o2.enqueue(Key::new(0, 1), to, Some(GroupId(2)), Note(1), &mut new2);
+        o2.retarget(GroupId(2), GroupId(4), 0, &mut Vec::new()).unwrap();
+        o2.retarget(GroupId(2), GroupId(3), 0, &mut Vec::new()).unwrap();
+        new2.clear();
+        o2.enqueue(Key::new(0, 1), to, Some(GroupId(2)), Note(2), &mut new2);
+        assert_eq!(new2, vec![(stream(4), StreamSeq(2))]);
+        assert_eq!(o2.streams.out.len(), 1);
+    }
 }

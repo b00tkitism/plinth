@@ -133,3 +133,73 @@ impl<E: ShellEngine> Shell<E> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::streams::{Mark, VShard};
+    use crate::tiny::{snapshot_units, TinyEngine};
+    use crate::State;
+    use plinth_core::config::Tune;
+    use plinth_core::StreamKey;
+
+    /// `prune_streams` must not call `Units::get` on evicted keys: two
+    /// replicas with different eviction state must keep identical `marks`
+    /// and record zero `cache_violations`, while preserving blocks of
+    /// active/importing keys and pruning old blocks of departed keys.
+    #[test]
+    fn prune_streams_is_deterministic_and_does_not_touch_evicted_keys() {
+        fn run<const M: u8>() {
+            let k_active = Key::new(0, 7);
+            let v = k_active.vshard();
+            let same: Vec<Key> = (8..).map(|id| Key::new(0, id)).filter(|k| k.vshard() == v).take(3).collect();
+            let (k_frozen, k_importing, k_left) = (same[0], same[1], same[2]);
+            let s_in = StreamKey { src_dc: DcId(2), src_group: GroupId(2), dst_dc: DcId(1), dst_group: GroupId(1) };
+
+            let setup = || {
+                let mut r = State::<TinyEngine<M>>::new(GroupId(1), DcId(1), &Tune::default());
+                r.sh.units.set_strict(true);
+                r.sh.units.set_cache_budget(1);
+                let mut vs = VShard::new(UnitStatus::Active, 1);
+                vs.away.insert(k_importing, DcId(2));
+                vs.away.insert(k_left, DcId(2));
+                r.sh.vshards.insert(v, vs);
+                r.sh.units.edit(bkey(k_active), |u| u.n = 5);
+                r.sh.units.edit(bkey(k_frozen), |u| {
+                    u.n = 6;
+                    u.set_status(UnitStatus::Frozen);
+                });
+                r.sh.units.edit(bkey(k_importing), |u| {
+                    u.n = 7;
+                    u.set_status(UnitStatus::Inactive);
+                });
+                snapshot_units(&mut r, 10);
+                r.sh.outbox.streams.marks.insert(MoveUnit::Key(k_active), Mark { epoch: 1, at: Vec::new() });
+                r.sh.outbox.streams.marks.insert(MoveUnit::Key(k_frozen), Mark { epoch: 2, at: Vec::new() });
+                r.sh.outbox.streams.block(s_in, k_active, LogTime(1));
+                r.sh.outbox.streams.block(s_in, k_importing, LogTime(1));
+                r.sh.outbox.streams.block(s_in, k_left, LogTime(1));
+                r.sh.time = LogTime(8 * 86_400_000);
+                r
+            };
+
+            let mut r1 = setup();
+            let mut r2 = setup();
+            r1.evict_all_clean();
+            assert!(r1.sh.units.out_of_ram(bkey(k_active)), "mode {M}: evicted on replica 1");
+
+            r1.sh.prune_streams();
+            r2.sh.prune_streams();
+
+            assert_eq!(r1.sh.units.cache_violations(), 0, "mode {M}: prune_streams must not touch evicted keys");
+            assert_eq!(r1.sh.outbox.streams.marks, r2.sh.outbox.streams.marks, "mode {M}: marks must match across replicas");
+            assert!(!r1.sh.outbox.streams.marks.contains_key(&MoveUnit::Key(k_active)), "mode {M}: active unit mark is dropped");
+            assert!(r1.sh.outbox.streams.marks.contains_key(&MoveUnit::Key(k_frozen)), "mode {M}: frozen unit mark stays");
+            assert!(r1.sh.outbox.streams.is_blocked(&s_in, k_active), "mode {M}: active key stays blocked");
+            assert!(r1.sh.outbox.streams.is_blocked(&s_in, k_importing), "mode {M}: importing key stays blocked");
+            assert!(!r1.sh.outbox.streams.is_blocked(&s_in, k_left), "mode {M}: departed key block is pruned");
+        }
+        run::<1>();
+        run::<2>();
+    }
+}

@@ -1003,7 +1003,9 @@ impl<E: ShellEngine> State<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tiny::Tiny;
+    use crate::tiny::{snapshot_units, Tiny, TinyCmd, TinyEngine};
+    use plinth_core::cmd::CoreCmd;
+    use plinth_core::config::Tune;
     use plinth_core::LogIndex;
 
     /// A key export of `key` holding `unit`, as `export_begin_impl` frames it.
@@ -1033,5 +1035,49 @@ mod tests {
         // Without its end record, or as another unit's: refused.
         assert_eq!(export_units::<Tiny>(MoveUnit::Key(key), &key_export(key, &unit, true)), Err(DecodeError::Truncated));
         assert!(export_units::<Tiny>(MoveUnit::Key(Key::new(0, 5)), &key_export(key, &unit, false)).is_err());
+    }
+
+    /// `imported`, `import_needs` and `import_allowed` run before key loads
+    /// and must not count cache violations when a key is evicted from RAM,
+    /// while still recognizing resident inactive imports and refusing
+    /// resident non-blank keys.
+    #[test]
+    fn import_checks_do_not_violate_cache_for_evicted_keys() {
+        fn run<const M: u8>() {
+            let k_evicted = Key::new(0, 7);
+            let v = k_evicted.vshard();
+            let same: Vec<Key> = (8..).map(|id| Key::new(0, id)).filter(|k| k.vshard() == v).take(2).collect();
+            let (k_ram, k_inactive) = (same[0], same[1]);
+
+            let mut state = State::<TinyEngine<M>>::new(GroupId(1), DcId(1), &Tune::default());
+            state.sh.units.set_strict(true);
+            state.sh.units.set_cache_budget(1);
+            state.sh.vshards.insert(v, VShard::new(UnitStatus::Active, 1));
+            state.sh.units.edit(bkey(k_evicted), |u| u.n = 42);
+            snapshot_units(&mut state, 10);
+            state.evict_all_clean();
+            assert!(state.sh.units.out_of_ram(bkey(k_evicted)), "mode {M}: evicted");
+
+            state.sh.units.edit(bkey(k_ram), |u| u.n = 7);
+            state.sh.units.edit(bkey(k_inactive), |u| {
+                u.n = 9;
+                u.set_status(UnitStatus::Inactive);
+            });
+            let obj = ObjectRef { key: "exp".into(), len: 10, crc: 1 };
+            state.sh.outbox.streams.held.insert(
+                HeldKey::Src(MoveUnit::Key(k_inactive)),
+                Held { from: Some(GroupId(2)), object: Some((obj.crc, obj.len)), ..Held::default() },
+            );
+
+            assert!(!state.imported(MoveUnit::Key(k_evicted), &obj, false), "mode {M}");
+            let cmd = TinyCmd::from(CoreCmd::Move(MoveCmd::Import { unit: MoveUnit::Key(k_evicted), object: obj.clone() }));
+            assert_eq!(state.import_needs(&[cmd]).len(), 1, "mode {M}");
+            let _ = state.import_allowed(MoveUnit::Key(k_evicted));
+            assert_eq!(state.sh.units.cache_violations(), 0, "mode {M}: evicted key must not violate cache");
+            assert!(state.import_allowed(MoveUnit::Key(k_ram)).is_err(), "mode {M}: resident non-blank key is refused");
+            assert!(state.imported(MoveUnit::Key(k_inactive), &obj, false), "mode {M}: resident inactive import is recognized");
+        }
+        run::<1>();
+        run::<2>();
     }
 }

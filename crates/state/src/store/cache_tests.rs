@@ -866,3 +866,64 @@ fn a_whole_snapshot_that_failed_late_forgets_no_removal() {
     run::<1>();
     run::<2>();
 }
+
+/// Adopting a merged base (`adopt_base`) or completing a whole snapshot
+/// (`file_complete`) moves delta-evicted units into the new base and drops
+/// them from `cache.out`, so `span_loaded` must be cleared or `vshard_out`
+/// will report the vshard ready while those units are still out of RAM.
+#[test]
+fn adopting_a_new_base_clears_loaded_vshard_spans() {
+    let k1 = bk(1);
+    let v = k1.0;
+    let k2 = (2..).map(bk).find(|k| k.0 == v).unwrap();
+
+    // Part A: helper-merged base adopted via `adopt_base`.
+    let mut s = units::<2>();
+    let mut disk = Disk::default();
+    s.edit(k1, |u| u.n = 1);
+    snapshot(&mut s, &mut disk, 10, true);
+    s.edit(k2, |u| u.n = 2);
+    snapshot(&mut s, &mut disk, 20, false);
+    s.evict_all_clean();
+    let mut out = Vec::new();
+    let span = s.vshard_out(v, &mut out).expect("base span");
+    assert_eq!(out.len(), 1);
+    s.load_span(v, &span, disk.read(&span)).unwrap();
+    assert!(!s.map.contains_key(&k2.1));
+    let base = merged(&disk, 20);
+    let file = SnapFileId { index: LogIndex(20), base: true };
+    let (pages, filter) = crate::cache::index_file(&mut base.as_slice()).unwrap();
+    disk.0.insert(file, base);
+    assert!(s.adopt_base(file, pages, filter));
+    let mut out2 = Vec::new();
+    let span2 = s.vshard_out(v, &mut out2);
+    assert!(out2.is_empty());
+    let span2 = span2.expect("adopt_base moved evicted delta units into the new base");
+    s.load_span(v, &span2, disk.read(&span2)).unwrap();
+    assert_eq!(s.keys_of_vshard(v), vec![k1, k2]);
+    assert_eq!(s.get(&k2).map(|u| u.n), Some(2));
+    assert_eq!(s.cache_violations(), 0);
+
+    // Part B: whole snapshot completing via `file_complete`.
+    let mut s2 = units::<2>();
+    let mut disk2 = Disk::default();
+    s2.edit(k1, |u| u.n = 1);
+    snapshot(&mut s2, &mut disk2, 10, true);
+    s2.edit(k2, |u| u.n = 2);
+    snapshot(&mut s2, &mut disk2, 20, false);
+    s2.evict_all_clean();
+    let mut out = Vec::new();
+    let span = s2.vshard_out(v, &mut out).expect("base span");
+    assert_eq!(out.len(), 1);
+    s2.load_span(v, &span, disk2.read(&span)).unwrap();
+    assert!(!s2.map.contains_key(&k2.1));
+    snapshot(&mut s2, &mut disk2, 30, true);
+    let mut out2 = Vec::new();
+    let span2 = s2.vshard_out(v, &mut out2);
+    assert!(out2.is_empty());
+    let span2 = span2.expect("whole snapshot moved evicted delta units into the new base");
+    s2.load_span(v, &span2, disk2.read(&span2)).unwrap();
+    assert_eq!(s2.keys_of_vshard(v), vec![k1, k2]);
+    assert_eq!(s2.get(&k2).map(|u| u.n), Some(2));
+    assert_eq!(s2.cache_violations(), 0);
+}
