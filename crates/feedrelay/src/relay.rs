@@ -1031,21 +1031,8 @@ impl Relay {
             Ok(a) => a,
             Err(Upstream::Lost) => return self.node_lost(up.node, out),
             Err(Upstream::Retry) => {
-                // The leader is busy: the parts waiting on these
-                // positions are answered "retry later", as it would, and
-                // the groups' next asks wait.
                 for (g, pos, _) in &up.parts {
-                    let Some(grp) = self.groups.get_mut(g) else { continue };
-                    grp.failed(self.now, &mut self.stats);
-                    if up.lane != Some(Lane::Back) {
-                        continue;
-                    }
-                    if let Some(i) = grp.back.iter().position(|(f, _)| f.pos == *pos) {
-                        let (_, parts) = grp.back.remove(i);
-                        for p in parts {
-                            self.done(p, PartOut::Retry);
-                        }
-                    }
+                    self.refused(*g, pos, up.lane);
                 }
                 return;
             }
@@ -1064,8 +1051,30 @@ impl Relay {
         for c in chunks {
             let Some(&(sg, asked, epoch)) = up.part(c.group) else { continue };
             // Asked before the group was reset: its history may be gone.
-            if self.groups.get(&sg).is_some_and(|g| g.epoch == epoch) {
+            if self.groups.get(&sg).is_none_or(|g| g.epoch != epoch) {
+                continue;
+            }
+            if c.records.is_empty() && c.next == asked && !c.at_end {
+                self.refused(sg, &asked, up.lane);
+            } else {
                 self.chunk(sg, asked, up.lane, c, out);
+            }
+        }
+    }
+
+    /// The leader cannot read position `pos` of group `g` now: the parts
+    /// waiting on it are answered "retry later", as it would, and the
+    /// group's next ask waits.
+    fn refused(&mut self, g: GroupId, pos: &FeedPos, lane: Option<Lane>) {
+        let Some(grp) = self.groups.get_mut(&g) else { return };
+        grp.failed(self.now, &mut self.stats);
+        if lane != Some(Lane::Back) {
+            return;
+        }
+        if let Some(i) = grp.back.iter().position(|(f, _)| f.pos == *pos) {
+            let (_, parts) = grp.back.remove(i);
+            for p in parts {
+                self.done(p, PartOut::Retry);
             }
         }
     }

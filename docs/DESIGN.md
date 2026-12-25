@@ -947,7 +947,7 @@ a position past the applied end waits if the raft log holds its index under
 its term, and is lost otherwise. A lost position is answered `rewound`; a
 group not led here, `not_leader`. Then the leader reads its warm segments
 from the position, through the same bounded disk reads as everything else
-(their own lane; past the cap the ask is answered "retry later",
+(their own lane; past the cap the position is to be retried later,
 `Refusal::ReadFeed`):
 - the open segment up to what the writer has written (`warm_written`),
   never waiting for a write in flight;
@@ -960,16 +960,16 @@ from the position, through the same bounded disk reads as everything else
   closed, one not uploaded yet);
 - a segment that fails to read is looked up the same way, as the first
   at or after it. The segment itself, or a listing that fails: the fault
-  passes, and the ask is answered "retry later". A later one, or none:
+  passes, and the position is to be retried later. A later one, or none:
   the segment is gone for good (a power loss took it whole, so it held
   nothing of the history), and the reader goes on as after its end. If
   the later one's header (or, with none, the leader's own state) names a
   record further on in the segment that is gone, S3 lost that: the reader
-  stays where it is, and is answered "retry later";
+  stays where it is, to retry later;
 - a segment whose header names a record the reader has not read (`Stop::Gap`)
   is not read on: one before it is missing where the next one was looked
   up, as S3 lost it. The reader goes back to the segment the header names
-  once that can be read, and is answered "retry later" until then. With
+  once that can be read, and retries later until then. With
   no next segment found, the leader compares the reader's last record with
   the newest one of its own state, in the same way, and in an old group
   with the last one up to its restore point (`RestoredFrom::end`, part of
@@ -1003,7 +1003,14 @@ buffers in that form and is sent by appending them. A scan of a segment
 encodes each record it sends into that form once (`put_wire_record`); an
 attachment outside the read window is left as a hole, filled from one read
 of the record's span, whose records are checked like any other: a reader is
-never sent bytes that no checksum covered. Every answer moves the reader on or says it is at the end.
+never sent bytes that no checksum covered.
+
+Every chunk of an answer moves its reader on, says that it is at the end,
+or does neither: that position cannot be read now and is to be retried
+later. The other positions of the ask are answered all the same, and only
+an ask with nothing but such positions is answered "retry later" as a
+whole. A read that does not come back (a segment fetched from S3) holds
+the records of the others for at most a second (`FEED_SETTLE_MS`).
 
 While a reader waits at the group's end, each slice keeps its feed records
 in that form in RAM (`FeedTail`, at most 4 MiB a step, 2 written and 1
@@ -1019,8 +1026,8 @@ records; the rest wait for the next turn (the loop's wake, which steps no
 group), and an ask's answer is cut to 2 MiB, so a write that lands for many
 readers never holds the loop for long. With nothing new in any group, the engine keeps the ask
 (one per connection) until a write that holds a feed record with entries lands in one
-of its groups (`FileWrite::fed`) or the wait (`wait_ms`, at most 10 s)
-ends; a reader at the end of the last landed feed record is answered
+of its groups (`FileWrite::fed`) or the wait (`wait_ms`, at most 10 s;
+100 ms with a position to be retried) ends; a reader at the end of the last landed feed record is answered
 without a disk read. A new ask on the connection answers a kept one; a
 closed connection drops it. The engine keeps nothing else per reader.
 

@@ -46,6 +46,13 @@ pub(crate) const FEED_TURN_BYTES: usize = 2 << 20;
 /// An ask still reading this long after its wait ended (a helper lookup or
 /// an S3 fetch that does not come back) is answered "retry later".
 pub(crate) const FEED_STUCK_MS: u64 = 30_000;
+/// An ask with something to say waits this much longer for the parts still
+/// reading, longer than a read waits for the disk (`READ_QUEUE_WAIT_MS`):
+/// the parts it leaves are fetches from S3, which go on without the ask.
+pub(crate) const FEED_SETTLE_MS: u64 = 1_000;
+/// An ask with parts to retry later and nothing new in the others is
+/// answered after this much of its wait.
+pub(crate) const FEED_RETRY_MS: u64 = 100;
 /// Bytes a group's part of the reply counts besides its records, for the
 /// reply budget: at least its encoded fields (a chunk's group, count,
 /// position and flag; a redirect; a rewind). Records count their wire
@@ -75,8 +82,8 @@ pub(crate) enum PartOut {
     NotLeader(Option<NodeId>),
     /// The position was lost: read on from here.
     Rewound(FeedPos),
-    /// The disk reads are at their cap: the whole ask is answered "retry
-    /// later".
+    /// It cannot be read now (the disk reads at their cap, a segment that
+    /// does not come): to be retried later. The other parts are answered.
     Busy,
 }
 
@@ -94,7 +101,7 @@ pub(crate) struct PartDone {
 pub(crate) enum FeedReply {
     /// `CoreAnswer::Feed`.
     Feed { chunks: Vec<FeedChunk>, not_leader: Vec<(GroupId, Option<NodeId>)>, rewound: Vec<FeedRewound> },
-    /// A part found the disk reads at their cap, or the ask was stuck.
+    /// Every part is to be retried later.
     Retry,
     /// A record does not fit a reply frame.
     TooLarge,
@@ -557,12 +564,21 @@ struct Ask {
     max_bytes: usize,
     /// When the wait ends.
     until: Mono,
-    outs: Vec<Option<PartOut>>,
+    parts: Vec<PartState>,
+    /// Parts still reading; none: the ask is parked.
     left: usize,
-    parked: bool,
-    /// Groups that landed a feed record while the ask was reading: their
-    /// parts run again before it parks.
-    woken: Vec<GroupId>,
+    /// When the first part came with something worth answering before the
+    /// wait ends.
+    news: Option<Mono>,
+}
+
+/// Where a part of an ask stands.
+enum PartState {
+    /// It reads. `again`: its group landed a feed record meanwhile, which
+    /// the read may have missed.
+    Reading { again: bool },
+    /// Its answer is in.
+    In(PartOut),
 }
 
 /// What a part's answer leads to (`FeedAsks::part_done`).
@@ -599,7 +615,7 @@ impl FeedAsks {
     /// `targets` names the group that answers each position.
     pub fn begin(&mut self, c: ClientRef, from: &[FeedFrom], targets: Vec<Option<GroupId>>, wait_ms: u32, max_bytes: u32, now: Mono) -> Option<Begun> {
         let replaced = match self.asks.get(&c.conn) {
-            Some(a) if !a.parked => return None,
+            Some(a) if a.left > 0 => return None,
             Some(_) => self.asks.remove(&c.conn).map(|a| (a.c, a.reply())),
             None => None,
         };
@@ -619,10 +635,9 @@ impl FeedAsks {
             by_target,
             max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX).min(FEED_REPLY_MAX).min(FEED_TURN_BYTES),
             until: now.plus_ms(u64::from(wait_ms.min(FEED_WAIT_MS_MAX))),
-            outs: vec![None; n],
+            parts: (0..n).map(|_| PartState::Reading { again: false }).collect(),
             left: n,
-            parked: false,
-            woken: Vec::new(),
+            news: None,
         };
         self.asks.insert(c.conn, ask);
         Some(Begun { replaced })
@@ -642,75 +657,78 @@ impl FeedAsks {
 
     /// A part's answer. Returns the ask's answer once every part is in and
     /// the ask is not to wait (something new, a redirect, a rewind, its
-    /// wait over); else the parts of groups that landed a record while it
-    /// read run again (`Next::Again`), or it parks.
+    /// wait over, every part to be retried); else the ask parks. A part
+    /// with nothing new whose group landed a record while it read runs
+    /// again at once (`Next::Again`), whatever the others wait for.
     pub fn part_done(&mut self, done: PartDone, now: Mono) -> Next {
-        let Some(a) = self.asks.get_mut(&done.of.conn).filter(|a| a.id == done.of.ask && !a.parked) else { return Next::Wait };
-        let Some(slot) = a.outs.get_mut(done.of.idx as usize).filter(|o| o.is_none()) else { return Next::Wait };
-        *slot = Some(done.out);
+        let PartOf { conn, ask, idx } = done.of;
+        let Some(a) = self.asks.get_mut(&conn).filter(|a| a.id == ask) else { return Next::Wait };
+        let Some(PartState::Reading { again }) = a.parts.get(idx as usize) else { return Next::Wait };
+        let again = *again && a.news.is_none() && a.waits_at_end(idx, &done.out) && now < a.until;
+        if again {
+            a.parts[idx as usize] = PartState::Reading { again: false };
+            return Next::Again(conn, vec![idx]);
+        }
+        if a.is_news(idx, &done.out) {
+            a.news.get_or_insert(now);
+        }
+        a.parts[idx as usize] = PartState::In(done.out);
         a.left -= 1;
         if a.left > 0 {
             return Next::Wait;
         }
-        if a.news() || now >= a.until {
-            return match self.asks.remove(&done.of.conn) {
+        let busy = a.parts.iter().filter(|p| matches!(p, PartState::In(PartOut::Busy))).count();
+        if a.news.is_some() || now >= a.until || busy == a.parts.len() {
+            return match self.asks.remove(&conn) {
                 Some(a) => Next::Answer(a.c, a.reply()),
                 None => Next::Wait,
             };
         }
-        if !a.woken.is_empty() {
-            let mut again: Vec<u32> = a.woken.drain(..).filter_map(|g| a.by_target.get(&g)).flatten().copied().collect();
-            again.sort_unstable();
-            again.dedup();
-            for &i in &again {
-                a.outs[i as usize] = None;
-            }
-            a.left = again.len();
-            return Next::Again(done.of.conn, again);
-        }
         // Nothing new: wait at the same positions.
-        a.parked = true;
+        if busy > 0 {
+            a.until = a.until.min(now.plus_ms(FEED_RETRY_MS));
+        }
         Next::Wait
     }
 
-    /// `group` wrote a feed record: the parked asks' parts it answers, to
-    /// start again. O(parked asks).
+    /// `group` wrote a feed record: the parts it answers that wait at the
+    /// end, to start again. Not those of an ask with something to say
+    /// already: it is answered soon. O(asks).
     pub fn landed(&mut self, group: GroupId) -> Vec<(ConnId, Vec<u32>)> {
         let mut again = Vec::new();
         for (conn, a) in self.asks.iter_mut() {
             let Some(idxs) = a.by_target.get(&group) else { continue };
-            if !a.parked {
-                // Reading: its parts of the group may have read before the
-                // record landed.
-                if !a.woken.contains(&group) {
-                    a.woken.push(group);
-                }
+            if a.news.is_some() {
                 continue;
             }
+            let mut run = Vec::new();
             for &i in idxs {
-                a.outs[i as usize] = None;
+                match &mut a.parts[i as usize] {
+                    PartState::Reading { again } => *again = true,
+                    // The record is not what it lacks.
+                    PartState::In(PartOut::Busy) => {}
+                    part @ PartState::In(_) => {
+                        *part = PartState::Reading { again: false };
+                        run.push(i);
+                    }
+                }
             }
-            a.left = idxs.len();
-            a.parked = false;
-            again.push((*conn, idxs.clone()));
+            a.left += run.len();
+            if !run.is_empty() {
+                again.push((*conn, run));
+            }
         }
         // Token order of connections, so the outputs do not depend on hash order.
         again.sort_unstable_by_key(|(c, _)| *c);
         again
     }
 
-    /// Asks whose wait is over (parked) or that are stuck (still reading
-    /// `FEED_STUCK_MS` after it), with their answers.
+    /// Asks whose wait is over (parked), or whose parts still reading are
+    /// not waited for any longer (`Ask::over`), with their answers.
     pub fn expire(&mut self, now: Mono) -> Vec<(ClientRef, FeedReply)> {
-        let mut over: Vec<ConnId> = self.asks.iter().filter(|(_, a)| if a.parked { now >= a.until } else { now >= a.until.plus_ms(FEED_STUCK_MS) }).map(|(c, _)| *c).collect();
+        let mut over: Vec<ConnId> = self.asks.iter().filter(|(_, a)| a.over(now)).map(|(c, _)| *c).collect();
         over.sort_unstable();
-        over.into_iter()
-            .filter_map(|c| self.asks.remove(&c))
-            .map(|a| {
-                let c = a.c;
-                (c, if a.parked { a.reply() } else { FeedReply::Retry })
-            })
-            .collect()
+        over.into_iter().filter_map(|c| self.asks.remove(&c)).map(|a| (a.c, a.reply())).collect()
     }
 
     /// The connection closed: its ask goes unanswered.
@@ -753,33 +771,49 @@ impl FeedAsks {
 }
 
 impl Ask {
-    /// True if an answer is worth sending before the wait ends.
-    fn news(&self) -> bool {
-        self.outs.iter().zip(&self.from).any(|(o, f)| match o {
-            Some(PartOut::Chunk(c)) => !c.records.is_empty() || !c.at_end || c.next != f.pos,
-            Some(PartOut::NotLeader(_) | PartOut::Rewound(_) | PartOut::Busy) => true,
-            None => false,
-        })
+    /// True if the answer `out` of part `idx` says that it is at the end.
+    fn waits_at_end(&self, idx: u32, out: &PartOut) -> bool {
+        matches!(out, PartOut::Chunk(c) if c.records.is_empty() && c.at_end && c.next == self.from[idx as usize].pos)
+    }
+
+    /// True if the answer `out` of part `idx` is worth sending before the
+    /// wait ends.
+    fn is_news(&self, idx: u32, out: &PartOut) -> bool {
+        *out != PartOut::Busy && !self.waits_at_end(idx, out)
+    }
+
+    /// True if the ask waits no longer: for its groups, or for the parts
+    /// still reading.
+    fn over(&self, now: Mono) -> bool {
+        if self.left == 0 {
+            return now >= self.until;
+        }
+        now >= self.until.plus_ms(FEED_STUCK_MS) || self.news.is_some_and(|t| now >= t.plus_ms(FEED_SETTLE_MS))
     }
 
     /// The answer from the parts, cut to `max_bytes` (each part's
     /// envelope counted): a chunk past the budget keeps its first records
     /// and goes on after the last kept one. The first record is always
-    /// sent, if it fits a frame.
+    /// sent, if it fits a frame. A part to be retried later, or still
+    /// reading, is a chunk that does not move and is not at its end; one
+    /// whose records have no room is left out, to be asked again at once.
     fn reply(self) -> FeedReply {
+        if self.parts.iter().all(|p| matches!(p, PartState::Reading { .. } | PartState::In(PartOut::Busy))) {
+            return FeedReply::Retry;
+        }
         let (mut chunks, mut not_leader, mut rewound) = (Vec::new(), Vec::new(), Vec::new());
         // Every part's envelope first: records fill what is left.
-        let mut used = PART_OVERHEAD * self.outs.len();
+        let mut used = PART_OVERHEAD * self.parts.len();
         let mut sent = false;
-        for (out, from) in self.outs.into_iter().zip(self.from) {
+        for (part, from) in self.parts.into_iter().zip(self.from) {
             let group = from.pos.group;
-            match out {
-                // A parked ask's part answered by nothing yet: unchanged.
-                None => chunks.push(FeedChunk { group, records: FeedRecords::new(), next: from.pos, at_end: true }),
-                Some(PartOut::Busy) => return FeedReply::Retry,
-                Some(PartOut::NotLeader(hint)) => not_leader.push((group, hint)),
-                Some(PartOut::Rewound(to)) => rewound.push(FeedRewound { group, to }),
-                Some(PartOut::Chunk(mut c)) => {
+            match part {
+                PartState::Reading { .. } | PartState::In(PartOut::Busy) => {
+                    chunks.push(FeedChunk { group, records: FeedRecords::new(), next: from.pos, at_end: false });
+                }
+                PartState::In(PartOut::NotLeader(hint)) => not_leader.push((group, hint)),
+                PartState::In(PartOut::Rewound(to)) => rewound.push(FeedRewound { group, to }),
+                PartState::In(PartOut::Chunk(mut c)) => {
                     let mut keep = 0;
                     for r in c.records.iter() {
                         let size = r.len();
@@ -794,6 +828,9 @@ impl Ask {
                         sent = true;
                     }
                     if keep < c.records.len() {
+                        if keep == 0 {
+                            continue;
+                        }
                         c.records.truncate(keep);
                         c.next = c.records.last_after().unwrap_or(from.pos);
                         c.at_end = false;
@@ -1332,12 +1369,67 @@ mod tests {
         let mut a = FeedAsks::default();
         a.begin(c(1), &[from(1), from(2)], vec![Some(GroupId(1)), Some(GroupId(2))], 5_000, 1 << 20, Mono(0)).unwrap();
         let ask = a.parts(C, None)[0].0.ask;
-        assert_eq!(answer(a.part_done(done(ask, 0, waits(FeedPos::start(GroupId(1)))), Mono(0))), None);
         assert_eq!(a.landed(GroupId(1)), vec![], "still reading: noted, not run yet");
         assert_eq!(a.landed(GroupId(1)), vec![]);
-        assert_eq!(a.part_done(done(ask, 1, waits(FeedPos::start(GroupId(2)))), Mono(0)), Next::Again(C, vec![0]));
-        assert_eq!(answer(a.part_done(done(ask, 0, waits(FeedPos::start(GroupId(1)))), Mono(0))), None, "nothing after all: parked");
+        assert_eq!(a.part_done(done(ask, 0, waits(FeedPos::start(GroupId(1)))), Mono(0)), Next::Again(C, vec![0]));
+        assert_eq!(answer(a.part_done(done(ask, 0, waits(FeedPos::start(GroupId(1)))), Mono(0))), None, "nothing after all");
+        assert_eq!(a.landed(GroupId(1)), vec![(C, vec![0])], "at its end, whatever part 1 reads");
+        assert_eq!(answer(a.part_done(done(ask, 0, waits(FeedPos::start(GroupId(1)))), Mono(0))), None);
+        assert_eq!(answer(a.part_done(done(ask, 1, waits(FeedPos::start(GroupId(2)))), Mono(0))), None);
         assert_eq!(a.landed(GroupId(2)), vec![(C, vec![1])], "parked now");
+    }
+
+    /// One part to retry later never takes the others' answers with it: they
+    /// go at once, or, with nothing new in them, after a short wait.
+    #[test]
+    fn a_part_to_retry_later_leaves_the_others_answered() {
+        let at = |g: u64, at_end: bool| FeedChunk { group: GroupId(g), records: FeedRecords::new(), next: FeedPos::start(GroupId(g)), at_end };
+        let two = |a: &mut FeedAsks, wait: u32| {
+            a.closed(C);
+            a.begin(c(1), &[from(1), from(2)], vec![Some(GroupId(1)), Some(GroupId(2))], wait, 1 << 20, Mono(0)).unwrap();
+            let ask = a.parts(C, None)[0].0.ask;
+            assert_eq!(answer(a.part_done(done(ask, 0, PartOut::Busy), Mono(0))), None);
+            ask
+        };
+        let mut a = FeedAsks::default();
+        let ask = two(&mut a, 5_000);
+        let (_, reply) = answer(a.part_done(done(ask, 1, chunk(2, vec![record(3, 10)])), Mono(0))).unwrap();
+        let FeedReply::Feed { chunks, .. } = reply else { panic!("{reply:?}") };
+        assert_eq!((&chunks[0], chunks[1].records.len()), (&at(1, false), 1));
+        // Nothing new in the other: it is woken as ever, the busy one is not.
+        let ask = two(&mut a, 5_000);
+        assert_eq!(answer(a.part_done(done(ask, 1, waits(FeedPos::start(GroupId(2)))), Mono(0))), None, "parked");
+        assert_eq!(a.landed(GroupId(1)), vec![]);
+        assert_eq!(a.landed(GroupId(2)), vec![(C, vec![1])]);
+        assert_eq!(answer(a.part_done(done(ask, 1, waits(FeedPos::start(GroupId(2)))), Mono(0))), None, "parked again");
+        assert_eq!(a.expire(Mono(0).plus_ms(FEED_RETRY_MS - 1)), vec![]);
+        let quiet = FeedReply::Feed { chunks: vec![at(1, false), at(2, true)], not_leader: vec![], rewound: vec![] };
+        assert_eq!(a.expire(Mono(0).plus_ms(FEED_RETRY_MS)), vec![(c(1), quiet.clone())]);
+        // Without a wait: at once.
+        let ask = two(&mut a, 0);
+        assert_eq!(answer(a.part_done(done(ask, 1, waits(FeedPos::start(GroupId(2)))), Mono(0))), Some((c(1), quiet)));
+        let ask = two(&mut a, 5_000);
+        assert_eq!(answer(a.part_done(done(ask, 1, PartOut::Busy), Mono(0))), Some((c(1), FeedReply::Retry)), "nothing to wait for");
+    }
+
+    /// A read that does not come back holds up neither the records the other
+    /// parts read nor those their groups write later.
+    #[test]
+    fn a_read_that_hangs_does_not_hold_the_other_parts() {
+        let mut a = FeedAsks::default();
+        a.begin(c(1), &[from(1), from(2)], vec![Some(GroupId(1)), Some(GroupId(2))], 5_000, 1 << 20, Mono(0)).unwrap();
+        let ask = a.parts(C, None)[0].0.ask;
+        assert_eq!(answer(a.part_done(done(ask, 1, waits(FeedPos::start(GroupId(2)))), Mono(0))), None);
+        assert_eq!(a.landed(GroupId(2)), vec![(C, vec![1])]);
+        let t = Mono(0).plus_ms(2_000);
+        assert_eq!(answer(a.part_done(done(ask, 1, chunk(2, vec![record(3, 10)])), t)), None, "the first part may come soon");
+        assert_eq!(a.landed(GroupId(2)), vec![], "its records are not read again");
+        assert_eq!(a.expire(t.plus_ms(FEED_SETTLE_MS - 1)), vec![]);
+        let out = a.expire(t.plus_ms(FEED_SETTLE_MS));
+        let [(_, FeedReply::Feed { chunks, .. })] = &out[..] else { panic!("{out:?}") };
+        assert_eq!((chunks[0].at_end, chunks[0].next), (false, FeedPos::start(GroupId(1))));
+        assert_eq!(chunks[1].records.len(), 1);
+        assert_eq!(answer(a.part_done(done(ask, 0, chunk(1, vec![record(3, 1)])), t.plus_ms(FEED_SETTLE_MS))), None, "too late");
     }
 
     #[test]
@@ -1366,6 +1458,12 @@ mod tests {
         assert_eq!(chunks[0].records.len(), 1);
         assert_eq!(chunks[1].records.len(), 1, "cut");
         assert_eq!((chunks[1].next, chunks[1].at_end), (record(2, 1_000).after, false));
+        // No room for a part's first record: the part is left out.
+        a.begin(c(1), &[from(1), from(2)], vec![Some(GroupId(1)), Some(GroupId(2))], 0, 1, Mono(0)).unwrap();
+        let ask = a.parts(C, None)[0].0.ask;
+        answer(a.part_done(done(ask, 0, chunk(1, vec![record(1, 1_000)])), Mono(0)));
+        let (_, reply) = answer(a.part_done(done(ask, 1, chunk(2, vec![record(2, 1_000)])), Mono(0))).unwrap();
+        assert!(matches!(&reply, FeedReply::Feed { chunks, .. } if chunks.len() == 1 && chunks[0].group == GroupId(1)), "{reply:?}");
         // The first record goes whatever the size asked for.
         a.begin(c(2), &[from(1)], vec![Some(GroupId(1))], 0, 1, Mono(0)).unwrap();
         let ask = a.parts(C, None)[0].0.ask;

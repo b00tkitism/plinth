@@ -738,6 +738,56 @@ fn retry_later(r: &KvReply) -> bool {
     matches!(r, KvReply::Err(CoreError::RetryLater { .. }))
 }
 
+/// Two groups led by one node, one with a segment in no store: an ask for
+/// both is answered with the other's records, those it holds and those
+/// written while the ask waits, and the first is to be retried until its
+/// segment is back.
+#[test]
+fn a_groups_missing_segment_does_not_hold_the_feed_of_another() {
+    let (mut c, _, segs) = closed_segments(1);
+    let b = (43..).map(key).find(|b| b.vshard() != key(42).vshard()).expect("another vshard");
+    for e in c.map.iter_mut().filter(|e| e.0 == b.vshard()) {
+        *e = (b.vshard(), G2, MapEpoch(2));
+    }
+    members(&mut c, G2, &[1]);
+    c.w.control(c.helpers[0], &ToEngine::Map { dc: DcId(1), epoch: MapEpoch(2), entries: c.map.clone() });
+    assert_eq!(c.step(0, create(G2, &[1], &[])), Ok(()));
+    c.wait_serving(0, G2, 5_000);
+    assert_eq!(c.step(0, Admin::Activate { group: G2, unit: MoveUnit::VShard(b.vshard()), epoch: 1 }), Ok(()));
+    assert!(matches!(c.ask(0, 100, send(b, 7)), KvReply::Done { .. }));
+    c.run_until(1_000, |_, _| false);
+
+    let away = take_away(&mut c, 0, G1, &segs);
+    let first = FeedPos { seg: segs[0], ..FeedPos::start(G1) };
+    let (mut r, mut pos) = (Reader::default(), FeedPos::start(G2));
+    for n in 0..20 {
+        let r2 = c.ask(0, 200 + n, read_feed(vec![at(first), at(pos)], 0));
+        let KvReply::Feed { chunks, .. } = r2 else { panic!("G2's part is lost, at {pos:?}: {r2:?}") };
+        assert_eq!((chunks[0].next, chunks[0].at_end, chunks[0].records.len()), (first, false, 0), "to be retried");
+        r.take(&chunks[1]);
+        pos = chunks[1].next;
+        if chunks[1].at_end && chunks[1].records.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(r.states[&b].value, 7);
+    // Asked with a wait, over and over: G2's next record comes, whatever
+    // G1 lacks.
+    assert!(matches!(c.ask(0, 300, send(b, 8)), KvReply::Done { .. }));
+    for n in 0..20 {
+        let r2 = c.ask(0, 301 + n, read_feed(vec![at(first), at(pos)], 5_000));
+        let KvReply::Feed { chunks, .. } = r2 else { panic!("G2's part is lost, at {pos:?}: {r2:?}") };
+        assert!(chunks[0].next == first && !chunks[0].at_end, "still to be retried: {:?}", chunks[0]);
+        r.take(&chunks[1]);
+        pos = chunks[1].next;
+    }
+    assert_eq!(r.states[&b].value, 8);
+
+    put_back(&mut c, away);
+    follow(&mut c, 0, first, &mut r);
+    assert_eq!(r.states[&key(42)].value, 1);
+}
+
 /// Send `request` on a new client connection of node `i` without waiting:
 /// the connection.
 /// The position of the group's first segment's start (a position at no
