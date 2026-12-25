@@ -540,7 +540,8 @@ then nobody sends it again.
   another base. The note stays until a stored snapshot has the `Release`: the
   planner asks the group that has the key's vshard to let the key go (it did,
   unless a restore gave it an older copy), and deletes the note once the
-  leader's log begins after that (`Driver::settle_left`).
+  leader's log begins after that (`Driver::settle_left`). In a DC whose helpers
+  run no planner the first registered helper does this, once a minute.
 - *G was the source, and the move may be undone.* G2 keeps a key frozen that G
   had frozen: a write G2 took would be thrown away with its copy if the move is
   committed. S may be from before the freeze: the restore freezes every key

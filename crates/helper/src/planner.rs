@@ -14,7 +14,8 @@
 //! and the vshard [`Mover`].
 //!
 //! It also drops the notes of keys whose home left the DC, once no restore
-//! can bring one back (`Driver::settle_left`).
+//! can bring one back (`Driver::settle_left`). In a DC without a planner one
+//! helper does only that ([`settle_notes`]).
 //!
 //! One planner runs per DC: helpers with `[planner] enabled` compete for a
 //! lock in etcd (`<root>planner`) holding the holder and an expiry, renewed
@@ -972,10 +973,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             // The view is stale now: plan from the next one.
             return Ok(log);
         }
-        // An engine that does not answer is left out of this round.
-        let nodes = self.mover.cluster.nodes();
-        let answers = each_within(STATUS_WAIT, nodes.iter().map(|n| self.mover.cluster.status_of(*n))).await;
-        let statuses: Vec<_> = nodes.into_iter().zip(answers).filter_map(|(n, a)| Some((n, a?.ok()?))).collect();
+        let statuses = self.statuses().await;
         if let Err(e) = self.settle_left(&view, &statuses, &mut log).await {
             log.push(format!("the keys that left this DC: {e}"));
         }
@@ -1021,6 +1019,35 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
                 self.unfinished.insert(*vshard);
             }
             log.push(format!("{d:?}: {}", r.unwrap_or_else(|e| format!("failed: {e}"))));
+        }
+        Ok(log)
+    }
+
+    /// What every engine says of its groups. One that does not answer is left
+    /// out.
+    async fn statuses(&self) -> Vec<(NodeId, Vec<GroupStatus>)> {
+        let nodes = self.mover.cluster.nodes();
+        let answers = each_within(STATUS_WAIT, nodes.iter().map(|n| self.mover.cluster.status_of(*n))).await;
+        nodes.into_iter().zip(answers).filter_map(|(n, a)| Some((n, a?.ok()?))).collect()
+    }
+
+    /// A round of a helper that runs no planner, at `now_ms`: the first of the
+    /// DC's helpers sees to the notes of keys that left, if no planner does.
+    /// (Two that do are harmless, as two planners are.)
+    async fn notes_round(&mut self, now_ms: u64) -> Result<Vec<String>, String> {
+        let mut log = Vec::new();
+        let view = self.view.borrow().clone();
+        if view.helpers.keys().next() != Some(&self.me) {
+            self.left.clear();
+            return Ok(log);
+        }
+        // A planner at work renews its lock.
+        let lock = self.mover.map.get(self.mover.keys.planner_lock()).await.map_err(|e| e.to_string())?;
+        let idle = self.lock_seen.as_ref().map(|(v, _)| v) == lock.as_ref();
+        self.lock_seen = lock.map(|v| (v, now_ms));
+        if idle && !left_keys(&self.mover.map, &self.mover.keys).await.map_err(|e| e.to_string())?.is_empty() {
+            let statuses = self.statuses().await;
+            self.settle_left(&view, &statuses, &mut log).await?;
         }
         Ok(log)
     }
@@ -1422,15 +1449,32 @@ pub fn steady_ms() -> u64 {
 pub async fn run<C: Cluster, K: Coord>(mut driver: Driver<C, K>) {
     let every = Duration::from_millis(driver.cfg.interval_ms.max(1_000));
     loop {
-        match driver.round(steady_ms()).await {
-            Ok(lines) => {
-                for l in lines {
-                    eprintln!("planner: {l}");
-                }
-            }
-            Err(e) => eprintln!("planner: round failed: {e}"),
-        }
+        report(driver.round(steady_ms()).await);
         tokio::time::sleep(every).await;
+    }
+}
+
+/// How often a helper without a planner looks after the notes of keys that
+/// left: a planner renews its lock more often.
+const NOTES_EVERY: Duration = Duration::from_secs(60);
+
+/// In a helper that runs no planner: see to the notes of keys whose home left
+/// the DC, which would stay for ever if no helper of the DC runs one.
+pub async fn settle_notes<C: Cluster, K: Coord>(mut driver: Driver<C, K>) {
+    loop {
+        tokio::time::sleep(NOTES_EVERY).await;
+        report(driver.notes_round(steady_ms()).await);
+    }
+}
+
+fn report(round: Result<Vec<String>, String>) {
+    match round {
+        Ok(lines) => {
+            for l in lines {
+                eprintln!("planner: {l}");
+            }
+        }
+        Err(e) => eprintln!("planner: round failed: {e}"),
     }
 }
 
@@ -2547,6 +2591,46 @@ pub(crate) mod tests {
         assert!(!noted(&d).await);
         round_at(&mut d, 2, 151, 160).await;
         assert!(d.left.is_empty());
+    }
+
+    /// In a DC where no planner runs, its first helper sees to the notes: they
+    /// would pile up for ever.
+    #[tokio::test]
+    async fn without_a_planner_the_first_helper_drops_the_notes() {
+        let (tx, mut d) = with_a_key_gone(fake()).await;
+        let status_at = |first, end| vec![GroupStatus { first_index: LogIndex(first), ..status(1, Role::Leader, 1, end) }];
+        d.mover.cluster.statuses.insert(NodeId(1), status_at(1, 100));
+        d.notes_round(1_000).await.unwrap();
+        assert!(lock(&d.mover.cluster.asked).is_empty() && d.left.is_empty(), "engine 1's helper is before it");
+        d.me = NodeId(1);
+        // A planner that is at work: its lock moves on.
+        for n in 1..3 {
+            d.mover.map.put(d.mover.keys.planner_lock(), &format!("2 {n}")).await.unwrap();
+            d.notes_round(1_000).await.unwrap();
+        }
+        assert!(d.mover.cluster.steps().is_empty());
+        // It is gone.
+        d.notes_round(1_000).await.unwrap();
+        assert_eq!(d.mover.cluster.steps(), let_go(1));
+        d.notes_round(1_000).await.unwrap();
+        assert!(noted(&d).await, "an older copy may still come back");
+        d.mover.cluster.statuses.insert(NodeId(1), status_at(101, 130));
+        d.notes_round(1_000).await.unwrap();
+        assert!(!noted(&d).await);
+        // Nothing is noted: no engine is asked.
+        lock(&d.mover.cluster.asked).clear();
+        d.notes_round(1_000).await.unwrap();
+        assert!(lock(&d.mover.cluster.asked).is_empty());
+        // Another helper is the first now: what this one knew grows old.
+        d.mover.map.put(&d.mover.keys.left_key(GONE.key), &left_value(&GONE)).await.unwrap();
+        d.notes_round(1_000).await.unwrap();
+        assert_eq!(d.left.len(), 1);
+        tx.send_modify(|v| {
+            Arc::make_mut(v).helpers.insert(NodeId(0), "h0:2".into());
+        });
+        d.notes_round(1_000).await.unwrap();
+        assert!(d.left.is_empty());
+        assert!(noted(&d).await);
     }
 
     /// A key its group let go already gets no second `Release`, one that came

@@ -193,6 +193,39 @@ pub async fn connect_etcd(endpoints: &[String]) -> Result<etcd_client::Client, B
     Ok(etcd_client::Client::connect(endpoints, Some(options)).await?)
 }
 
+/// Records asked for at once by [`read_prefix`]: with 1 KiB each, far more than
+/// any has, an answer is still within what the client takes (4 MiB).
+const PAGE: i64 = 4_096;
+
+/// Hand every record under `prefix` (not empty) to `each`, in the order of the
+/// keys, all as of one revision, which is returned. Read in pages: the records
+/// of a large DC are more than the client takes in one answer. If etcd forgets
+/// the revision meanwhile, that is an error, and the read starts over.
+pub async fn read_prefix(client: &etcd_client::Client, prefix: &str, mut each: impl FnMut(&str, &str)) -> Result<i64, Box<etcd_client::Error>> {
+    // The first key after all that begin with `prefix`.
+    let mut end = prefix.as_bytes().to_vec();
+    if let Some(last) = end.last_mut() {
+        *last += 1;
+    }
+    let (mut kv, mut from, mut revision) = (client.kv_client(), prefix.as_bytes().to_vec(), 0);
+    loop {
+        let page = etcd_client::GetOptions::new().with_range(end.clone()).with_limit(PAGE).with_revision(revision);
+        let resp = kv.get(from, Some(page)).await?;
+        for kv in resp.kvs() {
+            if let (Ok(k), Ok(v)) = (kv.key_str(), kv.value_str()) {
+                each(k, v);
+            }
+        }
+        if revision == 0 {
+            revision = resp.header().map_or(0, |h| h.revision());
+        }
+        match resp.kvs().last() {
+            Some(last) if resp.more() => from = [last.key(), b"\0"].concat(),
+            _ => return Ok(revision),
+        }
+    }
+}
+
 /// Start a background task that keeps a view in sync with a DC's etcd.
 /// The receiver starts empty and is updated on every change. The task
 /// follows one server at a time; when that one fails, falls silent or has
@@ -247,15 +280,14 @@ async fn follow(
     use etcd_client::{GetOptions, WatchOptions};
     let mut client = connect_etcd(&[endpoint.to_string()]).await.map_err(|e| e.to_string())?;
     if read.is_none() {
-        let resp = client.get(keys.root(), Some(GetOptions::new().with_prefix())).await.map_err(|e| e.to_string())?;
         let mut view = ClusterView::default();
-        for kv in resp.kvs() {
-            if let (Ok(k), Ok(v)) = (kv.key_str(), kv.value_str()) {
-                view.apply(keys, k, Some(v));
-            }
-        }
+        let revision = read_prefix(&client, keys.root(), |k, v| {
+            view.apply(keys, k, Some(v));
+        })
+        .await
+        .map_err(|e| e.to_string())?;
         tx.send_replace(Arc::new(view.clone()));
-        *read = Some((view, resp.header().map_or(0, |h| h.revision())));
+        *read = Some((view, revision));
     }
     let Some((view, revision)) = read.as_mut() else { return Ok(()) };
     let options = WatchOptions::new().with_prefix().with_start_revision(*revision + 1);
