@@ -1412,6 +1412,13 @@ impl<T: Storage> Raft<T> {
     /// Steps the raft along via a message. This should be called everytime your raft receives a
     /// message from a peer.
     pub fn step(&mut self, m: Message) -> Result<()> {
+        if matches!(
+            m.get_msg_type(),
+            MessageType::MsgRequestVoteResponse | MessageType::MsgRequestPreVoteResponse
+        ) {
+            self.note_lost_tail_vote_response(&m);
+        }
+
         // Handle the message term, which may result in our stepping down to a follower.
         if m.term == 0 {
             // local message
@@ -1529,6 +1536,16 @@ impl<T: Storage> Raft<T> {
                 let mut to_send = new_message(m.from, MessageType::MsgRequestPreVoteResponse, None);
                 to_send.term = self.term;
                 to_send.reject = true;
+                // Where this log ends: a candidate that lost its tail learns of
+                // a longer one even when this member is at a higher term
+                // (patch: vendor/raft-lost-tail-reject-across-terms.md).
+                to_send.index = self.raft_log.last_index();
+                to_send.log_term = self.raft_log.last_term();
+                if self.weak_votes() {
+                    // Marked like a weak grant: the candidate learns another
+                    // member lost its tail too.
+                    to_send.context = LOST_TAIL_CONTEXT.to_vec().into();
+                }
                 self.r.send(to_send, &mut self.msgs);
             } else {
                 // ignore other cases
@@ -2786,6 +2803,22 @@ impl<T: Storage> Raft<T> {
         to_send.context = m.take_context();
         to_send.commit = self.raft_log.committed;
         self.r.send(to_send, &mut self.msgs);
+    }
+
+    /// Record a longer log or weak-vote mark from a vote response regardless
+    /// of term or role (patch: vendor/raft-lost-tail-reject-across-terms.md).
+    fn note_lost_tail_vote_response(&mut self, m: &Message) {
+        if !self.lost_tail {
+            return;
+        }
+        let last = (self.raft_log.last_term(), self.raft_log.last_index());
+        if m.reject && (m.log_term, m.index) > last {
+            self.lost_tail_longer = cmp::max(self.lost_tail_longer, (m.log_term, m.index));
+            self.prs.record_weak_vote(self.id);
+        }
+        if m.get_context() == LOST_TAIL_CONTEXT {
+            self.lost_tail_peer_seen = true;
+        }
     }
 
     /// This member's votes are weak (`lost_tail`, not given up waiting).

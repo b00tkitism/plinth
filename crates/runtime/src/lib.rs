@@ -37,7 +37,10 @@ static GLOBAL: uring::Counting<std::alloc::System> = uring::Counting(std::alloc:
 use plinth_core::config::EngineConfig;
 use plinth_core::io::Listener;
 use plinth_node::{Node, NodeEngine};
-use std::path::Path;
+use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// The `--config` argument.
@@ -51,16 +54,108 @@ fn config_path(args: &[String]) -> Result<&str, String> {
 /// The file in the data folder that counts the syncs that failed.
 const FAILED_SYNCS: &str = "FAILED-SYNCS";
 
-/// How many syncs failed in this data folder (0 without the file).
+/// Deterministic 128-bit FNV-1a hash so the same data directory maps to the
+/// same out-of-band marker name across restarts in the same boot.
+fn fnv1a_128(parts: &[&[u8]]) -> u128 {
+    let mut h: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    for part in parts {
+        for &b in *part {
+            h ^= u128::from(b);
+            h = h.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+    }
+    h
+}
+
+/// Candidate out-of-band same-boot marker paths for `dir` (tmpfs/temp
+/// directories outside `data_dir`, preferring a different filesystem so
+/// `ENOSPC`/`EDQUOT`/`EROFS` on `data_dir` cannot block recording a failed
+/// sync).
+fn volatile_failed_syncs_paths(dir: &Path) -> Vec<PathBuf> {
+    let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let meta = std::fs::metadata(&canon).ok();
+    let dir_dev = meta.as_ref().map(MetadataExt::dev);
+    let ino = meta.as_ref().map_or(0, MetadataExt::ino).to_le_bytes();
+    let uid = meta.as_ref().map_or(0, MetadataExt::uid).to_le_bytes();
+    let boot = boot_id().unwrap_or(0);
+    let hash = fnv1a_128(&[canon.as_os_str().as_bytes(), &ino, &uid]);
+    let name = format!("plinth-failed-syncs-{boot:016x}-{hash:032x}");
+    let mut dirs = vec![PathBuf::from("/dev/shm")];
+    let tmp = std::env::temp_dir();
+    if dirs[0] != tmp {
+        dirs.push(tmp);
+    }
+    dirs.retain(|d| d.is_dir());
+    // Prefer directories on a different filesystem from `data_dir`.
+    dirs.sort_by_key(|d| usize::from(std::fs::metadata(d).ok().map(|m| m.dev()) == dir_dev));
+    dirs.into_iter().map(|d| d.join(&name)).collect()
+}
+
+/// Read a failed-sync counter without following symlinks (bounded read).
+fn read_failed_sync_count(path: &Path) -> Option<u64> {
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path).ok()?;
+    let mut text = String::new();
+    file.take(64).read_to_string(&mut text).ok()?;
+    text.lines().next()?.trim().parse().ok()
+}
+
+/// Write a fixed-width failed-sync counter in place at offset 0 without
+/// `O_TRUNC`, so a failing write on `ENOSPC`/`EDQUOT`/`EROFS` never erases an
+/// existing counter and an already-allocated file needs no new blocks.
+fn write_failed_sync_count(path: &Path, count: u64) -> std::io::Result<()> {
+    let text = format!("{count:20}\n");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    file.write_all_at(text.as_bytes(), 0)
+}
+
+/// How many syncs failed in this data folder (0 without a record).
 fn failed_syncs(dir: &Path) -> u64 {
-    std::fs::read_to_string(dir.join(FAILED_SYNCS)).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0)
+    let mut best = read_failed_sync_count(&dir.join(FAILED_SYNCS)).unwrap_or(0);
+    for path in volatile_failed_syncs_paths(dir) {
+        if let Some(n) = read_failed_sync_count(&path) {
+            best = best.max(n);
+        }
+    }
+    best
 }
 
 /// A sync failed: writes since the last one may be gone, as after a power
 /// loss, so the next start counts as one in another boot. The count itself
 /// need not survive a power loss: that is another boot.
+///
+/// Written in place without `O_TRUNC` (preserving any existing counter on
+/// `ENOSPC`) and mirrored to a volatile file outside `data_dir` so a full or
+/// read-only data filesystem still notes the failure for the next start.
 fn count_failed_sync(dir: &Path) -> std::io::Result<()> {
-    std::fs::write(dir.join(FAILED_SYNCS), format!("{}\n", failed_syncs(dir) + 1))
+    let next = failed_syncs(dir).saturating_add(1);
+    let mut recorded = false;
+    let mut last_err = None;
+    match write_failed_sync_count(&dir.join(FAILED_SYNCS), next) {
+        Ok(()) => recorded = true,
+        Err(e) => last_err = Some(e),
+    }
+    for path in volatile_failed_syncs_paths(dir) {
+        match write_failed_sync_count(&path, next) {
+            Ok(()) => {
+                recorded = true;
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if recorded {
+        Ok(())
+    } else {
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("no writable location for failed-sync marker")))
+    }
 }
 
 /// This machine boot (`EngineConfig::boot_id`): the first 16 hex digits of
@@ -91,7 +186,12 @@ fn run<E: NodeEngine>() -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {}", cfg.data_dir, e))?;
     // Held until the process exits: one engine per data folder.
     let _lock = lock::lock_data_dir(dir)?;
-    cfg.boot_id = boot_id()?.wrapping_add(failed_syncs(dir));
+    let failed = failed_syncs(dir);
+    // Pre-allocate `FAILED-SYNCS` so a later ENOSPC can overwrite it in place
+    // without allocating blocks, and mirror any volatile count back into
+    // `data_dir` once it is writable again.
+    let _ = write_failed_sync_count(&dir.join(FAILED_SYNCS), failed);
+    cfg.boot_id = boot_id()?.wrapping_add(failed);
     if let Some(core) = cfg.core {
         uring::pin_to_core(core).map_err(|e| format!("pinning to core {}: {}", core, e))?;
     }

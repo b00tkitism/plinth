@@ -553,9 +553,10 @@ impl RaftLog {
     /// it goes on from there with the newest term and vote it had, marked
     /// as cut. That is durable before anything behind it goes: a crash in
     /// between finds the damage again.
-    fn cut(&mut self, rec: &Recovery) {
+    fn cut(&mut self, rec: &mut Recovery) {
         let (term, vote) = rec.behind;
         let hard = &mut self.state.hard;
+        let raised = term > hard.term || (term == hard.term && vote != 0 && vote != hard.vote);
         if term > hard.term || (term == hard.term && vote != 0) {
             (hard.term, hard.vote) = (term, vote);
         }
@@ -586,6 +587,20 @@ impl RaftLog {
             let whole = (offset + data.len() as u64).next_multiple_of(BLOCK) - offset;
             data.resize(whole as usize, STOP[0]);
         }
+        // If the newest term/vote came from behind the damage in this segment,
+        // sync a copy past the damaged tail before overwriting `offset` in
+        // place: a torn sector write of `Mark` can otherwise destroy both the
+        // old record and the straddling new `HardState`.
+        if let Some((rseg, _, to)) = rec.repair.as_mut() {
+            if raised && *rseg == seg {
+                let save = (offset + data.len() as u64).max(*to).next_multiple_of(BLOCK);
+                let mut backup = Vec::new();
+                record::write(&mut backup, &Record::HardState(self.state.hard.clone()));
+                *to = save + backup.len() as u64;
+                self.steps.push_back(Step::Mark { seg, offset: save, data: backup });
+                self.steps.push_back(Step::Sync { seg });
+            }
+        }
         self.steps.push_back(Step::Mark { seg, offset, data });
         self.steps.push_back(Step::Sync { seg });
         if let Some(s) = self.segments.last_mut() {
@@ -599,7 +614,7 @@ impl RaftLog {
         self.only_copy || rec.behind_only_copy.unwrap_or(self.state.only_copy)
     }
 
-    fn finish_recovery(&mut self, rec: Recovery, out: &mut Vec<Output>) {
+    fn finish_recovery(&mut self, mut rec: Recovery, out: &mut Vec<Output>) {
         if let Some(why) = self.damage.clone().filter(|_| self.was_only_copy(&rec)) {
             self.fail(format!("{why}, and nobody else has this group's newest writes"));
             return;
@@ -619,7 +634,7 @@ impl RaftLog {
             self.steps.push_back(Step::Remove { seg: name });
         }
         if self.damage.is_some() {
-            self.cut(&rec);
+            self.cut(&mut rec);
         }
         let repaired = rec.repair.is_some();
         if let Some((seg, from, to)) = rec.repair {
