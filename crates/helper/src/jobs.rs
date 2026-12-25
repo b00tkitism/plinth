@@ -2289,8 +2289,9 @@ impl Keeper {
                     // A crashed leader may have left this segment open or
                     // partial; S3 holds the closed one (only closed
                     // segments are uploaded): replace it, or a takeover
-                    // here would serve the partial file.
-                    Ok(_) if kind == Kind::Warm => closed_segment(&local).await.map_err(|e| format!("read {rel}: {e}"))?.is_none(),
+                    // here would serve the partial file. So is one the disk
+                    // cannot read.
+                    Ok(_) if kind == Kind::Warm => !matches!(closed_segment(&local).await, Ok(Some(_))),
                     Ok(_) => false,
                 };
                 let got = match (need, kind) {
@@ -2855,6 +2856,26 @@ mod tests {
         s.insert("runs/1/5-3.run", b"run".to_vec());
         assert_eq!(k.sync(&s, &data, &statuses).await, Ok(0));
         assert!(!Path::new(&data).join("runs").exists());
+    }
+
+    /// A segment the disk cannot read is fetched again, and holds up none
+    /// of what comes behind it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_segment_that_cannot_be_read_is_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, data) = data("keeperunread").await;
+        let s = MemStore::new(DcId(1));
+        let rel = |i: u64| local_path(GroupId(1), Kind::Warm, LogIndex(i));
+        for i in 1..=3 {
+            s.insert(&object_key(GroupId(1), Kind::Warm, LogIndex(i)), sealed(format!("w{i}").as_bytes()));
+        }
+        put(&data, &rel(1), &sealed(b"w1"));
+        put(&data, &rel(2), b"?");
+        std::fs::set_permissions(Path::new(&data).join(rel(2)), std::fs::Permissions::from_mode(0o0)).unwrap();
+        let mut k = Keeper::new(HOUR);
+        let n = k.fetch_missing(&s, &data, (GroupId(1), Kind::Warm), String::new(), |_| false).await;
+        assert_eq!((n, k.take_changed()), (Ok(2), vec![rel(2), rel(3)]));
+        assert_eq!(std::fs::read(Path::new(&data).join(rel(2))).unwrap(), sealed(b"w2"));
     }
 
     fn run_ref(file: RunFile, offset: u64, len: u64) -> RunRef {
