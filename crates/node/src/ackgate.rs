@@ -13,7 +13,7 @@
 
 use std::collections::VecDeque;
 
-use plinth_core::{FastMap, NodeId, StreamKey, StreamSeq};
+use plinth_core::{FastMap, NodeId, SourceEpoch, StreamKey, StreamSeq};
 
 /// One acknowledgement that waits for its log index to be durable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,7 +27,7 @@ pub(crate) struct GatedAck {
     /// The stream's applied mark at `index`.
     pub applied: StreamSeq,
     /// The stream's source epoch at `index`.
-    pub epoch: u64,
+    pub epoch: SourceEpoch,
 }
 
 /// Acknowledgements waiting for the quorum-durable index, ascending by

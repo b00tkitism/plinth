@@ -4,7 +4,7 @@
 use plinth_core::cmd::{CoreCmd, CursorCmd, DeliveryAck, IndexMerge, MoveCmd, ObjectRef, Slice, StreamEpoch};
 use plinth_core::engine::{CoreError, Engine, EngineFiles, ReplyClass, Route, StreamEntry};
 use plinth_core::request::CoreRequest;
-use plinth_core::{KeyAt, DcId, DirEpoch, GroupId, LeftKey, LogIndex, LogTime, MapEpoch, MoveUnit, StreamKey, StreamSeq, VShardId};
+use plinth_core::{KeyAt, DcId, DirEpoch, GroupId, LeftKey, LogIndex, LogTime, MapEpoch, MoveUnit, restored_epoch, SourceEpoch, StreamKey, StreamSeq, VShardId};
 use plinth_state::hooks::LeaderEngine;
 use plinth_state::{Effects, Prepared, PreparedDelivery, Queried};
 use plinth_wire::Wire;
@@ -291,7 +291,7 @@ fn a_skip_consumes_its_sequences_without_the_engine() {
     assert_eq!(h.s.inbound_applied(fresh), StreamSeq(2));
 }
 
-fn rebase(epoch: u64, base: Option<u64>) -> KvCmd {
+fn rebase(epoch: SourceEpoch, base: Option<u64>) -> KvCmd {
     KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Rebase { stream: inbound(), epoch, base: base.map(StreamSeq) }))
 }
 
@@ -358,7 +358,7 @@ fn an_ack_of_another_epoch_than_the_sources_changes_nothing() {
     h.put(1, 1, None);
     let to = KeyAt { key: key(2), dc: DC };
     h.one(KvCmd::Debit { from: key(1), to, group: Some(OTHER), amount: 1 });
-    h.one(KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Start { epoch: 7 })));
+    h.one(KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Start { term: 7 })));
     let stream = StreamKey { src_dc: DC, src_group: G, dst_dc: DC, dst_group: OTHER };
     assert_eq!((h.s.outbox_epoch(), h.s.outbox_bases(stream)), (7, vec![(7, StreamSeq(1))]));
     let ack = |epoch| KvCmd::Ack(DeliveryAck { stream, applied: StreamSeq(1), epoch, bounced: Vec::new(), moved: Vec::new() });
@@ -778,7 +778,7 @@ fn debit(to: u64, group: GroupId) -> KvCmd {
 }
 
 /// An acknowledgement of `stream` up to `applied`, of source epoch `epoch`.
-fn ack(stream: StreamKey, applied: u64, epoch: u64) -> KvCmd {
+fn ack(stream: StreamKey, applied: u64, epoch: SourceEpoch) -> KvCmd {
     KvCmd::Ack(DeliveryAck { stream, applied: StreamSeq(applied), epoch, bounced: Vec::new(), moved: Vec::new() })
 }
 
@@ -851,7 +851,7 @@ fn a_restored_state_replays_the_old_groups_log_and_then_takes_over_its_streams()
     r.one(takeover(&r));
     assert!(r.s.stream_group() == NEW && !r.s.names_group(G));
     let s = &r.s.sh.outbox.streams.out[&sk(NEW, OTHER)];
-    assert_eq!((s.last, s.applied, s.epochs.clone()), (StreamSeq(3), StreamSeq(1), vec![(1, StreamSeq(3))]));
+    assert_eq!((s.last, s.applied, s.epochs.clone()), (StreamSeq(3), StreamSeq(1), vec![(restored_epoch(NEW), StreamSeq(3))]));
     assert_eq!(r.s.inbound_applied(sk(OTHER, NEW)), StreamSeq(2));
     assert_eq!(r.s.feed_history().restored().iter().map(|r| (r.group, r.at)).collect::<Vec<_>>(), [(G, at)]);
     // A second one, after a leader that lost its first one's answer.
@@ -903,7 +903,7 @@ fn a_restored_group_lets_the_keys_go_that_left_after_the_snapshot() {
     assert!(r.s.frozen_keys().is_empty());
     // The transfer of key 1 is still on its way: not before it lands.
     assert!(!r.s.drained(unit(1)) && r.s.drained(unit(7)));
-    r.one(ack(sk(NEW, OTHER), 1, 1));
+    r.one(ack(sk(NEW, OTHER), 1, restored_epoch(NEW)));
     assert!(r.s.drained(unit(1)));
     // A credit sent to the old home goes on to the new one.
     let from_other = |seq, to| D { stream: sk(OTHER, NEW), ..d(seq, to, 1) }.cmd();
@@ -1084,11 +1084,11 @@ fn a_restored_group_adopts_the_streams_of_the_group_it_was_made_from() {
     let out: Vec<_> = o.out.keys().copied().collect();
     assert!(out.contains(&sk(NEW, OTHER)) && out.contains(&sk(NEW, NEW)) && out.len() == 2, "{out:?}");
     let s = &o.out[&sk(NEW, OTHER)];
-    assert_eq!((s.last, s.applied, s.entries.len(), s.epochs.clone()), (StreamSeq(3), StreamSeq(1), 2, vec![(1, StreamSeq(3))]));
-    assert_eq!(o.out[&sk(NEW, NEW)].epochs, vec![(1, StreamSeq(1))]);
-    assert_eq!(r.s.outbox_epoch(), 1, "the restore epoch");
+    assert_eq!((s.last, s.applied, s.entries.len(), s.epochs.clone()), (StreamSeq(3), StreamSeq(1), 2, vec![(restored_epoch(NEW), StreamSeq(3))]));
+    assert_eq!(o.out[&sk(NEW, NEW)].epochs, vec![(restored_epoch(NEW), StreamSeq(1))]);
+    assert_eq!(r.s.outbox_epoch(), restored_epoch(NEW));
     assert_eq!((r.s.inbound_applied(sk(OTHER, NEW)), r.s.inbound_epoch(sk(OTHER, NEW))), (StreamSeq(3), 5), "the source's epoch stays");
-    assert_eq!((r.s.inbound_applied(sk(NEW, NEW)), r.s.inbound_epoch(sk(NEW, NEW))), (StreamSeq(1), 0), "its own epochs start anew");
+    assert_eq!((r.s.inbound_applied(sk(NEW, NEW)), r.s.inbound_epoch(sk(NEW, NEW))), (StreamSeq(1), 0), "it heard of no epoch yet");
     assert!(!r.s.names_group(G), "nothing names the old group");
     assert_eq!(r.s.pending_streams(), vec![sk(NEW, OTHER), sk(NEW, NEW)]);
     // New entries continue the streams (the pending positions moved too).
@@ -1097,7 +1097,7 @@ fn a_restored_group_adopts_the_streams_of_the_group_it_was_made_from() {
     let (_, fx2) = r.one(debit(3, NEW));
     assert_eq!((fx.outbox, fx2.outbox), (vec![(sk(NEW, OTHER), StreamSeq(4))], vec![(sk(NEW, NEW), StreamSeq(2))]));
     // An acknowledgement of the restore epoch drains what was kept.
-    r.one(ack(sk(NEW, OTHER), 4, 1));
+    r.one(ack(sk(NEW, OTHER), 4, restored_epoch(NEW)));
     assert_eq!((r.s.outbox_acked(sk(NEW, OTHER)), r.s.outbox_bases(sk(NEW, OTHER))), (StreamSeq(4), vec![]));
     // A delivery still addressed to the old group is refused.
     let old = D { stream: sk(OTHER, G), ..d(4, 2, 1) }.cmd();
@@ -1108,7 +1108,7 @@ fn a_restored_group_adopts_the_streams_of_the_group_it_was_made_from() {
 /// `StreamEpoch::Retarget`: every stream of a group with a restored group
 /// becomes the same stream with the new group. The outbox stream keeps its
 /// sequences, recorded mark, epochs and entries, and the leader is told to
-/// send them; the inbound stream keeps its mark and restarts at epoch 0;
+/// send them; the inbound stream keeps its mark and epoch;
 /// held entries, their wait positions and pending positions follow. A
 /// second retarget changes nothing, and one whose new name is taken is
 /// refused, changing nothing.
@@ -1118,7 +1118,7 @@ fn a_retarget_hands_every_stream_with_a_restored_group_to_its_new_group() {
     let mut h = H::new();
     h.put(1, 1, None);
     h.put(2, 1, None);
-    h.one(KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Start { epoch: 7 })));
+    h.one(KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Start { term: 7 })));
     for _ in 0..4 {
         h.one(debit(2, OTHER));
     }
@@ -1140,7 +1140,7 @@ fn a_retarget_hands_every_stream_with_a_restored_group_to_its_new_group() {
     let o = &h.s.sh.outbox.streams;
     let s = &o.out[&sk(G, NEW)];
     assert_eq!((s.last, s.applied, s.entries.len()), (StreamSeq(4), StreamSeq(2), 2));
-    assert_eq!((h.s.inbound_applied(sk(NEW, G)), h.s.inbound_epoch(sk(NEW, G))), (StreamSeq(3), 0));
+    assert_eq!((h.s.inbound_applied(sk(NEW, G)), h.s.inbound_epoch(sk(NEW, G))), (StreamSeq(3), 5));
     let held: Vec<_> = o.held.values().flat_map(|h| h.iter()).map(|e| e.group).collect();
     assert_eq!(held, vec![None, Some(NEW)], "the bounced entry's group is the map's");
     assert!(o.held.values().all(|h| h.wait.iter().all(|(k, _)| *k == sk(G, NEW))));
@@ -1149,7 +1149,7 @@ fn a_retarget_hands_every_stream_with_a_restored_group_to_its_new_group() {
     let from_new = |seq| D { stream: sk(NEW, G), ..d(seq, 2, 1) }.cmd();
     h.one(from_new(3));
     assert_eq!(h.get(2), value(1, 1, INITIAL_BALANCE + 3), "a duplicate is not applied");
-    h.one(KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Rebase { stream: sk(NEW, G), epoch: 1, base: Some(StreamSeq(3)) })));
+    h.one(KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Rebase { stream: sk(NEW, G), epoch: restored_epoch(NEW), base: Some(StreamSeq(3)) })));
     h.one(from_new(4));
     assert_eq!(h.get(2), value(1, 1, INITIAL_BALANCE + 4));
     // Again: nothing to change. Taken: refused, nothing changes.

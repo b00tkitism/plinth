@@ -163,7 +163,7 @@ impl<I: Wire> Wire for PeerMsg<I> {
             // A Raft message carries whole batches: bounded by the peer frame only.
             1 => Ok(PeerMsg::Raft { group: GroupId::decode(r)?, msg: r.bytes("PeerMsg.msg", usize::MAX)? }),
             tag @ (2 | 9) => {
-                let (stream, acked, epoch) = (StreamKey::decode(r)?, StreamSeq::decode(r)?, r.u64()?);
+                let (stream, acked, epoch) = (StreamKey::decode(r)?, StreamSeq::decode(r)?, r.u128()?);
                 let bases = r.vec("PeerMsg.bases", usize::MAX)?;
                 let entries = r.vec("PeerMsg.entries", usize::MAX)?;
                 let skipped = if tag == 9 { r.vec("PeerMsg.skipped", usize::MAX)? } else { Vec::new() };
@@ -173,14 +173,14 @@ impl<I: Wire> Wire for PeerMsg<I> {
             3 => Ok(PeerMsg::Ack {
                 stream: StreamKey::decode(r)?,
                 applied: StreamSeq::decode(r)?,
-                epoch: r.u64()?,
+                epoch: r.u128()?,
                 bounced: r.vec("PeerMsg.bounced", usize::MAX)?,
                 moved: r.vec("PeerMsg.moved", usize::MAX)?,
                 owners: r.vec("PeerMsg.owners", usize::MAX)?,
                 restores: r.vec("PeerMsg.restores", RESTORES_MAX)?,
             }),
             4 => Ok(PeerMsg::NotHere { stream: StreamKey::decode(r)? }),
-            5 => Ok(PeerMsg::Resume { stream: StreamKey::decode(r)?, applied: StreamSeq::decode(r)?, epoch: r.u64()? }),
+            5 => Ok(PeerMsg::Resume { stream: StreamKey::decode(r)?, applied: StreamSeq::decode(r)?, epoch: r.u128()? }),
             6 => Ok(PeerMsg::Paused { stream: StreamKey::decode(r)?, ms: r.u32()? }),
             7 => Ok(PeerMsg::DrainQuery { group: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, asker: GroupId::decode(r)? }),
             8 => Ok(PeerMsg::Drained { asker: GroupId::decode(r)?, unit: MoveUnit::decode(r)?, drained: r.bool()?, let_go: r.bool()? }),
@@ -273,7 +273,7 @@ mod tests {
     fn frame(skipped: Vec<StreamSeq>) -> PeerMsg<u32> {
         let stream = StreamKey { src_dc: DcId(1), src_group: GroupId(1), dst_dc: DcId(2), dst_group: GroupId(2) };
         let entry = StreamEntry { seq: StreamSeq(5), key: Key::new(0, 3), item: 7u32, unblocks: false };
-        PeerMsg::Deliveries { stream, acked: StreamSeq(2), epoch: 4, bases: vec![(4, StreamSeq(1))], entries: vec![entry], skipped, restores: Vec::new() }
+        PeerMsg::Deliveries { stream, acked: StreamSeq(2), epoch: 4 << 64, bases: vec![(4 << 64, StreamSeq(1))], entries: vec![entry], skipped, restores: Vec::new() }
     }
 
     /// The front-door frames round-trip; a forwarded frame is a delivery

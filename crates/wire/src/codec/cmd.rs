@@ -103,9 +103,9 @@ impl Wire for ForgetStreams {
 impl Wire for StreamEpoch {
     fn encode(&self, out: &mut Vec<u8>) {
         match self {
-            StreamEpoch::Start { epoch } => {
+            StreamEpoch::Start { term } => {
                 put_tag(out, 0);
-                epoch.encode(out);
+                term.encode(out);
             }
             StreamEpoch::Rebase { stream, epoch, base } => {
                 put_tag(out, 1);
@@ -140,8 +140,8 @@ impl Wire for StreamEpoch {
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         match r.u8()? {
-            0 => Ok(StreamEpoch::Start { epoch: r.u64()? }),
-            1 => Ok(StreamEpoch::Rebase { stream: StreamKey::decode(r)?, epoch: r.u64()?, base: Option::decode(r)? }),
+            0 => Ok(StreamEpoch::Start { term: r.u64()? }),
+            1 => Ok(StreamEpoch::Rebase { stream: StreamKey::decode(r)?, epoch: r.u128()?, base: Option::decode(r)? }),
             2 => Ok(StreamEpoch::Raise { stream: StreamKey::decode(r)?, applied: StreamSeq::decode(r)? }),
             3 => Ok(StreamEpoch::Retarget { from: GroupId::decode(r)?, to: GroupId::decode(r)? }),
             5 => Ok(StreamEpoch::Adopt {
@@ -486,7 +486,7 @@ impl<I: Wire> Wire for DeliveryAck<I> {
         Ok(DeliveryAck {
             stream: StreamKey::decode(r)?,
             applied: StreamSeq::decode(r)?,
-            epoch: r.u64()?,
+            epoch: r.u128()?,
             // Bounded by the entries in flight on one stream: by the entry.
             bounced: r.vec("DeliveryAck.bounced", usize::MAX)?,
             moved: r.vec("DeliveryAck.moved", usize::MAX)?,
@@ -518,7 +518,7 @@ mod tests {
             CoreCmd::SetGroupTune(GroupTune::default()),
             CoreCmd::Requeue(Requeue { keys: vec![(HeldKey::Src(MoveUnit::Key(Key::new(0, 1))), Some(GroupId(2)))] }),
             CoreCmd::ForgetStreams(ForgetStreams { groups: vec![(DcId(1), GroupId(4))] }),
-            CoreCmd::StreamEpoch(StreamEpoch::Start { epoch: 9 }),
+            CoreCmd::StreamEpoch(StreamEpoch::Start { term: 9 }),
         ]
     }
 
@@ -584,8 +584,8 @@ mod tests {
     fn stream_epoch_steps_round_trip() {
         let stream = StreamKey { src_dc: DcId(1), src_group: GroupId(1), dst_dc: DcId(2), dst_group: GroupId(2) };
         for step in [
-            StreamEpoch::Start { epoch: 9 },
-            StreamEpoch::Rebase { stream, epoch: 9, base: Some(StreamSeq(4)) },
+            StreamEpoch::Start { term: 9 },
+            StreamEpoch::Rebase { stream, epoch: 9 << 64 | 2, base: Some(StreamSeq(4)) },
             StreamEpoch::Rebase { stream, epoch: 10, base: None },
             StreamEpoch::Raise { stream, applied: StreamSeq(7) },
             StreamEpoch::Retarget { from: GroupId(3), to: GroupId(7) },
@@ -634,7 +634,7 @@ mod tests {
         let mut want = Vec::new();
         stream.encode(&mut want);
         StreamSeq(2).encode(&mut want);
-        5u64.encode(&mut want);
+        5u128.encode(&mut want);
         want.extend_from_slice(&[1, 0, 0, 0]);
         entry.encode(&mut want);
         want.extend_from_slice(&[1, 0, 0, 0]);

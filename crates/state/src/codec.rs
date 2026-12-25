@@ -42,6 +42,10 @@ pub fn put_u32(out: &mut Vec<u8>, v: u32) {
 pub fn put_u64(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(&v.to_le_bytes());
 }
+/// Append a little-endian `u128`.
+pub fn put_u128(out: &mut Vec<u8>, v: u128) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
 /// Append a little-endian `i64`.
 pub fn put_i64(out: &mut Vec<u8>, v: i64) {
     out.extend_from_slice(&v.to_le_bytes());
@@ -107,6 +111,10 @@ impl<'a> Dec<'a> {
     /// Read a little-endian `u64`.
     pub fn u64(&mut self) -> Result<u64, DecodeError> {
         Ok(u64::from_le_bytes(self.array()?))
+    }
+    /// Read a little-endian `u128`.
+    pub fn u128(&mut self) -> Result<u128, DecodeError> {
+        Ok(u128::from_le_bytes(self.array()?))
     }
     /// Read a little-endian `i64`.
     pub fn i64(&mut self) -> Result<i64, DecodeError> {

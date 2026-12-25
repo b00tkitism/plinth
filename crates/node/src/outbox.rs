@@ -17,7 +17,7 @@ use plinth_core::peer::MovedUnit;
 use plinth_core::engine::{Engine, Item, StreamEntry};
 use crate::NodeEngine;
 use plinth_core::cmd::{CoreCmd, StreamEpoch};
-use plinth_core::{DcId, FastMap, Key, Mono, NodeId, StreamKey, StreamSeq};
+use plinth_core::{DcId, FastMap, Key, Mono, NodeId, SourceEpoch, StreamKey, StreamSeq};
 use plinth_state::store::BKey;
 use plinth_state::{FileRead, OutboxNext};
 use std::collections::hash_map::Entry;
@@ -788,8 +788,8 @@ impl<I: Item> Outbox<I> {
     pub fn on_ack<C: From<DeliveryAck<I>>>(
         &mut self,
         stream: StreamKey,
-        epoch: u64,
-        current: u64,
+        epoch: SourceEpoch,
+        current: SourceEpoch,
         applied: StreamSeq,
         bounced: Vec<StreamEntry<I>>,
         moved: Vec<MovedUnit>,
@@ -847,7 +847,7 @@ pub trait DeliveryTarget: Sized {
     /// Highest applied sequence of `stream`.
     fn applied(&self, stream: StreamKey) -> StreamSeq;
     /// The source epoch `stream` rebased into.
-    fn epoch(&self, stream: StreamKey) -> u64;
+    fn epoch(&self, stream: StreamKey) -> SourceEpoch;
     /// Judge one delivery (its body moves into the command).
     fn prepare(&self, stream: StreamKey, entry: StreamEntry<Self::Item>) -> Prep<Self>;
     /// Add a queued entry to a delivery command (`LeaderEngine::deliver_cmd`).
@@ -867,7 +867,7 @@ impl<E: NodeEngine> DeliveryTarget for plinth_state::State<E> {
     fn applied(&self, stream: StreamKey) -> StreamSeq {
         self.inbound_applied(stream)
     }
-    fn epoch(&self, stream: StreamKey) -> u64 {
+    fn epoch(&self, stream: StreamKey) -> SourceEpoch {
         self.inbound_epoch(stream)
     }
     fn prepare(&self, stream: StreamKey, entry: StreamEntry<Self::Item>) -> Prep<Self> {
@@ -953,7 +953,7 @@ pub enum InAction<T: DeliveryTarget> {
         /// Stream.
         stream: StreamKey,
         /// The source's epoch.
-        epoch: u64,
+        epoch: SourceEpoch,
         /// The base of the first epoch after ours, if the source sent one.
         base: Option<StreamSeq>,
     },
@@ -1021,7 +1021,7 @@ pub struct InStream<I> {
     resume_due: bool,
     /// The source epoch a `Rebase` was proposed for (0: none in flight):
     /// frames wait (are dropped) until it settles.
-    rebasing: u64,
+    rebasing: SourceEpoch,
     /// A `Raise` is in flight: frames are dropped until it settles.
     raising: bool,
     /// The disk read in flight (`reading`) is for an entry of an epoch
@@ -1161,8 +1161,8 @@ impl<I: Item> Inbound<I> {
         &mut self,
         stream: StreamKey,
         acked: StreamSeq,
-        epoch: u64,
-        bases: &[(u64, StreamSeq)],
+        epoch: SourceEpoch,
+        bases: &[(SourceEpoch, StreamSeq)],
         mut entries: Vec<StreamEntry<I>>,
         skipped: Vec<StreamSeq>,
         from: NodeId,
@@ -1497,7 +1497,7 @@ impl<I: Item> Inbound<I> {
     /// the source gets an ack of it and is asked to resume there: returns
     /// the node to send them to.
     /// Otherwise (the proposal was dropped) the next frame proposes again.
-    pub fn rebased(&mut self, stream: StreamKey, epoch: u64, applied: StreamSeq) -> Option<NodeId> {
+    pub fn rebased(&mut self, stream: StreamKey, epoch: SourceEpoch, applied: StreamSeq) -> Option<NodeId> {
         let s = self.get_mut(stream)?;
         let wanted = std::mem::take(&mut s.rebasing);
         if wanted == 0 || epoch < wanted {
@@ -1639,7 +1639,7 @@ impl<I: Item> Inbound<I> {
 /// may be above the source's, so it goes to the source's recorded mark
 /// `acked` (`docs/DESIGN.md`, "Stream handover"). Without a loss the
 /// mark is not above either, so nothing changes.
-fn rebase_to(bases: &[(u64, StreamSeq)], current: u64, acked: StreamSeq) -> Option<StreamSeq> {
+fn rebase_to(bases: &[(SourceEpoch, StreamSeq)], current: SourceEpoch, acked: StreamSeq) -> Option<StreamSeq> {
     if bases.is_empty() {
         return Some(acked);
     }
@@ -2544,7 +2544,7 @@ mod tests {
     /// A fake destination: applied mark plus a scripted judgement.
     struct Dst {
         applied: RefCell<u64>,
-        epoch: RefCell<u64>,
+        epoch: RefCell<SourceEpoch>,
         script: RefCell<Vec<Prep<Dst>>>,
     }
     impl Dst {
@@ -2559,7 +2559,7 @@ mod tests {
         fn applied(&self, _: StreamKey) -> StreamSeq {
             StreamSeq(*self.applied.borrow())
         }
-        fn epoch(&self, _: StreamKey) -> u64 {
+        fn epoch(&self, _: StreamKey) -> SourceEpoch {
             *self.epoch.borrow()
         }
         fn deliver_cmd(stream: StreamKey, entry: DeliveryEntry, acked: StreamSeq, run: &mut Option<Command>) -> Result<(), DeliveryEntry> {
@@ -2647,7 +2647,7 @@ mod tests {
     }
 
     /// Rebase actions of `acts`: (epoch, base).
-    fn rebases(acts: &[InAction<Dst>]) -> Vec<(u64, Option<u64>)> {
+    fn rebases(acts: &[InAction<Dst>]) -> Vec<(SourceEpoch, Option<u64>)> {
         acts.iter()
             .filter_map(|a| match a {
                 InAction::Rebase { epoch, base, .. } => Some((*epoch, base.map(|b| b.0))),
@@ -3115,7 +3115,7 @@ mod tests {
         fn applied(&self, s: StreamKey) -> StreamSeq {
             self.0.applied(s)
         }
-        fn epoch(&self, s: StreamKey) -> u64 {
+        fn epoch(&self, s: StreamKey) -> SourceEpoch {
             self.0.epoch(s)
         }
         fn deliver_cmd(_: StreamKey, entry: DeliveryEntry, _: StreamSeq, run: &mut Option<Command>) -> Result<(), DeliveryEntry> {

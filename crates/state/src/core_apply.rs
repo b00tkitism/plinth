@@ -77,8 +77,8 @@ impl<E: ShellEngine> State<E> {
             CoreCmdRef::SetGroupTune(t) => self.apply_set_group_tune(t),
             CoreCmdRef::Requeue(r) => self.apply_requeue(r, fx),
             CoreCmdRef::ForgetStreams(f) => self.apply_forget_streams(f),
-            CoreCmdRef::StreamEpoch(StreamEpoch::Start { epoch }) => {
-                self.sh.outbox.start_epoch(*epoch);
+            CoreCmdRef::StreamEpoch(StreamEpoch::Start { term }) => {
+                self.sh.outbox.start_epoch(*term);
                 Ok(())
             }
             CoreCmdRef::StreamEpoch(StreamEpoch::Rebase { stream, epoch, base }) => self.sh.rebase_inbound(*stream, *epoch, *base),

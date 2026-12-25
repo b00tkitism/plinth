@@ -111,6 +111,29 @@ impl Script {
         self.w.cuts.clear();
         self.w.note("DCs 1 and 2 heal".into());
     }
+
+    /// Wait for a stored snapshot of `group`, led on engine `i`, with all it
+    /// applied so far.
+    fn snapshot_of(&mut self, group: GroupId, i: usize) -> LogIndex {
+        let applied = self.w.nodes[i].machine.as_ref().and_then(|m| m.leader_state(group)).map(|st| st.applied());
+        assert!(applied.is_some(), "engine {i} does not lead {group:?}");
+        assert!(self.until(2 * SNAPSHOT_MS, |w| w.newest_snapshot(group) >= applied), "no snapshot of {group:?}");
+        self.w.newest_snapshot(group).unwrap()
+    }
+
+    /// Whether `group`, led on engine `i`, has entries on no stream.
+    fn holds(&self, group: GroupId, i: usize) -> bool {
+        self.w.nodes[i].machine.as_ref().and_then(|m| m.leader_state(group)).is_some_and(|st| st.has_held())
+    }
+
+    /// Engine `from` dies for good, and its `group` is restored on `to`.
+    fn lose(&mut self, group: GroupId, from: usize, to: usize) -> GroupId {
+        self.w.crash(from, false);
+        self.w.queue.retain(|Reverse(e)| !matches!(e.event, Event::Restart { node } if node == from));
+        let new = self.w.restore_group(group, to).expect("no other restore");
+        assert!(self.until(120_000, |w| w.restoring.is_none() && serves(w, to, new)), "the restore of {group:?} did not end");
+        new
+    }
 }
 
 fn serves(w: &KvWorld, i: usize, g: GroupId) -> bool {
@@ -327,6 +350,79 @@ fn first_entries_after_the_snapshot(streams: bool) {
     assert!(s.until(120_000, |w| w.restoring.is_none() && serves(w, new, g2)), "the restore did not end");
     send(&mut s);
     assert_eq!(s.balance(b), 106, "the new group's own transfers are lost (streams at S: {streams})");
+}
+
+/// G is restored as G2 and that as G3 while D's engine is down, so D hears of
+/// both at once. It had taken entries of G that no snapshot has, and G2 gave
+/// their numbers to its own: G3 has those of G2's snapshot, and D takes them.
+#[test]
+fn a_group_restored_twice_out_of_a_destinations_reach_loses_nothing() {
+    let mut s = Script::new();
+    let first = (0..2).find(|i| s.until(10_000, |w| serves(w, *i, G))).expect("G serves on DC 1");
+    let second = 1 - first;
+    let far = (2..4).find(|i| s.until(10_000, |w| serves(w, *i, D))).expect("D serves on DC 2");
+    let keys = s.w.keys();
+    let a = *keys.iter().find(|k| s.w.home_of(**k) == DcId(1)).expect("a key of DC 1");
+    let b = *keys.iter().find(|k| s.w.home_of(**k) == DcId(2)).expect("a key of DC 2");
+    s.done(KvRequest::Put { key: a, value: 1, if_version: None });
+    s.done(KvRequest::Put { key: b, value: 1, if_version: None });
+    let send = |s: &mut Script, n: usize| {
+        for _ in 0..n {
+            s.done(KvRequest::Transfer { from: a, to: KeyAt { key: b, dc: DcId(2) }, amount: 1 });
+        }
+    };
+    send(&mut s, 1);
+    let snap = s.snapshot_of(G, first);
+    send(&mut s, 3);
+    s.run_ms(2_000);
+    assert_eq!((s.balance(b), s.w.newest_snapshot(G)), (104, Some(snap)), "D applied what the snapshot lacks");
+
+    s.w.crash(far, false);
+    s.w.queue.retain(|Reverse(e)| !matches!(e.event, Event::Restart { node } if node == far));
+    let g2 = s.lose(G, first, second);
+    send(&mut s, 2);
+    s.snapshot_of(g2, second);
+    assert!(!s.holds(g2, second), "G2 put them on its stream");
+    s.w.schedule_in(MS, Event::Restart { node: first });
+    s.run_ms(5_000);
+    s.lose(g2, second, first);
+    s.w.schedule_in(MS, Event::Restart { node: far });
+    s.run_ms(20_000);
+    assert_eq!((s.balance(a), s.balance(b)), (97, 106), "the transfers G2 took are lost");
+}
+
+/// G is restored as G2 and that, before a snapshot of its own, as G3: from the
+/// same state. D took entries of G2, and G3 gives their numbers to its own: D
+/// takes them too.
+#[test]
+fn a_group_restored_twice_from_one_snapshot_is_not_taken_for_the_one_before() {
+    let mut s = Script::new();
+    let first = (0..2).find(|i| s.until(10_000, |w| serves(w, *i, G))).expect("G serves on DC 1");
+    let second = 1 - first;
+    assert!(s.until(10_000, |w| serves(w, 2, D) || serves(w, 3, D)), "D serves");
+    let keys = s.w.keys();
+    let a = *keys.iter().find(|k| s.w.home_of(**k) == DcId(1)).expect("a key of DC 1");
+    let b = *keys.iter().find(|k| s.w.home_of(**k) == DcId(2)).expect("a key of DC 2");
+    s.done(KvRequest::Put { key: a, value: 1, if_version: None });
+    s.done(KvRequest::Put { key: b, value: 1, if_version: None });
+    let send = |s: &mut Script, n: usize| {
+        for _ in 0..n {
+            s.done(KvRequest::Transfer { from: a, to: KeyAt { key: b, dc: DcId(2) }, amount: 1 });
+        }
+        s.run_ms(2_000);
+    };
+    send(&mut s, 1);
+    s.snapshot_of(G, first);
+    let g2 = s.lose(G, first, second);
+    let base = s.w.newest_snapshot(g2);
+    send(&mut s, 3);
+    assert_eq!((s.balance(b), s.w.newest_snapshot(g2)), (104, base), "D took entries that no snapshot has");
+    s.w.schedule_in(MS, Event::Restart { node: first });
+    s.run_ms(1_000);
+    assert_eq!(s.w.newest_snapshot(g2), base);
+    s.lose(g2, second, first);
+    send(&mut s, 2);
+    assert_eq!((s.balance(a), s.balance(b)), (97, 106), "G3's own transfers are lost");
 }
 
 /// Multi-DC faults of `plinth-sim --door-faults --discovery-outages

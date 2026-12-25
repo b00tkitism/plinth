@@ -57,8 +57,8 @@ use plinth_core::config::{GroupTune, Tune};
 use plinth_core::engine::{CoreError, Engine, Pace, StreamEntry, TimerId};
 use plinth_core::feed::FeedPos;
 use plinth_core::{
-    KeyAt, DcId, FastMap, FastSet, GroupId, LeftKey, LogIndex, LogTime, MapEpoch, MoveUnit, StreamKey, StreamSeq,
-    VShardId,
+    KeyAt, DcId, FastMap, FastSet, GroupId, LeftKey, LogIndex, LogTime, MapEpoch, MoveUnit, SourceEpoch, StreamKey,
+    StreamSeq, VShardId,
 };
 
 use crate::hooks::{ColdJobs, Due, LeaderEngine, ShellEngine};
@@ -778,13 +778,18 @@ impl<E: ShellEngine> State<E> {
 
     /// This group's source epoch (`StreamEpoch::Start`): every frame
     /// carries it, and only acknowledgements of it count.
-    pub fn outbox_epoch(&self) -> u64 {
+    pub fn outbox_epoch(&self) -> SourceEpoch {
         self.sh.outbox.streams.epoch
+    }
+
+    /// `outbox_epoch` once a leader of `term` started its own.
+    pub fn outbox_epoch_in(&self, term: u64) -> SourceEpoch {
+        self.outbox_epoch().max(outbox::epoch_in_term(self.outbox_epoch(), term))
     }
 
     /// The epochs `stream`'s destination has not acknowledged, with their
     /// bases (`OutStream::epochs`): empty, without allocating, once it has.
-    pub fn outbox_bases(&self, stream: StreamKey) -> Vec<(u64, StreamSeq)> {
+    pub fn outbox_bases(&self, stream: StreamKey) -> Vec<(SourceEpoch, StreamSeq)> {
         self.out_stream(stream).map_or_else(Vec::new, |s| s.epochs.clone())
     }
 
@@ -806,7 +811,7 @@ impl<E: ShellEngine> State<E> {
     }
 
     /// The source epoch inbound `stream` rebased into (0: none).
-    pub fn inbound_epoch(&self, stream: StreamKey) -> u64 {
+    pub fn inbound_epoch(&self, stream: StreamKey) -> SourceEpoch {
         self.sh.outbox.streams.inbound.get(&stream).map_or(0, |s| s.epoch)
     }
 

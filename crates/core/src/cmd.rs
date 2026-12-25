@@ -11,7 +11,7 @@
 use crate::config::GroupTune;
 use crate::engine::StreamEntry;
 use crate::peer::MovedUnit;
-use crate::{Key, DcId, GroupId, LeftKey, LogIndex, LogTime, MoveUnit, StreamKey, StreamSeq};
+use crate::{Key, DcId, GroupId, LeftKey, LogIndex, LogTime, MoveUnit, SourceEpoch, StreamKey, StreamSeq};
 use serde::{Deserialize, Serialize};
 
 /// The log commands every engine shares. An
@@ -136,7 +136,7 @@ pub struct DeliveryAck<I> {
     pub applied: StreamSeq,
     /// The source epoch the destination rebased into (`PeerMsg::Ack::epoch`):
     /// an ack of another epoch than the source's current one changes nothing.
-    pub epoch: u64,
+    pub epoch: SourceEpoch,
     /// Entries at or below `applied` the destination bounced, as it echoed
     /// them (ascending): they move to the source's held list of their key,
     /// in order, instead of being dropped.
@@ -218,12 +218,12 @@ pub struct ForgetStreams {
 /// its window instead catches up to the source's recorded mark (`Raise`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StreamEpoch {
-    /// Source: epoch `epoch` (the leader's term) starts. Every outbox
+    /// Source: the epoch of the leader's term `term` starts. Every outbox
     /// stream records its last sequence as the epoch's base. An epoch not
     /// above the current one changes nothing.
     Start {
-        /// The epoch.
-        epoch: u64,
+        /// The leader's term.
+        term: u64,
     },
     /// Destination: inbound `stream` takes the source's epoch `epoch`; its
     /// applied mark goes down to `base` if above it (`None`: stays).
@@ -233,7 +233,7 @@ pub enum StreamEpoch {
         /// The stream.
         stream: StreamKey,
         /// The source's epoch.
-        epoch: u64,
+        epoch: SourceEpoch,
         /// The stream's last sequence when the first epoch after the
         /// destination's began, if the source sent one.
         base: Option<StreamSeq>,
@@ -252,9 +252,8 @@ pub enum StreamEpoch {
     /// (`docs/DESIGN.md`, "Stream handover"): every stream of this group
     /// with `from` becomes the same stream with `to`, its sequences, marks
     /// and entries kept, and so do held entries, pending positions and
-    /// marks naming `from`. An inbound stream from `from` restarts at
-    /// epoch 0, as `to` numbers its epochs anew. The state remembers it: what
-    /// is still made for `from` goes to `to`, and nothing comes from `from`.
+    /// marks naming `from`. The state remembers it: what is still made for
+    /// `from` goes to `to`, and nothing comes from `from`.
     Retarget {
         /// The restored group.
         from: GroupId,
@@ -282,8 +281,8 @@ pub enum StreamEpoch {
     /// This group, restored from another (`Admin::RestoreGroup`), takes the
     /// old group's streams as its own: until then they keep the old name at
     /// this end, as the old group's log, which it may replay past the
-    /// snapshot, names them. Its outbox streams start the restore epoch,
-    /// each with its last sequence as the base, or the one in `bases`. In a
+    /// snapshot, names them. Its outbox streams start its first epoch, each
+    /// with its last sequence as the base, or the one in `bases`. In a
     /// group whose streams are `to`'s already it changes nothing. It names all
     /// it decides: a group restored a second time may replay it from another
     /// base, and must come out the same. (Wire sub-tag 5.)

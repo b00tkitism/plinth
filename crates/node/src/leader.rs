@@ -35,7 +35,7 @@ use plinth_core::io::{tag, Input, IoError, Output};
 use plinth_core::limits::CLIENT_FRAME_MAX;
 use crate::PeerFrame;
 use plinth_core::peer::PeerMsg;
-use plinth_core::{DcId, FastMap, FastSet, GroupId, LogIndex, LogTime, MapEpoch, Mono, MoveUnit, NodeId, StreamKey, StreamSeq, VShardId};
+use plinth_core::{DcId, FastMap, FastSet, GroupId, LogIndex, LogTime, MapEpoch, Mono, MoveUnit, NodeId, SourceEpoch, StreamKey, StreamSeq, VShardId};
 use plinth_core::config::{FollowerApply, GroupTune, Tune, Voters};
 use plinth_state::hooks::{ColdJobs, Due, ReadStep};
 use plinth_state::store::UnitStatus;
@@ -595,11 +595,11 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// each after `old_commit`, or after the snapshot if that is later. What
     /// the replay adds may never have been committed (`adopt_streams`).
     shared: FastMap<StreamKey, StreamSeq>,
-    /// Periodic-sync mode: the source epoch (this term) to start in front
+    /// Periodic-sync mode: the term whose source epoch to start in front
     /// of the first batch raft takes from this leader, so it comes before
     /// every entry this leader sequences (`StreamEpoch::Start`).
     epoch_due: Option<u64>,
-    /// Periodic-sync mode: this leader's source epoch (its term; 0 with
+    /// Periodic-sync mode: the term of this leader's source epoch (0 with
     /// sync on commit). Until its `StreamEpoch::Start` applies, the state
     /// is still in an older epoch, and an ack of that epoch would apply
     /// after the start and be ignored (see [`Self::source_epoch`]).
@@ -2026,8 +2026,8 @@ impl<E: NodeEngine> Leader<E> {
         } += 1;
         // The restore epoch first (`adopt_streams`), then this leader's.
         let epoch = self.epoch_due.filter(|_| !self.old_streams());
-        if let Some(epoch) = epoch {
-            batch.cmds.insert(0, E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Start { epoch })));
+        if let Some(term) = epoch {
+            batch.cmds.insert(0, E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Start { term })));
             waiters.insert(0, Waiter::Nobody);
         }
         self.stats.batches += 1;
@@ -2644,12 +2644,12 @@ impl<E: NodeEngine> Leader<E> {
     /// proposes that batch at once; `close_batch` still puts one in front,
     /// the second start of an epoch changes nothing, and `epoch_due` stays
     /// until a batch is taken by raft).
-    fn source_epoch(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> u64 {
-        if let Some(epoch) = self.epoch_due.filter(|_| self.batcher.is_empty()) {
-            let cmd = E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Start { epoch }));
+    fn source_epoch(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> SourceEpoch {
+        if let Some(term) = self.epoch_due.filter(|_| self.batcher.is_empty()) {
+            let cmd = E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Start { term }));
             self.propose(cmd, Waiter::Nobody, raw, env, sink);
         }
-        self.state.outbox_epoch().max(self.epoch_start)
+        self.state.outbox_epoch_in(self.epoch_start)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2657,7 +2657,7 @@ impl<E: NodeEngine> Leader<E> {
         &mut self,
         from: NodeId,
         stream: StreamKey,
-        (acked, epoch, bases): (StreamSeq, u64, &[(u64, StreamSeq)]),
+        (acked, epoch, bases): (StreamSeq, SourceEpoch, &[(SourceEpoch, StreamSeq)]),
         (entries, skipped): (Vec<StreamEntry<<E as Engine>::Item>>, Vec<StreamSeq>),
         raw: &mut Raw,
         env: &mut Env<'_, E>,

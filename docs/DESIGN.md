@@ -589,19 +589,19 @@ numbered again and nothing G did not acknowledge is dropped.
   them, at both ends for its stream to
   itself (`Outbox::adopt`), with held entries, pending positions and
   marks. It is an entry, not a part of the load, as a rescued group replays
-  G's own log first, which names G. Its outbox streams start the restore
-  epoch 1 (also if it has none yet: the next one it opens must not look like
+  G's own log first, which names G. Its outbox streams start G2's first
+  epoch (also if it has none yet: the next one it opens must not look like
   G's), each with its last sequence as the base (a rescued group's may be
-  lower: "Rescue"). A destination D renamed its inbound stream from G
-  (below) and restarted it at epoch 0, so it rebases into epoch 1: its
+  lower: "Rescue"). It is above every epoch of G, so a destination D, whose
+  inbound stream is still at one of G's, rebases into it: its
   mark goes down to the base if above it. Entries G sent after S that D
   applied stay applied, the kept ones it applied are taken as duplicates
   and the rest apply once. The sequences up to the base are those of G's
   state at S on both sides. G2's inbound streams keep their marks and
   their sources' epochs: G2 is G after losing what came after S, the case
   a destination's lost window already covers (`Raise`). G2's leaders
-  start epochs at their terms as usual, above 1 (or at 1, which changes
-  nothing). A second `Adopt` changes nothing.
+  start epochs at their terms as usual, above G2's first. A second `Adopt`
+  changes nothing.
 - *Every other group.* G's etcd record names G2 from the fence on, and
   for good. Each helper sends every engine `DropGroup { G, to: G2 }` on
   every connection, before the map and before G2's voters (the fence
@@ -625,7 +625,8 @@ numbered again and nothing G did not acknowledge is dropped.
   recorded the acknowledgement yet), entries G acknowledged after S the
   sender dropped, so G2 raises to the sender's mark (`Raise`), and the
   rest, everything G did not acknowledge, apply once. An inbound stream
-  from G keeps its mark and restarts at epoch 0, for G2's epoch 1. Until
+  from G keeps its mark and its epoch, which says whose entries the mark
+  counts. Until
   the map names G2, entries for G's vshards go to G2 already
   (`Routing::dest_group`): a stream to G never opens again.
 - *What waits.* A 1-voter engine takes no frame from a group known as
@@ -646,7 +647,13 @@ Group ids are never used twice (claims take a free id of their DC's
 range), so a retargeted
 stream never meets a stream of the same name. A restored group restored
 again chains (G to G2 to G3): entries go to the last one, and each
-retarget renames G straight to it.
+retarget renames G straight to it. G3's streams keep the bases of the epochs
+their destinations have not acknowledged, G2's first one among them. So one
+that hears of both restores at once, its mark still counting G's entries, goes
+back to where G's snapshot ended, and takes what G2 had sent it in vain; one
+that took entries of G2 goes back to where G2's ended. An epoch holds the
+number of its group, and ids only grow: G3's are above G2's even if G3 comes
+from a copy that does not know of G2.
 
 A sender that lost a sync window of its own after S numbers its entries
 again under a new epoch, and G may have acknowledged some of them before
@@ -1226,9 +1233,11 @@ delivered in order and applied once across crashes, leader changes and moves.
 its next entries again from the end of its shorter log. Entries go out only
 once durable (above), so no destination's mark counts a lost entry; a
 restored group (below) is behind its destinations' marks the same way, and
-they would take its new entries for duplicates. So in periodic mode each new leader starts a source epoch (its
-term, `StreamEpoch::Start`) in front of the first batch raft takes from it,
-before anything it sequences. Each stream records its last sequence as the
+they would take its new entries for duplicates. So in periodic mode each new
+leader starts a source epoch (its term, `StreamEpoch::Start`) in front of the
+first batch raft takes from it, before anything it sequences, and a restored
+group starts one when it takes over. Epochs are ordered by group, then by term
+(`SourceEpoch`; a group that was never restored counts as 0). Each stream records its last sequence as the
 epoch's base (a stream made later starts at base 0) and keeps the bases of the
 epochs its destination has not acknowledged (at most 64), behind the epoch it
 last acknowledged, with the acknowledged mark as that epoch's base. Frames carry the
@@ -1242,7 +1251,7 @@ destination acknowledged the source's current epoch), drops bounced entries
 above the new mark and asks the source to resume there. Without a loss the
 mark is never above the base, so nothing changes; after one, the renumbered
 entries apply once, and the lost ones applied before stay applied.
-Sync-on-commit mode starts no epochs.
+Sync-on-commit mode starts no epochs but those of a restore.
 
 A destination can lose its window too. In periodic mode its leader
 acknowledges a mark only once a quorum holds on disk the log up to where

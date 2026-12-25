@@ -4,7 +4,7 @@
 //! says, per delivery, whether it took it or it bounces.
 
 use plinth_core::engine::{CoreError, Engine, StreamEntry};
-use plinth_core::{Key, StreamKey, StreamSeq};
+use plinth_core::{Key, SourceEpoch, StreamKey, StreamSeq};
 
 use crate::hooks::ShellEngine;
 use crate::{Effects, Shell};
@@ -150,7 +150,7 @@ impl<E: ShellEngine> Shell<E> {
     /// records and requeues. The leader that proposed it then asks the
     /// source to resume from the mark. An epoch not above the stream's
     /// changes nothing.
-    pub(crate) fn rebase_inbound(&mut self, stream: StreamKey, epoch: u64, base: Option<StreamSeq>) -> Result<(), CoreError> {
+    pub(crate) fn rebase_inbound(&mut self, stream: StreamKey, epoch: SourceEpoch, base: Option<StreamSeq>) -> Result<(), CoreError> {
         self.outbox.takes(&stream).map_err(|why| CoreError::Invalid(why.into()))?;
         let s = self.outbox.streams.inbound.entry(stream).or_default();
         if epoch <= s.epoch {

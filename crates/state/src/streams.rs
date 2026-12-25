@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, VecDeque};
 use plinth_core::cmd::HeldKey;
 use plinth_core::engine::{Item, StreamEntry};
 use plinth_core::limits::DAY_MS;
-use plinth_core::{KeyAt, Key, DcId, FastMap, FastSet, GroupId, LogIndex, LogTime, MoveUnit, StreamKey, StreamSeq};
+use plinth_core::{KeyAt, Key, DcId, FastMap, FastSet, GroupId, LogIndex, LogTime, MoveUnit, SourceEpoch, StreamKey, StreamSeq};
 #[cfg(any(test, feature = "testkit"))]
 use plinth_core::VShardId;
 use plinth_wire::DecodeError;
@@ -246,7 +246,7 @@ pub struct OutStream<I> {
     /// current epoch; the next epoch then keeps that one first, with the
     /// acknowledged mark as its base (`Outbox::start_epoch`). At most
     /// `EPOCHS_MAX` (the oldest go first).
-    pub epochs: Vec<(u64, StreamSeq)>,
+    pub epochs: Vec<(SourceEpoch, StreamSeq)>,
 }
 
 /// Most epochs a stream keeps for a destination that has not acknowledged
@@ -296,7 +296,7 @@ impl<I> OutStream<I> {
             put_entry::<C>(out, &e.entry);
         }
         put_vec(out, &self.epochs, |o, (epoch, base)| {
-            put_u64(o, *epoch);
+            put_u128(o, *epoch);
             put_u64(o, base.0);
         });
     }
@@ -313,7 +313,7 @@ impl<I> OutStream<I> {
             entries: d
                 .vec("outbox", 1 + ENTRY_SHELL_MIN + C::MIN_BYTES, |d| Ok(OutEntry { src: d.option(get_key)?, entry: get_entry::<C>(d)? }))?
                 .into(),
-            epochs: d.vec("outbox epochs", 16, |d| Ok((d.u64()?, StreamSeq(d.u64()?))))?,
+            epochs: d.vec("outbox epochs", 24, |d| Ok((d.u128()?, StreamSeq(d.u64()?))))?,
         };
         if !s.is_valid() {
             return Err(DecodeError::Invalid("outbox stream"));
@@ -369,7 +369,7 @@ pub struct InStream<I> {
     pub blocked: BTreeMap<Key, LogTime>,
     /// The source epoch this stream rebased into (`StreamEpoch::Rebase`):
     /// entries of only this epoch are taken.
-    pub epoch: u64,
+    pub epoch: SourceEpoch,
 }
 
 /// How long a key that left stays blocked after its last bounce: entries
@@ -507,7 +507,7 @@ pub struct Streams<I> {
     pub blocked_keys: usize,
     /// This group's source epoch (`StreamEpoch::Start`): frames carry it,
     /// and only an acknowledgement of it counts.
-    pub epoch: u64,
+    pub epoch: SourceEpoch,
     /// Every group known here as restored, and the one that replaced it
     /// (`rename`). Its streams have the new name, whatever a leader still
     /// believes: a second stream to the old one would never be consumed.
@@ -605,9 +605,8 @@ impl<I> Streams<I> {
 
     /// Every place these streams name group `from` names `to` instead
     /// (`StreamEpoch::Retarget`; `Outbox::adopt`). Streams keep their
-    /// sequences, marks and entries; an inbound stream whose source is
-    /// renamed restarts at epoch 0 (`to` numbers its epochs anew). Renamed
-    /// outbox streams with entries not consumed yet are added to `moved`.
+    /// sequences, marks, epochs and entries. Renamed outbox streams with
+    /// entries not consumed yet are added to `moved`.
     /// Nothing changes if a new stream name is taken already. O(state).
     pub(crate) fn rename(&mut self, from: GroupId, to: GroupId, moved: &mut Vec<(StreamKey, StreamSeq)>) -> Result<(), &'static str> {
         let out: Vec<StreamKey> = self.out.keys().filter(|k| names_group(k, from)).copied().collect();
@@ -629,10 +628,7 @@ impl<I> Streams<I> {
             }
         }
         for k in inbound {
-            if let Some(mut s) = self.inbound.remove(&k) {
-                if k.src_group == from {
-                    s.epoch = 0;
-                }
+            if let Some(s) = self.inbound.remove(&k) {
                 self.inbound.insert(renamed(k, from, to), s);
             }
         }
@@ -807,7 +803,7 @@ impl<I> Streams<I> {
                 put_key(out, *b);
                 put_time(out, *at);
             }
-            put_u64(out, s.epoch);
+            put_u128(out, s.epoch);
         }
         put_len(out, self.held.len());
         for (k, h) in &self.held {
@@ -852,7 +848,7 @@ impl<I> Streams<I> {
         }
         put_u64(out, self.consumed);
         put_time(out, self.pruned_at);
-        put_u64(out, self.epoch);
+        put_u128(out, self.epoch);
         put_len(out, self.replaced.len());
         for (from, to) in &self.replaced {
             put_u64(out, from.0);
@@ -869,14 +865,14 @@ impl<I> Streams<I> {
             let k = get_stream_key(d)?;
             s.out.insert(k, OutStream::decode::<C>(d)?);
         }
-        // Key, applied 8, two counts 4, epoch 8.
-        let n = d.len("in streams", STREAM_KEY_BYTES + 24)?;
+        // Key, applied 8, two counts 4, epoch 16.
+        let n = d.len("in streams", STREAM_KEY_BYTES + 32)?;
         for _ in 0..n {
             let k = get_stream_key(d)?;
             let applied = StreamSeq(d.u64()?);
             let bounced = d.vec("bounced", ENTRY_SHELL_MIN + C::MIN_BYTES, get_entry::<C>)?;
             let blocked = d.vec("blocked", 17, |d| Ok((get_key(d)?, get_time(d)?)))?.into_iter().collect();
-            let epoch = d.u64()?;
+            let epoch = d.u128()?;
             s.inbound.insert(k, InStream { applied, bounced, blocked, epoch });
         }
         s.recount_blocked();
@@ -904,7 +900,7 @@ impl<I> Streams<I> {
         }
         s.consumed = d.u64()?;
         s.pruned_at = get_time(d)?;
-        s.epoch = d.u64()?;
+        s.epoch = d.u128()?;
         s.replaced = d.vec("replaced groups", 16, |d| Ok((GroupId(d.u64()?), GroupId(d.u64()?))))?.into_iter().collect();
         Ok(s)
     }
@@ -1153,8 +1149,8 @@ mod tests {
         }
         let mut out = Vec::new();
         s.encode::<Notes>(&mut out);
-        // Per group: an out stream (20 + 28) and an in stream (20 + 24).
-        assert!(out.len() <= 1000 * 92 + 64, "{} bytes", out.len());
+        // Per group: an out stream (20 + 28) and an in stream (20 + 32).
+        assert!(out.len() <= 1000 * 100 + 64, "{} bytes", out.len());
         assert!(s.fixed_ram() < 1000 * 512);
     }
 
@@ -1252,12 +1248,12 @@ mod tests {
         assert!(!decodes(OutStream { spilled: vec![r(1, 1), r(3, 3)].into(), ..s(3, 0) }));
         assert!(!decodes(OutStream { spilled: vec![r(1, 2)].into(), ..s(3, 0) }));
         // Epochs ascend with bases at most `last`, at most `EPOCHS_MAX`.
-        let ep = |list: &[(u64, u64)]| OutStream { epochs: list.iter().map(|(e, b)| (*e, StreamSeq(*b))).collect(), ..s(3, 3) };
+        let ep = |list: &[(u128, u64)]| OutStream { epochs: list.iter().map(|(e, b)| (*e, StreamSeq(*b))).collect(), ..s(3, 3) };
         assert!(decodes(ep(&[(2, 1), (5, 3)])));
         assert!(!decodes(ep(&[(5, 1), (2, 3)])), "epochs out of order");
         assert!(!decodes(ep(&[(2, 3), (5, 1)])), "bases going down");
         assert!(!decodes(ep(&[(2, 4)])), "a base above last");
-        let many: Vec<(u64, u64)> = (1..=EPOCHS_MAX as u64 + 1).map(|e| (e, 3)).collect();
+        let many: Vec<(u128, u64)> = (1..=EPOCHS_MAX as u128 + 1).map(|e| (e, 3)).collect();
         assert!(!decodes(ep(&many)), "more than EPOCHS_MAX");
         assert!(decodes(ep(&many[..EPOCHS_MAX])));
     }
