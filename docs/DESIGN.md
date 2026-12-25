@@ -89,7 +89,9 @@ members hold it (with one voter, once its own log write is done: see
 Frames for an engine whose link is down wait for it, up to 8 MiB a class.
 Those that only say what holds now do not: heartbeats, their answers, the
 order to lead now, and what an engine tells of its disk and clock. So a member
-that was away hears one heartbeat when it is back, not each one it missed. A
+that was away hears one heartbeat when it is back, not each one it missed. For
+the first 200 ms those of Raft do wait: a leader whose links break again and
+again goes on hearing that it is followed. A
 member that lacks entries, and whose end of the log the leader does not know,
 is sent them again only once nothing came of them for an election timeout, not
 for every heartbeat it answers.
