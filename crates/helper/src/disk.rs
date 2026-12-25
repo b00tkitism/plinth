@@ -9,11 +9,10 @@
 //! registration in etcd from each other. The second start ends at the lock.
 
 use crate::coord::{Coord, CoordError};
-use crate::files::{publish, tmp_path};
+use crate::files::{publish, tmp_path, write_synced};
 use plinth_core::NodeId;
 use plinth_directory::keys::{node_key, EtcdKeys};
 use std::path::Path;
-use tokio::io::AsyncWriteExt as _;
 
 /// The disk id's file in the data directory.
 const DISK_FILE: &str = "disk-id";
@@ -104,12 +103,7 @@ async fn new_disk_id(data_dir: &str) -> Result<String, String> {
     let text = tokio::fs::read_to_string(RANDOM).await.map_err(|e| format!("{RANDOM}: {e}"))?;
     let id = text.trim().to_string();
     let tmp = tmp_path(data_dir, DISK_FILE);
-    let write = async {
-        let mut f = tokio::fs::File::create(&tmp).await?;
-        f.write_all(id.as_bytes()).await?;
-        f.sync_all().await
-    };
-    write.await.map_err(|e| format!("{}: {e}", tmp.display()))?;
+    write_synced(&tmp, id.as_bytes()).await.map_err(|e| format!("{}: {e}", tmp.display()))?;
     publish(&tmp, data_dir, DISK_FILE).await?;
     Ok(id)
 }
@@ -167,6 +161,22 @@ mod tests {
         for dir in [first, swapped] {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// Two disks with an empty id would pass for each other.
+    #[tokio::test]
+    async fn a_disk_without_room_for_its_id_is_not_claimed() {
+        if !crate::files::without_room("disk::tests::a_disk_without_room_for_its_id_is_not_claimed") {
+            return;
+        }
+        let (c, keys) = (MemCoord::new(), EtcdKeys::default());
+        let dir = empty_disk("full").await;
+        let claimed = claim(&c, &keys, node(4), &dir).await;
+        let id = disk_id(&dir).await;
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(matches!(&claimed, Err(ClaimError::Disk(why)) if why.contains("too large")), "{claimed:?}");
+        assert_eq!(id, Ok(None));
+        assert_eq!(c.get(&node_key(keys.disks_prefix(), node(4))).await.unwrap(), None);
     }
 
     #[tokio::test]

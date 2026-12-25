@@ -6,6 +6,7 @@
 //! metadata keys lowercased). Verification is a HEAD that must show both.
 
 use crate::config::S3Config;
+use crate::files::{sync_written, write_synced};
 use plinth_core::DcId;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -325,9 +326,7 @@ impl ObjectStore for MemStore {
         let Some((bytes, meta)) = lock(&self.objects).get(key).cloned() else {
             return Ok(None);
         };
-        let mut f = tokio::fs::File::create(path).await.map_err(|e| StoreError(e.to_string()))?;
-        f.write_all(&bytes).await.map_err(|e| StoreError(e.to_string()))?;
-        f.sync_all().await.map_err(|e| StoreError(e.to_string()))?;
+        write_synced(path, &bytes).await.map_err(|e| StoreError(e.to_string()))?;
         Ok(Some(Downloaded { len: bytes.len() as u64, crc: crc32c::crc32c(&bytes), meta_crc: meta.crc }))
     }
 
@@ -499,7 +498,7 @@ impl ObjectStore for S3Store {
             len += chunk.len() as u64;
             f.write_all(&chunk).await.map_err(|e| StoreError(e.to_string()))?;
         }
-        f.sync_all().await.map_err(|e| StoreError(e.to_string()))?;
+        sync_written(f).await.map_err(|e| StoreError(e.to_string()))?;
         Ok(Some(Downloaded { len, crc, meta_crc }))
     }
 
@@ -688,6 +687,24 @@ mod tests {
         assert_eq!(after_no_answer("", async |s| s.delete("k").await).await, Some(Ok(())));
         assert_eq!(after_no_answer("", async |s| s.put_file("k", &file, 4, 0, false).await).await, None);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Only the last write fails: the body comes in one piece.
+    #[tokio::test]
+    async fn a_download_that_the_disk_has_no_room_for_fails() {
+        if !crate::files::without_room("store::tests::a_download_that_the_disk_has_no_room_for_fails") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("plinth-store-full-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mem = MemStore::new(DcId(1));
+        mem.insert("k", b"body".to_vec());
+        let (s3, _) = answering(vec!["body".into()]).await;
+        let got = [mem.get_to_file("k", &dir.join("mem")).await, s3.get_to_file("k", &dir.join("s3")).await];
+        let _ = std::fs::remove_dir_all(&dir);
+        for got in got {
+            assert!(matches!(&got, Err(e) if e.0.contains("too large")), "{got:?}");
+        }
     }
 
     #[test]

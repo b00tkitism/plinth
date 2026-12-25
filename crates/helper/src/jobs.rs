@@ -6,7 +6,7 @@
 use crate::core::{FetchJob, Reindexed, UploadJob, UploadWhat};
 use crate::files::{
     closed_segment, export_prefix, file_crc, local_path, object_key, object_prefix, parse_object_key, parse_side_key, parse_snap_name, parse_warm_name, publish,
-    resolve, side_index_prefix, sync_dir, tmp_path, Kind,
+    resolve, side_index_prefix, sync_dir, tmp_path, write_synced, Kind,
 };
 use crate::heal::Gap;
 use crate::store::{lock, unix_ms, verifies, Downloaded, ForPass, ObjectMeta, ObjectStore, StoreError};
@@ -1396,15 +1396,8 @@ pub async fn store_block<S: ObjectStore>(
 ) -> Result<ObjectRef, String> {
     let key = id.key();
     let tmp = tmp_path(data_dir, &key);
-    let written = async {
-        use tokio::io::AsyncWriteExt;
-        let mut f = tokio::fs::File::create(&tmp).await?;
-        f.write_all(bytes).await?;
-        f.sync_all().await
-    }
-    .await;
     let result = async {
-        written.map_err(|e| format!("write {key}: {e}"))?;
+        write_synced(&tmp, bytes).await.map_err(|e| format!("write {key}: {e}"))?;
         let (Some(home), Some(slots)) = (stores.first(), slots.first()) else { return Err(format!("{key}: no home store")) };
         // The key names the CRC: an existing object is the same file.
         upload_path(home.as_ref(), &tmp, &key, &key, Some((id.len, id.crc)), PutRule::CreateOnly, backoff, slots).await?;
@@ -3592,6 +3585,23 @@ mod tests {
         assert_eq!(tmp_files(&data), 0);
     }
 
+    /// The store has the file from an earlier attempt of the job, so nothing
+    /// is read back from here.
+    #[tokio::test]
+    async fn a_block_file_that_the_disk_has_no_room_for_is_not_published() {
+        if !crate::files::without_room("jobs::tests::a_block_file_that_the_disk_has_no_room_for_is_not_published") {
+            return;
+        }
+        let (_d, data) = data("storeblock-full").await;
+        let id = FileId::of(GroupId(1), LogIndex(9), b"abc");
+        let s = Arc::new(MemStore::new(DcId(1)));
+        s.insert(&id.key(), b"abc".to_vec());
+        let stored = store_block(&[s], &data, &id, b"abc", B, &SLOTS).await;
+        assert!(!Path::new(&data).join(id.key()).exists(), "{stored:?}");
+        assert!(matches!(&stored, Err(e) if e.contains("too large")), "{stored:?}");
+        assert_eq!(tmp_files(&data), 0);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn keeper_mirrors_block_files_in_gen_order() {
         let (_d, data) = data("keeperblocks").await;
@@ -4338,6 +4348,24 @@ mod tests {
         s.insert(&sec_key(9, 90), b"p9".to_vec());
         assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(1));
         assert_eq!(k.take_changed(), vec![sec(9)]);
+    }
+
+    /// Empty, it would say that nothing was queued at the snapshot, and this
+    /// member would lead without those entries.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_keeper_does_not_keep_a_side_part_that_the_disk_has_no_room_for() {
+        if !crate::files::without_room("jobs::tests::a_keeper_does_not_keep_a_side_part_that_the_disk_has_no_room_for") {
+            return;
+        }
+        let (_d, data) = data("keeper-side-full").await;
+        let s = MemStore::new(DcId(1));
+        s.insert(&sec_key(7, 70), b"p7".to_vec());
+        let mut k = Keeper::new(HOUR);
+        let synced = k.sync(&s, &data, &keeper_status()).await;
+        assert!(!Path::new(&data).join(local_path(GroupId(1), Kind::Sec, LogIndex(7))).exists(), "{synced:?}");
+        assert!(matches!(&synced, Err(e) if e.contains("too large")), "{synced:?}");
+        assert!(k.take_changed().is_empty());
+        assert_eq!(tmp_files(&data), 0);
     }
 
     #[test]
