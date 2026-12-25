@@ -1254,23 +1254,37 @@ mod tests {
         assert_eq!((record(&d.mover, G1).await.map(|r| r.gone), d.restored), (Some(vec![NodeId(1), NodeId(5)]), 1));
     }
 
+    /// Engine 2 has an old copy of a vshard of group 8: a round that comes to
+    /// that says so (`planned`).
+    async fn with_a_stray(m: &mut Mover<FakeCluster, MemCoord>) {
+        let v = VShardId(9);
+        m.map.put(&m.keys.map_key(v), &map_value(dc1(8), MapEpoch(1))).await.unwrap();
+        let status = crate::planner::tests::status(2, Role::Leader, 1, 100);
+        m.cluster.statuses.insert(NodeId(2), vec![GroupStatus { strays: vec![v], ..status }]);
+    }
+
+    fn planned(lines: &[String]) -> bool {
+        lines.iter().any(|l| l.contains("keeps v9 for now"))
+    }
+
     /// The planner's driver: a lone voter missing for `restore_after_ms`
     /// gets its group restored in the next round, and the round stops there.
     #[tokio::test]
     async fn the_planner_restores_a_group_whose_voter_is_gone_for_the_timeout() {
-        let (m, v) = cluster().await;
+        let (mut m, v) = cluster().await;
+        with_a_stray(&mut m).await;
         let (_tx, rx) = tokio::sync::watch::channel(Arc::new(v));
         let cfg = crate::config::PlannerConfig { voters: plinth_core::config::Voters::ONE, restore_after_ms: 10, ..Default::default() };
         let mut d = crate::planner::Driver::new(m, rx, NodeId(2), cfg);
         d.clock = || 0;
         d.wait_on_takeover = false;
-        assert!(!d.round(1_000).await.unwrap().iter().any(|l| l.contains("ALARM")), "missing since now");
-        lock(&d.mover.cluster.asked).clear();
+        let lines = d.round(1_000).await.unwrap();
+        assert!(planned(&lines) && !lines.iter().any(|l| l.contains("ALARM")), "missing since now: {lines:?}");
         let lines = d.round(1_010).await.unwrap();
         assert!(lines.iter().any(|l| l.starts_with(&format!("ALARM: group {} ", G1.0))), "{lines:?}");
         assert_eq!(d.restored, 1);
         assert_eq!(map_of(&d.mover, 1).await.0, G3);
-        assert!(lock(&d.mover.cluster.asked).is_empty(), "the restoring round plans nothing more");
+        assert!(!planned(&lines), "the restoring round plans nothing more");
         // The next view: group 1 restored, group 3 serving its vshards. A
         // round finds nothing to restore and plans as usual.
         let mut next = (**d.view.borrow()).clone();
@@ -1287,7 +1301,7 @@ mod tests {
         let lines = d.round(1_020).await.unwrap();
         assert!(!lines.iter().any(|l| l.contains("restore")), "{lines:?}");
         assert_eq!(d.mover.cluster.steps().len(), steps);
-        assert!(!lock(&d.mover.cluster.asked).is_empty(), "it planned");
+        assert!(planned(&lines), "{lines:?}");
     }
 
     /// Five servers with a group of one voter each, `engines` engines on every
@@ -1383,6 +1397,69 @@ mod tests {
         assert_eq!(restored_groups(&d).await, [dc1(9), dc1(10)]);
     }
 
+    /// A driver on engine 2 of `cluster`, whose engine 2 runs its group 2 and
+    /// the groups `runs`.
+    async fn driver_beside(runs: &[u64]) -> crate::planner::Driver<FakeCluster, MemCoord> {
+        let (mut m, v) = cluster().await;
+        let leads = |g: &u64| crate::planner::tests::status(*g, Role::Leader, 1, 500);
+        m.cluster.statuses.insert(NodeId(2), [2].iter().chain(runs).map(leads).collect());
+        let cfg = crate::config::PlannerConfig { voters: plinth_core::config::Voters::ONE, restore_after_ms: 10, ..Default::default() };
+        let mut d = crate::planner::Driver::new(m, plinth_directory::static_view(v).1, NodeId(2), cfg);
+        d.clock = || 0;
+        d.wait_on_takeover = false;
+        d
+    }
+
+    /// Etcd was put back from a copy older than the restore of group 1 as group
+    /// 3, which engine 2 runs since. Etcd's group 1, with a voter long gone, is
+    /// not restored again: that would take group 3's id, and delete what it
+    /// stored. The planner does nothing until etcd knows group 3.
+    #[tokio::test]
+    async fn an_etcd_older_than_the_engines_is_not_acted_on() {
+        // The copy may also be from the middle of the restore.
+        for claimed in [false, true] {
+            let mut d = driver_beside(&[3]).await;
+            if claimed {
+                let rec = RestoreRecord { to: G3, node: NodeId(2), gone: vec![NodeId(1)], at_ms: 5, end: None, done: false, replaces: None };
+                d.mover.map.put(&d.mover.keys.restore_key(G1), &restore_value(&rec)).await.unwrap();
+                d.mover.map.put(&d.mover.keys.group_key(G3), &group_value(&RESERVED)).await.unwrap();
+            }
+            // Nor is a move ended that is recorded in it.
+            record_move(&d.mover, MoveUnit::VShard(VShardId(3)), G1).await;
+            let before = d.mover.map.get_prefix(d.mover.keys.root()).await.unwrap();
+            let lines = d.round(100_000).await.unwrap();
+            assert!(matches!(&lines[..], [l] if l.starts_with("ALARM") && l.contains(&G3.0.to_string()) && l.contains("engine 2")), "{lines:?}");
+            assert_eq!(d.round(100_010).await.unwrap(), [""; 0], "said once a minute");
+            // The engine does not answer just now.
+            let runs = d.mover.cluster.statuses.remove(&NodeId(2)).unwrap();
+            assert_eq!(d.round(100_020).await.unwrap(), [""; 0]);
+            let mut now = d.mover.map.get_prefix(d.mover.keys.root()).await.unwrap();
+            now.retain(|(k, _)| k != d.mover.keys.planner_lock());
+            assert_eq!(now, before, "claimed {claimed}");
+            assert!(d.mover.cluster.steps().is_empty() && lock(&d.mover.cluster.bases).is_empty());
+            // An operator writes what is missing: the planner goes on.
+            d.mover.cluster.statuses.insert(NodeId(2), runs);
+            let one = GroupMembers { voters: vec![NodeId(2)], learners: vec![], restored: None };
+            d.mover.map.put(&d.mover.keys.group_key(G3), &group_value(&one)).await.unwrap();
+            assert!(!d.round(100_030).await.unwrap().is_empty());
+        }
+    }
+
+    /// A group whose record has not reached this helper's view yet, and a copy
+    /// of a group of another DC, say nothing about etcd's age.
+    #[tokio::test]
+    async fn a_view_that_lags_behind_does_not_stop_the_planner() {
+        let mut d = driver_beside(&[3]).await;
+        let one = GroupMembers { voters: vec![NodeId(2)], learners: vec![], restored: None };
+        d.mover.map.put(&d.mover.keys.group_key(G3), &group_value(&one)).await.unwrap();
+        let others = GroupStatus { group: GroupId::in_dc(DcId(2), 1).unwrap(), ..crate::planner::tests::status(2, Role::Learner, 1, 500) };
+        d.mover.cluster.statuses.get_mut(&NodeId(2)).unwrap().push(others);
+        lock(&d.mover.cluster.leader).insert(dc1(4), NodeId(3));
+        d.round(100_000).await.unwrap();
+        d.round(100_010).await.unwrap();
+        assert_eq!((d.restored, record(&d.mover, G1).await.map(|r| r.to)), (1, Some(dc1(4))));
+    }
+
     /// A restore leaves a vshard that never came to the restored group to the
     /// move that is recorded. That one is somebody else's, who may be gone: the
     /// planner ends it in its next round. Another group's move is no concern.
@@ -1413,6 +1490,7 @@ mod tests {
     #[tokio::test]
     async fn a_restore_that_fails_does_not_hold_up_the_round() {
         let (mut m, v) = cluster().await;
+        with_a_stray(&mut m).await;
         m.cluster.snapshots.clear();
         let (_tx, rx) = tokio::sync::watch::channel(Arc::new(v));
         let cfg = crate::config::PlannerConfig { voters: plinth_core::config::Voters::ONE, restore_after_ms: 10, ..Default::default() };
@@ -1420,12 +1498,10 @@ mod tests {
         d.clock = || 0;
         d.wait_on_takeover = false;
         d.round(1_000).await.unwrap();
-        lock(&d.mover.cluster.asked).clear();
         for now in [1_010, 1_020] {
             let lines = d.round(now).await.unwrap();
             assert!(lines.iter().any(|l| l.starts_with(&format!("restore of group {} failed", G1.0))), "{lines:?}");
-            assert!(!lock(&d.mover.cluster.asked).is_empty(), "the round went on to plan");
-            lock(&d.mover.cluster.asked).clear();
+            assert!(planned(&lines), "the round went on to plan: {lines:?}");
         }
         assert_eq!(d.restored, 0);
     }

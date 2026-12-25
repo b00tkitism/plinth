@@ -748,6 +748,10 @@ pub async fn create_groups<C: Cluster, K: Coord>(
     live.retain(|n, _| !view.closed(*n));
     let servers = servers_of(&live);
     let mut place = placement(view, &servers);
+    let statuses = statuses_of(&mover.cluster).await;
+    if let Some(why) = older_etcd(&unknown_groups(mover, view, running(&statuses)).await?) {
+        return Err(why);
+    }
     let mut next = next_group_id(view, mover.dc)?;
     let mut made = Vec::with_capacity(count);
     for _ in 0..count {
@@ -763,6 +767,43 @@ pub async fn create_groups<C: Cluster, K: Coord>(
         made.push(g);
     }
     Ok(made)
+}
+
+/// What every engine says of its groups. One that does not answer is left out.
+async fn statuses_of<C: Cluster>(cluster: &C) -> Vec<(NodeId, Vec<GroupStatus>)> {
+    let nodes = cluster.nodes();
+    let answers = each_within(STATUS_WAIT, nodes.iter().map(|n| cluster.status_of(*n))).await;
+    nodes.into_iter().zip(answers).filter_map(|(n, a)| Some((n, a?.ok()?))).collect()
+}
+
+/// The groups that run, each with an engine that has it.
+fn running(statuses: &[(NodeId, Vec<GroupStatus>)]) -> BTreeMap<GroupId, NodeId> {
+    statuses.iter().flat_map(|(n, groups)| groups.iter().map(|s| (s.group, *n))).collect()
+}
+
+/// Those of `running` that etcd does not know. A group of this DC is recorded
+/// with its members before it starts, and the record stays: so etcd was put back
+/// from an older copy. `view` may lag behind it, so etcd itself is asked.
+async fn unknown_groups<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, mut running: BTreeMap<GroupId, NodeId>) -> Result<BTreeMap<GroupId, NodeId>, String> {
+    let started = |m: &GroupMembers| !m.voters.is_empty() || m.restored.is_some();
+    running.retain(|g, _| g.is_in(mover.dc) && !view.groups.get(g).is_some_and(started));
+    let mut unknown = BTreeMap::new();
+    for (g, node) in running {
+        let record = mover.map.get(&mover.keys.group_key(g)).await.map_err(|e| e.to_string())?;
+        if !record.as_deref().and_then(parse_group_value).as_ref().is_some_and(started) {
+            unknown.insert(g, node);
+        }
+    }
+    Ok(unknown)
+}
+
+/// What these `unknown` groups say, if there are any.
+fn older_etcd(unknown: &BTreeMap<GroupId, NodeId>) -> Option<String> {
+    let (g, node) = unknown.first_key_value()?;
+    Some(format!(
+        "etcd does not know {} of the groups that run (group {} on engine {} is one): it was put back from an older copy; bring its records up to date (docs/DESIGN.md, \"An older etcd\")",
+        unknown.len(), g.0, node.0
+    ))
 }
 
 /// The first group id of `dc`'s range after the highest in `view` (this
@@ -907,13 +948,15 @@ pub struct Driver<C, K> {
     foreign: BTreeMap<VShardId, Foreign>,
     /// The keys noted as gone from this DC, as far as this driver knows.
     left: BTreeMap<Key, Left>,
+    /// The groups that run and etcd does not know, with an engine of each.
+    unknown: BTreeMap<GroupId, NodeId>,
 }
 
 impl<C: Cluster, K: Coord> Driver<C, K> {
     /// A driver that has not taken the lock yet.
     pub fn new(mover: Mover<C, K>, view: watch::Receiver<Arc<ClusterView>>, me: NodeId, cfg: PlannerConfig) -> Self {
         let planner = Planner::new(cfg.clone(), 0);
-        Self { mover, view, me, wait_on_takeover: true, clock: steady_ms, restored: 0, cfg, planner, detector: Detector::default(), silent: Silent::default(), alarmed_at: 0, held: false, lock_seen: None, unfinished: BTreeSet::new(), foreign: BTreeMap::new(), left: BTreeMap::new() }
+        Self { mover, view, me, wait_on_takeover: true, clock: steady_ms, restored: 0, cfg, planner, detector: Detector::default(), silent: Silent::default(), alarmed_at: 0, held: false, lock_seen: None, unfinished: BTreeSet::new(), foreign: BTreeMap::new(), left: BTreeMap::new(), unknown: BTreeMap::new() }
     }
 
     /// Take or renew the planner lock. False if another planner holds it;
@@ -971,13 +1014,18 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             self.detector = Detector::default();
             self.planner = Planner::new(self.cfg.clone(), if self.wait_on_takeover { now_ms } else { 0 });
         }
+        let statuses = statuses_of(&self.mover.cluster).await;
+        let view = self.view.borrow().clone();
+        if !self.etcd_is_current(&view, &statuses).await? {
+            let why = older_etcd(&self.unknown).filter(|_| self.may_alarm(now_ms));
+            return Ok(why.map(|w| format!("ALARM: {w}; the planner does nothing until then")).into_iter().collect());
+        }
         self.finish_moves(&mut log).await?;
         let view = self.view.borrow().clone();
         if self.restore_due(&view, now_ms, &mut log).await? {
             // The view is stale now: plan from the next one.
             return Ok(log);
         }
-        let statuses = self.statuses().await;
         if let Err(e) = self.settle_left(&view, &statuses, &mut log).await {
             log.push(format!("the keys that left this DC: {e}"));
         }
@@ -1027,12 +1075,16 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         Ok(log)
     }
 
-    /// What every engine says of its groups. One that does not answer is left
-    /// out.
-    async fn statuses(&self) -> Vec<(NodeId, Vec<GroupStatus>)> {
-        let nodes = self.mover.cluster.nodes();
-        let answers = each_within(STATUS_WAIT, nodes.iter().map(|n| self.mover.cluster.status_of(*n))).await;
-        nodes.into_iter().zip(answers).filter_map(|(n, a)| Some((n, a?.ok()?))).collect()
+    /// Whether etcd knows every group that runs. If it is older than that, all
+    /// else in it may be too: a group restored since would be restored again,
+    /// under an id in use, from its old snapshot.
+    async fn etcd_is_current(&mut self, view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)]) -> Result<bool, String> {
+        // An engine that does not answer now still has what it had.
+        let mut runs = self.unknown.clone();
+        runs.retain(|_, node| !statuses.iter().any(|(n, _)| n == node));
+        runs.extend(running(statuses));
+        self.unknown = unknown_groups(&self.mover, view, runs).await?;
+        Ok(self.unknown.is_empty())
     }
 
     /// A round of a helper that runs no planner, at `now_ms`: the first of the
@@ -1050,7 +1102,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         let idle = self.lock_seen.as_ref().map(|(v, _)| v) == lock.as_ref();
         self.lock_seen = lock.map(|v| (v, now_ms));
         if idle && !left_keys(&self.mover.map, &self.mover.keys).await.map_err(|e| e.to_string())?.is_empty() {
-            let statuses = self.statuses().await;
+            let statuses = statuses_of(&self.mover.cluster).await;
             self.settle_left(&view, &statuses, &mut log).await?;
         }
         Ok(log)
@@ -2352,6 +2404,20 @@ pub(crate) mod tests {
         let mut full = view.clone();
         full.groups.insert(dc2(GroupId::IN_DC_MAX), GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
         assert_eq!(create_groups(&m, &full, 1, Voters::ONE, deadline).await, Err("DC 2's group ids are exhausted".into()));
+    }
+
+    /// An engine runs a group etcd does not know: etcd is older than the
+    /// engines, and what it calls a free id may be in use.
+    #[tokio::test]
+    async fn create_groups_refuses_an_etcd_older_than_the_engines() {
+        let mut c = fake();
+        c.voters.insert(dc1(2), vec![]);
+        c.statuses.insert(NodeId(3), vec![status(101, Role::Leader, 1, 100)]);
+        let view = view_for(&fake());
+        let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        let e = create_groups(&m, &view, 1, Voters::THREE, deadline_in(1)).await.unwrap_err();
+        assert!(e.contains(&format!("group {}", dc1(101).0)) && e.contains("engine 3"), "{e}");
+        assert!(m.map.get_prefix("").await.unwrap().is_empty() && m.cluster.steps().is_empty());
     }
 
     /// With `voters = 1` each new group gets one voter, the engine with the

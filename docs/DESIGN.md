@@ -812,6 +812,34 @@ the others like any member whose log may lack entries, and goes on alone only
 after `Tune::lost_tail_alone_ms` (10 min), with an alarm. If it was alone in
 truth, that wait is the price and the damaged end is lost: nobody else had it.
 
+### An older etcd
+
+Etcd's data may be lost, and put back from an older copy. That one lacks the
+groups made since and names voters that are long gone. Taken for the truth, it
+would have a restored group restored a second time, from the snapshot of then
+and under an id in use, whose objects in S3 would go. So each round the planner
+first compares it with what the engines report. A group is recorded with its
+members before it starts, and its record stays: an engine that runs a group of
+this DC without one shows that etcd is older. Then the planner makes no step at
+all, and says once a minute `ALARM: etcd does not know N of the groups that
+run`; `create_groups` refuses too. The planner goes on once every group that
+runs has its record.
+
+The best way out is a newer copy: the data of any etcd member. Without one an
+operator writes what is missing:
+- A group made since: `groups/<G2>` (`voters=N;learners=`) and the vshards that
+  moved there, `map/<v>` = `<G2>:<epoch>`, one above the epoch in the copy for
+  each move since.
+- A group G restored since as G2 on engine N, which the planner's alarm of then
+  names: `groups/<G>` = `voters=;learners=;restored=<G2>`, `restores/<G>` =
+  `to=<G2>;node=N;gone=<old voter>;at=0;end=<snapshot>,0`, and
+  `groups/<G2>` last. The planner then finishes that restore again: G2 runs, and
+  gets every vshard the copy still gives G.
+
+Moves since the copy between groups that it knows are not noticed: the map names
+the old group, which answers `Moved`. So take a copy after every change of the
+map that matters, and keep the log lines of the planner.
+
 ## The units map and snapshots
 
 The core keeps every unit of a group in one hash map. Nothing written or
