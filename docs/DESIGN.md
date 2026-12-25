@@ -1499,7 +1499,10 @@ rules hold for that list:
 - **Every member's helper**, the leader's too, reads it from there after a start
   and once an hour. It fetches the files on it that are not here (not one on
   the dead list, which died since). Of a group that it does not lead, its next
-  GC pass removes those not on it, each once every store holds it. Newer files
+  GC pass removes those not on it, each once every store holds it. The files on
+  the dead list, which it reads again as soon as that changes, go the same way:
+  that a file is listed says nothing of the stores, as the leader may never have
+  had it. Newer files
   it finds by listing S3 from the list's entry on. What a failure of S3 left to
   do goes on in the next pass. A member that finds no list yet (the group is
   new) lists all there is.
