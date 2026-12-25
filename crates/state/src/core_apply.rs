@@ -9,6 +9,7 @@ use plinth_core::limits::CURSOR_NAME_MAX;
 use plinth_core::{GroupId, LeftKey, LogIndex, LogTime, MoveUnit, StreamKey, StreamSeq};
 
 use crate::hooks::ShellEngine;
+use crate::warm::{held_from_frame, WarmRef};
 use crate::{CursorState, Effects, State};
 
 /// Most change-stream cursors per group.
@@ -84,7 +85,7 @@ impl<E: ShellEngine> State<E> {
             CoreCmdRef::StreamEpoch(StreamEpoch::Rebase { stream, epoch, base }) => self.sh.rebase_inbound(*stream, *epoch, *base),
             CoreCmdRef::StreamEpoch(StreamEpoch::Raise { stream, applied }) => self.sh.raise_inbound(*stream, *applied),
             CoreCmdRef::StreamEpoch(StreamEpoch::Retarget { from, to }) => {
-                let cap = self.sh.group_tune.outbox_cap_per_dst as usize;
+                let cap = self.sh.group_tune.outbox_ram_cap as usize;
                 self.sh.outbox.retarget(*from, *to, cap, &mut fx.outbox).map_err(|why| CoreError::Invalid(why.into()))
             }
             CoreCmdRef::StreamEpoch(StreamEpoch::Skip { stream, first, last, acked }) => {
@@ -110,12 +111,18 @@ impl<E: ShellEngine> State<E> {
             self.drop_left(l, fx);
         }
         self.sh.outbox.adopt(to, bases);
-        self.sh.outbox.recount(self.sh.group_tune.outbox_cap_per_dst as usize);
+        self.sh.outbox.recount(self.sh.group_tune.outbox_ram_cap as usize);
         // The old group could let a key go only once its last home was
         // drained, so nothing of it waits for that any more. Behind the bases
         // just set, or its destinations would take the entries for old ones.
-        let keys = left.iter().map(|l| (HeldKey::Src(MoveUnit::Key(l.key)), None)).collect();
-        self.sh.outbox.requeue(&Requeue { keys }, &mut fx.outbox);
+        let keys: Vec<_> = left.iter().map(|l| (HeldKey::Src(MoveUnit::Key(l.key)), None)).collect();
+        for (key, _) in &keys {
+            // What does not go now goes with the leader's next `Requeue`.
+            if let Some(h) = self.sh.outbox.streams.held.get_mut(key) {
+                h.begun = true;
+            }
+        }
+        self.sh.outbox.requeue(&keys, Vec::new(), &[], &mut fx.outbox);
         if to == self.sh.group {
             self.sh.left = Vec::new();
         }
@@ -127,7 +134,7 @@ impl<E: ShellEngine> State<E> {
             return Err(CoreError::Invalid("group settings must not be 0".into()));
         }
         self.sh.group_tune = *t;
-        self.sh.outbox.tally.set_cap(t.outbox_cap_per_dst as usize);
+        self.sh.outbox.tally.set_cap(t.outbox_ram_cap as usize);
         Ok(())
     }
 
@@ -169,7 +176,12 @@ impl<E: ShellEngine> State<E> {
 
     /// Put held entries back on streams (`Outbox::requeue`).
     fn apply_requeue(&mut self, r: &Requeue, fx: &mut Effects<E>) -> CoreReply {
-        self.sh.outbox.requeue(r, &mut fx.outbox);
+        let mut records = Vec::with_capacity(r.records.len());
+        for record in &r.records {
+            let entries = held_from_frame::<E>(&record.bytes).map_err(|e| CoreError::Invalid(format!("a record of held entries: {e:?}")))?;
+            records.push((WarmRef::of(&record.at), entries));
+        }
+        self.sh.outbox.requeue(&r.keys, records, &r.owners, &mut fx.outbox);
         Ok(())
     }
 

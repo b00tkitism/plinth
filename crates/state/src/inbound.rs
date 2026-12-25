@@ -107,8 +107,8 @@ impl<E: ShellEngine> Shell<E> {
             let s = self.outbox.streams.inbound.entry(stream).or_default();
             s.applied = StreamSeq(last);
             s.bounced.extend(bounced);
-            match fx.applied.iter_mut().find(|(s, _)| *s == stream) {
-                Some(slot) => slot.1 = StreamSeq(last),
+            match fx.applied.last_mut().filter(|(s, _)| *s == stream) {
+                Some(run) => run.1 = StreamSeq(last),
                 None => fx.applied.push((stream, StreamSeq(last))),
             }
         }

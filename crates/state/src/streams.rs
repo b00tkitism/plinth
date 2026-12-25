@@ -15,25 +15,27 @@
 //!   so the key gets them in order;
 //! - `Dst(dc, VShard)`: an entry for that vshard bounced (the vshard was
 //!   not served there), its entries are still pending on another group's
-//!   stream (the map changed), or its group is not known.
+//!   stream (the map changed), or its group is not known;
+//! - `Dc(dc)`: entries for any key of a DC, once many wait there for a group
+//!   that is not known (`apart_max`): the DC is away. They come behind those
+//!   under `Dst` keys, and leave as those find their groups.
 //!
 //! The leader puts held entries back on streams with `Requeue`, in order.
 //!
-//! Outbox spill: when a destination group has more than
-//! `outbox_cap_per_dst` (group setting) entries in RAM, the next `Slice`
-//! moves its stream's RAM entries into the segment as outbox records; the
+//! Outbox spill: when the group has more than `outbox_ram_cap` (group
+//! setting) entries in RAM, sequenced and held ones together, the next
+//! `Slice` moves its longest lists into the segment, as outbox records. A
 //! stream keeps only their positions (`SpillRef`) and reads them back in
 //! order when it drains. A stream is then: spilled ranges, then RAM
-//! entries, consecutive.
+//! entries, consecutive. Of a held key they are read back by the leader, and
+//! the `Requeue` that puts them on streams carries them.
 
 use std::collections::{BTreeMap, VecDeque};
 
 use plinth_core::cmd::HeldKey;
 use plinth_core::engine::{Item, StreamEntry};
 use plinth_core::limits::DAY_MS;
-use plinth_core::{KeyAt, Key, DcId, FastMap, FastSet, GroupId, LogIndex, LogTime, MoveUnit, SourceEpoch, StreamKey, StreamSeq};
-#[cfg(any(test, feature = "testkit"))]
-use plinth_core::VShardId;
+use plinth_core::{KeyAt, Key, DcId, FastMap, FastSet, GroupId, LogIndex, LogTime, MoveUnit, SourceEpoch, StreamKey, StreamSeq, VShardId};
 use plinth_wire::DecodeError;
 
 use crate::positions::Positions;
@@ -62,22 +64,26 @@ pub struct SpillRef {
 
 /// Derived totals of the group's outbox, kept by each change and rebuilt
 /// after a restore (never encoded): entries per destination group in RAM,
-/// on disk and held, spilled records per segment, and how many
-/// destinations are over the RAM cap. Each entry change is O(1).
+/// on disk and held, all in RAM, and spilled records per segment. Each entry
+/// change is O(1).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OutboxTally {
     ram: FastMap<Dst, usize>,
     disk: FastMap<Dst, u64>,
-    /// Held entries by the group they go to (`UNKNOWN_GROUP`: not known).
+    /// Held entries by the group they go to (`UNKNOWN_GROUP`: not known, or
+    /// on disk).
     held: FastMap<Dst, u64>,
     /// Every held entry.
     held_total: u64,
+    /// The held entries that are on disk.
+    held_disk: u64,
     /// Spilled records per segment (any group's: an earlier leader's). A
     /// B-tree: listed by group (`segments_of`).
     segs: BTreeMap<(GroupId, LogIndex), usize>,
-    /// Destinations with more than `cap` RAM entries.
-    over: usize,
-    /// The group's `outbox_cap_per_dst`.
+    /// The entries in RAM that a slice can move to disk: all but the few
+    /// held ones that leave first (`Held::bounced`, `Held::next`).
+    spillable: usize,
+    /// The group's `outbox_ram_cap`.
     cap: usize,
 }
 
@@ -101,45 +107,52 @@ impl OutboxTally {
     }
 
     /// Every held entry.
-    pub(crate) fn held_total(&self) -> u64 {
+    pub fn held_total(&self) -> u64 {
         self.held_total
     }
 
-    /// True if some destination has more RAM entries than the cap.
-    pub fn any_over(&self) -> bool {
-        self.over > 0
+    /// The held entries in RAM.
+    pub(crate) fn held_in_ram(&self) -> u64 {
+        self.held_total.saturating_sub(self.held_disk)
     }
 
-    /// True if `dst` has more RAM entries than the cap.
-    pub(crate) fn is_over(&self, dst: Dst) -> bool {
-        self.ram(dst) > self.cap
+    /// True if more entries are in RAM than the cap: the next slice moves
+    /// some to disk.
+    pub fn over_cap(&self) -> bool {
+        self.spillable > self.cap
     }
 
-    /// A new cap: recount (O(destinations); a settings change).
+    /// True once a slice moved enough of them: it leaves half the cap, so
+    /// that the next slices have nothing to move for a while.
+    pub(crate) fn spilled_enough(&self) -> bool {
+        self.spillable <= self.cap / 2
+    }
+
+    /// Once this many entries for a DC wait for their groups to be known,
+    /// new ones wait in the DC's queue (`HeldKey::Dc`), 1,024 at the default
+    /// cap: lists of a few entries for each of its vshards would make small
+    /// records on disk.
+    pub(crate) fn apart_max(&self) -> u64 {
+        (self.cap as u64 / 16).max(1)
+    }
+
+    /// A new cap (a settings change).
     pub fn set_cap(&mut self, cap: usize) {
         self.cap = cap;
-        self.over = self.ram.values().filter(|n| **n > cap).count();
     }
 
     pub(crate) fn add_ram(&mut self, dst: Dst, n: usize) {
         if n == 0 {
             return;
         }
-        let c = self.ram.entry(dst).or_insert(0);
-        let was = *c > self.cap;
-        *c = c.saturating_add(n);
-        if !was && *c > self.cap {
-            self.over += 1;
-        }
+        *self.ram.entry(dst).or_insert(0) += n;
+        self.add_spillable(n);
     }
 
     pub(crate) fn sub_ram(&mut self, dst: Dst, n: usize) {
+        self.sub_spillable(n);
         let Some(c) = self.ram.get_mut(&dst) else { return };
-        let was = *c > self.cap;
         *c = c.saturating_sub(n);
-        if was && *c <= self.cap {
-            self.over = self.over.saturating_sub(1);
-        }
         if *c == 0 {
             self.ram.remove(&dst);
         }
@@ -160,15 +173,45 @@ impl OutboxTally {
         }
     }
 
+    /// `n` held entries more under `Held::later` (or, by `add_ram`, on
+    /// streams).
+    pub(crate) fn add_spillable(&mut self, n: usize) {
+        self.spillable += n;
+    }
+
+    /// `n` held entries less under `Held::later`.
+    pub(crate) fn sub_spillable(&mut self, n: usize) {
+        self.spillable = self.spillable.saturating_sub(n);
+    }
+
     /// One held entry more for `e`'s destination.
     pub(crate) fn add_held<I>(&mut self, e: &HeldEntry<I>) {
-        *self.held.entry(e.dst()).or_insert(0) += 1;
-        self.held_total += 1;
+        self.add_held_to(e.dst(), 1);
     }
 
     /// One held entry less for `e`'s destination.
     pub(crate) fn sub_held<I>(&mut self, e: &HeldEntry<I>) {
-        let dst = e.dst();
+        self.sub_held_to(e.dst());
+    }
+
+    /// `n` more held entries for `dc` on disk.
+    pub(crate) fn add_held_disk(&mut self, dc: DcId, n: u64) {
+        self.add_held_to((dc, UNKNOWN_GROUP), n);
+        self.held_disk += n;
+    }
+
+    /// One held entry less for `dc` on disk.
+    pub(crate) fn sub_held_disk(&mut self, dc: DcId) {
+        self.sub_held_to((dc, UNKNOWN_GROUP));
+        self.held_disk = self.held_disk.saturating_sub(1);
+    }
+
+    fn add_held_to(&mut self, dst: Dst, n: u64) {
+        *self.held.entry(dst).or_insert(0) += n;
+        self.held_total += n;
+    }
+
+    fn sub_held_to(&mut self, dst: Dst) {
         if let Some(c) = self.held.get_mut(&dst) {
             *c = c.saturating_sub(1);
             if *c == 0 {
@@ -178,14 +221,14 @@ impl OutboxTally {
         self.held_total = self.held_total.saturating_sub(1);
     }
 
-    /// A spilled record was written.
-    pub(crate) fn add_seg(&mut self, r: &SpillRef) {
-        *self.segs.entry((r.at.group, r.at.seg)).or_insert(0) += 1;
+    /// The spilled record `at` was written.
+    pub(crate) fn add_seg(&mut self, at: &WarmRef) {
+        *self.segs.entry((at.group, at.seg)).or_insert(0) += 1;
     }
 
-    /// A spilled record was forgotten.
-    pub(crate) fn sub_seg(&mut self, r: &SpillRef) {
-        let k = (r.at.group, r.at.seg);
+    /// The spilled record `at` was forgotten.
+    pub(crate) fn sub_seg(&mut self, at: &WarmRef) {
+        let k = (at.group, at.seg);
         if let Some(c) = self.segs.get_mut(&k) {
             *c = c.saturating_sub(1);
             if *c == 0 {
@@ -201,11 +244,14 @@ impl OutboxTally {
             self.add_ram(dst, o.entries.len());
             self.add_disk(dst, o.spilled_len());
             for r in &o.spilled {
-                self.add_seg(r);
+                self.add_seg(&r.at);
             }
         }
-        for e in s.held.values().flat_map(Held::iter) {
-            self.add_held(e);
+        for h in s.held.values() {
+            h.iter().for_each(|e| self.add_held(e));
+            self.add_spillable(h.later.len());
+            h.disk.to.iter().for_each(|(dc, n)| self.add_held_disk(*dc, *n));
+            h.disk.records.iter().for_each(|r| self.add_seg(&r.at));
         }
     }
 
@@ -363,7 +409,8 @@ pub struct InStream<I> {
     /// source has not recorded yet, so a lost ack loses none; the others stay
     /// for a while (`source_recorded`).
     pub bounced: Vec<StreamEntry<I>>,
-    /// The bounced entries up to this sequence go at this time.
+    /// The bounced entries up to this sequence go with the first word of the
+    /// source from this time on.
     pub drop_at: Option<(StreamSeq, LogTime)>,
     /// Keys with an entry bounced on this stream, and when the last one
     /// did: every later entry for one bounces too, until an entry marked
@@ -381,8 +428,9 @@ pub struct InStream<I> {
 /// the key's new home, so nothing here says when the last of them came.
 const BLOCK_KEEP_MS: u64 = 7 * DAY_MS;
 
-/// How long a bounced entry stays once the source recorded it: well above the
-/// time between two snapshots of the source (`Tune::snapshot_interval_ms`).
+/// How long a bounced entry stays at least once the source recorded it: well
+/// above the time between two snapshots of the source
+/// (`Tune::snapshot_interval_ms`).
 const BOUNCE_KEEP_MS: u64 = 10 * 60_000;
 
 /// Bounced entries kept on a stream, unless the source has not recorded more
@@ -399,6 +447,10 @@ thread_local! {
     /// Positions the prunes and snapshots of this thread walked, for tests of
     /// their cost.
     pub static POSITIONS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Records of held entries put back on streams in this thread.
+    pub static RECORDS_BACK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Outbox entries the snapshots of this thread wrote.
+    pub static ENTRIES_ENCODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl<I> Default for InStream<I> {
@@ -412,6 +464,8 @@ impl<I> InStream<I> {
     /// has those entries itself, but a group restored from an older snapshot of
     /// it has not: that one sends them again, and gets them back from here. So
     /// they go only once a newer snapshot has them, or if there are too many.
+    /// Time alone does not tell: a source that says nothing may be lost, and
+    /// restored much later.
     #[inline]
     pub(crate) fn source_recorded(&mut self, acked: StreamSeq, now: LogTime) {
         self.drop_due(now);
@@ -447,6 +501,9 @@ pub struct HeldEntry<I> {
     pub to: KeyAt,
     /// The group it goes to (`None`: not known; the leader's map says).
     pub group: Option<GroupId>,
+    /// It bounced, with nothing older of its key: it opens the key at the
+    /// destination again (`StreamEntry::unblocks`).
+    pub unblocks: bool,
     /// What to do.
     pub item: I,
 }
@@ -458,20 +515,123 @@ impl<I> HeldEntry<I> {
     }
 }
 
+/// A record of held entries in a warm segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldSpill {
+    /// The outbox record.
+    pub at: WarmRef,
+    /// Its entries.
+    pub entries: u32,
+}
+
+/// The held entries of one key that are on disk. Each lost its group: it is
+/// found again once the entry is back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeldDisk {
+    /// The records, oldest first.
+    pub records: VecDeque<HeldSpill>,
+    /// Their entries by the DC they go to.
+    pub to: BTreeMap<DcId, u64>,
+    /// Their entries by the vshard of the key that made them (`None`: not
+    /// known).
+    pub made_by: BTreeMap<Option<VShardId>, u64>,
+}
+
+impl HeldDisk {
+    /// Number of entries.
+    pub(crate) fn len(&self) -> u64 {
+        self.to.values().sum()
+    }
+
+    /// `e` is in the last record.
+    pub(crate) fn add<I>(&mut self, e: &HeldEntry<I>) {
+        *self.to.entry(e.to.dc).or_insert(0) += 1;
+        *self.made_by.entry(e.src.map(|k| k.vshard())).or_insert(0) += 1;
+    }
+
+    /// `e` was read back.
+    pub(crate) fn remove<I>(&mut self, e: &HeldEntry<I>) {
+        count_down(&mut self.to, e.to.dc);
+        count_down(&mut self.made_by, e.src.map(|k| k.vshard()));
+    }
+
+    /// True if entries of `unit` may be among them; `key` holds them. By
+    /// vshard: which key of it made one is known only once it is back, but
+    /// for the entries of one key alone.
+    fn may_have(&self, key: &HeldKey, unit: MoveUnit) -> bool {
+        match *key {
+            HeldKey::Src(MoveUnit::Key(made_by)) => !self.records.is_empty() && unit_has(unit, made_by),
+            _ => self.made_by.contains_key(&None) || self.made_by.contains_key(&Some(unit_vshard(unit))),
+        }
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_len(out, self.records.len());
+        for r in &self.records {
+            r.at.encode(out);
+            put_u32(out, r.entries);
+        }
+        put_len(out, self.to.len());
+        for (dc, n) in &self.to {
+            put_u16(out, dc.0);
+            put_u64(out, *n);
+        }
+        put_len(out, self.made_by.len());
+        for (v, n) in &self.made_by {
+            put_option(out, v, |o, v| put_u16(o, v.0));
+            put_u64(out, *n);
+        }
+    }
+
+    fn decode(d: &mut Dec<'_>) -> Result<Self, DecodeError> {
+        let s = Self {
+            records: d.vec("held records", 32, |d| Ok(HeldSpill { at: WarmRef::decode(d)?, entries: d.u32()? }))?.into(),
+            to: d.vec("held destinations", 10, |d| Ok((DcId(d.u16()?), d.u64()?)))?.into_iter().collect(),
+            made_by: d.vec("held sources", 9, |d| Ok((d.option(|d| Ok(VShardId(d.u16()?)))?, d.u64()?)))?.into_iter().collect(),
+        };
+        let all: u64 = s.records.iter().map(|r| u64::from(r.entries)).sum();
+        let total = |counts: &mut dyn Iterator<Item = &u64>| counts.fold(0u64, |sum, n| sum.saturating_add(*n));
+        if total(&mut s.to.values()) != all || total(&mut s.made_by.values()) != all {
+            return Err(DecodeError::Invalid("held records"));
+        }
+        Ok(s)
+    }
+}
+
+/// One less for `k`; none left: gone.
+fn count_down<K: Ord>(counts: &mut BTreeMap<K, u64>, k: K) {
+    if let Some(n) = counts.get_mut(&k) {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            counts.remove(&k);
+        }
+    }
+}
+
 /// The held entries of one key, in the order they must leave: first the
-/// ones that bounced (in stream order), then the ones held when they were
-/// made or requeued. A bounced entry is always older than every entry held
-/// behind its key, so it goes in front of them (order).
+/// ones that bounced (in stream order), then what a `Requeue` left of them,
+/// then those on disk, then the ones held last when they were made or
+/// requeued. A bounced entry is always older than every entry held behind its
+/// key, so it goes in front of them (order).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held<I> {
     /// For a `Src` key: the group the unit came from (asked whether it is
-    /// drained). `None` for `Dst` keys.
+    /// drained). `None` for other keys.
     pub from: Option<GroupId>,
     /// For a `Src` key: `(crc, len)` of the export imported last, the base
     /// or its delta (`State::imported`).
     pub object: Option<(u32, u64)>,
+    /// A `Requeue` moved the first entries. Of a `Src` key the rest goes
+    /// too: its old group is drained.
+    pub begun: bool,
     /// Bounced entries, in stream order.
     pub bounced: VecDeque<HeldEntry<I>>,
+    /// What the last `Requeue` had no room for, or had to hold again.
+    /// Entries it moved may bounce again: those go into `bounced`, before
+    /// these.
+    pub next: VecDeque<HeldEntry<I>>,
+    /// Entries on disk, after `next`.
+    pub disk: HeldDisk,
     /// Entries held when made or requeued, in order.
     pub later: VecDeque<HeldEntry<I>>,
     /// Per stream its bounced entries came back from: the stream's last
@@ -484,25 +644,73 @@ pub struct Held<I> {
 
 impl<I> Default for Held<I> {
     fn default() -> Self {
-        Self { from: None, object: None, bounced: VecDeque::new(), later: VecDeque::new(), wait: Vec::new() }
+        Self {
+            from: None,
+            object: None,
+            begun: false,
+            bounced: VecDeque::new(),
+            next: VecDeque::new(),
+            disk: HeldDisk::default(),
+            later: VecDeque::new(),
+            wait: Vec::new(),
+        }
     }
 }
 
 impl<I> Held<I> {
-    /// The entries in the order they leave.
+    /// The entries in RAM, in the order they leave.
     pub fn iter(&self) -> impl Iterator<Item = &HeldEntry<I>> {
-        self.bounced.iter().chain(self.later.iter())
+        self.bounced.iter().chain(&self.next).chain(&self.later)
     }
 
-    /// Number of entries.
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.bounced.len() + self.later.len()
+    /// Those that leave before any on disk.
+    pub(crate) fn front(&self) -> impl Iterator<Item = &HeldEntry<I>> {
+        let later = if self.disk.records.is_empty() { self.later.len() } else { 0 };
+        self.bounced.iter().chain(&self.next).chain(self.later.iter().take(later))
+    }
+
+    /// The records that come next, if no entry in RAM does.
+    pub(crate) fn next_records(&self) -> impl Iterator<Item = &HeldSpill> {
+        let next = if self.bounced.is_empty() && self.next.is_empty() { self.disk.records.len() } else { 0 };
+        self.disk.records.iter().take(next)
+    }
+
+    /// Number of entries, in RAM and on disk.
+    pub(crate) fn len(&self) -> u64 {
+        (self.bounced.len() + self.next.len() + self.later.len()) as u64 + self.disk.len()
+    }
+
+    /// Take the first `max` entries out, but none past one on disk.
+    pub(crate) fn take(&mut self, max: usize) -> Vec<HeldEntry<I>> {
+        let mut out = Vec::new();
+        let all_in_ram = self.disk.records.is_empty();
+        for q in [Some(&mut self.bounced), Some(&mut self.next), all_in_ram.then_some(&mut self.later)].into_iter().flatten() {
+            let n = q.len().min(max - out.len());
+            out.extend(q.drain(..n));
+            fit_queue(q);
+        }
+        out
+    }
+
+    /// After a `Requeue` took entries out: `again` had to be held again, in
+    /// front of what is left. O(`again`), unless a second long run bounced
+    /// since the last `Requeue`.
+    pub(crate) fn put_back(&mut self, again: VecDeque<HeldEntry<I>>) {
+        let mut front = std::mem::take(&mut self.bounced);
+        if front.is_empty() {
+            front = std::mem::take(&mut self.next);
+        } else {
+            front.append(&mut self.next);
+        }
+        for e in again.into_iter().rev() {
+            front.push_front(e);
+        }
+        self.next = front;
     }
 }
 
 /// See `OutStream::fit`.
-fn fit_queue<T>(q: &mut VecDeque<T>) {
+pub(crate) fn fit_queue<T>(q: &mut VecDeque<T>) {
     if q.is_empty() {
         if q.capacity() > 0 {
             *q = VecDeque::new();
@@ -521,6 +729,21 @@ pub struct Mark {
     /// held entries are requeued). It is drained here once every one is
     /// consumed and it has no held entry.
     pub at: Vec<(StreamKey, StreamSeq)>,
+}
+
+/// The units held entries may be of (`Streams::held_sources`).
+#[derive(Default)]
+pub(crate) struct HeldSources {
+    /// Those of the entries in RAM, exactly.
+    units: FastSet<MoveUnit>,
+    /// The vshards of those on disk: any key of one.
+    on_disk: FastSet<VShardId>,
+}
+
+impl HeldSources {
+    pub(crate) fn may_have(&self, unit: &MoveUnit) -> bool {
+        self.units.contains(unit) || self.on_disk.contains(&unit_vshard(*unit))
+    }
 }
 
 /// Every delivery stream of the group, and what waits outside them.
@@ -576,8 +799,8 @@ impl<I> Default for Streams<I> {
 }
 
 /// Smallest encoded held entry besides its item: src option 1, key at 11,
-/// group option 1.
-const HELD_SHELL_MIN: usize = 13;
+/// group option 1, unblocks 1.
+pub(crate) const HELD_SHELL_MIN: usize = 14;
 
 /// True if stream `k` has group `g` at either end.
 #[inline]
@@ -687,7 +910,7 @@ impl<I> Streams<I> {
             for (k, _) in &mut h.wait {
                 *k = renamed(*k, from, to);
             }
-            for e in h.bounced.iter_mut().chain(h.later.iter_mut()) {
+            for e in h.bounced.iter_mut().chain(&mut h.next).chain(&mut h.later) {
                 if e.group == Some(from) {
                     e.group = Some(to);
                 }
@@ -702,15 +925,14 @@ impl<I> Streams<I> {
 
     /// Drop the blocks at `now` of keys that left (`left`) and did not
     /// bounce for `BLOCK_KEEP_MS`, unless their entry is still kept
-    /// (`InStream::bounced`). O(blocked keys).
+    /// (`InStream::bounced`): a source restored without the record gets it
+    /// back, and may have later ones for the key. O(blocked keys).
     pub(crate) fn prune_blocked(&mut self, now: LogTime, left: impl Fn(Key) -> bool) {
         if self.blocked_keys == 0 {
             return;
         }
         let old = now.minus_ms(BLOCK_KEEP_MS);
-        for s in self.inbound.values_mut() {
-            s.drop_due(now);
-            let InStream { blocked, bounced, .. } = s;
+        for InStream { blocked, bounced, .. } in self.inbound.values_mut() {
             blocked.retain(|k, at| *at > old || !left(*k) || bounced.iter().any(|e| e.key == *k));
         }
         self.recount_blocked();
@@ -748,10 +970,24 @@ impl<I> Streams<I> {
         }
     }
 
-    /// True if entries wait under the key at `at`, or under its vshard.
+    /// True if entries wait under the key at `at`, or under its vshard, or
+    /// may wait in the queue of its DC.
     fn holds(&self, at: KeyAt) -> bool {
+        let under = |u| self.held.contains_key(&HeldKey::Dst(at.dc, u));
         !self.held.is_empty()
-            && [MoveUnit::Key(at.key), MoveUnit::VShard(at.key.vshard())].iter().any(|u| self.held.contains_key(&HeldKey::Dst(at.dc, *u)))
+            && (under(MoveUnit::Key(at.key)) || under(MoveUnit::VShard(at.key.vshard())) || self.held.contains_key(&HeldKey::Dc(at.dc)))
+    }
+
+    /// True if every entry held for the key at `at` is in RAM, under the key
+    /// or its vshard.
+    pub(crate) fn held_apart(&self, at: KeyAt) -> bool {
+        let spilled = |u| self.held.get(&HeldKey::Dst(at.dc, u)).is_some_and(|h| !h.disk.records.is_empty());
+        !self.held.contains_key(&HeldKey::Dc(at.dc)) && !spilled(MoveUnit::Key(at.key)) && !spilled(MoveUnit::VShard(at.key.vshard()))
+    }
+
+    /// True if an entry held here is of `unit`, or may be.
+    pub(crate) fn holds_of(&self, unit: MoveUnit) -> bool {
+        self.held.iter().any(|(k, h)| h.disk.may_have(k, unit) || h.iter().any(|e| e.src.is_none_or(|s| unit_has(unit, s))))
     }
 
     /// True if the position of `key` still matters.
@@ -811,20 +1047,27 @@ impl<I> Streams<I> {
     }
 
     /// The units held entries may be of: `None` if one's source key is not
-    /// known (any unit). O(held entries).
-    pub(crate) fn held_sources(held: &BTreeMap<HeldKey, Held<I>>) -> Option<FastSet<MoveUnit>> {
-        let mut units = FastSet::default();
+    /// known (any unit). O(held entries in RAM).
+    pub(crate) fn held_sources(held: &BTreeMap<HeldKey, Held<I>>) -> Option<HeldSources> {
+        let mut sources = HeldSources::default();
         for e in held.values().flat_map(Held::iter) {
             let src = e.src?;
-            units.insert(MoveUnit::Key(src));
-            units.insert(MoveUnit::VShard(src.vshard()));
+            sources.units.insert(MoveUnit::Key(src));
+            sources.units.insert(MoveUnit::VShard(src.vshard()));
         }
-        Some(units)
+        for v in held.values().flat_map(|h| h.disk.made_by.keys()) {
+            sources.on_disk.insert((*v)?);
+        }
+        Some(sources)
     }
 
     /// Encoding (snapshots) without `pending`, which is long and goes in
     /// pieces (`Positions::put_some`). Maps in key order.
     pub(crate) fn encode_short<C: ItemCodec<Item = I>>(&self, out: &mut Vec<u8>) {
+        #[cfg(any(test, feature = "testkit"))]
+        ENTRIES_ENCODED.set(
+            ENTRIES_ENCODED.get() + self.out.values().map(|s| s.entries.len()).sum::<usize>() + self.held.values().map(|h| h.iter().count()).sum::<usize>(),
+        );
         let mut keys: Vec<&StreamKey> = self.out.keys().collect();
         keys.sort_unstable();
         put_len(out, keys.len());
@@ -859,13 +1102,13 @@ impl<I> Streams<I> {
                 put_u32(o, *crc);
                 put_u64(o, *len);
             });
-            put_len(out, h.bounced.len());
-            for e in &h.bounced {
-                put_held_entry::<C>(out, e);
-            }
-            put_len(out, h.later.len());
-            for e in &h.later {
-                put_held_entry::<C>(out, e);
+            put_bool(out, h.begun);
+            h.disk.encode(out);
+            for q in [&h.bounced, &h.next, &h.later] {
+                put_len(out, q.len());
+                for e in q {
+                    put_held_entry::<C>(out, e);
+                }
             }
             put_vec(out, &h.wait, |o, (k, seq)| {
                 put_stream_key(o, *k);
@@ -912,15 +1155,17 @@ impl<I> Streams<I> {
             s.inbound.insert(k, InStream { applied, bounced, drop_at, blocked, epoch });
         }
         s.recount_blocked();
-        let n = d.len("held", 15)?;
+        // Key 3, two options and a bool 1, seven counts 4.
+        let n = d.len("held", 34)?;
         for _ in 0..n {
             let k = get_held_key(d)?;
             let from = d.option(|d| Ok(GroupId(d.u64()?)))?;
             let object = d.option(|d| Ok((d.u32()?, d.u64()?)))?;
-            let bounced = d.vec("held bounced", HELD_SHELL_MIN + C::MIN_BYTES, get_held_entry::<C>)?.into();
-            let later = d.vec("held later", HELD_SHELL_MIN + C::MIN_BYTES, get_held_entry::<C>)?.into();
+            let (begun, disk) = (d.bool()?, HeldDisk::decode(d)?);
+            let mut entries = |what| Ok(d.vec(what, HELD_SHELL_MIN + C::MIN_BYTES, get_held_entry::<C>)?.into());
+            let (bounced, next, later) = (entries("held bounced")?, entries("held next")?, entries("held later")?);
             let wait = d.vec("held wait", STREAM_KEY_BYTES + 8, |d| Ok((get_stream_key(d)?, StreamSeq(d.u64()?))))?;
-            s.held.insert(k, Held { from, object, bounced, later, wait });
+            s.held.insert(k, Held { from, object, begun, bounced, next, disk, later, wait });
         }
         let n = d.len("marks", 15)?;
         for _ in 0..n {
@@ -965,6 +1210,10 @@ fn put_held_key(out: &mut Vec<u8>, k: HeldKey) {
             put_u16(out, dc.0);
             put_unit(out, u);
         }
+        HeldKey::Dc(dc) => {
+            put_u8(out, 2);
+            put_u16(out, dc.0);
+        }
     }
 }
 
@@ -972,22 +1221,25 @@ fn get_held_key(d: &mut Dec<'_>) -> Result<HeldKey, DecodeError> {
     match d.u8()? {
         0 => Ok(HeldKey::Src(get_unit(d)?)),
         1 => Ok(HeldKey::Dst(DcId(d.u16()?), get_unit(d)?)),
+        2 => Ok(HeldKey::Dc(DcId(d.u16()?))),
         tag => Err(DecodeError::BadTag { what: "HeldKey", tag }),
     }
 }
 
-fn put_held_entry<C: ItemCodec>(out: &mut Vec<u8>, e: &HeldEntry<C::Item>) {
+pub(crate) fn put_held_entry<C: ItemCodec>(out: &mut Vec<u8>, e: &HeldEntry<C::Item>) {
     put_option(out, &e.src, |o, k| put_key(o, *k));
     put_key_at(out, e.to);
     put_option(out, &e.group, |o, g| put_u64(o, g.0));
+    put_bool(out, e.unblocks);
     C::put(&e.item, out);
 }
 
-fn get_held_entry<C: ItemCodec>(d: &mut Dec<'_>) -> Result<HeldEntry<C::Item>, DecodeError> {
+pub(crate) fn get_held_entry<C: ItemCodec>(d: &mut Dec<'_>) -> Result<HeldEntry<C::Item>, DecodeError> {
     Ok(HeldEntry {
         src: d.option(get_key)?,
         to: get_key_at(d)?,
         group: d.option(|d| Ok(GroupId(d.u64()?)))?,
+        unblocks: d.bool()?,
         item: C::get(d)?,
     })
 }
@@ -1054,6 +1306,14 @@ pub fn held_ram<I: Item>(e: &HeldEntry<I>) -> usize {
     std::mem::size_of::<HeldEntry<I>>() + e.item.heap_bytes()
 }
 
+/// `unit`'s vshard, or its key's.
+pub(crate) fn unit_vshard(unit: MoveUnit) -> VShardId {
+    match unit {
+        MoveUnit::VShard(v) => v,
+        MoveUnit::Key(k) => k.vshard(),
+    }
+}
+
 /// True if key `src` belongs to `unit`.
 pub(crate) fn unit_has(unit: MoveUnit, src: Key) -> bool {
     match unit {
@@ -1071,7 +1331,7 @@ pub fn entry<I>(seq: u64, item: I) -> StreamEntry<I> {
 /// One held entry for key 9 in DC 2 (test samples).
 #[cfg(any(test, feature = "testkit"))]
 pub fn held<I>(src: Option<u64>, group: Option<u64>, item: I) -> HeldEntry<I> {
-    HeldEntry { src: src.map(|id| Key::new(0, id)), to: KeyAt { key: Key::new(0, 9), dc: DcId(2) }, group: group.map(GroupId), item }
+    HeldEntry { src: src.map(|id| Key::new(0, id)), to: KeyAt { key: Key::new(0, 9), dc: DcId(2) }, group: group.map(GroupId), unblocks: false, item }
 }
 
 /// Group 1's streams with every part filled (out, spilled, inbound with a
@@ -1095,9 +1355,13 @@ pub fn pin_sample<I: Clone>(item: I) -> Streams<I> {
     let inbound = StreamKey { src_dc: DcId(2), src_group: GroupId(7), dst_dc: DcId(1), dst_group: GroupId(1) };
     s.inbound.insert(inbound, InStream { applied: StreamSeq(4), bounced: vec![receipt(4)], epoch: 3, ..Default::default() });
     let mut h = Held::default();
-    h.bounced.push_back(held_entry(Some(1), Some(3)));
+    h.bounced.push_back(HeldEntry { unblocks: true, ..held_entry(Some(1), Some(3)) });
+    h.next.push_back(held_entry(Some(2), None));
     h.later.push_back(held_entry(None, None));
     s.held.insert(HeldKey::Dst(DcId(2), MoveUnit::Key(Key::new(0, 9))), h);
+    let spilled = HeldSpill { at: WarmRef { offset: 38, ..at }, entries: 2 };
+    let disk = HeldDisk { records: vec![spilled].into(), to: BTreeMap::from([(DcId(3), 2)]), made_by: BTreeMap::from([(None, 1), (Some(VShardId(4)), 1)]) };
+    s.held.insert(HeldKey::Dc(DcId(3)), Held { begun: true, disk, ..Held::default() });
     s.held.insert(HeldKey::Src(MoveUnit::VShard(VShardId(4))), Held { from: Some(GroupId(5)), object: Some((7, 90)), ..Held::default() });
     s.pending.insert(Key::new(0, 6), (DcId(2), GroupId(2), StreamSeq(1)));
     s.marks.insert(MoveUnit::VShard(VShardId(8)), Mark { epoch: 4, at: vec![(key(3), StreamSeq(5))] });
@@ -1143,11 +1407,12 @@ mod tests {
         assert_eq!(t.ram((DcId(2), GroupId(2))), 1);
         assert_eq!(t.disk((DcId(2), GroupId(3))), 1);
         assert_eq!(t.held((DcId(2), GroupId(3))), 1);
-        assert_eq!(t.held((DcId(2), UNKNOWN_GROUP)), 1, "a held entry of no known group");
-        assert_eq!(t.held_total(), 2);
+        assert_eq!(t.held((DcId(2), UNKNOWN_GROUP)), 2, "held entries of no known group");
+        assert_eq!(t.held((DcId(3), UNKNOWN_GROUP)), 2, "those on disk");
+        assert_eq!((t.held_total(), t.held_in_ram()), (5, 3));
         assert_eq!(t.segments_of(GroupId(1)), vec![LogIndex(9)]);
         assert!(s.fixed_ram() > 0);
-        assert_eq!(s.held.values().map(Held::len).sum::<usize>(), 2);
+        assert_eq!(s.held.values().map(Held::len).sum::<u64>(), 5);
     }
 
     #[test]
@@ -1155,6 +1420,20 @@ mod tests {
         let mut out = vec![9u8];
         put_unit(&mut out, MoveUnit::VShard(VShardId(1)));
         assert_eq!(get_held_key(&mut Dec::new(&out)), Err(DecodeError::BadTag { what: "HeldKey", tag: 9 }));
+    }
+
+    #[test]
+    fn held_records_with_other_counts_are_rejected() {
+        let queue = |s: &mut Streams<Note>| s.held.remove(&HeldKey::Dc(DcId(3))).unwrap().disk;
+        let good = queue(&mut sample());
+        let decodes = |disk: &HeldDisk| {
+            let mut out = Vec::new();
+            disk.encode(&mut out);
+            HeldDisk::decode(&mut Dec::new(&out)).is_ok()
+        };
+        assert!(decodes(&good));
+        assert!(!decodes(&HeldDisk { to: BTreeMap::from([(DcId(3), 1)]), ..good.clone() }));
+        assert!(!decodes(&HeldDisk { made_by: BTreeMap::from([(None, u64::MAX), (Some(VShardId(1)), 3)]), ..good }));
     }
 
     #[test]
@@ -1169,6 +1448,10 @@ mod tests {
         // Group 3's stream consumed up to 3: a position at 2 is dead.
         s.pending.insert(Key::new(0, 7), (DcId(2), GroupId(3), StreamSeq(2)));
         assert_eq!((s.pending_on(ME, at(7, 2)), s.unfinished_elsewhere(ME, at(7, 1))), (None, None));
+        // Of a DC with a queue any key may have entries in it.
+        s.pending.insert(Key::new(0, 7), (DcId(3), GroupId(3), StreamSeq(2)));
+        assert_eq!(s.unfinished_elsewhere(ME, at(7, 1)), Some((DcId(3), None)));
+        s.pending.insert(Key::new(0, 7), (DcId(2), GroupId(3), StreamSeq(2)));
         let mut out = Vec::new();
         s.encode::<Notes>(&mut out);
         let back = Streams::decode::<Notes>(&mut Dec::new(&out)).unwrap();
@@ -1307,26 +1590,33 @@ mod tests {
     }
 
     #[test]
-    fn tally_counts_destinations_over_the_cap_and_held_entries() {
+    fn tally_counts_entries_against_one_cap_and_held_entries() {
         let (a, b) = ((DcId(1), GroupId(1)), (DcId(2), GroupId(1)));
         let mut t = OutboxTally::default();
-        t.set_cap(2);
+        t.set_cap(4);
         t.add_ram(a, 2);
-        assert!(!t.any_over(), "at the cap is not over");
-        t.add_ram(a, 1);
-        t.add_ram(b, 5);
-        assert!(t.any_over() && t.is_over(a) && t.is_over(b));
+        t.add_ram(b, 2);
+        assert!(!t.over_cap(), "at the cap is not over");
+        // Whatever the destination, sequenced or held.
+        t.add_spillable(1);
+        assert!(t.over_cap());
         t.sub_ram(a, 1);
-        assert!(!t.is_over(a) && t.any_over());
-        // A larger cap: nobody is over; a smaller one: both again.
-        t.set_cap(10);
-        assert!(!t.any_over());
+        assert!(!t.over_cap() && !t.spilled_enough());
+        t.sub_ram(b, 2);
+        assert!(t.spilled_enough(), "half the cap");
+        // A smaller cap, and a larger one.
         t.set_cap(1);
-        assert!(t.is_over(a) && t.is_over(b));
-        t.sub_ram(a, 2);
-        t.sub_ram(b, 9);
-        t.sub_ram((DcId(3), GroupId(3)), 1);
-        assert!(!t.any_over());
+        assert!(t.over_cap());
+        t.set_cap(10);
+        assert!(!t.over_cap());
+        // The entries that wait apart, for a DC, are a part of it.
+        assert_eq!(t.apart_max(), 1);
+        t.set_cap(16_384);
+        assert_eq!(t.apart_max(), 1_024);
+        t.sub_ram(a, 1);
+        t.sub_spillable(9);
+        t.set_cap(0);
+        assert!(!t.over_cap(), "none left");
         assert_eq!(t.ram(a) + t.ram(b), 0);
         // Disk counts and segments.
         t.add_disk(a, 0);
@@ -1335,11 +1625,7 @@ mod tests {
         t.sub_disk(a, 9);
         t.sub_disk(b, 1);
         assert_eq!(t.disk(a), 0);
-        let r = |g: u64, seg: u64| SpillRef {
-            first: StreamSeq(1),
-            last: StreamSeq(1),
-            at: WarmRef { group: GroupId(g), seg: LogIndex(seg), offset: 0, len: 1 },
-        };
+        let r = |g: u64, seg: u64| WarmRef { group: GroupId(g), seg: LogIndex(seg), offset: 0, len: 1 };
         t.add_seg(&r(1, 5));
         t.add_seg(&r(1, 5));
         t.add_seg(&r(1, 3));
@@ -1360,6 +1646,12 @@ mod tests {
         t.sub_held(&unknown);
         t.sub_held(&unknown);
         assert_eq!((t.held((DcId(2), GroupId(2))), t.held_total()), (0, 0));
+        // On disk they are of no known group, and not in RAM.
+        t.add_held(&unknown);
+        t.add_held_disk(DcId(2), 2);
+        assert_eq!((t.held((DcId(2), UNKNOWN_GROUP)), t.held_total(), t.held_in_ram()), (3, 3, 1));
+        t.sub_held_disk(DcId(2));
+        assert_eq!((t.held((DcId(2), UNKNOWN_GROUP)), t.held_total(), t.held_in_ram()), (2, 2, 1));
     }
 
     #[test]

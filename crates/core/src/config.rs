@@ -302,9 +302,11 @@ pub struct Tune {
     /// holding them may only be away, so it waits much longer (an operator
     /// should bring them back first).
     pub lost_tail_alone_ms: u64,
-    /// Outbox entries per destination (DC, group) kept in RAM; older ones
-    /// move to disk at the next slice.
-    pub outbox_cap_per_dst: u32,
+    // CONTRACT: replaces `outbox_cap_per_dst` (100,000 for each destination).
+    /// Outbox entries a group keeps in RAM, whatever their destinations and
+    /// whether they are sequenced or held; past it the longest lists move to
+    /// disk at the next slice. 16,384 are about 4 MB.
+    pub outbox_ram_cap: u32,
     /// Outbox entries per destination on disk before new sends to it are
     /// refused with `RetryLater` (disk safety bound).
     pub outbox_disk_cap_per_dst: u64,
@@ -425,7 +427,7 @@ impl Default for Tune {
             read_lease: true,
             lost_tail_grace_ms: 10_000,
             lost_tail_alone_ms: 600_000,
-            outbox_cap_per_dst: 100_000,
+            outbox_ram_cap: 16_384,
             outbox_disk_cap_per_dst: 10_000_000,
             iowq_bounded_workers: 32,
             iowq_unbounded_workers: 4,
@@ -455,8 +457,8 @@ impl Default for Tune {
 pub struct GroupTune {
     /// `Tune::dedup_window_ms`.
     pub dedup_window_ms: u64,
-    /// `Tune::outbox_cap_per_dst`.
-    pub outbox_cap_per_dst: u32,
+    /// `Tune::outbox_ram_cap`.
+    pub outbox_ram_cap: u32,
     /// `Tune::outbox_disk_cap_per_dst`.
     pub outbox_disk_cap_per_dst: u64,
     /// `Tune::feed`.
@@ -533,7 +535,7 @@ impl GroupTune {
     pub fn of(t: &Tune) -> Self {
         Self {
             dedup_window_ms: t.dedup_window_ms,
-            outbox_cap_per_dst: t.outbox_cap_per_dst,
+            outbox_ram_cap: t.outbox_ram_cap,
             outbox_disk_cap_per_dst: t.outbox_disk_cap_per_dst,
             feed: t.feed,
             slice_step_bytes: t.slice_step_bytes,
@@ -544,7 +546,7 @@ impl GroupTune {
 
     /// True if every value is usable: none is 0.
     pub fn valid(&self) -> bool {
-        self.dedup_window_ms > 0 && self.outbox_cap_per_dst > 0 && self.outbox_disk_cap_per_dst > 0 && self.slice_step_bytes > 0
+        self.dedup_window_ms > 0 && self.outbox_ram_cap > 0 && self.outbox_disk_cap_per_dst > 0 && self.slice_step_bytes > 0
     }
 }
 

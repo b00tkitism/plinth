@@ -11,7 +11,7 @@
 use crate::config::GroupTune;
 use crate::engine::StreamEntry;
 use crate::peer::MovedUnit;
-use crate::{Key, DcId, GroupId, LeftKey, LogIndex, LogTime, MoveUnit, SourceEpoch, StreamKey, StreamSeq, VShardId};
+use crate::{Key, KeyAt, DcId, GroupId, LeftKey, LogIndex, LogTime, MoveUnit, SourceEpoch, StreamKey, StreamSeq, VShardId};
 use serde::{Deserialize, Serialize};
 
 /// The log commands every engine shares. An
@@ -184,18 +184,52 @@ pub enum HeldKey {
     /// Entries for a destination key or vshard in DC `.0` that bounced, or
     /// that wait while another group's stream still carries entries for it.
     Dst(DcId, MoveUnit),
+    /// The queue of a DC with many entries whose groups are not known (it is
+    /// away): entries for any key of it, behind those under `Dst` keys.
+    Dc(DcId),
 }
 
 // CONTRACT: added (streams per group pair).
 /// Put held outbox entries back on streams, in order (proposed by the
 /// leader on its 1 s tick and when the map changes). Each key's entries are
-/// routed again one by one: one that still cannot go is held again.
+/// routed again one by one: one that still cannot go is held again. One
+/// command moves a bounded number of entries, and the leader proposes the
+/// next once it applied.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Requeue {
     /// The keys, each with the group its entries go to now (from the
     /// leader's map) for a `Dst` key, or `None` (each entry keeps its own
-    /// group) for a `Src` key.
+    /// group) for a `Src` or `Dc` key.
     pub keys: Vec<(HeldKey, Option<GroupId>)>,
+    /// The next entries of these keys that are on disk, in order, as the
+    /// leader read them. One that is not a key's next any more is ignored.
+    pub records: Vec<HeldRecord>,
+    /// The groups of the vshards that entries of `Src` and `Dc` keys go to
+    /// and that have none themselves (from the leader's map), ascending. One
+    /// whose vshard is not here waits under a `Dst` key.
+    pub owners: Vec<(DcId, VShardId, GroupId)>,
+}
+
+impl Requeue {
+    /// The bytes of the records (`cmd_bytes` of an engine's command).
+    pub fn record_bytes(&self) -> usize {
+        self.records.iter().map(|r| r.bytes.len()).sum()
+    }
+
+    /// The group in `owners` for an entry to `to`.
+    pub fn owner_in(owners: &[(DcId, VShardId, GroupId)], to: KeyAt) -> Option<GroupId> {
+        let at = owners.binary_search_by_key(&(to.dc, to.key.vshard()), |(dc, v, _)| (*dc, *v)).ok()?;
+        Some(owners[at].2)
+    }
+}
+
+/// A record of held outbox entries read back from a warm segment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldRecord {
+    /// Where it was read.
+    pub at: RecordAt,
+    /// Its frame.
+    pub bytes: Vec<u8>,
 }
 
 // CONTRACT: added (streams per group pair).
@@ -565,7 +599,7 @@ mod tests {
         assert!(matches!(slice.by_ref(), CoreCmdRef::Slice(s) if s.close));
         let forget = CoreCmd::ForgetStreams(ForgetStreams { groups: vec![(DcId(1), GroupId(2))] });
         assert!(matches!(forget.by_ref(), CoreCmdRef::ForgetStreams(f) if f.groups == [(DcId(1), GroupId(2))]));
-        let requeue = CoreCmd::Requeue(Requeue { keys: Vec::new() });
+        let requeue = CoreCmd::Requeue(Requeue { keys: Vec::new(), records: Vec::new(), owners: Vec::new() });
         assert!(matches!(requeue.by_ref(), CoreCmdRef::Requeue(r) if r.keys.is_empty()));
     }
 }

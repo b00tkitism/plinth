@@ -53,7 +53,7 @@ pub mod fuzz;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use plinth_core::cmd::{CoreCmd, CoreCmdRef, HeldKey, LogCmd, Requeue, RunRef, StreamEpoch};
+use plinth_core::cmd::{CoreCmd, CoreCmdRef, HeldKey, HeldRecord, LogCmd, Requeue, RunRef, StreamEpoch};
 use plinth_core::config::{GroupTune, Tune};
 use plinth_core::engine::{CoreError, Engine, Pace, StreamEntry, TimerId};
 use plinth_core::feed::FeedPos;
@@ -92,6 +92,33 @@ pub enum OutboxNext<I> {
     /// The next entries in RAM (empty if none).
     Entries(Vec<StreamEntry<I>>),
 }
+
+/// The records of held entries the leader reads for the next `Requeue`
+/// (`State::requeue_read`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeldRead {
+    /// The held keys, each with the group its entries go to.
+    keys: Vec<(HeldKey, Option<GroupId>)>,
+    /// Their next records, in order.
+    records: Vec<warm::WarmRef>,
+}
+
+impl HeldRead {
+    /// The reads: `State::requeue_records` takes their bytes in this order.
+    pub fn reads(&self) -> Vec<FileRead> {
+        self.records.iter().map(warm::WarmRef::read).collect()
+    }
+
+    /// The last key: the next read goes on after it.
+    pub fn last(&self) -> Option<HeldKey> {
+        self.keys.last().map(|(key, _)| *key)
+    }
+}
+
+/// Most records of held entries in one `Requeue`, and about how many bytes of
+/// them: it is one entry of the log.
+const HELD_READS_MAX: usize = 16;
+const HELD_READ_BYTES: usize = 1 << 20;
 
 /// Opaque continuation of a step that needed disk reads.
 pub struct Continuation<E: LeaderEngine> {
@@ -169,7 +196,8 @@ pub struct Effects<E: Engine> {
     /// covers them.
     pub outbox: Vec<(StreamKey, StreamSeq)>,
     /// Streams whose `applied` mark advanced in this batch (destination side);
-    /// the node acknowledges them to the source.
+    /// the node acknowledges them to the source. One for each run of a
+    /// stream's deliveries: the last one of a stream has its mark.
     pub applied: Vec<(StreamKey, StreamSeq)>,
     /// Warm segment writes from `Slice` and `Freeze`, in order. Write them
     /// in order; a snapshot waits until every closed segment is uploaded.
@@ -333,6 +361,10 @@ pub struct Shell<E: ShellEngine> {
     /// goes on in the next one, whatever `slice_ms` says. Never set at a
     /// snapshot, so never encoded.
     pub(crate) slice_more: bool,
+    /// The last slice stopped with more outbox entries in RAM than the cap
+    /// (`spill_outbox`). A hint for the leader, not group state: a slice
+    /// spills by the counts alone.
+    pub(crate) spill_more: bool,
     /// Counts moves (and rare by-media changes) that may change what any
     /// index lookup sees; lookups started before the latest one are asked
     /// again (`walk::gen_of`; slices and merges count per key). Not
@@ -402,6 +434,7 @@ impl<E: ShellEngine> State<E> {
             seg: None,
             slice_at: LogTime(0),
             slice_more: false,
+            spill_more: false,
             data_gen: 0,
             opened_at: LogIndex(0),
             last_fed: FeedPos::default(),
@@ -419,7 +452,7 @@ impl<E: ShellEngine> State<E> {
             export: None,
             staged: None,
         };
-        sh.outbox.tally.set_cap(sh.group_tune.outbox_cap_per_dst as usize);
+        sh.outbox.tally.set_cap(sh.group_tune.outbox_ram_cap as usize);
         if <E::Unit as store::Unit>::EVICT != cache::Evict::Off {
             sh.units.set_cache_budget(usize::try_from(tune.units_ram_mib << 20).unwrap_or(usize::MAX));
         }
@@ -588,23 +621,24 @@ impl<E: ShellEngine> State<E> {
 
     // CONTRACT: replaces `due_warm_cut` and `warm_cut_at`.
     /// The `Slice` to propose at leader time `now`, if one is due (data in
-    /// RAM and `tune.slice_ms` passed or `tune.slice_bytes` waiting, an
+    /// RAM and `tune.slice_ms` passed or `tune.slice_bytes` waiting, the
     /// outbox over its RAM cap, or expired dedup entries; always after a
     /// slice that stopped at the group's `slice_step_bytes`).
     pub fn due_slice(&self, now: LogTime) -> Option<E::Cmd> {
         self.due_slice_impl(now)
     }
 
-    /// True if the last slice stopped at the group's `slice_step_bytes`: the
+    /// True if the last slice stopped at the group's `slice_step_bytes`, or
+    /// before the outbox was under its RAM cap: the
     /// leader proposes the next one, which goes on there, at its next tick.
     pub fn slice_more(&self) -> bool {
-        self.sh.slice_more
+        self.sh.slice_more || self.sh.spill_more
     }
 
-    /// `slice_more`, and the group is behind: `tune.slice_bytes` wait, or an
+    /// `slice_more`, and the group is behind: `tune.slice_bytes` wait, or the
     /// outbox is over its RAM cap. The next slice then goes out at once.
     pub fn slice_behind(&self) -> bool {
-        self.sh.slice_more && (self.slice_big() || self.spill_due())
+        self.slice_more() && (self.slice_big() || self.spill_due())
     }
 
     /// The group's settings `apply` reads (set by `SetGroupTune`).
@@ -888,14 +922,19 @@ impl<E: ShellEngine> State<E> {
     // ----- held entries -----------------
 
     /// Every held key with the group a `Src` key's unit came from (ask it
-    /// `DrainQuery`), in key order.
+    /// `DrainQuery`), unless its entries go already, in key order.
     pub fn held_keys(&self) -> Vec<(HeldKey, Option<GroupId>)> {
-        self.sh.outbox.streams.held.iter().map(|(k, h)| (*k, h.from)).collect()
+        self.sh.outbox.streams.held.iter().map(|(k, h)| (*k, h.from.filter(|_| !h.begun))).collect()
     }
 
     /// True if any entry is held here. O(1).
     pub fn has_held(&self) -> bool {
         !self.sh.outbox.streams.held.is_empty()
+    }
+
+    /// True if some of the entries held here are on disk. O(1).
+    pub fn has_held_on_disk(&self) -> bool {
+        self.sh.outbox.tally.held_in_ram() < self.sh.outbox.tally.held_total()
     }
 
     /// Goes up whenever entries become held under a key that held none.
@@ -918,7 +957,7 @@ impl<E: ShellEngine> State<E> {
         let first = HeldKey::Dst(from, MoveUnit::VShard(VShardId(0)));
         self.sh.outbox.streams.held.range(first..).filter_map(|(k, _)| match *k {
             HeldKey::Dst(dc, unit) => Some((dc, unit)),
-            HeldKey::Src(_) => None,
+            HeldKey::Src(_) | HeldKey::Dc(_) => None,
         })
     }
 
@@ -929,51 +968,122 @@ impl<E: ShellEngine> State<E> {
     /// `drained` (its old group said so) and served here. An inactive
     /// import keeps its key: nothing is held under it yet, and a live
     /// move's delta import checks it (the source is drained once it
-    /// freezes, before the delta). At most `max` keys.
+    /// freezes, before the delta). At most `max` keys, and no more than one
+    /// `Requeue` takes: the next one goes on. A key whose next entries are on
+    /// disk waits for `requeue_read`.
     pub fn requeue_due(
         &self,
         group_of: impl Fn(DcId, VShardId) -> Option<GroupId>,
         drained: &[MoveUnit],
         max: usize,
     ) -> Option<E::Cmd> {
-        let me = self.sh.me();
-        let keys: Vec<(HeldKey, Option<GroupId>)> = self
-            .sh.outbox.streams
-            .held
-            .iter()
+        let mut room = outbox::REQUEUE_MAX;
+        let mut keys = Vec::new();
+        let mut lost = BTreeSet::new();
+        for (key, h, group) in self.held_ready(&group_of, drained) {
+            if keys.len() >= max || room == 0 {
+                break;
+            }
+            if h.next_records().next().is_some() && (h.begun || h.from.is_none()) {
+                continue;
+            }
+            let elsewhere = |e: &streams::HeldEntry<_>| group.is_some() && self.sh.outbox.streams.pending_on(self.sh.me(), e.to).is_some_and(|p| Some(p) != group);
+            if h.front().take(room).any(elsewhere) {
+                continue;
+            }
+            if group.is_none() {
+                lost.extend(h.front().take(room).filter_map(no_group));
+            }
+            room = room.saturating_sub(h.front().take(room).count());
+            keys.push((key, group));
+        }
+        (!keys.is_empty()).then(|| CoreCmd::Requeue(Requeue { keys, records: Vec::new(), owners: owners(lost, group_of) }).into())
+    }
+
+    /// The records on disk that the next `Requeue` needs, if any: of the held
+    /// keys whose entries may leave (`requeue_due`), as many as one takes. In
+    /// turns: the keys after `last`, the last one read for, come first. None
+    /// while more entries are in RAM than the cap: the slices make room.
+    pub fn requeue_read(&self, last: Option<HeldKey>, group_of: impl Fn(DcId, VShardId) -> Option<GroupId>) -> Option<HeldRead> {
+        if self.sh.outbox.tally.over_cap() {
+            return None;
+        }
+        let waiting: Vec<_> = self.held_ready(group_of, &[]).filter(|(_, h, _)| h.next_records().next().is_some()).collect();
+        let turn = waiting.partition_point(|(key, ..)| Some(*key) <= last);
+        let mut read = HeldRead::default();
+        let (mut entries, mut bytes) = (0, 0);
+        let in_turn = waiting[turn..].iter().chain(&waiting[..turn]);
+        for (key, group, r) in in_turn.flat_map(|(key, h, group)| h.next_records().map(|r| (*key, *group, r))) {
+            entries += r.entries as usize;
+            bytes += r.at.len as usize;
+            let full = entries > outbox::REQUEUE_MAX || bytes > HELD_READ_BYTES || read.records.len() == HELD_READS_MAX;
+            if full && !read.records.is_empty() {
+                break;
+            }
+            if read.last() != Some(key) {
+                read.keys.push((key, group));
+            }
+            read.records.push(r.at);
+        }
+        (!read.records.is_empty()).then_some(read)
+    }
+
+    /// The `Requeue` of `read`, with the bytes of its records in order.
+    /// `None` if one is not a whole record: read them again later.
+    pub fn requeue_records(&self, read: HeldRead, bytes: Vec<Vec<u8>>, group_of: impl Fn(DcId, VShardId) -> Option<GroupId>) -> Option<E::Cmd> {
+        if bytes.len() != read.records.len() {
+            return None;
+        }
+        let mut lost = BTreeSet::new();
+        for b in &bytes {
+            lost.extend(warm::held_from_frame::<E>(b).ok()?.iter().filter_map(no_group));
+        }
+        let records = read.records.iter().zip(bytes).map(|(at, bytes)| HeldRecord { at: at.record_at(), bytes }).collect();
+        Some(CoreCmd::Requeue(Requeue { keys: read.keys, records, owners: owners(lost, group_of) }).into())
+    }
+
+    /// The held keys whose entries may leave now, with the group a `Dst` key's
+    /// go to (see `requeue_due`). A DC's queue: while the leader finds the
+    /// groups of all but a few entries that came before.
+    fn held_ready<'a>(
+        &'a self,
+        group_of: impl Fn(DcId, VShardId) -> Option<GroupId> + 'a,
+        drained: &'a [MoveUnit],
+    ) -> impl Iterator<Item = (HeldKey, &'a streams::Held<<E as Engine>::Item>, Option<GroupId>)> + 'a {
+        let streams = &self.sh.outbox.streams;
+        // Entries of no known group, by DC. The queues are the last keys.
+        let mut lost: BTreeMap<DcId, u64> = BTreeMap::new();
+        streams.held.iter().filter_map(move |(k, h)| {
             // Entries a bounce waits for are still on the way (`Held::wait`).
-            .filter(|(_, h)| !self.sh.outbox.streams.waits(h))
-            .filter_map(|(k, h)| match *k {
-                HeldKey::Src(u) => (drained.contains(&u) && self.unit_served(u)).then_some((*k, None)),
+            if streams.waits(h) {
+                return None;
+            }
+            match *k {
+                HeldKey::Src(u) => (h.begun || h.from.is_none() || (drained.contains(&u) && self.unit_served(u))).then_some((*k, h, None)),
                 HeldKey::Dst(dc, u) => {
-                    let v = match u {
-                        MoveUnit::VShard(v) => v,
-                        MoveUnit::Key(b) => b.vshard(),
-                    };
-                    let g = group_of(dc, v)?;
-                    let streams = &self.sh.outbox.streams;
-                    let blocked = h.iter().any(|e| streams.pending_on(me, e.to).is_some_and(|p| p != g));
-                    (!blocked).then_some((*k, Some(g)))
+                    let group = group_of(dc, streams::unit_vshard(u));
+                    if group.is_none() {
+                        *lost.entry(dc).or_default() += h.len();
+                    }
+                    group.map(|g| (*k, h, Some(g)))
                 }
-            })
-            .take(max)
-            .collect();
-        (!keys.is_empty()).then(|| CoreCmd::Requeue(Requeue { keys }).into())
+                HeldKey::Dc(dc) => lost.get(&dc).is_none_or(|n| *n < self.sh.outbox.tally.apart_max()).then_some((*k, h, None)),
+            }
+        })
     }
 
     // CONTRACT: added (source-unit moves).
     /// Answer to `DrainQuery(unit)` from the unit's new group: true once
     /// the unit is not served here, every entry this group sequenced for
     /// it was consumed, and none of its entries (nor any of no known key)
-    /// is held here.
+    /// is held here. Of a held entry on disk only the vshard is known.
     pub fn drained(&self, unit: MoveUnit) -> bool {
         let served = self.unit_served(unit);
         let me = self.sh.me();
         let consumed = self.sh.outbox.streams.marks.get(&unit).is_none_or(|m| {
             m.at.iter().all(|(k, seq)| (k.src_dc, k.src_group) != me || !self.sh.outbox.streams.live(k, *seq))
         });
-        let held = self.sh.outbox.streams.held.values().flat_map(|h| h.iter()).any(|e| e.src.is_none_or(|s| streams::unit_has(unit, s)));
-        !served && consumed && !held
+        !served && consumed && !self.sh.outbox.streams.holds_of(unit)
     }
 
     /// True if `unit` is frozen here: a move takes it away.
@@ -1377,12 +1487,22 @@ fn ram_entries<I: Clone>(s: &streams::OutStream<I>, from: StreamSeq, max: usize)
     s.entries.range(skip..).take(max).map(|e| e.entry.clone()).collect()
 }
 
+/// Where `e` goes, if its group is not known.
+fn no_group<I>(e: &streams::HeldEntry<I>) -> Option<(DcId, VShardId)> {
+    e.group.is_none().then(|| (e.to.dc, e.to.key.vshard()))
+}
+
+/// `Requeue::owners` for the vshards `lost`.
+fn owners(lost: BTreeSet<(DcId, VShardId)>, group_of: impl Fn(DcId, VShardId) -> Option<GroupId>) -> Vec<(DcId, VShardId, GroupId)> {
+    lost.into_iter().filter_map(|(dc, v)| Some((dc, v, group_of(dc, v)?))).collect()
+}
+
 /// The read of outbox stream `s` that holds entry `from` (or the next one)
 /// if it is on disk (`State::outbox_spill_read`).
 fn spill_read<I>(s: &streams::OutStream<I>, from: StreamSeq) -> Option<FileRead> {
     let from = from.max(StreamSeq(s.applied.0.saturating_add(1)));
     let r = s.spilled.get(s.spilled.partition_point(|r| r.last < from))?;
-    Some(FileRead { path: warm::segment_path(r.at.group, r.at.seg), offset: r.at.offset, len: r.at.len, keep: false })
+    Some(r.at.read())
 }
 
 // CONTRACT: added (closed-segment trailer; node and helper use it).

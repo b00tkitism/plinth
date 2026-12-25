@@ -359,7 +359,7 @@ impl<E: ShellEngine> State<E> {
         let mut out = Vec::new();
         put_time(&mut out, self.sh.time);
         put_u64(&mut out, self.sh.group_tune.dedup_window_ms);
-        put_u32(&mut out, self.sh.group_tune.outbox_cap_per_dst);
+        put_u32(&mut out, self.sh.group_tune.outbox_ram_cap);
         put_u64(&mut out, self.sh.group_tune.outbox_disk_cap_per_dst);
         put_bool(&mut out, self.sh.group_tune.feed);
         put_u32(&mut out, self.sh.group_tune.slice_step_bytes);
@@ -415,7 +415,7 @@ impl<E: ShellEngine> State<E> {
         self.sh.time = get_time(d)?;
         let tune = GroupTune {
             dedup_window_ms: d.u64()?,
-            outbox_cap_per_dst: d.u32()?,
+            outbox_ram_cap: d.u32()?,
             outbox_disk_cap_per_dst: d.u64()?,
             feed: d.bool()?,
             slice_step_bytes: d.u32()?,
@@ -775,7 +775,7 @@ impl<E: ShellEngine> State<E> {
             self.sh.left = from.left;
         }
         self.eng.restored(&mut self.sh);
-        self.sh.outbox.recount(self.sh.group_tune.outbox_cap_per_dst as usize);
+        self.sh.outbox.recount(self.sh.group_tune.outbox_ram_cap as usize);
         self.sh.meta_bytes = self.sh.vshards.values().map(VShard::fixed_ram).sum::<usize>();
         self.sh.units.cold.restored();
         // The state now equals the files: the next snapshot is a delta of them.

@@ -26,7 +26,7 @@ use crate::sink::{ClientRef, Sink, Waiter};
 use crate::stats::{GroupStats, RamReport, Refusal};
 use crate::sweep::SegSweep;
 use crate::trim::{trim_point, TrimTracker};
-use plinth_core::cmd::{CursorCmd, IndexMerge, MoveCmd, ObjectRef, RunFile, RunRef, Slice};
+use plinth_core::cmd::{CursorCmd, HeldKey, IndexMerge, MoveCmd, ObjectRef, RunFile, RunRef, Slice};
 use plinth_core::cmd::{Batch, CoreCmd, CoreCmdRef, EntryData, LogCmd, StreamEpoch};
 use plinth_core::control::{Admin, FromEngine, GroupStatus, Uploaded};
 use crate::{error_reply, NodeEngine};
@@ -40,7 +40,7 @@ use plinth_core::config::{FollowerApply, GroupTune, Tune, Voters};
 use plinth_state::gc::DeadAt;
 use plinth_state::hooks::{ColdJobs, Due, ReadStep};
 use plinth_state::store::UnitStatus;
-use plinth_state::{Continuation, Effects, ImportNeed, MoveEvent, OutboxNext, Prepared, Queried, State};
+use plinth_state::{Continuation, Effects, HeldRead, ImportNeed, MoveEvent, OutboxNext, Prepared, Queried, State};
 use plinth_wire::{encode_into, from_bytes, to_bytes, Wire};
 use raft::eraftpb::{Entry, EntryType};
 use raft::{ReadState, StateRole, Storage};
@@ -213,6 +213,25 @@ struct Precopy {
     file: Option<(u32, u64)>,
     /// When it began (`PRECOPY_HOLD_MS`).
     at: Mono,
+}
+
+/// What a read of outbox records on disk is for.
+enum SpillFor {
+    /// A stream sends its entries from this one on.
+    Stream(StreamKey, StreamSeq),
+    /// The next `Requeue` puts held entries on streams.
+    Held(HeldRead),
+}
+
+/// The held entries on their way back from disk: those of one `Requeue` (`C`)
+/// at a time.
+enum HeldBack<C> {
+    /// None.
+    Idle,
+    /// Being read, or proposed and not applied yet.
+    Out,
+    /// Read: the next tick proposes them.
+    Read(C),
 }
 
 /// Where a restored chain came from.
@@ -529,8 +548,12 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// served before queries, so a burst of reads does not stall
     /// writes or make delivery sources time out.
     writes: Reads<ReadFor<E::Then>, Continuation<E>>,
-    /// Reads of spilled outbox records: `(stream, from)`.
-    spill_reads: Reads<(StreamKey, StreamSeq), ()>,
+    /// Reads of outbox records on disk.
+    spill_reads: Reads<SpillFor, ()>,
+    /// The held entries on their way back from disk.
+    held_back: HeldBack<E::Cmd>,
+    /// The held key the last of them were read for.
+    held_last: Option<HeldKey>,
     /// Feed reads and segment lookups (`CoreRequest::ReadFeed`).
     feed: feed::FeedServe,
     reads: ReadQueue<Asked<E>>,
@@ -785,6 +808,8 @@ impl<E: NodeEngine> Leader<E> {
             prepares: Reads::new(group, Lane::Prepares),
             writes: Reads::new(group, Lane::Writes),
             spill_reads: Reads::new(group, Lane::Spill),
+            held_back: HeldBack::Idle,
+            held_last: None,
             feed: feed::FeedServe::new(group),
             reads: ReadQueue::new(),
             lease_until: Mono(0),
@@ -983,7 +1008,7 @@ impl<E: NodeEngine> Leader<E> {
             + self.writer.queued_bytes()
             + self.prepares.ram_bytes()
             + self.writes.ram_bytes()
-            + self.spill_reads.ram_bytes()
+            + self.spill_ram()
             + self.feed_ram()
             + self.handed.bytes()
     }
@@ -999,8 +1024,17 @@ impl<E: NodeEngine> Leader<E> {
         r.add("inbound deliveries (est.)", self.inbound.ram_bytes());
         r.add("read queue (est.)", self.reads.len() * std::mem::size_of::<(ClientRef, E::Request)>());
         r.add("file writes queued", self.writer.queued_bytes());
-        r.add("read job buffers", self.prepares.ram_bytes() + self.writes.ram_bytes() + self.spill_reads.ram_bytes() + self.feed_ram());
+        r.add("read job buffers", self.prepares.ram_bytes() + self.writes.ram_bytes() + self.spill_ram() + self.feed_ram());
         r.add("committed entries held for apply", self.handed.bytes());
+    }
+
+    /// Bytes of outbox records read and not used yet.
+    fn spill_ram(&self) -> usize {
+        let held = match &self.held_back {
+            HeldBack::Read(cmd) => E::cmd_bytes(cmd),
+            HeldBack::Idle | HeldBack::Out => 0,
+        };
+        self.spill_reads.ram_bytes() + held
     }
 
     /// Reads came free for a job of `lane` this leader queued: start its
@@ -1880,6 +1914,8 @@ impl<E: NodeEngine> Leader<E> {
             }
             Waiter::Slice { snapshot } => {
                 self.slice_inflight = false;
+                // It may have made room in RAM for held entries on disk.
+                self.requeue_now |= self.state.has_held_on_disk();
                 if self.state.slice_more() {
                     // It stopped at its budget: the next one goes out at the
                     // next tick, so no write waits behind several in a row,
@@ -1889,10 +1925,18 @@ impl<E: NodeEngine> Leader<E> {
                 }
                 // A refused closing slice closed nothing: the slice
                 // timer tries again while the snapshot is wanted.
-                if snapshot && E::reply_class(&reply) == ReplyClass::Ok {
+                // With entries of the outbox still to move to disk another
+                // one closes later, so that the snapshot begins with few.
+                if snapshot && E::reply_class(&reply) == ReplyClass::Ok && !self.state.slice_more() {
                     // Same apply turn as the closing slice: no other slice
                     // can have reopened a segment.
                     self.begin_snapshot(sink);
+                }
+            }
+            Waiter::Requeue { records } => {
+                self.requeue_now = true;
+                if records {
+                    self.held_back = HeldBack::Idle;
                 }
             }
             Waiter::Invalidate(name) => {
@@ -2948,7 +2992,7 @@ impl<E: NodeEngine> Leader<E> {
             self.send_frame(stream, entries, env, sink);
         }
         for (stream, from, read) in self.outbox.take_reads() {
-            if let Some(done) = self.spill_reads.start(vec![read], (), (stream, from), Round::First, &self.writer, env.disk, sink) {
+            if let Some(done) = self.spill_reads.start(vec![read], (), SpillFor::Stream(stream, from), Round::First, &self.writer, env.disk, sink) {
                 self.spill_done(done, env, sink);
             }
         }
@@ -2977,12 +3021,13 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
-    /// A read of a spilled outbox record finished: send what it holds.
-    fn spill_done(&mut self, done: ReadDone<(StreamKey, StreamSeq), ()>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        let ReadDone { purpose: (stream, from), reads, result, .. } = done;
-        let bytes = match result {
-            Ok(mut data) => data.pop(),
-            // The outbox reads again later either way.
+    /// A read of outbox records finished: send what a stream's holds, or
+    /// keep held entries for the next `Requeue`.
+    fn spill_done(&mut self, done: ReadDone<SpillFor, ()>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let ReadDone { purpose, reads, result, .. } = done;
+        let data = match result {
+            Ok(data) => Some(data),
+            // Read again later either way.
             Err(ReadFail::Busy | ReadFail::Expired | ReadFail::Away) => None,
             Err(ReadFail::Io(why)) => {
                 warn!(self.log, "outbox read failed"; "group" => self.group.0, "error" => why);
@@ -2990,6 +3035,18 @@ impl<E: NodeEngine> Leader<E> {
             }
         };
         env.disk.begin_step(reads, sink);
+        let (stream, from) = match purpose {
+            SpillFor::Stream(stream, from) => (stream, from),
+            SpillFor::Held(read) => {
+                let group_of = |dc, v| dest_group(env.routing, &self.retargeting, dc, v);
+                let cmd = data.and_then(|records| self.state.requeue_records(read, records, group_of));
+                env.disk.end_step(sink);
+                self.requeue_now |= cmd.is_some();
+                self.held_back = cmd.map_or(HeldBack::Idle, HeldBack::Read);
+                return;
+            }
+        };
+        let bytes = data.and_then(|mut data| data.pop());
         let entries = self.outbox.on_spill_read(stream, from, bytes.as_deref(), &self.state, sink.now);
         env.disk.end_step(sink);
         if let Some(entries) = entries {
@@ -3098,7 +3155,8 @@ impl<E: NodeEngine> Leader<E> {
     /// learned table holds none (at a small cap each evicts the one
     /// before, and only the last would be requeued: one round per vshard,
     /// and the same last one could win every round while other leaders'
-    /// answers evict the table between them).
+    /// answers evict the table between them). Entries on disk are read
+    /// first, some records at a time; if that fails, again a second later.
     fn requeue(&mut self, ask: bool, located: Option<(DcId, &[plinth_core::peer::Owner])>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         self.requeue_now = false;
         self.check_restores(raw, env, sink);
@@ -3106,8 +3164,21 @@ impl<E: NodeEngine> Leader<E> {
         let drained = std::mem::take(&mut self.drained);
         let retargeting = &self.retargeting;
         let group_of = |dc, v| usable(retargeting, routing.dest_group(dc, v).or_else(|| located_group(routing, located, dc, v))?);
-        if let Some(cmd) = self.state.requeue_due(group_of, &drained, REQUEUE_KEYS_MAX) {
-            self.propose(cmd, Waiter::Nobody, raw, env, sink);
+        let due = self.state.requeue_due(group_of, &drained, REQUEUE_KEYS_MAX);
+        let read = matches!(self.held_back, HeldBack::Idle).then(|| self.state.requeue_read(self.held_last, group_of)).flatten();
+        if let Some(cmd) = due {
+            self.propose(cmd, Waiter::Requeue { records: false }, raw, env, sink);
+        }
+        if let Some(read) = read {
+            self.held_last = read.last();
+            self.held_back = HeldBack::Out;
+            if let Some(done) = self.spill_reads.start(read.reads(), (), SpillFor::Held(read), Round::First, &self.writer, env.disk, sink) {
+                self.spill_done(done, env, sink);
+            }
+        }
+        match std::mem::replace(&mut self.held_back, HeldBack::Out) {
+            HeldBack::Read(cmd) => self.propose(cmd, Waiter::Requeue { records: true }, raw, env, sink),
+            other => self.held_back = other,
         }
         if !ask {
             return;
@@ -3129,7 +3200,7 @@ impl<E: NodeEngine> Leader<E> {
     fn ask_drained(&mut self, only: Option<DcId>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let me = env.routing.my_dc();
         for (key, from) in self.state.held_keys() {
-            let (plinth_core::cmd::HeldKey::Src(unit), Some(group)) = (key, from) else { continue };
+            let (HeldKey::Src(unit), Some(group)) = (key, from) else { continue };
             // An old group of another DC is asked as a stream's
             // destination there is reached: its leader, else a front door.
             let dc = group.dc().unwrap_or(me);

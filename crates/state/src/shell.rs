@@ -37,13 +37,13 @@ impl<E: ShellEngine> Shell<E> {
     /// or held. Run by every `Slice`; what walks held entries or blocked
     /// keys waits for the walk over the positions (`Streams::prune`).
     pub(crate) fn prune_streams(&mut self) {
-        let held_total = self.outbox.tally.held_total();
-        let due = self.outbox.streams.prune(self.me(), held_total, self.time);
+        let any_held = self.outbox.tally.held_total() > 0;
+        let due = self.outbox.streams.prune(self.me(), self.outbox.tally.held_in_ram(), self.time);
         let (vshards, keys, held) = (&self.vshards, &self.units, &self.outbox.streams.held);
         let mut sources = None;
         let mut waits = |unit: &MoveUnit| match due {
-            true => sources.get_or_insert_with(|| Streams::held_sources(held)).as_ref().is_none_or(|s| s.contains(unit)),
-            false => held_total > 0,
+            true => sources.get_or_insert_with(|| Streams::held_sources(held)).as_ref().is_none_or(|s| s.may_have(unit)),
+            false => any_held,
         };
         self.outbox.streams.marks.retain(|unit, mark| {
             let here = match *unit {
@@ -88,9 +88,12 @@ impl<E: ShellEngine> Shell<E> {
         Ok(())
     }
 
-    /// Entries waiting for `dst`: in RAM, on disk and held.
+    /// Entries waiting for `dst`: in RAM, on disk and held. Those held for
+    /// a group of its DC that is not known count too: some may go to it.
     pub(crate) fn outbox_waiting(&self, dst: Dst) -> u64 {
-        (self.outbox.tally.ram(dst) as u64).saturating_add(self.outbox.tally.disk(dst)).saturating_add(self.outbox.tally.held(dst))
+        let tally = &self.outbox.tally;
+        let unknown = if dst.1 == UNKNOWN_GROUP { 0 } else { tally.held((dst.0, UNKNOWN_GROUP)) };
+        (tally.ram(dst) as u64).saturating_add(tally.disk(dst)).saturating_add(tally.held(dst)).saturating_add(unknown)
     }
 
     /// True if vshard `v` is active here (`unit_active` without the key).

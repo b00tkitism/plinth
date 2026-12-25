@@ -1,6 +1,8 @@
 //! Unit tests of the kv engine: every apply branch, the delivery protocol,
 //! the encodings and the side part.
 
+use std::collections::BTreeMap;
+
 use plinth_core::cmd::{CoreCmd, CursorCmd, DeliveryAck, IndexMerge, MoveCmd, ObjectRef, Slice, StreamEpoch};
 use plinth_core::engine::{CoreError, Engine, EngineFiles, ReplyClass, Route, StreamEntry};
 use plinth_core::request::CoreRequest;
@@ -289,6 +291,27 @@ fn a_restored_source_gets_the_bounced_entries_back_it_had_recorded() {
     assert_eq!(h.s.inbound_ack(stream, StreamSeq(1), usize::MAX).1.iter().map(|e| e.seq.0).collect::<Vec<_>>(), [3]);
 }
 
+/// The source was lost before it stored a snapshot with the record, and its
+/// group is restored only much later (no engine of its DC was up). The entries
+/// are still here: only a source that lives says that a snapshot has them.
+#[test]
+fn a_source_restored_long_after_its_loss_gets_the_bounced_entries_back() {
+    let mut h = H::new();
+    h.put(2, 1, None);
+    h.one(credit(1, 2, 1));
+    h.one(D { unresolved: true, ..d(2, 3, 5) }.cmd());
+    h.one(D { unresolved: true, ..d(3, 3, 5) }.cmd());
+    h.one(D { acked: 3, ..d(4, 2, 1) }.cmd());
+    h.later(100 * KEPT_MS);
+    h.one(slice());
+    let mut h = restored_as(&mut h, G);
+    h.one(retarget(OTHER, RESTORED));
+    let stream = sk(RESTORED, G);
+    h.one(KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Rebase { stream, epoch: restored_epoch(RESTORED), base: Some(StreamSeq(3)) })));
+    let (mark, bounced) = h.s.inbound_ack(stream, StreamSeq(1), usize::MAX);
+    assert_eq!((mark, bounced.iter().map(|e| e.seq.0).collect::<Vec<_>>()), (StreamSeq(3), vec![2, 3]));
+}
+
 /// A bounced entry its source recorded stays for a while, then goes with the
 /// next entry of the stream. Too many go before that, the oldest first; those
 /// the source has not recorded all stay.
@@ -316,11 +339,13 @@ fn a_recorded_bounce_is_kept_for_a_while_only() {
     bounce(&mut h, 6, 4);
     bounce(&mut h, 7, 5);
     assert_eq!(kept(&h), [5, 6, 7]);
-    // Of a quiet stream they go with a slice.
+    // A quiet stream keeps them until its source speaks again: it may be lost.
     let mut quiet = restored_as(&mut h, G);
     quiet.later(KEPT_MS);
     quiet.one(slice());
-    assert_eq!(kept(&quiet), [6, 7]);
+    assert_eq!(kept(&quiet), [5, 6, 7]);
+    bounce(&mut quiet, 8, 5);
+    assert_eq!(kept(&quiet), [6, 7, 8]);
     const MOST: u64 = 1_024;
     for seq in 8..=MOST + 7 {
         bounce(&mut h, seq, 5);
@@ -328,6 +353,28 @@ fn a_recorded_bounce_is_kept_for_a_while_only() {
     assert_eq!((kept(&h).len() as u64, kept(&h)[0]), (MOST + 2, 6), "none that is not recorded goes");
     bounce(&mut h, MOST + 8, MOST);
     assert_eq!((kept(&h).len() as u64, kept(&h)[0]), (MOST + 1, 8));
+}
+
+/// A batch may hold deliveries of thousands of source groups (a data centre
+/// comes back and all its leaders send at once): each costs the same, however
+/// many there are. The last thing said of a stream is its mark.
+#[test]
+fn deliveries_of_many_streams_in_one_batch_cost_the_same_each() {
+    let of = |group: u64, seq| D { stream: StreamKey { src_group: GroupId(100 + group), ..inbound() }, ..d(seq, 2, 1) }.cmd();
+    let mut h = H::new();
+    h.put(2, 1, None);
+    let mut run = |groups: std::ops::Range<u64>| {
+        let cmds: Vec<KvCmd> = groups.clone().map(|g| of(g, 1)).chain(groups.map(|g| of(g, 2))).collect();
+        let start = std::time::Instant::now();
+        let fx = h.apply(cmds);
+        (start.elapsed(), fx.applied)
+    };
+    const MANY: u64 = 32_768;
+    let few: std::time::Duration = (0..MANY / 256).map(|i| run(i * 256..(i + 1) * 256).0).sum();
+    let (all_at_once, applied) = run(MANY..2 * MANY);
+    let marks: BTreeMap<StreamKey, StreamSeq> = applied.into_iter().collect();
+    assert_eq!((marks.len() as u64, marks.values().all(|seq| *seq == StreamSeq(2))), (MANY, true));
+    assert!(all_at_once < few * 10, "one batch: {all_at_once:?}, in batches of 256 streams: {few:?}");
 }
 
 /// A skip consumes its sequences with no item and no engine call: the
@@ -1669,6 +1716,36 @@ fn the_freeze_of_an_older_import_says_what_it_is() {
     }
 }
 
+/// More entries wait for a unit's old group than one `Requeue` moves. Once
+/// that group said that it is drained, all of them go, part after part: it
+/// is not asked again, and they need no answer of it.
+#[test]
+fn a_drained_units_entries_all_go_after_one_answer() {
+    const HELD: u32 = 10_000;
+    let unit = MoveUnit::Key(key(3));
+    let mut far = H::of(GroupId::in_dc(DcId(2), 1).unwrap(), DcId(2));
+    far.put(3, 1, None);
+    let mut h = H::new();
+    move_in(&mut far, &mut h, unit, 2);
+    for n in 0..HELD {
+        let to = KeyAt { key: key(100 + u64::from(n % 5)), dc: DC };
+        h.s.sh.outbox.enqueue(key(3), to, Some(OTHER), KvItem::Refund { amount: u64::from(n) }, &mut Vec::new());
+    }
+    assert!(h.s.requeue_due(|_, _| None, &[], 16).is_none(), "the old group did not answer yet");
+    let mut drained = vec![unit];
+    let mut parts = 0;
+    while let Some(requeue) = h.s.requeue_due(|_, _| None, &std::mem::take(&mut drained), 16) {
+        h.one(requeue);
+        // A restart in between changes nothing.
+        h = restored_as(&mut h, G);
+        parts += 1;
+    }
+    assert!((3..10).contains(&parts), "{parts} parts");
+    assert!(h.s.held_keys().is_empty());
+    let sent = &h.s.sh.outbox.streams.out[&sk(G, OTHER)].entries;
+    assert!(sent.iter().map(|e| e.entry.item.clone()).eq((0..HELD).map(|n| KvItem::Refund { amount: u64::from(n) })), "in order");
+}
+
 // ----- a key that left and came back --------------------------------------
 
 /// A group for `unit` to move to: one of another DC for a key, a new one of
@@ -1725,8 +1802,9 @@ fn an_entry_does_not_overtake_one_that_bounced_while_its_key_was_away() {
 }
 
 /// A key that left for good does not stay blocked for ever: a week after
-/// its last bounce the block goes, unless the source has not heard of the
-/// bounce yet. A key served here stays blocked.
+/// its last bounce the block goes, unless its entry is still kept, for a
+/// source that has not heard of the bounce or that may be lost and restored. A
+/// key served here stays blocked.
 #[test]
 fn a_key_that_left_is_not_blocked_for_ever() {
     const WEEK_MS: u64 = 7 * 24 * 3_600 * 1_000;
@@ -1737,15 +1815,16 @@ fn a_key_that_left_is_not_blocked_for_ever() {
     move_over(&mut h, &mut away_group(unit), unit, 2);
     h.one(credit(1, 1, 5));
     h.one(D { unresolved: true, ..d(2, 2, 5) }.cmd());
-    let slice_at = |h: &mut H, ms: u64| {
+    let blocked_after = |h: &mut H, ms: u64, cmds: &[KvCmd]| {
         h.index += 1;
-        h.s.apply(LogIndex(h.index), 1, LogTime(ms), &[slice()], &mut Effects::default());
+        h.s.apply(LogIndex(h.index), 1, LogTime(ms), cmds, &mut Effects::default());
         [1, 2].map(|id| h.s.sh.outbox.streams.is_blocked(&inbound(), key(id)))
     };
-    assert_eq!(slice_at(&mut h, WEEK_MS / 2), [true, true]);
-    assert_eq!(slice_at(&mut h, 2 * WEEK_MS), [true, true], "the source has not heard of the bounces");
+    assert_eq!(blocked_after(&mut h, WEEK_MS / 2, &[slice()]), [true, true]);
+    assert_eq!(blocked_after(&mut h, 2 * WEEK_MS, &[slice()]), [true, true], "the source has not heard of the bounces");
     h.one(skip(3, 3, 2));
-    assert_eq!(slice_at(&mut h, 3 * WEEK_MS), [false, true]);
+    assert_eq!(blocked_after(&mut h, 3 * WEEK_MS, &[slice()]), [true, true], "the source says nothing more: is it lost?");
+    assert_eq!(blocked_after(&mut h, 3 * WEEK_MS, &[skip(4, 4, 2), slice()]), [false, true]);
 }
 
 /// While a group is away the positions of the entries for it stay. A slice
