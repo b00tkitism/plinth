@@ -546,7 +546,18 @@ impl GroupTune {
 
     /// True if every value is usable: none is 0.
     pub fn valid(&self) -> bool {
-        self.dedup_window_ms > 0 && self.outbox_ram_cap > 0 && self.outbox_disk_cap_per_dst > 0 && self.slice_step_bytes > 0
+        self.zero().is_none()
+    }
+
+    /// The first setting that is 0 and must not be, if any.
+    pub fn zero(&self) -> Option<&'static str> {
+        let settings = [
+            ("dedup_window_ms", self.dedup_window_ms),
+            ("outbox_ram_cap", self.outbox_ram_cap.into()),
+            ("outbox_disk_cap_per_dst", self.outbox_disk_cap_per_dst),
+            ("slice_step_bytes", self.slice_step_bytes.into()),
+        ];
+        settings.into_iter().find(|(_, value)| *value == 0).map(|(name, _)| name)
     }
 }
 

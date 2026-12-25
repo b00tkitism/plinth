@@ -109,10 +109,23 @@ impl HeldRead {
         self.records.iter().map(warm::WarmRef::read).collect()
     }
 
-    /// The last key: the next read goes on after it.
-    pub fn last(&self) -> Option<HeldKey> {
+    /// The last key.
+    fn last(&self) -> Option<HeldKey> {
         self.keys.last().map(|(key, _)| *key)
     }
+}
+
+/// Whose records of held entries the leader reads next
+/// (`State::requeue_read`): the held keys take turns.
+#[derive(Clone, Debug, Default)]
+pub struct HeldTurns {
+    /// The last key read for: the next read goes on after it.
+    last: Option<HeldKey>,
+    /// Keys whose last read failed, alone or with others: a record may be
+    /// damaged, or its segment not to be had. In its turn each is read for
+    /// alone, one record, until that works, so it holds up no other key and
+    /// none of its own entries before the bad ones.
+    failed: BTreeSet<HeldKey>,
 }
 
 /// Most records of held entries in one `Requeue`, and about how many bytes of
@@ -962,9 +975,9 @@ impl<E: ShellEngine> State<E> {
     }
 
     /// The `Requeue` the leader proposes now, if any: every `Dst` key whose
-    /// vshard `group_of(dc, vshard)` finds in the leader's map, unless that
-    /// vshard's entries are still pending on another group's stream (they
-    /// would only be held again), and every `Src` key whose unit is in
+    /// vshard `group_of(dc, vshard)` finds in the leader's map, unless earlier
+    /// entries are still on their way to another group (`Held::wait`), and
+    /// every `Src` key whose unit is in
     /// `drained` (its old group said so) and served here. An inactive
     /// import keeps its key: nothing is held under it yet, and a live
     /// move's delta import checks it (the source is drained once it
@@ -977,7 +990,7 @@ impl<E: ShellEngine> State<E> {
         drained: &[MoveUnit],
         max: usize,
     ) -> Option<E::Cmd> {
-        let mut room = outbox::REQUEUE_MAX;
+        let mut room = outbox::requeue_max();
         let mut keys = Vec::new();
         let mut lost = BTreeSet::new();
         for (key, h, group) in self.held_ready(&group_of, drained) {
@@ -985,10 +998,6 @@ impl<E: ShellEngine> State<E> {
                 break;
             }
             if h.next_records().next().is_some() && (h.begun || h.from.is_none()) {
-                continue;
-            }
-            let elsewhere = |e: &streams::HeldEntry<_>| group.is_some() && self.sh.outbox.streams.pending_on(self.sh.me(), e.to).is_some_and(|p| Some(p) != group);
-            if h.front().take(room).any(elsewhere) {
                 continue;
             }
             if group.is_none() {
@@ -1001,23 +1010,25 @@ impl<E: ShellEngine> State<E> {
     }
 
     /// The records on disk that the next `Requeue` needs, if any: of the held
-    /// keys whose entries may leave (`requeue_due`), as many as one takes. In
-    /// turns: the keys after `last`, the last one read for, come first. None
-    /// while more entries are in RAM than the cap: the slices make room.
-    pub fn requeue_read(&self, last: Option<HeldKey>, group_of: impl Fn(DcId, VShardId) -> Option<GroupId>) -> Option<HeldRead> {
+    /// keys whose entries may leave (`requeue_due`), as many as one takes, in
+    /// turns. None while more entries are in RAM than the cap: the slices make
+    /// room. `requeue_records` takes what came of it.
+    pub fn requeue_read(&self, turns: &mut HeldTurns, group_of: impl Fn(DcId, VShardId) -> Option<GroupId>) -> Option<HeldRead> {
         if self.sh.outbox.tally.over_cap() {
             return None;
         }
+        turns.failed.retain(|key| self.sh.outbox.streams.held.contains_key(key));
         let waiting: Vec<_> = self.held_ready(group_of, &[]).filter(|(_, h, _)| h.next_records().next().is_some()).collect();
-        let turn = waiting.partition_point(|(key, ..)| Some(*key) <= last);
+        let turn = waiting.partition_point(|(key, ..)| Some(*key) <= turns.last);
         let mut read = HeldRead::default();
         let (mut entries, mut bytes) = (0, 0);
         let in_turn = waiting[turn..].iter().chain(&waiting[..turn]);
         for (key, group, r) in in_turn.flat_map(|(key, h, group)| h.next_records().map(|r| (*key, *group, r))) {
             entries += r.entries as usize;
             bytes += r.at.len as usize;
-            let full = entries > outbox::REQUEUE_MAX || bytes > HELD_READ_BYTES || read.records.len() == HELD_READS_MAX;
-            if full && !read.records.is_empty() {
+            let alone = [Some(key), read.last()].into_iter().flatten().any(|k| turns.failed.contains(&k));
+            let full = entries > outbox::requeue_max() || bytes > HELD_READ_BYTES || read.records.len() == HELD_READS_MAX;
+            if (alone || full) && !read.records.is_empty() {
                 break;
             }
             if read.last() != Some(key) {
@@ -1025,18 +1036,28 @@ impl<E: ShellEngine> State<E> {
             }
             read.records.push(r.at);
         }
+        turns.last = read.last().or(turns.last);
         (!read.records.is_empty()).then_some(read)
     }
 
-    /// The `Requeue` of `read`, with the bytes of its records in order.
-    /// `None` if one is not a whole record: read them again later.
-    pub fn requeue_records(&self, read: HeldRead, bytes: Vec<Vec<u8>>, group_of: impl Fn(DcId, VShardId) -> Option<GroupId>) -> Option<E::Cmd> {
-        if bytes.len() != read.records.len() {
+    /// The `Requeue` of `read`, with the bytes of its records in order (`None`:
+    /// a read failed). `None` if one is not a whole record: each of these keys
+    /// is read for alone in its next turn.
+    pub fn requeue_records(
+        &self,
+        turns: &mut HeldTurns,
+        read: HeldRead,
+        bytes: Option<Vec<Vec<u8>>>,
+        group_of: impl Fn(DcId, VShardId) -> Option<GroupId>,
+    ) -> Option<E::Cmd> {
+        let keys = read.keys.iter().map(|(key, _)| *key);
+        let bytes = bytes.filter(|b| b.len() == read.records.len());
+        let Some((bytes, lost)) = bytes.and_then(|b| lost_in::<E>(&b).map(|lost| (b, lost))) else {
+            turns.failed.extend(keys);
             return None;
-        }
-        let mut lost = BTreeSet::new();
-        for b in &bytes {
-            lost.extend(warm::held_from_frame::<E>(b).ok()?.iter().filter_map(no_group));
+        };
+        for key in keys {
+            turns.failed.remove(&key);
         }
         let records = read.records.iter().zip(bytes).map(|(at, bytes)| HeldRecord { at: at.record_at(), bytes }).collect();
         Some(CoreCmd::Requeue(Requeue { keys: read.keys, records, owners: owners(lost, group_of) }).into())
@@ -1054,7 +1075,7 @@ impl<E: ShellEngine> State<E> {
         // Entries of no known group, by DC. The queues are the last keys.
         let mut lost: BTreeMap<DcId, u64> = BTreeMap::new();
         streams.held.iter().filter_map(move |(k, h)| {
-            // Entries a bounce waits for are still on the way (`Held::wait`).
+            // Entries these wait for are still on the way (`Held::wait`).
             if streams.waits(h) {
                 return None;
             }
@@ -1490,6 +1511,16 @@ fn ram_entries<I: Clone>(s: &streams::OutStream<I>, from: StreamSeq, max: usize)
 /// Where `e` goes, if its group is not known.
 fn no_group<I>(e: &streams::HeldEntry<I>) -> Option<(DcId, VShardId)> {
     e.group.is_none().then(|| (e.to.dc, e.to.key.vshard()))
+}
+
+/// The destinations in these records whose groups are not known. `None` if one
+/// is not a whole record.
+fn lost_in<E: ShellEngine>(records: &[Vec<u8>]) -> Option<BTreeSet<(DcId, VShardId)>> {
+    let mut lost = BTreeSet::new();
+    for bytes in records {
+        lost.extend(warm::held_from_frame::<E>(bytes).ok()?.iter().filter_map(no_group));
+    }
+    Some(lost)
 }
 
 /// `Requeue::owners` for the vshards `lost`.

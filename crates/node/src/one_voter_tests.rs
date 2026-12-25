@@ -973,16 +973,20 @@ fn held_entries_come_back_from_disk() {
     restart(&mut c);
     assert_eq!(held_entries(&c.w, ga).0, HELD);
 
-    // A record of the queue is damaged, then none can be read.
+    // The last record of the queue is damaged, then none can be read.
     let state = c.w.nodes[0].leader_state(ga).unwrap();
-    let at = state.sh.outbox.streams.held.values().flat_map(|h| &h.disk.records).max_by_key(|r| r.entries).unwrap().at;
+    let records = || state.sh.outbox.streams.held.values().flat_map(|h| &h.disk.records);
+    let at = records().last().unwrap().at;
+    let before: u64 = records().take_while(|r| r.at != at).map(|r| u64::from(r.entries)).sum();
+    assert!(before > 0);
     let path = plinth_state::warm::segment_path(at.group, at.seg);
     let byte = (at.offset + u64::from(at.len)) as usize - 1;
     c.w.disks[0].files.get_mut(&path).unwrap()[byte] ^= 1;
     let door = c.w.addrs[1].clone();
     c.w.control(c.helpers[0], &ToEngine::Dc { dc: DcId(2), doors: vec![(far(2), door)] });
     c.run_until(5_000, |_, _| false);
-    assert!(held_entries(&c.w, ga).0 > 0, "one is damaged");
+    let held = held_entries(&c.w, ga).0;
+    assert!(held > 0 && held <= HELD - before, "one is damaged, and {held} wait: {before} were before it");
     assert!(c.damaged.contains(&path), "{:?}", c.damaged);
     c.w.disks[0].bad_under = Some(path.clone());
     c.w.disks[0].files.get_mut(&path).unwrap()[byte] ^= 1;

@@ -115,6 +115,8 @@ changed.
 
 Settings `apply` reads (the outbox caps, for one) come from the group's last
 `SetGroupTune` command, never from a node's config, so replicas agree.
+The leader proposes that command when its node's config differs. A node whose
+config has a zero among them does not start.
 
 ## The raft log
 
@@ -1454,6 +1456,20 @@ moves at most 4,096 entries, so a data centre that comes back after hours
 stops no loop: what it leaves keeps its place, behind an entry that bounces
 again and before new ones, and the next one follows once it applied.
 
+Entries for one key arrive in the order they were made, whatever they waited
+for. What is on a stream is older than what is held for the key or its vshard,
+and that is older than what is in the queue of its DC (below). To keep it so, an
+entry that leaves a list goes on a stream or behind a later list; one that
+cannot go yet returns to its place in front, and one that bounced goes in front
+too. A key's entries are held for one DC at a time and in one list: its own,
+begun by a bounce while its vshard has none, else its vshard's. If the key moved
+home, the first entry that bounces takes the held ones along; if some of those
+may be on disk it stays with them instead, and bounces until they are back. One
+that bounces later follows the others, wherever the key lives by then. A list
+whose first entry has an older one of its key on the way to another group (the
+vshard moved) waits until that one is consumed. Entries of different source keys
+have no such order while some of them wait for the old group of their unit.
+
 The table of other DCs' groups is in process memory, so while a DC is away no
 group is known for an entry to it. The first 1,024 (a sixteenth of the RAM cap
 below) wait under their vshards, so that the leader asks for the owners of
@@ -1479,7 +1495,10 @@ entries a slice. The count is replicated state, so every replica writes the same
 records. A stream's are read back in order as it drains. The records of held
 entries the leader reads once those entries may leave, and proposes them in the
 `Requeue` (at most 4,096 entries or about 1 MiB), as a replica's `apply` reads
-no disk; a record that is not the key's next any more is ignored. While the
+no disk; a record that is not the key's next any more is ignored. The lists take
+turns. If a record cannot be read (damaged, or its segment is not to be had), the
+lists of that read are each read for alone, one record a turn, until that works:
+it holds up its own list only. While the
 group is over its cap no more come back. The entries a bounce just brought back,
 and what a `Requeue` left, stay in RAM: they leave first. Of a held entry on
 disk only the source key's vshard is counted, so a unit that left the group is
