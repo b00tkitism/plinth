@@ -463,7 +463,7 @@ mod tests {
         assert_eq!((key.dst_group, o.streams.out[&key].entries.len()), (GroupId(2), 2));
         // The streams encode and decode with the item's codec.
         let mut out = Vec::new();
-        o.streams.encode::<Notes>(me, &mut out);
+        o.streams.encode::<Notes>(&mut out);
         assert_eq!(Streams::decode::<Notes>(&mut Dec::new(&out)).unwrap(), o.streams);
         // An acknowledgement drops what was consumed; one above what was
         // sent, or of another group's stream, is refused.
@@ -487,7 +487,7 @@ mod tests {
         o.retarget(GroupId(2), GroupId(3), 0, &mut Vec::new()).unwrap();
         o.retarget(GroupId(3), GroupId(4), 0, &mut Vec::new()).unwrap();
         let mut out = Vec::new();
-        o.streams.encode::<Notes>(me, &mut out);
+        o.streams.encode::<Notes>(&mut out);
         o.streams = Streams::decode::<Notes>(&mut Dec::new(&out)).unwrap();
         o.enqueue(Key::new(0, 1), to, Some(GroupId(2)), Note(2), &mut new);
         o.enqueue(Key::new(0, 1), to, Some(GroupId(3)), Note(3), &mut new);
@@ -496,6 +496,33 @@ mod tests {
         assert_eq!(o.streams.out.len(), 1);
         let from = |g| StreamKey { src_dc: DcId(1), src_group: GroupId(g), dst_dc: DcId(1), dst_group: GroupId(1) };
         assert_eq!([2, 3, 4].map(|g| o.takes(&from(g)).is_ok()), [false, false, true]);
+    }
+
+    /// A leader that loaded a snapshot puts new entries on the same streams
+    /// as the one that wrote it: an entry already sent keeps its number.
+    #[test]
+    fn a_consumed_position_counts_the_same_after_a_snapshot() {
+        let me = (DcId(1), GroupId(1));
+        let mut o = Outbox::<Note>::new(me);
+        let to = |id, dc| KeyAt { key: Key::new(0, id), dc: DcId(dc) };
+        // Another key of the same vshard.
+        let near = (8..).find(|id| Key::new(0, *id).vshard() == Key::new(0, 7).vshard()).unwrap();
+        let mut new = Vec::new();
+        o.enqueue(Key::new(0, 1), to(7, 2), Some(GroupId(2)), Note(1), &mut new);
+        o.ack(new[0].0, 0, StreamSeq(1), &[], |_| None).unwrap();
+        let mut out = Vec::new();
+        o.streams.encode::<Notes>(&mut out);
+        let mut loaded = Outbox::<Note>::new(me);
+        loaded.streams = Streams::decode::<Notes>(&mut Dec::new(&out)).unwrap();
+        // The other key's group is not known: its entry is held. Key 7 moved
+        // home to DC 3 meanwhile.
+        let after = [&mut o, &mut loaded].map(|o| {
+            let mut new = Vec::new();
+            o.enqueue(Key::new(0, 1), to(near, 2), None, Note(2), &mut new);
+            o.enqueue(Key::new(0, 1), to(7, 3), Some(GroupId(3)), Note(3), &mut new);
+            (new, o.streams.held.clone())
+        });
+        assert_eq!(after[0], after[1]);
     }
 
     /// `(stream's DC, note)` of every entry on a stream, by DC.
@@ -528,7 +555,7 @@ mod tests {
         o.ack(old, 0, StreamSeq(1), &[e1], |_| Some(DcId(2))).unwrap();
         o.streams.prune(me);
         let mut out = Vec::new();
-        o.streams.encode::<Notes>(me, &mut out);
+        o.streams.encode::<Notes>(&mut out);
         assert_eq!(Streams::decode::<Notes>(&mut Dec::new(&out)).unwrap(), o.streams);
         o.enqueue(src, at(1), Some(GroupId(2)), Note(4), &mut new);
         o.enqueue(src, at(2), Some(GroupId(9)), Note(5), &mut new);
@@ -668,7 +695,7 @@ mod tests {
         // The bases encode with the stream.
         o.start_epoch(8);
         let mut out = Vec::new();
-        o.streams.encode::<Notes>(me, &mut out);
+        o.streams.encode::<Notes>(&mut out);
         assert_eq!(Streams::decode::<Notes>(&mut Dec::new(&out)).unwrap(), o.streams);
         // At most `EPOCHS_MAX` per stream: the oldest go.
         for e in 9..9 + EPOCHS_MAX as u64 {
@@ -714,7 +741,7 @@ mod tests {
         o.start_epoch(6);
         assert_eq!(o.streams.out[&key].epochs, vec![(3, StreamSeq(2)), (5, StreamSeq(4)), (6, StreamSeq(5))]);
         let mut out = Vec::new();
-        o.streams.encode::<Notes>(me, &mut out);
+        o.streams.encode::<Notes>(&mut out);
         assert_eq!(Streams::decode::<Notes>(&mut Dec::new(&out)).unwrap(), o.streams, "a valid list");
     }
 }

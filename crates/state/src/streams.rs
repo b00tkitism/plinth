@@ -712,9 +712,8 @@ impl<I> Streams<I> {
         }
     }
 
-    /// Encoding (snapshots). Maps in key order; consumed `pending`
-    /// positions are left out. `me` is this group.
-    pub fn encode<C: ItemCodec<Item = I>>(&self, me: Dst, out: &mut Vec<u8>) {
+    /// Encoding (snapshots). Maps in key order.
+    pub fn encode<C: ItemCodec<Item = I>>(&self, out: &mut Vec<u8>) {
         let mut keys: Vec<&StreamKey> = self.out.keys().collect();
         keys.sort_unstable();
         put_len(out, keys.len());
@@ -753,8 +752,9 @@ impl<I> Streams<I> {
                 put_u64(o, seq.0);
             });
         }
-        let mut pending: Vec<_> =
-            self.pending.iter().filter(|(k, at)| self.unfinished(me, **k, **at)).collect();
+        // Those that no longer matter too: one can matter again until the
+        // next `prune`, and that must come out the same everywhere.
+        let mut pending: Vec<_> = self.pending.iter().collect();
         pending.sort_unstable_by_key(|(k, _)| **k);
         put_len(out, pending.len());
         for (k, (dc, g, seq)) in pending {
@@ -1005,7 +1005,7 @@ mod tests {
     fn streams_encode_round_trip_and_tally() {
         let s = sample();
         let mut out = Vec::new();
-        s.encode::<Notes>(ME, &mut out);
+        s.encode::<Notes>(&mut out);
         let mut d = Dec::new(&out);
         assert_eq!(Streams::decode::<Notes>(&mut d).unwrap(), s);
         assert!(d.finish().is_ok());
@@ -1041,10 +1041,9 @@ mod tests {
         s.pending.insert(Key::new(0, 7), (DcId(2), GroupId(3), StreamSeq(2)));
         assert_eq!((s.pending_on(ME, at(7, 2)), s.unfinished_elsewhere(ME, at(7, 1))), (None, None));
         let mut out = Vec::new();
-        s.encode::<Notes>(ME, &mut out);
+        s.encode::<Notes>(&mut out);
         let back = Streams::decode::<Notes>(&mut Dec::new(&out)).unwrap();
-        assert_eq!(back.pending.len(), 1, "only the live position is encoded");
-        assert!(back.pending.contains_key(&Key::new(0, 6)));
+        assert_eq!(back.pending, s.pending, "the dead position too");
         // Prune: the dead position goes, the live one and the live mark
         // stay.
         s.prune(ME);
@@ -1068,7 +1067,7 @@ mod tests {
             s.inbound.insert(inbound, InStream { applied: seq, bounced: Vec::new(), ..Default::default() });
         }
         let mut out = Vec::new();
-        s.encode::<Notes>(ME, &mut out);
+        s.encode::<Notes>(&mut out);
         // Per group: an out stream (20 + 28) and an in stream (20 + 24).
         assert!(out.len() <= 1000 * 92 + 64, "{} bytes", out.len());
         assert!(s.fixed_ram() < 1000 * 512);
@@ -1085,7 +1084,7 @@ mod tests {
                 s.inbound.insert(inbound, InStream { applied: seq, bounced: Vec::new(), ..Default::default() });
             }
             let mut out = Vec::new();
-            s.encode::<Notes>(ME, &mut out);
+            s.encode::<Notes>(&mut out);
             (s, out)
         };
         let (a, ea) = build((1..=50).collect());
@@ -1095,7 +1094,7 @@ mod tests {
         // A decoded copy encodes the same.
         let back = Streams::decode::<Notes>(&mut Dec::new(&ea)).unwrap();
         let mut again = Vec::new();
-        back.encode::<Notes>(ME, &mut again);
+        back.encode::<Notes>(&mut again);
         assert_eq!(again, ea);
     }
 
@@ -1108,7 +1107,7 @@ mod tests {
             s.out.insert(key(g), OutStream { last: StreamSeq(2), applied: StreamSeq(2), ..Default::default() });
         }
         let mut out = Vec::new();
-        s.encode::<Notes>(ME, &mut out);
+        s.encode::<Notes>(&mut out);
         let mut d = Dec::new(&out);
         assert_eq!(Streams::decode::<Notes>(&mut d).unwrap(), s);
         assert!(d.finish().is_ok());

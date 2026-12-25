@@ -301,7 +301,7 @@ impl<E: ShellEngine> State<E> {
             put_u16(&mut out, v.0);
             vs.encode(&mut out);
         }
-        self.sh.outbox.streams.encode::<E>(self.sh.me(), &mut out);
+        self.sh.outbox.streams.encode::<E>(&mut out);
         put_len(&mut out, self.sh.cursors.len());
         for (name, c) in &self.sh.cursors {
             put_str(&mut out, name);
