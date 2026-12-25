@@ -2037,7 +2037,7 @@ mod tests {
         c.handle(CoreEvent::EngineUp);
         assert_eq!(below(c.handle(part(None, vec![file], false))), 40, "the job's gen");
         assert_eq!(c.handle(part(None, vec![file], true)), vec![]);
-        let done = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![key_merge(5, runs(2))])), lost: BTreeSet::new() });
+        let done = c.handle(CoreEvent::ReindexDone { group: GroupId(1), result: Ok(built(vec![key_merge(5, runs(2))])), failed: Vec::new(), lost: BTreeSet::new() });
         let Action::ToEngine(ToEngine::Admin(admin)) = &done[1] else { panic!("{done:?}") };
         let settled = CoreEvent::Engine(FromEngine::AdminDone { admin: admin.clone(), result: Ok(()) });
         c.handle(settled);
