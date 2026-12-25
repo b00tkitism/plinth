@@ -228,6 +228,26 @@ fn a_stamp_sets_an_existing_keys_value_and_merges() {
     assert_eq!((h.get(3), applied(&h)), (value(0, 0, 0), 2));
 }
 
+/// The bounced entries of one acknowledgement are cut at a size. The source
+/// records what it got and names that mark: the next acknowledgement goes on
+/// behind it, though nothing new applies here meanwhile.
+#[test]
+fn an_acknowledgement_cut_at_its_size_goes_on_with_the_next_one() {
+    let mut h = H::new();
+    for seq in 1..=3 {
+        h.one(D { unresolved: true, ..d(seq, 3, 1) }.cmd());
+    }
+    let (mut recorded, mut got) = (StreamSeq(0), Vec::new());
+    for _ in 0..3 {
+        let (mark, bounced) = h.s.inbound_ack(inbound(), recorded, 1);
+        got.push((mark.0, bounced.iter().map(|e| e.seq.0).collect::<Vec<_>>()));
+        recorded = mark;
+    }
+    assert_eq!(got, vec![(1, vec![1]), (2, vec![2]), (3, vec![3])]);
+    assert_eq!(h.s.inbound_ack(inbound(), recorded, 1), (StreamSeq(3), vec![]), "all recorded");
+    assert_eq!(h.s.inbound_ack(inbound(), StreamSeq(1), usize::MAX).1.len(), 2);
+}
+
 /// A skip consumes its sequences with no item and no engine call: the
 /// mark moves to its last, the leader hears of it (`applied`), a blocked
 /// key stays blocked and nothing bounces; the next entry applies after
@@ -767,7 +787,7 @@ fn retarget(from: GroupId, to: GroupId) -> KvCmd {
 }
 
 fn adopt(to: GroupId) -> KvCmd {
-    KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Adopt { to }))
+    KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Adopt { to, bases: Vec::new() }))
 }
 
 /// `h`'s whole state loaded in group `to` (`snapfile::regroup`, then the

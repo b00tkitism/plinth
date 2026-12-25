@@ -194,9 +194,14 @@ impl Script {
         self.until(ms, |_| false);
     }
 
-    /// Let the held syncfs completions land.
+    /// Let the held syncfs completions land, and no node hold more.
     fn release(&mut self) {
         self.hold.clear();
+        self.land_held();
+    }
+
+    /// The held syncfs completions of nodes no longer in `hold` land.
+    fn land_held(&mut self) {
         let now = self.w.now;
         for mut s in self.held.drain(..) {
             s.at = s.at.max(now);
@@ -393,6 +398,79 @@ fn a_destination_that_lost_a_window_takes_each_credit_once() {
     assert_eq!((o.mark, o.last_after, o.spent_before), (window, window, window), "precondition: only the destination lost the window");
     assert_eq!(o.spent, window + after);
     assert_eq!(o.gained, window + after, "a credit of the window was lost, or one did not land once");
+}
+
+/// Periodic sync: a transfer to a frozen key bounces, and the source
+/// records that; the next transfer's credit goes out while no disk holds
+/// the record. Then the source loses the record with its sync window. The
+/// destination still has the bounced entry (it drops one only at a mark a
+/// quorum of the source holds on disk) and hands it over again: both
+/// credits land once.
+#[test]
+fn a_bounce_whose_record_was_lost_with_a_window_is_handed_over_again() {
+    use plinth_core::control::Admin;
+    use plinth_core::MoveUnit;
+    let mut s = Script::build(false, 12, false, 3_600_000);
+    assert!(s.until(30_000, |w| w.bootstrapped() && Script::leader(w, SRC).is_some() && Script::leader(w, DST).is_some()), "no cluster");
+    let keys = s.w.keys();
+    let from = *keys.iter().find(|k| s.w.home_of(**k) == DcId(1)).expect("a DC1 key");
+    let frozen = *keys.iter().find(|k| s.w.home_of(**k) == DcId(2)).expect("a DC2 key");
+    let open = *keys.iter().find(|k| s.w.home_of(**k) == DcId(2) && k.vshard() != frozen.vshard()).expect("a key of another vshard");
+    for k in [from, frozen, open] {
+        assert!(matches!(s.ask(KvRequest::Put { key: k, value: 1, if_version: None }), Some(KvReply::Done { .. })));
+    }
+    // The source knows where `open` lives from here on: a later credit to
+    // it is sequenced with its debit.
+    s.transfer(from, open);
+    assert!(s.until(10_000, |w| Script::src_acked(w) == Some(1)), "the first transfer did not land");
+    let unit = MoveUnit::VShard(frozen.vshard());
+    let (src, dst) = (s.w.groups[&SRC].clone(), s.w.groups[&DST].clone());
+    let freeze = s.w.add_task(Admin::Freeze { group: DST, unit, epoch: 2 }, dst.clone(), false, false);
+    assert!(s.until(10_000, |w| w.task_done(freeze)), "the freeze was not done");
+    s.run_ms(1_000);
+
+    // The credit to the frozen key bounces; its acknowledgement waits for
+    // the disks of the destination.
+    s.hold = dst.iter().copied().collect();
+    s.transfer(from, frozen);
+    assert!(s.until(10_000, |w| Script::dst_mark(w) == Some(2)), "the credit did not bounce");
+    s.run_ms(1_000);
+    // One syncfs of two voters covers the next debit, the one after it the
+    // record of the bounce: only the first lands.
+    let l = Script::leader(&s.w, SRC).expect("a leader");
+    let away = *src.iter().find(|i| **i != l).expect("a follower");
+    let pair: BTreeSet<usize> = src.iter().copied().filter(|i| *i != away).collect();
+    s.isolate(away);
+    s.hold.extend(&pair);
+    s.transfer(from, open);
+    s.run_ms(500);
+    let (of_src, of_dst): (Vec<_>, Vec<_>) =
+        std::mem::take(&mut s.held).into_iter().partition(|e| matches!(&e.event, Event::Disk { node, .. } if pair.contains(node)));
+    assert_eq!(of_src.len(), 2, "each voter's syncfs is held");
+    s.hold = pair.clone();
+    s.held = of_dst;
+    s.land_held();
+    assert!(s.until(10_000, |w| Script::src_acked(w) == Some(2)), "the bounce was not recorded");
+    let landed = s.landed.clone();
+    s.hold.clear();
+    s.held.extend(of_src);
+    s.land_held();
+    while pair.iter().any(|i| s.landed[i] == landed[i]) {
+        assert!(s.step());
+    }
+    s.hold = pair.clone();
+    assert!(s.until(10_000, |w| Script::dst_mark(w) == Some(3)), "the next credit did not land");
+    pair.iter().for_each(|i| s.power_cut(*i));
+    s.release();
+    s.heal();
+    assert!(s.until(60_000, |w| Script::leader(w, SRC).is_some()), "no leader after the power cut");
+    assert_eq!(Script::src_acked(&s.w), Some(1), "precondition: the source lost the record");
+
+    let unfreeze = s.w.add_task(Admin::Unfreeze { group: DST, unit, epoch: 2 }, dst, false, false);
+    assert!(s.until(10_000, |w| w.task_done(unfreeze)), "the unfreeze was not done");
+    s.run_ms(10_000);
+    let got = [from, frozen, open].map(|k| s.balance(k));
+    assert_eq!(got, [INITIAL_BALANCE - 3, INITIAL_BALANCE + 1, INITIAL_BALANCE + 2], "the balances of the source, the frozen and the open key");
 }
 
 /// The feed reader's last record of `g` (index 0 before any).

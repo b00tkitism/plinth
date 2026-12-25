@@ -6,7 +6,7 @@ use plinth_core::cmd::{CoreCmdRef, CursorCmd, ForgetStreams, LogCmd, Requeue, St
 use plinth_core::config::GroupTune;
 use plinth_core::engine::{CoreError, CoreReply};
 use plinth_core::limits::CURSOR_NAME_MAX;
-use plinth_core::{GroupId, LeftKey, LogIndex, LogTime, MoveUnit};
+use plinth_core::{GroupId, LeftKey, LogIndex, LogTime, MoveUnit, StreamKey, StreamSeq};
 
 use crate::hooks::ShellEngine;
 use crate::{CursorState, Effects, State};
@@ -90,7 +90,7 @@ impl<E: ShellEngine> State<E> {
             CoreCmdRef::StreamEpoch(StreamEpoch::Skip { stream, first, last, acked }) => {
                 self.sh.skip_inbound(*stream, *first, *last, *acked, fx).map_err(|why| CoreError::Invalid(why.into()))
             }
-            CoreCmdRef::StreamEpoch(StreamEpoch::Adopt { to }) => self.adopt(ctx, *to, fx),
+            CoreCmdRef::StreamEpoch(StreamEpoch::Adopt { to, bases }) => self.adopt(ctx, *to, bases, fx),
         }
     }
 
@@ -98,7 +98,7 @@ impl<E: ShellEngine> State<E> {
     /// keys that one let go to other DCs (nothing the snapshot or the log
     /// replayed since says so), then the streams become its own. Stopped in
     /// between, it goes on with the next `Adopt`.
-    fn adopt(&mut self, ctx: Ctx, to: GroupId, fx: &mut Effects<E>) -> CoreReply {
+    fn adopt(&mut self, ctx: Ctx, to: GroupId, bases: &[(StreamKey, StreamSeq)], fx: &mut Effects<E>) -> CoreReply {
         while let Some(LeftKey { key, dc, epoch }) = self.sh.left.last().copied() {
             let unit = MoveUnit::Key(key);
             let gone = self.freeze(ctx, unit, epoch.0, fx).and_then(|()| self.release(unit, dc, epoch.0, fx));
@@ -109,7 +109,7 @@ impl<E: ShellEngine> State<E> {
             }
             self.sh.left.pop();
         }
-        self.sh.outbox.adopt(to);
+        self.sh.outbox.adopt(to, bases);
         self.sh.outbox.recount(self.sh.group_tune.outbox_cap_per_dst as usize);
         Ok(())
     }

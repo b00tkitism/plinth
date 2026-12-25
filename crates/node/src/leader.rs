@@ -576,6 +576,13 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// again: from the log's first index up to the snapshot restored from
     /// local files (`sweep` module).
     announce: Option<RangeInclusive<LogIndex>>,
+    /// Rescued: the last entry the old group's last copy knew as committed
+    /// (`TakeOver::committed`; 0: not known).
+    pub old_commit: u64,
+    /// While the streams are still the old group's: the last sequence of
+    /// each after `old_commit`, or after the snapshot if that is later. What
+    /// the replay adds may never have been committed (`adopt_streams`).
+    shared: FastMap<StreamKey, StreamSeq>,
     /// Periodic-sync mode: the source epoch (this term) to start in front
     /// of the first batch raft takes from this leader, so it comes before
     /// every entry this leader sequences (`StreamEpoch::Start`).
@@ -734,6 +741,8 @@ impl<E: NodeEngine> Leader<E> {
             dead_blocks: Cadence::default(),
             sweep: None,
             announce: None,
+            old_commit: 0,
+            shared: FastMap::default(),
             epoch_due: (!env.cfg.sync_on_commit).then_some(term),
             epoch_start: if env.cfg.sync_on_commit { 0 } else { term },
             restored_seen: 0,
@@ -1195,6 +1204,9 @@ impl<E: NodeEngine> Leader<E> {
         if let Some((epoch, owned)) = &self.map {
             self.state.set_map(*epoch, owned);
         }
+        if self.old_streams() {
+            self.shared = self.state.outbox_lasts();
+        }
         self.start.loaded = sink.now;
         self.next_apply = index.0 + 1;
         self.last_snapshot_index = index;
@@ -1452,14 +1464,25 @@ impl<E: NodeEngine> Leader<E> {
         self.next_apply = e.index + 1;
         self.applied_behind(e.data.len());
         self.settle(e.index, e.term, results, retries, raw, env, sink);
-        if self.phase == Phase::Replaying && self.next_apply > self.ready_at {
-            if self.old_streams() {
+        if self.phase == Phase::Replaying {
+            self.replayed(e.index, raw, env, sink);
+        }
+        true
+    }
+
+    /// Entry `index` applied before this leader serves.
+    fn replayed(&mut self, index: u64, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let old_streams = self.old_streams();
+        if index == self.old_commit && old_streams {
+            self.shared = self.state.outbox_lasts();
+        }
+        if self.next_apply > self.ready_at {
+            if old_streams {
                 self.adopt_streams(raw, env, sink);
             } else {
                 self.start_serving(env, sink);
             }
         }
-        true
     }
 
     fn missing_import(&self, batch: &Batch<E::Cmd>) -> Option<(MoveUnit, ObjectRef)> {
@@ -1480,11 +1503,14 @@ impl<E: NodeEngine> Leader<E> {
     /// proposes it again in case raft dropped it. A key the old group froze
     /// for a move stays frozen: the move may be committed
     /// (`GroupStatus::frozen`). For a key it got by one, see
-    /// `PeerMsg::Drained::let_go`.
+    /// `PeerMsg::Drained::let_go`. Entries of the log's end that the old
+    /// group may never have committed are sent as new ones: its other
+    /// copies may have gone on without them and used their sequences.
     fn adopt_streams(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         warn!(self.log, "ALARM: restored group: what the old one acknowledged after this time and entry is missing";
             "group" => self.group.0, "old_group" => self.state.stream_group().0, "time_ms" => self.state.last_time().0, "entry" => self.ready_at.saturating_sub(1));
-        let cmd = E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Adopt { to: self.group }));
+        let bases = self.state.restored_bases(&self.shared);
+        let cmd = E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Adopt { to: self.group, bases }));
         self.propose(cmd, Waiter::Nobody, raw, env, sink);
     }
 
@@ -1557,12 +1583,12 @@ impl<E: NodeEngine> Leader<E> {
             "entries" => self.next_apply.saturating_sub(self.last_snapshot_index.0 + 1), "log_reads" => reads);
         // Pushed from now on: a led subscription hears it first.
         env.subs.started(self.group);
-        // Periodic sync: what earlier terms sequenced waits until a quorum
-        // holds this leader's log up to here on disk.
+        // Periodic sync: what earlier terms sequenced and recorded waits
+        // until a quorum holds this leader's log up to here on disk.
         let applied = self.state.applied().0;
         for stream in self.state.pending_streams() {
             self.outbox.track(stream);
-            self.outbox.wait_durable(stream, self.state.outbox_last(stream), applied);
+            self.outbox.wait_durable(stream, self.state.outbox_last(stream), self.state.outbox_acked(stream), applied);
         }
         self.last_snapshot_at = sink.now;
         sink.wake = true;
@@ -1676,6 +1702,10 @@ impl<E: NodeEngine> Leader<E> {
                     sink.peer.push((to, PeerMsg::Resume { stream, applied, epoch }));
                 }
             }
+            Waiter::Recorded(stream) => {
+                let mark = self.state.outbox_acked(stream);
+                self.outbox.wait_durable(stream, StreamSeq(0), mark, self.state.applied().0);
+            }
             Waiter::Nobody => {}
         }
     }
@@ -1706,7 +1736,7 @@ impl<E: NodeEngine> Leader<E> {
 
     /// Act on what applying a batch produced (besides results).
     fn effects(&mut self, fx: &mut Effects<E>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        self.outbox.track_new(&fx.outbox, self.state.applied().0);
+        self.outbox.track_new(&fx.outbox, self.state.applied().0, |stream| self.state.outbox_acked(stream));
         for mut f in fx.files.drain(..) {
             if let Some(tail) = f.tail.take() {
                 self.feed_tail_written(tail);
@@ -1913,11 +1943,11 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
-    /// Add a command nobody waits for to the open batch. Alone it starts
-    /// no raft round: it leaves with the next command somebody waits for,
-    /// or after `COMPANY_US`.
-    fn propose_idle(&mut self, cmd: E::Cmd, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        match self.batcher.push_idle(cmd) {
+    /// Add a command nobody waits for to the open batch (`waiter`: what
+    /// follows once it applied). Alone it starts no raft round: it leaves
+    /// with the next command somebody waits for, or after `COMPANY_US`.
+    fn propose_idle(&mut self, cmd: E::Cmd, waiter: Waiter, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        match self.batcher.push_idle(cmd, waiter) {
             Push::Kept => self.close_batch_at(sink.now.plus_us(COMPANY_US), sink),
             Push::Added | Push::Opened => {}
             Push::Full => self.close_batch(Close::Full, raw, env, sink),
@@ -2352,10 +2382,11 @@ impl<E: NodeEngine> Leader<E> {
                 // Bounced entries wait to be sent again.
                 let awaited = !bounced.is_empty() || !moved.is_empty();
                 if let Some(cmd) = self.outbox.on_ack(stream, epoch, current, applied, bounced, moved) {
+                    let waiter = if env.cfg.sync_on_commit { Waiter::Nobody } else { Waiter::Recorded(stream) };
                     if awaited {
-                        self.propose(cmd, Waiter::Nobody, raw, env, sink);
+                        self.propose(cmd, waiter, raw, env, sink);
                     } else {
-                        self.propose_idle(cmd, raw, env, sink);
+                        self.propose_idle(cmd, waiter, raw, env, sink);
                     }
                 }
                 self.pump(env, sink);
@@ -2455,7 +2486,7 @@ impl<E: NodeEngine> Leader<E> {
     /// another group of this DC serves now, that group (`owners`): it holds
     /// no map of this DC. Empty (no allocation) for most acks.
     fn ack_msg(&self, stream: StreamKey, upto: Option<StreamSeq>, routing: &crate::routing::Routing) -> PeerMsg<<E as Engine>::Item> {
-        let (mut applied, mut bounced) = self.state.inbound_ack(stream, ACK_BOUNCED_BYTES_MAX);
+        let (mut applied, mut bounced) = self.state.inbound_ack(stream, self.inbound.recorded(stream), ACK_BOUNCED_BYTES_MAX);
         if let Some(upto) = upto.filter(|u| *u < applied) {
             applied = upto;
             bounced.retain(|e| e.seq <= upto);
@@ -2697,7 +2728,8 @@ impl<E: NodeEngine> Leader<E> {
             // skipped sequences (`Item::merge_key`).
             let skipped = self.outbox.merge(&mut entries);
             self.stats.skipped += skipped.len() as u64;
-            let (acked, epoch, bases) = (self.state.outbox_acked(stream), self.state.outbox_epoch(), self.state.outbox_bases(stream));
+            let acked = self.outbox.named_mark(stream).unwrap_or_else(|| self.state.outbox_acked(stream));
+            let (epoch, bases) = (self.state.outbox_epoch(), self.state.outbox_bases(stream));
             // To another DC a restored group names what it replaces
             // (none of this DC's groups restored: no allocation).
             let restores = if stream.dst_dc == env.routing.my_dc() { Vec::new() } else { env.routing.restores_into(&[self.group]) };

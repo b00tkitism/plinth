@@ -582,7 +582,8 @@ numbered again and nothing G did not acknowledge is dropped.
   marks. It is an entry, not a part of the load, as a rescued group replays
   G's own log first, which names G. Its outbox streams start the restore
   epoch 1 (also if it has none yet: the next one it opens must not look like
-  G's), each with its last sequence as the base. A destination D renamed its inbound stream from G
+  G's), each with its last sequence as the base (a rescued group's may be
+  lower: "Rescue"). A destination D renamed its inbound stream from G
   (below) and restarted it at epoch 0, so it rebases into epoch 1: its
   mark goes down to the base if above it. Entries G sent after S that D
   applied stay applied, the kept ones it applied are taken as duplicates
@@ -665,6 +666,17 @@ rename is the step that counts; a crash before it repeats the whole step. If
 the log does not go on from S, G2 starts from S alone. So what is lost is only
 what the two others had committed and the last copy had not got; the engine
 logs the last entry it has and its time as an alarm.
+The end of that log may never have been committed: the last copy led, was cut
+off and wrote on, and the others went on without it. Entries both sent then
+have the same sequences on a stream, so a destination with the others' would
+take the last copy's for duplicates. So G2's first leader names in `Adopt`,
+for each stream that got entries behind the last one the copy knew as
+committed, the last sequence before them as the base (not below what the
+stream's destination acknowledged): they apply, whatever the destination has
+under their sequences. If the copy only had not heard yet that they were
+committed, and they arrived before the loss, they apply a second time, but
+none is lost. The commit index is known until the engine restarts; if it does
+before `Adopt` applied, the base is as of S.
 A key that had just moved home to G in what is lost is in no group then: its
 old home let it go once the move was committed here.
 
@@ -1191,8 +1203,9 @@ acknowledges a mark only once a quorum holds on disk the log up to where
 the state was when the acknowledgement was asked for, with the mark the
 stream had there (an acknowledgement of an epoch the stream left since is
 dropped). So the source still holds every entry of a lost window, sends it
-again, and each applies once. A destination whose mark is still below the
-source's recorded mark, which every frame carries (a restored one, below),
+again, and each applies once. Every frame carries the source's recorded mark
+(in periodic mode the newest whose `DeliveryAck` a quorum of the source holds
+on disk). A destination whose mark is still below it (a restored one, below)
 proposes `StreamEpoch::Raise` to that mark before taking anything, then
 asks the source to resume there: the entries up to the source's mark were
 applied before and the source cannot send them again.
@@ -1209,8 +1222,12 @@ one it did not drop. A restored group is such a destination (below).
 
 **Bounces.** A destination consumes a sequence without applying it when the
 key is not served there, its unit is frozen, or the entry was prepared while
-the key was not served. Bounced sequences go back in every acknowledgement
-until the source has moved past them, so a lost ack loses nothing. The key is
+the key was not served. Bounced entries go back in every acknowledgement
+until a frame names a recorded mark past them, so a lost ack loses nothing,
+and neither does a source that loses the record with its sync window: it
+names a mark only once that cannot happen. One acknowledgement holds at most
+4 MiB of them; its mark then stops before the first one left out, and the next
+one, after the source named that mark, goes on from there. The key is
 then blocked on that stream: every later entry for it bounces too, until one
 marked `unblocks` arrives. No entry overtakes one that bounced. A key that
 left stays blocked too, for 7 days after its last bounce: it may come back

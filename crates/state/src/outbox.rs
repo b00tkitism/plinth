@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 
 use plinth_core::cmd::{ForgetStreams, HeldKey, Requeue};
 use plinth_core::engine::{Item, StreamEntry};
-use plinth_core::{KeyAt, Key, DcId, FastSet, GroupId, MoveUnit, StreamKey, StreamSeq};
+use plinth_core::{KeyAt, Key, DcId, FastMap, FastSet, GroupId, MoveUnit, StreamKey, StreamSeq};
 
 use crate::streams::{entry_ram, held_ram, stream_key, unit_has, Dst, HeldEntry, OutEntry, OutStream, OutboxTally, Streams, EPOCHS_MAX};
 
@@ -412,21 +412,51 @@ impl<I: Item> Outbox<I> {
     /// `StreamEpoch::Adopt`: this end is group `to` from now on. Its
     /// streams become `to`'s at both ends (`Streams::rename`), and its
     /// outbox streams start the restore epoch `RESTORE_EPOCH`, each with its
-    /// last sequence as the base: entries the old group sent after what is
-    /// held here and destinations applied stay applied, the kept ones apply
-    /// once (`docs/DESIGN.md`, "Stream handover"). One that is `to` already
-    /// changes nothing. O(streams); the caller recounts the totals.
-    pub(crate) fn adopt(&mut self, to: GroupId) {
+    /// last sequence as the base, or the lower one in `bases`: entries the
+    /// old group sent after what is held here and destinations applied stay
+    /// applied, the kept ones up to the base apply once, those after it are
+    /// new to the destination (`docs/DESIGN.md`, "Stream handover"). One
+    /// that is `to` already changes nothing. O(streams); the caller recounts
+    /// the totals.
+    pub(crate) fn adopt(&mut self, to: GroupId, bases: &[(StreamKey, StreamSeq)]) {
         let from = std::mem::replace(&mut self.me.1, to);
         if from == to {
             return;
         }
-        // A new group has no stream of its own yet: nothing is taken.
-        let _ = self.streams.rename(from, to, &mut Vec::new());
         self.streams.epoch = RESTORE_EPOCH;
         for s in self.streams.out.values_mut() {
             s.epochs = vec![(RESTORE_EPOCH, s.last)];
         }
+        for (stream, base) in bases {
+            if let Some(s) = self.streams.out.get_mut(stream) {
+                s.epochs = vec![(RESTORE_EPOCH, s.last.min(*base))];
+            }
+        }
+        // A new group has no stream of its own yet: nothing is taken.
+        let _ = self.streams.rename(from, to, &mut Vec::new());
+    }
+
+    /// Every outbox stream's last sequence.
+    pub(crate) fn lasts(&self) -> FastMap<StreamKey, StreamSeq> {
+        self.streams.out.iter().map(|(k, s)| (*k, s.last)).collect()
+    }
+
+    /// The bases of `StreamEpoch::Adopt`: the streams with entries numbered
+    /// after `shared` (`lasts` then), each with its last sequence before
+    /// them. Acknowledged ones count as shared: a destination had them from
+    /// a leader of the same log. So do all to this group itself: its log
+    /// has both ends.
+    pub(crate) fn bases_from(&self, shared: &FastMap<StreamKey, StreamSeq>) -> Vec<(StreamKey, StreamSeq)> {
+        let mut bases = Vec::new();
+        for (stream, s) in &self.streams.out {
+            let base = shared.get(stream).map_or(s.applied, |last| s.applied.max(*last));
+            let to_itself = (stream.dst_dc, stream.dst_group) == self.me;
+            if base < s.last && !to_itself {
+                bases.push((*stream, base));
+            }
+        }
+        bases.sort_unstable();
+        bases
     }
 
     /// Rebuild the totals from the streams (after a restore or an import);
@@ -662,6 +692,38 @@ mod tests {
         assert_eq!(order(&o, &new), vec![], "3 waits behind both");
         o.requeue(&Requeue { keys: vec![(HeldKey::Dst(DcId(2), MoveUnit::Key(k)), Some(GroupId(9)))] }, &mut new);
         assert_eq!(order(&o, &new), vec![(2, 1), (2, 2), (2, 3)]);
+    }
+
+    /// The old group's log ends with entries that may never have been
+    /// committed: a restored group's streams go back to their last sequence
+    /// before those, for a destination that got others under the same
+    /// sequences (its mark is above). Not below what was acknowledged, and
+    /// not on the group's stream to itself.
+    #[test]
+    fn a_restored_groups_streams_go_back_to_what_the_old_one_had_committed() {
+        let (old, new) = (GroupId(1), GroupId(5));
+        let mut o = Outbox::<Note>::new((DcId(1), old));
+        let mut out = Vec::new();
+        let mut send = |o: &mut Outbox<Note>, group: u64| {
+            let to = KeyAt { key: Key::new(0, 70 + group), dc: DcId(1) };
+            o.enqueue(Key::new(0, 1), to, Some(GroupId(group)), Note(0), &mut out);
+        };
+        for g in [2, 2, 3, 3, 1] {
+            send(&mut o, g);
+        }
+        let shared = o.lasts();
+        assert_eq!(o.bases_from(&shared), vec![], "nothing after it");
+        // One more to each, one to a group with no stream before.
+        for g in [2, 3, 3, 1, 4] {
+            send(&mut o, g);
+        }
+        let stream = |src, g| StreamKey { src_group: src, ..stream_key((DcId(1), old), DcId(1), GroupId(g)) };
+        o.ack(stream(old, 3), 0, StreamSeq(3), &[], |_| None).unwrap();
+        let bases = o.bases_from(&shared);
+        assert_eq!(bases, vec![(stream(old, 2), StreamSeq(2)), (stream(old, 3), StreamSeq(3)), (stream(old, 4), StreamSeq(0))]);
+        o.adopt(new, &bases);
+        let base = |g| o.streams.out[&StreamKey { dst_group: GroupId(g), ..stream(new, 2) }].epochs.clone();
+        assert_eq!([2, 3, 4, 5].map(base), [2, 3, 0, 2].map(|b| vec![(RESTORE_EPOCH, StreamSeq(b))]));
     }
 
     /// An epoch records each stream's last sequence as its base; only an

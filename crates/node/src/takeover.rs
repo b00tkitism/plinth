@@ -12,7 +12,8 @@
 //! 2. Write to it: all of it is committed, and behind its last entry come
 //!    the membership changes that leave this engine as the only member. An
 //!    entry the old group's leader had not committed yet counts too: nobody
-//!    is left to say whether it was. The changes are entries like any
+//!    is left to say whether it was (`TakeOver::committed` says up to where
+//!    it is known). The changes are entries like any
 //!    other, so a copy made later comes to the same members. The entries up
 //!    to the snapshot go: every copy starts from it, as in a group restored
 //!    from the snapshot alone.
@@ -83,6 +84,9 @@ pub(crate) struct TakeOver {
     /// The old group's log, if it is here.
     log: Option<RaftLog>,
     last: LogIndex,
+    /// The last entry this copy knew as committed; 0 if an earlier run
+    /// wrote its own commit already.
+    pub committed: LogIndex,
     /// The damage the log was cut at: the last copy of what was behind it.
     pub damage: Option<String>,
     step: Step,
@@ -93,7 +97,7 @@ impl TakeOver {
     /// where the snapshot the group `to` is restored from ends, `me` this
     /// engine's raft id.
     pub fn start(from: GroupId, (to, end, me): (GroupId, SnapEnd, u64), admin: Admin, log: Option<RaftLog>, sink: &mut IoSink) -> Self {
-        let mut t = Self { from, to, admin, end, me, log, last: LogIndex(0), damage: None, step: Step::Reading };
+        let mut t = Self { from, to, admin, end, me, log, last: LogIndex(0), committed: LogIndex(0), damage: None, step: Step::Reading };
         match t.log.as_mut() {
             Some(log) => log.start(sink.now, &mut sink.out),
             None => t.mark(false, sink),
@@ -182,6 +186,8 @@ impl TakeOver {
         let hard = log.initial_state().map(|s| s.hard_state).unwrap_or_default();
         let term = hard.term.max(log.term(last).unwrap_or(0)) + 1;
         let (entries, confs) = only_member(log, self.me, term)?;
+        // Only that earlier run left no member to remove.
+        self.committed = LogIndex(if entries.is_empty() { 0 } else { hard.commit });
         let last = last + entries.len() as u64;
         self.last = LogIndex(last);
         // All it holds is the group's now: no wait for a leader that knows
@@ -378,12 +384,11 @@ mod tests {
     }
 
     fn take(disk: &mut Disk) -> Taken {
-        take_damaged(disk).0
+        take_over(disk).0
     }
 
-    /// Take the old log over; the group's snapshot ends at 8. With the
-    /// damage it was cut at.
-    fn take_damaged(disk: &mut Disk) -> (Taken, Option<String>) {
+    /// Take the old log over; the group's snapshot ends at 8.
+    fn take_over(disk: &mut Disk) -> (Taken, TakeOver) {
         let mut sink = IoSink::new(Mono(0), 0, 0);
         let log = RaftLog::new(OLD, &Tune::default(), true);
         let admin = Admin::RestoreGroup { group: NEW, from: OLD, index: LogIndex(8), term: 1 };
@@ -394,7 +399,7 @@ mod tests {
             match inputs.pop_front() {
                 Some(input) => {
                     if let Some(taken) = t.on_input(input, &mut sink) {
-                        return (taken, t.damage);
+                        return (taken, t);
                     }
                 }
                 None => t.tick(&mut sink),
@@ -407,17 +412,30 @@ mod tests {
     /// whether or not the rest of the log is taken.
     #[test]
     fn damage_the_takeover_finds_is_told() {
-        assert_eq!(take_damaged(&mut old_log(0, 9)).1, None);
+        assert_eq!(take_over(&mut old_log(0, 9)).1.damage, None);
         for (entry, taken) in [(10, true), (9, false)] {
             let mut disk = old_log(0, 9);
             let bytes = disk.files.get_mut(FILE).unwrap();
             let data: Vec<usize> = (0..bytes.len() - 40).filter(|i| bytes[*i..*i + 40] == [7; 40]).collect();
             assert_eq!(data.len(), 10);
             bytes[data[entry - 1] + 5] = 8;
-            let (now, damage) = take_damaged(&mut disk);
+            let (now, TakeOver { damage, .. }) = take_over(&mut disk);
             assert_eq!(matches!(now, Taken::Upto(_)), taken, "{now:?}");
             assert!(damage.is_some_and(|d| d.contains("damaged")), "entry {entry}");
         }
+    }
+
+    /// What the last copy knew as committed is told, as the takeover writes a
+    /// commit of its own: a second run, after a crash before the rename, does
+    /// not know it any more.
+    #[test]
+    fn the_commit_of_the_last_copy_is_told_once() {
+        let mut disk = old_log(0, 9);
+        assert_eq!(take_over(&mut disk).1.committed, LogIndex(10));
+        disk.rename_dir("log/3", "log/1").unwrap();
+        let (taken, second) = take_over(&mut disk);
+        assert!(matches!(taken, Taken::Upto(_)), "{taken:?}");
+        assert_eq!(second.committed, LogIndex(0));
     }
 
     /// The power goes at any point of what the takeover writes to the log:
