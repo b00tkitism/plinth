@@ -753,7 +753,11 @@ newest first, then bases, so what is left at any point still restores. That
 base stays however old it is, and so does everything after it: the newest
 complete set is never touched, and the state of any moment of the last 7 days
 can be restored. Nothing goes that a RAM-cache leader may still read, and side
-parts go after 8 days. A member that needs an older snapshot than the oldest
+parts go after 8 days. A move's exports are named after the group that imports
+them (`move/<group>/<unit>/<epoch>`) and go in the same pass, once the oldest
+snapshot kept is a day younger than they are: their import is below it then.
+What is stored decides this, not a helper's memory. A key that moves to another
+DC has a copy in each DC, named after that DC's group. A member that needs an older snapshot than the oldest
 base gets that base: a leader's log reaches past every stored snapshot, and a
 follower's copy waits for the entries. A helper that starts brings none of the
 deleted ones back.
@@ -1050,7 +1054,12 @@ change. A file nothing refers to is dead and is listed for deletion
 `gc_grace_ms` (10 min) later, so reads in flight can finish. A file less than
 half live is draining: the next job of each unit still in it rewrites those
 pages into its new file. The count is rebuilt on restore, and the dead list
-travels in the snapshot.
+travels in the snapshot. A dead file stays listed for an hour of the group's
+running time; a stop of the whole group counts as 10 minutes of it. The leader's
+helper also leaves a small marker in S3 for each dead file, and for the file of a
+job that never applied. The other members' helpers look for the marker of every
+block file they hold, after a start and once a day, so a member that was away for
+longer than the list reaches back still drops its copies.
 
 Local warm segments are removed once they are verified in S3 and either
 nothing live refers to them (below the engine's `warm_floor`) or they are
@@ -1097,7 +1106,9 @@ unit which export it came from, and does not fetch that again. Every step
 carries its epoch and is refused once the unit holds that epoch, so a stale
 mover changes nothing. An export still being written for a given-up move
 refuses the next move's, which asks again: the old file may lack writes the
-unit took between the two. A new mover resolves a crashed one from its intent key
+unit took between the two. An export stays in S3 as long as a kept snapshot of
+the importing group may be older than its import (see the snapshots' deletion):
+a member that starts there replays the import. A new mover resolves a crashed one from its intent key
 and `v`'s map key: `(A, e)` means abort, `(B, e+1)` means finish, `(A, e+1)`
 means the abort committed. Exactly one swap from `(A, e)` can succeed, so `v`
 is never active in two groups. The planner does the same every round with a
@@ -1402,10 +1413,11 @@ voted before, so a member that lost its disk must come back as a new one.
 
 The engine keeps every upload pending until it is verified and resends it
 after a helper reconnect. It also resends it on its own timer (10 s, doubling
-up to 2 min, at most 256 a tick), as the helper refuses an upload while its
+up to 2 min), as the helper refuses an upload while its
 queue is full, a failed job ends without an answer and an answer is dropped
 when the link's backlog is full; the helper skips one already queued or
-running for the same store and key. A leader with learners keeps sending an
+running for the same store and key. Either way at most 256 go out a tick: what
+piles up in a long outage of S3 is more than a connection may have unsent. A leader with learners keeps sending an
 upload verified in its DC until another DC verified it too, while its trims
 wait for that copy. Fetches and segment lookups are asked again the same
 way; the helper runs one request at a time. Pending uploads live in

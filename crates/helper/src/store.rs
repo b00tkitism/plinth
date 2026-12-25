@@ -36,10 +36,12 @@ pub struct ObjectMeta {
     pub len: u64,
     /// CRC32C from our metadata, if present.
     pub crc: Option<u32>,
+    /// When it was stored, by the store's clock (ms since 1970), if told.
+    pub modified_ms: Option<u64>,
 }
 
 /// An S3-like store. The core deletes only engine objects: old
-/// snapshots with their side parts and move exports a target has covered.
+/// snapshots with their side parts and the move exports from before them.
 pub trait ObjectStore: Send + Sync + 'static {
     /// The DC this store is in.
     fn dc(&self) -> DcId;
@@ -60,7 +62,8 @@ pub trait ObjectStore: Send + Sync + 'static {
     /// `path` is not touched). One request: no HEAD first.
     fn get_to_file(&self, key: &str, path: &Path) -> impl Future<Output = Result<Option<Downloaded>, StoreError>> + Send;
 
-    /// Keys under `prefix` after `start_after`, in order, at most `max`.
+    /// Keys under `prefix` after `start_after`, in order, at most `max`;
+    /// fewer only if there are no more.
     fn list(&self, prefix: &str, start_after: Option<&str>, max: usize)
         -> impl Future<Output = Result<Vec<String>, StoreError>> + Send;
 
@@ -91,11 +94,17 @@ pub fn verifies(meta: Option<ObjectMeta>, len: u64, crc: u32) -> bool {
     matches!(meta, Some(m) if m.len == len && m.crc == Some(crc))
 }
 
-fn parse_meta(len: Option<i64>, crc: Option<&String>) -> ObjectMeta {
+fn parse_meta(len: Option<i64>, crc: Option<&String>, modified_ms: Option<i64>) -> ObjectMeta {
     ObjectMeta {
         len: len.and_then(|l| u64::try_from(l).ok()).unwrap_or(0),
         crc: crc.and_then(|c| c.parse().ok()),
+        modified_ms: modified_ms.and_then(|t| u64::try_from(t).ok()),
     }
+}
+
+/// Now, in ms since 1970.
+fn unix_ms() -> Option<u64> {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().and_then(|d| u64::try_from(d.as_millis()).ok())
 }
 
 /// An in-memory store (tests, and fault injection in them).
@@ -133,8 +142,15 @@ impl MemStore {
 
     /// Put bytes directly (test setup).
     pub fn insert(&self, key: &str, bytes: Vec<u8>) {
-        let meta = ObjectMeta { len: bytes.len() as u64, crc: Some(crc32c::crc32c(&bytes)) };
+        let meta = ObjectMeta { len: bytes.len() as u64, crc: Some(crc32c::crc32c(&bytes)), modified_ms: unix_ms() };
         lock(&self.objects).insert(key.to_string(), (bytes, meta));
+    }
+
+    /// Say when the object at `key` was stored (test setup).
+    pub fn stored_at(&self, key: &str, modified_ms: Option<u64>) {
+        if let Some((_, meta)) = lock(&self.objects).get_mut(key) {
+            meta.modified_ms = modified_ms;
+        }
     }
 
     /// Bytes of an object.
@@ -176,13 +192,13 @@ impl ObjectStore for MemStore {
         // Conditional create, like `If-None-Match: *`: checked and written
         // under one lock.
         if !(create_only && objects.contains_key(key)) {
-            objects.insert(key.to_string(), (bytes, ObjectMeta { len, crc: Some(crc) }));
+            objects.insert(key.to_string(), (bytes, ObjectMeta { len, crc: Some(crc), modified_ms: unix_ms() }));
         }
         Ok(())
     }
 
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, StoreError> {
-        Ok(lock(&self.objects).get(key).map(|(b, m)| ObjectMeta { len: b.len() as u64, crc: m.crc }))
+        Ok(lock(&self.objects).get(key).map(|(b, m)| ObjectMeta { len: b.len() as u64, ..*m }))
     }
 
     async fn get_to_file(&self, key: &str, path: &Path) -> Result<Option<Downloaded>, StoreError> {
@@ -329,7 +345,10 @@ impl ObjectStore for S3Store {
 
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, StoreError> {
         match self.client.head_object().bucket(&self.bucket).key(key).send().await {
-            Ok(out) => Ok(Some(parse_meta(out.content_length(), out.metadata().and_then(|m| m.get(META_CRC))))),
+            Ok(out) => {
+                let modified = out.last_modified().and_then(|t| t.to_millis().ok());
+                Ok(Some(parse_meta(out.content_length(), out.metadata().and_then(|m| m.get(META_CRC)), modified)))
+            }
             Err(e) => {
                 if e.as_service_error().is_some_and(|s| s.is_not_found()) {
                     Ok(None)
@@ -360,17 +379,25 @@ impl ObjectStore for S3Store {
     }
 
     async fn list(&self, prefix: &str, start_after: Option<&str>, max: usize) -> Result<Vec<String>, StoreError> {
-        let out = self
+        let mut pages = self
             .client
             .list_objects_v2()
             .bucket(&self.bucket)
             .prefix(prefix)
             .set_start_after(start_after.map(str::to_string))
             .max_keys(i32::try_from(max.min(1000)).unwrap_or(1000))
-            .send()
-            .await
-            .map_err(|e| StoreError(format!("list {prefix}: {e}")))?;
-        Ok(out.contents().iter().filter_map(|o| o.key().map(str::to_string)).collect())
+            .into_paginator()
+            .send();
+        // A page may hold fewer keys than asked for, even none, with more
+        // to come.
+        let mut keys = Vec::new();
+        while keys.len() < max {
+            let Some(page) = pages.next().await else { break };
+            let page = page.map_err(|e| StoreError(format!("list {prefix}: {e}")))?;
+            keys.extend(page.contents().iter().filter_map(|o| o.key().map(str::to_string)));
+        }
+        keys.truncate(max);
+        Ok(keys)
     }
 
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
@@ -395,7 +422,7 @@ mod tests {
 
     #[test]
     fn verify_needs_len_and_crc() {
-        let m = |len, crc| Some(ObjectMeta { len, crc });
+        let m = |len, crc| Some(ObjectMeta { len, crc, modified_ms: None });
         assert!(verifies(m(3, Some(7)), 3, 7));
         assert!(!verifies(m(3, Some(8)), 3, 7));
         assert!(!verifies(m(4, Some(7)), 3, 7));
@@ -413,13 +440,65 @@ mod tests {
         assert_eq!(t.read_timeout(), Some(Duration::from_secs(7)));
     }
 
+    /// An S3 store on a loopback server that answers each request with the
+    /// next of `answers`, and the requests' first lines.
+    async fn answering(answers: Vec<String>) -> (S3Store, std::sync::Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let text = format!("dc = 1\nendpoint = \"http://{}\"\nbucket = \"b\"\naccess_key_env = \"K\"\nsecret_key_env = \"S\"\n", listener.local_addr().unwrap());
+        let cfg: S3Config = toml::from_str(&text).unwrap();
+        let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        tokio::spawn(async move {
+            let mut answers = answers.into_iter();
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    assert!(socket.read_until(b'\n', &mut request).await.unwrap() > 0, "a whole request");
+                }
+                lock(&seen).push(String::from_utf8_lossy(&request).lines().next().unwrap_or_default().to_string());
+                let body = answers.next().expect("one request per answer");
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                socket.write_all((head + &body).as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+        let client = build_s3_client(&cfg, "k".into(), "s".into()).await;
+        (S3Store { dc: cfg.dc, bucket: cfg.bucket, send_checksum: false, conditional_put: false, client }, asked)
+    }
+
+    fn page(keys: &[&str], next: Option<&str>) -> String {
+        let keys: String = keys.iter().map(|k| format!("<Contents><Key>{k}</Key></Contents>")).collect();
+        let next = next.map_or(String::new(), |t| format!("<NextContinuationToken>{t}</NextContinuationToken>"));
+        format!("<ListBucketResult><IsTruncated>{}</IsTruncated>{keys}{next}</ListBucketResult>", !next.is_empty())
+    }
+
+    /// S3 may end a page before it is full, or send an empty one, and say
+    /// that there is more: a listing taken as whole then hides the newest
+    /// snapshots from a restore.
+    #[tokio::test]
+    async fn a_short_page_is_not_the_end_of_a_listing() {
+        let (s, asked) = answering(vec![page(&["k/1", "k/2"], Some("t1")), page(&[], Some("t2")), page(&["k/3"], None)]).await;
+        assert_eq!(s.list("k/", None, 1000).await.unwrap(), vec!["k/1", "k/2", "k/3"]);
+        assert_eq!(lock(&asked).iter().map(|l| l.contains("continuation-token=")).collect::<Vec<_>>(), [false, true, true]);
+    }
+
+    #[tokio::test]
+    async fn a_listing_reads_no_page_past_the_keys_asked_for() {
+        let (s, asked) = answering(vec![page(&["k/1"], Some("t1"))]).await;
+        assert_eq!(s.list("k/", Some("k/0"), 1).await.unwrap(), vec!["k/1"]);
+        assert_eq!(lock(&asked).len(), 1);
+    }
+
     #[test]
     fn meta_parsing() {
         let crc = "42".to_string();
-        assert_eq!(parse_meta(Some(5), Some(&crc)), ObjectMeta { len: 5, crc: Some(42) });
+        assert_eq!(parse_meta(Some(5), Some(&crc), Some(9)), ObjectMeta { len: 5, crc: Some(42), modified_ms: Some(9) });
         let bad = "x".to_string();
-        assert_eq!(parse_meta(Some(-1), Some(&bad)), ObjectMeta { len: 0, crc: None });
-        assert_eq!(parse_meta(None, None), ObjectMeta { len: 0, crc: None });
+        assert_eq!(parse_meta(Some(-1), Some(&bad), Some(-9)), ObjectMeta { len: 0, crc: None, modified_ms: None });
+        assert_eq!(parse_meta(None, None, None), ObjectMeta { len: 0, crc: None, modified_ms: None });
     }
 
     #[tokio::test]

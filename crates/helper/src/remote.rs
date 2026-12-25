@@ -1,12 +1,13 @@
 //! Other DCs' S3 stores, read only: the fallback of a fetch this DC's
 //! stores cannot serve (docs/SCALE.md, "S3 keys"). Every object key names
-//! its DC (`<dc>/<group>/...`), so the store to ask is that DC's, taken from
+//! its DC (`<dc>/<group>/...`) or its group (`runs/<group>/...`), so the store to ask is that DC's, taken from
 //! its discovery entry. The clients are a small LRU: one per DC asked
 //! lately, at most `REMOTE_STORES_MAX`, never one per DC that exists.
 
 use crate::config::S3Config;
 use crate::coord::Coord;
 use crate::discovery::Discovery;
+use plinth_core::cold::FileId;
 use plinth_core::DcId;
 use std::collections::VecDeque;
 use std::future::Future;
@@ -16,13 +17,20 @@ use std::sync::{Arc, Mutex};
 /// in from there, or a restore); the clients of the last few are kept.
 pub const REMOTE_STORES_MAX: usize = 16;
 
-/// The DCs other than `own` named by `keys` (the first part of an object
-/// key), in first-seen order, each once.
+/// The DC whose store has the object `key`: the first part of the key, or of
+/// a block file the DC of the group that wrote it.
+fn dc_of_key(key: &str) -> Option<DcId> {
+    match FileId::group_of(key) {
+        Some(group) => group.dc(),
+        None => key.split('/').next()?.parse().ok().map(DcId),
+    }
+}
+
+/// The DCs other than `own` named by `keys`, in first-seen order, each once.
 pub fn dcs_of_keys(keys: &[String], own: DcId) -> Vec<DcId> {
     let mut out = Vec::new();
     for key in keys {
-        let dc = key.split('/').next().and_then(|d| d.parse::<u16>().ok()).map(DcId);
-        if let Some(dc) = dc.filter(|d| *d != own && d.check().is_ok() && !out.contains(d)) {
+        if let Some(dc) = dc_of_key(key).filter(|d| *d != own && d.check().is_ok() && !out.contains(d)) {
             out.push(dc);
         }
     }
@@ -124,6 +132,7 @@ impl<S> RemoteStores<S> {
 mod tests {
     use super::*;
     use crate::store::{MemStore, ObjectStore};
+    use plinth_core::{GroupId, LogIndex};
 
     fn s3(dc: u16) -> Option<S3Config> {
         let text = format!("dc = {dc}\nendpoint = \"http://s3.{dc}\"\nbucket = \"b\"\naccess_key_env = \"K\"\nsecret_key_env = \"S\"\n");
@@ -134,6 +143,9 @@ mod tests {
     fn the_dcs_of_keys_are_the_other_ones_each_once() {
         let keys: Vec<String> = ["1/5/warm/1", "7/9/warm/2", "7/9/snap/3", "0/1/x", "x/1", "65535/2/warm/1"].iter().map(|k| k.to_string()).collect();
         assert_eq!(dcs_of_keys(&keys, DcId(1)), vec![DcId(7), DcId(65_535)], "this DC, DC 0 and junk are left out");
+        // A block file's key names only its group, which names the DC.
+        let block = |dc: u16| FileId::of(GroupId::in_dc(DcId(dc), 5).unwrap(), LogIndex(3), b"block").key();
+        assert_eq!(dcs_of_keys(&[block(1), block(7), "runs/x/1".into()], DcId(1)), vec![DcId(7)]);
     }
 
     #[tokio::test]

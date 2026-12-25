@@ -15,7 +15,7 @@
 //! - keeps keepers' and learners' local copies of their groups' objects;
 //! - removes local warm segments once archived and covered by blocks or
 //!   past the warm window, and dead block files (GC; S3 keeps those);
-//! - deletes old snapshots from S3;
+//! - deletes old snapshots and move exports from S3;
 //! - serves admin requests (moves) for the admin CLI.
 //!
 //! IO-free decisions live in [`core`]; IO jobs in [`jobs`]; etcd and S3 are
@@ -175,6 +175,7 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
         upload_slots,
         reindex_slots: Arc::new(Semaphore::new(slots)),
         heal_slots: Arc::new(Semaphore::new(HEAL_JOBS_MAX)),
+        store_slots: Arc::new(Semaphore::new(STORE_JOBS_MAX)),
         prune_slots: Arc::new(Semaphore::new(PRUNE_JOBS_MAX)),
         members,
         moves: (etcd.clone(), keys.clone()),
@@ -374,9 +375,12 @@ async fn tell_changed(events: &mpsc::Sender<CoreEvent>, paths: Vec<String>) {
 /// Opens the client of another DC's store from its entry's config.
 type OpenRemote<S> = fn(config::S3Config) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<S, String>> + Send>>;
 
-/// Damaged files checked, and groups stored again, at once (each reads whole
-/// files).
+/// Damaged files checked at once (each is read whole).
 const HEAL_JOBS_MAX: usize = 2;
+
+/// Groups whose files are stored again at once (each file is read whole). A
+/// job waits as long as a store refuses writes.
+const STORE_JOBS_MAX: usize = 2;
 
 /// Groups whose old snapshots are deleted from S3 at once (a busy one's hour
 /// is more than a hundred deletes, one after another).
@@ -407,8 +411,10 @@ struct Runtime<S, F> {
     /// Reindex jobs running at once (each holds up to
     /// `jobs::REINDEX_BYTES_MAX` of inputs in memory).
     reindex_slots: Arc<Semaphore>,
-    /// Damaged files checked, and groups stored again, at once.
+    /// Damaged files checked at once.
     heal_slots: Arc<Semaphore>,
+    /// Groups whose files are stored again at once.
+    store_slots: Arc<Semaphore>,
     /// Groups whose old snapshots are deleted from S3 at once.
     prune_slots: Arc<Semaphore>,
     /// The other helpers of this DC.
@@ -462,7 +468,7 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
             }
             Action::StoreAgain(group) => {
                 let (cfg, events, stores) = (self.cfg.clone(), self.events.clone(), self.stores.clone());
-                let (uploads, slots) = (self.upload_slots.clone(), self.heal_slots.clone());
+                let (uploads, slots) = (self.upload_slots.clone(), self.store_slots.clone());
                 tokio::spawn(async move {
                     let Ok(_slot) = slots.acquire_owned().await else { return };
                     match heal::store_again::<F, S>(&stores, &cfg.data_dir, group, backoff(&cfg), &uploads).await {
@@ -475,7 +481,7 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
             }
             Action::StoreHistory { request, group } => {
                 let (cfg, events, stores) = (self.cfg.clone(), self.events.clone(), self.stores.clone());
-                let (uploads, slots) = (self.upload_slots.clone(), self.heal_slots.clone());
+                let (uploads, slots) = (self.upload_slots.clone(), self.store_slots.clone());
                 tokio::spawn(async move {
                     let Ok(_slot) = slots.acquire_owned().await else { return };
                     let result = heal::store_history::<F, S>(&stores, &cfg.data_dir, group, backoff(&cfg), &uploads).await;
@@ -561,16 +567,6 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                     }
                 });
             }
-            Action::DeleteExport { key } => {
-                let stores = self.stores.clone();
-                tokio::spawn(async move {
-                    for (i, s) in stores.iter().enumerate() {
-                        if let Err(e) = s.delete(&key).await {
-                            eprintln!("plinth-helper: deleting export {key} in store {i}: {e}");
-                        }
-                    }
-                });
-            }
             Action::Cleanup { group, base } => {
                 let (cfg, events, statuses) = (self.cfg.clone(), self.events.clone(), self.statuses.subscribe());
                 tokio::spawn(async move {
@@ -612,12 +608,9 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                 });
             }
             Action::RemoveOrphan { group, key } => {
-                let (cfg, events) = (self.cfg.clone(), self.events.clone());
+                let (cfg, events, stores) = (self.cfg.clone(), self.events.clone(), self.stores.clone());
                 tokio::spawn(async move {
-                    // Only locally: S3 keeps it, and no marker, as a later
-                    // job of the same gen and keys writes the same name. A
-                    // keeper that mirrored it keeps it (a leak, never a loss).
-                    match jobs::remove_local(&cfg.data_dir, &key).await {
+                    match jobs::remove_orphan(&stores, &cfg.data_dir, &key).await {
                         Ok(true) => tell_changed(&events, vec![key]).await,
                         Ok(false) => {}
                         Err(e) => eprintln!("plinth-helper: orphaned job file {key}: {e}"),
@@ -739,6 +732,73 @@ mod tests {
         std::fs::remove_file(dir.join("disk-id")).unwrap();
         assert!(enroll(&c, &keys, &cfg).await.unwrap_err().contains("belongs to another disk"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What carries out the core's actions, over `stores`; what it reports
+    /// comes out of the receiver.
+    async fn runtime(dir: &std::path::Path, stores: Vec<Arc<store::MemStore>>) -> (Runtime<store::MemStore, plinth_kvtest::Kv>, mpsc::Receiver<CoreEvent>) {
+        let mut cfg = test_config();
+        cfg.data_dir = dir.to_string_lossy().into_owned();
+        let (events, reported) = mpsc::channel(16);
+        let etcd = EtcdCoord::connect(&["http://127.0.0.1:1".into()]).await.unwrap();
+        let (_, view) = watch::channel(Arc::new(plinth_directory::ClusterView::default()));
+        let rt = Runtime {
+            cfg: Arc::new(cfg),
+            upload_slots: Arc::new(stores.iter().map(|_| Semaphore::new(4)).collect()),
+            stores: Arc::new(stores),
+            remote: Arc::new(remote::RemoteStores::new(1)),
+            open_remote: |_| Box::pin(async { Err("no other DC".into()) }),
+            discovery: None,
+            events,
+            out: mpsc::channel(16).0,
+            statuses: watch::channel(Vec::new()).0,
+            reindex_slots: Arc::new(Semaphore::new(1)),
+            heal_slots: Arc::new(Semaphore::new(HEAL_JOBS_MAX)),
+            store_slots: Arc::new(Semaphore::new(STORE_JOBS_MAX)),
+            prune_slots: Arc::new(Semaphore::new(PRUNE_JOBS_MAX)),
+            members: Arc::new(cluster::HelperCluster::new(view, Duration::from_secs(1))),
+            moves: (etcd, EtcdKeys::default()),
+            files: PhantomData,
+        };
+        (rt, reported)
+    }
+
+    /// Storing files again waits as long as a store refuses them (it is full,
+    /// say). A damaged file whose good copy is in the other store is replaced
+    /// meanwhile.
+    #[tokio::test]
+    async fn a_store_that_refuses_writes_never_stops_the_repair_of_files() {
+        use plinth_core::cold::FileId;
+        use plinth_core::{DcId, GroupId, LogIndex};
+        let dir = std::env::temp_dir().join(format!("plinth-heal-slots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let block = |group: u64, local: &[u8]| {
+            let key = FileId::of(GroupId(group), LogIndex(3), b"whole").key();
+            let path = dir.join(&key);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, local).unwrap();
+            key
+        };
+        let stores = [1, 2].map(|dc| Arc::new(store::MemStore::new(DcId(dc))));
+        *store::lock(&stores[1].fail_puts) = u32::MAX;
+        for group in 1..=2 {
+            stores[0].insert(&block(group, b"whole"), b"whole".to_vec());
+        }
+        let damaged = block(3, b"wh?le");
+        stores[0].insert(&damaged, b"whole".to_vec());
+        let (rt, mut reported) = runtime(&dir, stores.to_vec()).await;
+        files::reset_tmp(&dir.to_string_lossy()).await.unwrap();
+        rt.execute(Action::StoreAgain(GroupId(1)));
+        rt.execute(Action::StoreHistory { request: 1, group: GroupId(2) });
+        while *store::lock(&stores[1].fail_puts) > u32::MAX - 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        rt.execute(Action::Heal { path: damaged.clone() });
+        let healed = tokio::time::timeout(Duration::from_secs(5), reported.recv()).await;
+        let now = std::fs::read(dir.join(&damaged)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(&healed, Ok(Some(CoreEvent::HealDone { path, result: Ok(()) })) if *path == damaged), "not repaired in time");
+        assert_eq!(now, b"whole");
     }
 
     #[tokio::test]

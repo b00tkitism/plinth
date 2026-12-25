@@ -52,8 +52,9 @@ impl<E: ShellEngine> State<E> {
         self.sh.feed_history.note(index, term);
         // Batch times never decrease; clamp anyway so one bad
         // stamp cannot move a time rule backwards.
-        self.sh.time = self.sh.time.max(time);
-        let time = self.sh.time;
+        let time = self.sh.time.max(time);
+        self.sh.units.cold.pass_gap(self.sh.time, time);
+        self.sh.time = time;
         for (pos, cmd) in cmds.iter().enumerate() {
             self.eng.count_load(&mut self.sh, cmd);
             let ctx = Ctx { index, term, time, pos };
