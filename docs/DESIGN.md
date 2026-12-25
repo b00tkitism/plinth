@@ -60,7 +60,9 @@ function is frozen: every stored key was placed by it. Adding capacity means
 creating groups and moving whole vshards to them, so nothing is ever re-split.
 
 **Where a new group's voters go.** On the engines with the fewest voter slots,
-each on another server while servers last. Voters never move by themselves, so
+each on another server: with too few servers that have room no group is made. A
+server is the host of the engines' peer addresses; where the whole DC is on one
+host, as in a test, each engine counts as one. Voters never move by themselves, so
 even slots come first. Among engines within one slot of the emptiest, placement
 prefers those that keep every engine within 4 partners (engines it shares
 groups with): a loop turn sends once per engine it has traffic for, so fewer
@@ -545,7 +547,7 @@ its groups of one voter need not wait for them.
 
 With only one server added a group gets two voters, and serves only while both
 are there: the write is on two disks. The planner says which copies have no
-place. Add the third server soon.
+place, also if one of the two servers has more engines. Add the third server soon.
 
 ### Restore
 
@@ -560,7 +562,8 @@ not restored by themselves, and the planner says so once a minute (`ALARM: the
 engines [N] have groups of one voter and lost their helpers`). So it is with an
 engine that was alone in its DC until it was lost and a new one came. An
 operator who knows that it is gone for good says so with its record: he sets
-`fences/<N>` to `1` with etcdctl, and its groups are due. A group that has
+`fences/<N>` to `1` with etcdctl, and its groups are due, also one whose next
+copy was on its way. A group that has
 given all its vshards away is due too: it may still have to deliver what they
 sent, and until it says that it has (`Drained`), their new groups hold back what
 they send since. Only one with no vshard and nothing in S3 is left alone.
@@ -641,6 +644,8 @@ count in the planner):
    like any other. With one voter per group it is restored in turn, as G3, from
    its base in S3. Else, or to not wait, an operator asks for its rescue on an
    engine M: `etcdctl put /plinth/rescues/<G2> 'node=<M>'`. See step 5.
+   Before the fence nothing holds the restore to its engine: one that failed at
+   the base is asked last for the next 6 rounds.
 4. **Start.** `RestoreGroup { G2, G, S }` on that engine writes a raft
    snapshot marker at S and a commit there, as a learner's log holds
    after the leader sent it a snapshot. The leader then fetches G2's base
@@ -783,8 +788,9 @@ reach etcd, a fenced or restarted 1-voter engine therefore serves nothing.
 **An engine alone in its DC** needs no fence: nobody else could take its groups,
 and an etcd or a helper that is away for long would only stop it. So the helper
 tells it `KeepAlive { silence_ms: 0 }` (never fence), and gives it its map from
-the last view, while that names no other engine that takes voters
-(`fence::needed`). The view may be old, so what keeps this safe is the record
+the last view, while that names no other engine that takes voters and has a
+helper (`fence::needed`; the address of an engine that was replaced stays in etcd
+for ever and says nothing). The view may be old, so what keeps this safe is the record
 (`fences/<node>`, below): without one no planner restores a group by itself, and
 it is written only once the engine said that it fences itself. Another engine
 comes:
@@ -999,7 +1005,9 @@ old home let it go once the move was committed here.
 The planner refuses unless most of G's voters have no helper registered
 (checked again in the transaction of the fence), and N is a voter that hears
 no leader. With every voter gone, as in a group of one voter, N may be any
-other engine, and G2 starts from S.
+other engine, and G2 starts from S. If N was getting a copy, G2 goes on with
+the log it has of that. What the operator asks for counts before what the
+planner found by itself.
 If G changed its members just before the loss, etcd may still name one that
 left and lives, and the planner would wait for it for ever. So a copy that
 hears no leader reports the members it knows, and the planner records those of
@@ -1258,7 +1266,8 @@ The core keeps every unit in RAM. What an engine wants out of RAM it writes
 through the warm and cold tiers, and the bytes it writes there are its own
 format.
 
-**Slices.** Every `slice_ms` (1 s), or sooner once `slice_bytes` (4 MiB) wait,
+**Slices.** Every `slice_ms` (1 s, by the leader's steady clock: the group's time
+stands still for as long as a clock was ahead), or sooner once `slice_bytes` (4 MiB) wait,
 the leader proposes a `Slice` (also for outbox spill and before snapshots). Applying it
 gives the engine a segment writer, and the engine appends its records for each
 unit with something waiting, in key order, to the group's open warm segment
@@ -2016,7 +2025,7 @@ against real engines. There is one way to move a copy, a step a round:
    in one change (`Lead` hands leadership over first if that one leads).
 
 So a group never has fewer good copies than before, and no write waits for the
-new one. Copies move for three reasons, in this order:
+new one. Copies move for four reasons, in this order:
 
 - **An engine is gone**: it answered nothing for `replace_after_ms` (10 min),
   counted by one planner without a break. If more than one server and more than
@@ -2027,6 +2036,8 @@ new one. Copies move for three reasons, in this order:
   `etcdctl del` to take that back): it gives all its
   copies away and gets none. Refused for an engine that never registered, and
   with one voter per group for one that runs: no copy leaves it by itself.
+- **Two voters are on one server**, in a group made that way or by hand: the one
+  that does not lead goes to a server without a copy.
 - **To even out** (`even_copies`), while nothing else moves: one copy at a time
   goes from the fullest engine to one with at least two fewer, such as a new
   server.

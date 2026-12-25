@@ -62,7 +62,7 @@ use crate::planner::{host_of, next_group_id, placement, servers_of};
 use crate::proto::{FreeId, SnapEnd};
 use crate::store::{unix_ms, verifies, ObjectStore};
 use plinth_core::control::{Admin, Role};
-use plinth_core::copies;
+use plinth_core::copies::{self, Refused};
 use plinth_core::{DcId, GroupId, LeftKey, LogIndex, LogTime, MapEpoch, MoveUnit, NodeId, VShardId};
 use plinth_directory::keys::{group_value, join_nodes, node_key, parse_group_value, restore_value, EtcdKeys, GroupMembers, MoveIntent, RestoreRecord};
 use plinth_directory::ClusterView;
@@ -263,7 +263,9 @@ async fn check_rescue<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterV
     let statuses = mover.cluster.status_of(node).await?;
     let role = statuses.iter().find(|s| s.group == from).map(|s| s.role);
     match (role, voters.contains(&node)) {
-        (Some(Role::NoLeader), true) | (None, false) => Ok(()),
+        // (A learner is no voter: every voter is gone, and it goes on with what
+        // it has, or with the snapshot if that is newer.)
+        (Some(Role::NoLeader), _) | (None, false) => Ok(()),
         (None, true) => Err(format!("engine {} has no copy of group {}: to start from the newest snapshot name an engine that is no voter of it", node.0, from.0)),
         (Some(role), _) => Err(format!("engine {} is not cut off from the others of group {} (it is {role:?})", node.0, from.0)),
     }
@@ -281,14 +283,20 @@ struct Heir {
 /// Start group `from`, whose voters are `lost`, again as a new group on
 /// another engine or on that of its last copy (the module doc's steps).
 /// Resumes from the restore record. Returns the alarm line once done.
-pub async fn restore<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, from: GroupId, lost: &Lost, now_ms: u64) -> Result<String, String> {
+pub async fn restore<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, from: GroupId, lost: &Lost, refused: &mut Refused, now_ms: u64) -> Result<String, String> {
     let deadline = Instant::now() + mover.step_timeout;
-    let mut rec = claim(mover, view, from, lost, now_ms).await?;
+    let mut rec = claim(mover, view, from, lost, refused, now_ms).await?;
     if rec.done {
         return Ok(format!("group {} was restored as group {} already", from.0, rec.to.0));
     }
     if !fenced(view, from, &rec) {
-        fence(mover, view, from, lost, &mut rec).await?;
+        // Another engine is asked next, but for one an operator named.
+        base(mover, from, &mut rec).await.inspect_err(|e| {
+            if !e.contains(NO_SNAPSHOT) {
+                refused.did_not_restore(rec.node);
+            }
+        })?;
+        fence(mover, view, from, lost, &rec).await?;
     }
     let heir = match restored_in_turn(mover, view, from, &rec).await? {
         Some(heir) => heir,
@@ -320,7 +328,7 @@ async fn base<C: Cluster, K: Coord>(mover: &Mover<C, K>, from: GroupId, rec: &mu
     if let Some(end) = rec.end {
         return Ok(end);
     }
-    let end = mover.cluster.restore_base_on(rec.node, from, rec.to, rec.replaces).await?;
+    let end = mover.cluster.restore_base_on(rec.node, from, rec.to, rec.replaces).await.map_err(|e| format!("engine {}: {e}", rec.node.0))?;
     rec.end = Some(end);
     put_record(mover, from, rec).await?;
     Ok(end)
@@ -330,8 +338,7 @@ async fn base<C: Cluster, K: Coord>(mover: &Mover<C, K>, from: GroupId, rec: &mu
 /// dropped wherever they return, and the new group's engine stays. Not if a gone
 /// voter's helper registered since `view`, though it may be gone again: its
 /// engine served the group (`link::Fence`).
-async fn fence<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, from: GroupId, lost: &Lost, rec: &mut RestoreRecord) -> Result<(), String> {
-    base(mover, from, rec).await?;
+async fn fence<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, from: GroupId, lost: &Lost, rec: &RestoreRecord) -> Result<(), String> {
     if let Some(g) = rec.replaces {
         release(mover, g).await?;
     }
@@ -394,35 +401,41 @@ const CLAIM_TRIES: usize = 64;
 ///
 /// A record not fenced yet is from an attempt that stopped before its fence,
 /// maybe long ago with the voter back since: its claim is kept only while
-/// nothing was stored for it (its time is renewed and a gone engine
-/// replaced). One with a base is dropped, its new group's id left
+/// nothing was stored for it (its time is renewed, and an engine that is gone
+/// or failed lately replaced). One with a base is dropped, its new group's id left
 /// reserved, and a new claim made, so the base is G's newest snapshot.
 ///
 /// A new claim creates the record and the new group's reserved record in
 /// one etcd transaction, at the first id free in etcd and in the stores after
 /// the highest in `view` inside this DC's range, on the engine an operator named or the one
 /// with the fewest voter slots.
-async fn claim<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, from: GroupId, lost: &Lost, now_ms: u64) -> Result<RestoreRecord, String> {
+async fn claim<C: Cluster, K: Coord>(
+    mover: &Mover<C, K>,
+    view: &ClusterView,
+    from: GroupId,
+    lost: &Lost,
+    refused: &mut Refused,
+    now_ms: u64,
+) -> Result<RestoreRecord, String> {
     let key = mover.keys.restore_key(from);
     let now = mover.map.get(&mover.keys.group_key(from)).await.map_err(|e| e.to_string())?.and_then(|t| parse_group_value(&t));
     let old = read_record(&mover.map, &mover.keys, from).await?;
     if let Some(rec) = old.as_ref().filter(|r| r.done || now.as_ref().is_some_and(|m| m.restored == Some(r.to))) {
         return Ok(rec.clone());
     }
-    // Read replicas and copies on their way end with a rescued group; a
-    // 1-voter group with learners is being changed by someone.
-    if !now.is_some_and(|m| lost.is_of(&m) && (lost.on.is_some() || m.learners.is_empty())) {
+    // Read replicas and copies on their way end with the group.
+    if !now.is_some_and(|m| lost.is_of(&m)) {
         return Err(format!("group {} is no longer that of the voters {} alone: not restored", from.0, join_nodes(&lost.gone)));
     }
     if let Some(node) = lost.on {
         check_rescue(mover, view, from, lost, node).await?;
     }
-    let pick = || lost.on.map_or_else(|| place(view), Ok);
+    let pick = |refused: &Refused| lost.on.map_or_else(|| place(view, refused), Ok);
     if let Some(mut rec) = old.clone().filter(|r| r.end.is_none()) {
         rec.at_ms = now_ms;
         rec.gone = lost.gone.clone();
-        if lost.on.is_some() || !view.helpers.contains_key(&rec.node) {
-            rec.node = pick()?;
+        if lost.on.is_some() || !view.helpers.contains_key(&rec.node) || refused.to_restore(rec.node) {
+            rec.node = pick(refused)?;
         }
         put_record(mover, from, &rec).await?;
         return Ok(rec);
@@ -432,10 +445,11 @@ async fn claim<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, fr
     if let Some(g) = old.as_ref().and_then(|r| r.replaces) {
         release(mover, g).await?;
     }
-    let node = pick()?;
+    let node = pick(refused)?;
     let exhausted = || format!("DC {}'s group ids are exhausted: group {} is not restored", mover.dc.0, from.0);
     let first = next_group_id(view, mover.dc)?.ok_or_else(exhausted)?;
-    let mut next = Some(mover.cluster.free_group_on(node, FreeId { from: first, restored: true }).await?);
+    let free = mover.cluster.free_group_on(node, FreeId { from: first, restored: true }).await;
+    let mut next = Some(free.inspect_err(|_| refused.did_not_restore(node)).map_err(|e| format!("engine {}: {e}", node.0))?);
     for _ in 0..CLAIM_TRIES {
         let to = next.ok_or_else(exhausted)?;
         next = GroupId::in_dc(mover.dc, to.number() + 1);
@@ -498,14 +512,16 @@ fn reachable(view: &ClusterView, from: GroupId, heir: &Heir) -> Result<(), Strin
 }
 
 /// The engine with a helper and the fewest voter slots, of those with room
-/// on their disk; if there is none, of those whose disk is not full yet.
-fn place(view: &ClusterView) -> Result<NodeId, String> {
+/// on their disk; if there is none, of those whose disk is not full yet. One
+/// that failed at a restore lately comes last.
+fn place(view: &ClusterView, refused: &Refused) -> Result<NodeId, String> {
     let live = crate::planner::live_engines(view).0;
-    let of = |fits: &dyn Fn(NodeId) -> bool| {
-        let some = live.iter().filter(|(n, _)| fits(**n)).map(|(n, a)| (*n, a.clone())).collect();
-        placement(view, &servers_of(&some)).place_group(1).and_then(|v| v.first().copied())
-    };
-    of(&|n| !view.closed(n)).or_else(|| of(&|n| !view.disk_full(n))).ok_or_else(|| "no engine with a helper and room on its disk to restore on".into())
+    let of = |fits: &dyn Fn(NodeId) -> bool| placement(view, &servers_of(view, live.keys().copied().filter(|n| fits(*n)))).place_group(1).and_then(|v| v.first().copied());
+    of(&|n| !view.closed(n) && !refused.to_restore(n))
+        .or_else(|| of(&|n| !view.disk_full(n) && !refused.to_restore(n)))
+        .or_else(|| of(&|n| !view.closed(n)))
+        .or_else(|| of(&|n| !view.disk_full(n)))
+        .ok_or_else(|| "no engine with a helper and room on its disk to restore on".into())
 }
 
 /// Whether `view` shows group `from` fenced for the restore `rec`.
@@ -950,6 +966,11 @@ mod tests {
     use plinth_core::control::{GroupStatus, Members, ToEngine};
     use plinth_directory::keys::{intent_value, parse_rescue_value, parse_restore_value, GroupMembers, MoveIntent, Rescue};
 
+    /// [`super::restore`] by a planner that remembers of no engine that failed.
+    async fn restore(mover: &Mover<FakeCluster, MemCoord>, view: &ClusterView, from: GroupId, lost: &Lost, now_ms: u64) -> Result<String, String> {
+        super::restore(mover, view, from, lost, &mut Refused::default(), now_ms).await
+    }
+
     fn view(groups: &[(u64, &[u64])], helpers: &[u64]) -> ClusterView {
         let mut v = ClusterView::default();
         for (g, voters) in groups {
@@ -978,7 +999,14 @@ mod tests {
         for n in 1..=3 {
             v.peers.insert(NodeId(n), format!("h{n}:2"));
         }
+        let place = |v: &ClusterView| super::place(v, &Refused::default());
         assert_eq!(place(&v), Ok(NodeId(3)), "the fewest voters");
+        let mut refused = Refused::default();
+        refused.did_not_restore(NodeId(3));
+        assert_eq!(super::place(&v, &refused), Ok(NodeId(1)), "3 failed lately");
+        refused.did_not_restore(NodeId(1));
+        refused.did_not_restore(NodeId(2));
+        assert_eq!(super::place(&v, &refused), Ok(NodeId(3)), "all did");
         v.space.insert(NodeId(3), SPACE_LOW.into());
         assert_eq!(place(&v), Ok(NodeId(1)));
         v.space.insert(NodeId(1), SPACE_STOP.into());
@@ -1424,6 +1452,12 @@ mod tests {
         let (m, mut v) = lost_two().await;
         v.helpers.remove(&NodeId(3));
         refused(m, v, 3, "has no helper").await;
+        // A copy of which nobody lists the engine: it hears a leader.
+        let (mut m, mut v) = lost_two().await;
+        v.helpers.remove(&NodeId(3));
+        v.helpers.insert(NodeId(4), "h4:1".into());
+        m.cluster.statuses.insert(NodeId(4), vec![crate::planner::tests::status(G1.0, Role::Learner, 5, 50)]);
+        refused(m, v, 4, "not cut off").await;
         let (m, v) = lost_two().await;
         refused(m, v, 7, "it is not gone").await;
         // One of three gone: the others go on.
@@ -1561,6 +1595,23 @@ mod tests {
         assert_eq!((asked(&d.mover).await, map_of(&d.mover, 1).await.0), (None, G3));
     }
 
+    /// The only voter is lost for good while the group's second copy is made.
+    /// An operator may ask for the rescue on the engine that was to get it: it
+    /// has no vote, but nobody else has a copy, and its log may go further than
+    /// the snapshot.
+    #[tokio::test]
+    async fn a_group_of_one_voter_is_rescued_where_its_next_copy_was_on_its_way() {
+        let (mut m, mut v) = cluster().await;
+        let growing = GroupMembers { voters: vec![NodeId(1)], learners: vec![NodeId(3)], restored: None };
+        m.map.put(&m.keys.group_key(G1), &group_value(&growing)).await.unwrap();
+        v.groups.insert(G1, growing);
+        m.cluster.statuses.insert(NodeId(3), vec![crate::planner::tests::status(G1.0, Role::NoLeader, 5, 50)]);
+        let line = restore(&m, &v, G1, &Lost::asked(&v, G1, NodeId(3)), 99).await.unwrap();
+        assert!(line.contains("on engine 3 from its snapshot at 40"), "{line}");
+        assert_eq!(members(&m, G1).await, Some(GroupMembers { voters: vec![], learners: vec![], restored: Some(G3) }));
+        assert_eq!(map_of(&m, 1).await.0, G3);
+    }
+
     /// Engine 5 took the place of 2 in the group, and 1 and 5 were lost before
     /// that was recorded: the last copy says so, and the rescue goes on.
     #[tokio::test]
@@ -1696,6 +1747,64 @@ mod tests {
 
     fn alarms(lines: &[String]) -> Vec<&String> {
         lines.iter().filter(|l| l.starts_with("ALARM")).collect()
+    }
+
+    /// The server of a group of one voter is lost while the group's second copy
+    /// is made, and an operator says that it is gone for good: the group is due
+    /// as any other.
+    #[tokio::test]
+    async fn a_group_whose_next_copy_was_on_its_way_is_restored() {
+        let (mut d, tx) = five_servers(1).await;
+        let growing = GroupMembers { voters: vec![NodeId(5)], learners: vec![NodeId(2)], restored: None };
+        d.mover.map.put(&d.mover.keys.group_key(dc1(5)), &group_value(&growing)).await.unwrap();
+        tx.send_modify(|v| drop(Arc::make_mut(v).groups.insert(dc1(5), growing)));
+        only_missing(&tx, &[5]);
+        d.round(100_000).await.unwrap();
+        d.round(100_010).await.unwrap();
+        assert_eq!((restored_groups(&d).await, d.restored), (vec![dc1(5)], 1));
+    }
+
+    /// The engine with the fewest groups has no way to S3, which shows only now
+    /// that it is to restore the groups of a lost server. The next one does it,
+    /// also those after the first at once.
+    #[tokio::test]
+    async fn an_engine_that_cannot_restore_is_not_asked_for_ever() {
+        for free_id in [false, true] {
+            let (mut d, tx) = five_servers(1).await;
+            // Server 6 is new: no group is there yet.
+            tx.send_modify(|v| drop(Arc::make_mut(v).peers.insert(NodeId(6), "server6:6".into())));
+            only_missing(&tx, &[5]);
+            match free_id {
+                true => d.mover.cluster.gone.push(NodeId(6)),
+                false => lock(&d.mover.cluster.no_base).push(NodeId(6)),
+            }
+            d.round(100_000).await.unwrap();
+            let lines = d.round(100_010).await.unwrap();
+            assert!(d.restored == 0 && lines.iter().any(|l| l.contains("engine 6: ")), "{lines:?}");
+            d.round(100_020).await.unwrap();
+            assert_eq!(d.restored, 1, "engine 6 is asked again and again");
+            let rec = record(&d.mover, dc1(5)).await.unwrap();
+            assert!(rec.done && rec.node != NodeId(6));
+        }
+    }
+
+    /// A group is due, and the engine its restore was given to fails. The
+    /// operator names another: that one gets it at once.
+    #[tokio::test]
+    async fn a_rescue_counts_for_a_group_that_is_due() {
+        let (mut d, tx) = five_servers(1).await;
+        only_missing(&tx, &[5]);
+        lock(&d.mover.cluster.no_base).extend([1, 2, 4].map(NodeId));
+        d.round(100_000).await.unwrap();
+        d.round(100_010).await.unwrap();
+        assert!(d.restored == 0 && record(&d.mover, dc1(5)).await.is_some_and(|r| r.node == NodeId(1)));
+        d.mover.cluster.statuses.insert(NodeId(3), vec![]);
+        crate::planner::tests::works_on(&d.mover.map, &d.mover.keys, NodeId(1));
+        crate::planner::set_rescue(&d.mover.map, &d.mover.keys, dc1(5), Some(NodeId(3))).await.unwrap();
+        tx.send_modify(|v| drop(Arc::make_mut(v).rescues.insert(dc1(5), Rescue { node: NodeId(3), waits: None })));
+        d.round(100_020).await.unwrap();
+        assert!(record(&d.mover, dc1(5)).await.is_some_and(|r| r.node == NodeId(3) && r.done), "the planner's own choice won");
+        assert_eq!(d.mover.map.get(&d.mover.keys.rescue_key(dc1(5))).await, Ok(None));
     }
 
     /// After a power cut one server is up first. The others are in their boot,

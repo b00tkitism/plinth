@@ -172,6 +172,32 @@ fn two_copies_never_share_a_server() {
     assert_eq!(plan(&c, true).steps, vec![CopyStep::Add { group: g(1), node: n(4) }]);
 }
 
+/// A group got two of its voters on one server (engines 1 and 4), while a server
+/// was missing. The one that does not lead goes to the third server.
+#[test]
+fn a_group_with_two_voters_on_a_server_is_spread() {
+    let mut c = dc(6, 3, &[[1, 2, 4]]);
+    assert_eq!(plan(&c, false).steps, vec![CopyStep::Add { group: g(1), node: n(3) }]);
+    c.group(1).incoming = nodes(&[3]);
+    c.group(1).caught_up.insert(n(3));
+    assert_eq!(plan(&c, false).steps, vec![CopyStep::Swap { group: g(1), out: Some(n(4)), node: n(3) }]);
+    c.group(1).leader = Some(n(4));
+    assert_eq!(plan(&c, false).steps, vec![CopyStep::Swap { group: g(1), out: Some(n(1)), node: n(3) }]);
+    // A lost voter comes first, and nobody leaves while one is behind.
+    let mut c = dc(6, 3, &[[1, 2, 4]]).gone(2);
+    assert_eq!(plan(&c, false).steps, vec![CopyStep::Add { group: g(1), node: n(3) }]);
+    c.group(1).incoming = nodes(&[3]);
+    c.group(1).caught_up.insert(n(3));
+    assert_eq!(plan(&c, false).steps, vec![CopyStep::Swap { group: g(1), out: Some(n(2)), node: n(3) }]);
+    let mut c = dc(6, 3, &[[1, 2, 4]]);
+    c.group(1).caught_up.remove(&n(2));
+    assert_eq!(plan(&c, false).steps, vec![]);
+    // The third server is not there: the operator is told.
+    let c = dc(6, 3, &[[1, 2, 4]]).gone(3).gone(6);
+    let p = plan(&c, false);
+    assert_eq!((p.steps, p.no_place), (vec![], vec![g(1)]));
+}
+
 #[test]
 fn many_servers_gone_at_once_are_left_alone_but_for_one_an_operator_empties() {
     let groups: Vec<[u64; 3]> = (0..20).map(|i| [i % 20 + 1, (i + 1) % 20 + 1, (i + 2) % 20 + 1]).collect();
@@ -618,4 +644,6 @@ fn new_groups_spread_over_servers_and_few_partners() {
     assert!(place.partners.values().all(|p| p.len() <= PARTNERS_MAX), "{:?}", place.partners);
     let mut two = Placement::new(c.engines.iter().take(2).map(|(e, v)| (*e, v.server.as_str())).collect(), BTreeMap::new(), Pairs::new());
     assert_eq!(two.place_group(3), None);
+    let mut two = Placement::new(c.engines.iter().filter(|(_, v)| v.server != "s0").map(|(e, v)| (*e, v.server.as_str())).collect(), BTreeMap::new(), Pairs::new());
+    assert_eq!((two.place_group(3), two.slots.len()), (None, 0), "16 engines, but on two servers");
 }

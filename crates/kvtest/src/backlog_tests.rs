@@ -60,7 +60,7 @@ impl H {
 
     /// Every slice that is due.
     fn slices(&mut self) {
-        while let Some(cmd) = self.s.due_slice(LogTime(self.now().0 + 1_000)) {
+        while let Some(cmd) = self.s.due_slice(self.now(), true) {
             self.one(cmd);
         }
     }
@@ -91,7 +91,7 @@ impl H {
             let before = self.held();
             let due = self.s.requeue_due(group_of, &[], 1_024);
             let read = self.read_back(group_of);
-            assert!(due.is_some() || read.is_some() || self.s.due_slice(self.now()).is_some(), "stuck at {before}");
+            assert!(due.is_some() || read.is_some() || self.s.due_slice(self.now(), false).is_some(), "stuck at {before}");
             for cmd in due.into_iter().chain(read) {
                 assert!(self.one(cmd).outbox.len() <= 4_096, "in one step");
                 each(self);
@@ -151,17 +151,61 @@ impl H {
     /// The state a replica loads from a snapshot taken now. It counts the
     /// entries anew: the totals here are the same.
     fn restored(&mut self) -> H {
+        self.loaded_as(G)
+    }
+
+    /// The same as group `to`, which goes on for this one.
+    fn loaded_as(&mut self, to: GroupId) -> H {
         self.close_segment();
         self.s.snapshot_whole();
         self.s.snapshot_begin().unwrap();
-        let file: Vec<u8> = std::iter::from_fn(|| self.s.snapshot_next(1 << 20)).flatten().collect();
-        let mut s = State::new(G, DC, &Tune::default());
+        let mut file: Vec<u8> = std::iter::from_fn(|| self.s.snapshot_next(1 << 20)).flatten().collect();
+        if to != G {
+            let mut moved = Vec::new();
+            plinth_state::snapfile::regroup(&mut &file[..], to, &[], &mut moved).unwrap();
+            file = moved;
+        }
+        let mut s = State::new(to, DC, &Tune::default());
         s.restore_chunk(&file).unwrap();
         s.restore_finish(self.s.applied()).unwrap();
         assert!(s.sh.outbox.streams == self.s.sh.outbox.streams);
         assert_eq!((&s.sh.outbox.tally, s.sh.outbox.bytes), (&self.s.sh.outbox.tally, self.s.sh.outbox.bytes));
         H { s, index: self.index, files: self.files.clone(), turns: HeldTurns::default() }
     }
+}
+
+/// The last copy of a group goes on as another one. Entries that went to disk
+/// after the snapshot and came back from there do so again as its log runs,
+/// though that names their records by the old group: later ones get the same
+/// sequences as in the old group, which others have seen.
+#[test]
+fn a_rescued_group_brings_back_what_the_old_one_had_on_disk() {
+    let mut old = H::new();
+    old.one(KvCmd::Core(CoreCmd::SetGroupTune(GroupTune { outbox_ram_cap: 1, ..GroupTune::default() })));
+    let mut new = old.loaded_as(GroupId(9));
+    for n in 0..40 {
+        for h in [&mut old, &mut new] {
+            h.send(n, None);
+            h.slices();
+        }
+    }
+    assert!(old.held() == 40 && old.s.sh.outbox.tally.over_cap() == new.s.sh.outbox.tally.over_cap());
+    let all = |_, v: VShardId| Some(group_of(v));
+    let mut records = 0;
+    loop {
+        let read = old.read_back(all);
+        let Some(cmd) = old.s.requeue_due(all, &[], 1_024).or(read) else { break };
+        records += matches!(&cmd, KvCmd::Core(CoreCmd::Requeue(r)) if !r.records.is_empty()) as u32;
+        old.one(cmd.clone());
+        new.one(cmd);
+        assert_eq!(new.held(), old.held());
+        old.slices();
+        new.slices();
+    }
+    assert!(records > 1 && old.held() == 0, "{records} read back, {} held", old.held());
+    let last = |h: &H| h.s.sh.outbox.streams.out.iter().map(|(k, s)| (*k, s.last)).collect::<Vec<_>>();
+    assert_eq!(last(&new), last(&old));
+    assert_eq!(new.sent(), old.sent());
 }
 
 /// The group of `FAR` that serves `v`.

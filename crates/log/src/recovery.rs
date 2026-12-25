@@ -396,9 +396,6 @@ impl RaftLog {
     /// Apply every whole record in the buffer, up to the first bad one;
     /// search what follows it.
     fn scan_records(&mut self, scan: &mut Scan, rec: &mut Recovery) -> Result<Progress, String> {
-        // Where the others have the entries, damage is guarded against when
-        // in doubt. The only copy would not start (`Synced` tells it).
-        let end_tells = if self.is_only_copy() { 1 } else { ZEROS_TELL };
         loop {
             if scan.end.is_some() {
                 return Ok(scan.search(&mut rec.behind, &mut rec.behind_only_copy, self.state.hard.term.saturating_add(TERM_JUMP_MAX)));
@@ -423,8 +420,11 @@ impl RaftLog {
             }
             let whole = &avail[..total];
             if !record::crc_ok(&h, whole) {
-                // Without a length it has no first byte on disk.
-                let end_tells = if h.len == 0 { 1 } else { end_tells };
+                // Where the others have the entries, damage is guarded against
+                // when in doubt. The only copy, which the records so far may
+                // tell, would not start (`Synced` tells damage there). Without
+                // a length it has no first byte on disk.
+                let end_tells = if h.len == 0 || self.is_only_copy() { 1 } else { ZEROS_TELL };
                 (scan.end, scan.lost) = (Some(offset), lost_sector(offset, whole, end_tells));
                 continue;
             }

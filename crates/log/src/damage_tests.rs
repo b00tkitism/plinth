@@ -540,6 +540,35 @@ fn a_log_made_for_one_voter_is_not_cut_while_it_has_one() {
     assert!(!reopen(&mut torn).is_cut());
 }
 
+/// The same log, and a power loss takes only the end of the last record, as few
+/// bytes as there may be in its last sector.
+#[test]
+fn a_log_made_for_one_voter_starts_after_a_write_lost_its_last_bytes() {
+    let (good, name, _) = long_writes(true);
+    let after = |file: &[u8], start: usize| start + record::HEADER_LEN + record::header(&file[start..]).unwrap().len;
+    let mut seen = 0;
+    for size in 300..900 {
+        let mut torn = good.crashed_copy();
+        let mut log = reopen_long(&mut torn);
+        let start = after(&torn.files[&name], last_record(&torn.files[&name]));
+        persist(&mut log, &mut torn, 9, vec![entry(17, 1, size)], None);
+        settle(&mut torn);
+        let file = torn.files.get_mut(&name).unwrap();
+        let end = after(file, start);
+        file[end..].fill(0);
+        let lost = &mut file[end - end % 512..end];
+        // (A record may end in zeros by its format.)
+        if !(1..=20).contains(&lost.len()) || lost.iter().all(|b| *b == 0) {
+            continue;
+        }
+        seen += 1;
+        lost.fill(0);
+        let log = reopen_long(&mut torn);
+        assert_eq!((log.last_index(), log.is_cut()), (Ok(16), false), "{} bytes", end % 512);
+    }
+    assert!(seen >= 15, "{seen}");
+}
+
 /// A new segment names the only copy before it holds a write: the older ones,
 /// which did, may be gone.
 #[test]
@@ -560,13 +589,20 @@ fn a_new_segment_says_that_it_is_the_only_copy() {
     let names = disk.segment_names();
     assert!(names.len() > 2);
     for name in names {
-        let mut alone = disk.crashed_copy();
-        alone.files.retain(|n, _| *n == name);
-        settle(&mut alone);
-        let bytes = alone.files.get_mut(&name).unwrap();
-        let first_write = record::decode_all(bytes).unwrap().iter().find(|(_, r)| matches!(r, Record::Entries { .. })).unwrap().0;
-        bytes[first_write + 20] ^= 0x10;
-        assert!(!recovered(&start(&mut alone, 1, false).1), "{name}");
+        // With the writes behind the damaged one, and with nothing there yet.
+        for more in [true, false] {
+            let mut alone = disk.crashed_copy();
+            alone.files.retain(|n, _| *n == name);
+            settle(&mut alone);
+            let bytes = alone.files.get_mut(&name).unwrap();
+            let first_write = record::decode_all(bytes).unwrap().iter().find(|(_, r)| matches!(r, Record::Entries { .. })).unwrap().0;
+            if !more {
+                let end = first_write + record::HEADER_LEN + record::header(&bytes[first_write..]).unwrap().len;
+                bytes[end..].fill(0);
+            }
+            bytes[first_write + 20] ^= 0x10;
+            assert!(!recovered(&start(&mut alone, 1, false).1), "{name}, more {more}");
+        }
     }
 }
 

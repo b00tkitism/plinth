@@ -298,6 +298,15 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
                 }
             }
             other => {
+                // A group between the two ends of a chain of restores: that one
+                // gives its vshards to the next while it is restored, and has
+                // to know of the move then (`restore::take_vshards`).
+                if let Some((g, _)) = other {
+                    let next = self.restored_as(g).await?;
+                    if next != g && (next == heir || next == source) {
+                        return Err(format!("vshard {} is in group {}, which is being restored as group {}: its move goes on after that", v.0, g.0, next.0));
+                    }
+                }
                 // The map moved on past this intent: a later move already
                 // decided the vshard's fate; the intent is only stale.
                 let _ = forget_intent(&self.map, &self.keys, unit, e).await;
@@ -974,6 +983,27 @@ mod tests {
             m.cluster.says.push(came());
             assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Moved(MapEpoch(8))))]);
             assert_eq!(m.cluster.steps(), vec![unfreeze(C, 8), kept(C, 8), release(A, 8)]);
+        }
+    }
+
+    /// The target was restored as another group, and that one is being restored
+    /// in turn: the map still names it, though its record has the third already.
+    /// That restore needs to know of the move when it gives the vshard on.
+    #[tokio::test]
+    async fn a_move_is_kept_while_a_group_between_two_restores_has_the_vshard() {
+        let between = GroupId(4);
+        for lost in [A, B] {
+            let mut m = mover();
+            for (old, new) in [(lost, between), (between, C)] {
+                let gone = GroupMembers { voters: vec![], learners: vec![], restored: Some(new) };
+                m.map.put(&m.keys.group_key(old), &group_value(&gone)).await.unwrap();
+                m.cluster.restored.insert(old, C);
+            }
+            crashed_at(&m, (between.0, 7)).await;
+            let ended = m.recover().await.remove(0).1;
+            assert!(ended.as_ref().is_err_and(|e| e.contains("being restored as group 5")), "{ended:?}");
+            assert!(m.map.get(&m.keys.move_key(U)).await.unwrap().is_some(), "the move was forgotten");
+            assert_eq!((m.cluster.steps(), map_of(&m).await), (vec![], entry(between, 7)));
         }
     }
 

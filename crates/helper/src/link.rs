@@ -436,6 +436,7 @@ mod tests {
         v.map.insert(VShardId(1), (GroupId(group), MapEpoch(epoch)));
         v.groups.insert(GroupId(group), plinth_directory::keys::GroupMembers { voters: vec![id], learners: vec![], restored: None });
         v.peers.insert(id, format!("n{node}:1"));
+        v.helpers.insert(id, format!("h{node}:1"));
         v
     }
 
@@ -612,7 +613,7 @@ mod tests {
             let addr = listener.local_addr().unwrap().to_string();
             let mut old = view(1, dc1(2).0, 1);
             old.helpers.insert(N1, "h1:1".into());
-            old.peers.insert(N2, "n2:1".into());
+            old.helpers.insert(N2, "h2:1".into());
             if !lone {
                 old.groups.get_mut(&dc1(2)).unwrap().voters.extend([N5, N6]);
             }
@@ -662,8 +663,10 @@ mod tests {
         let addr = listener.local_addr().unwrap().to_string();
         let mut alone = view(1, dc1(2).0, 1);
         alone.helpers.insert(N1, "h1:1".into());
+        // It took the place of an engine that is gone for good.
+        alone.peers.insert(N2, "n2:1".into());
         let mut two = alone.clone();
-        two.peers.insert(N2, "n2:1".into());
+        two.helpers.insert(N2, "h2:1".into());
         let [alone, two] = [alone, two].map(|v| Arc::new(Views::from([(DcId(1), Arc::new(v))])));
         let (view_tx, view_rx) = watch::channel(alone.clone());
         let (_out_tx, out_rx) = mpsc::channel(16);

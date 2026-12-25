@@ -1247,6 +1247,12 @@ impl Relay {
         for g in gone {
             if let Some(mut grp) = self.groups.remove(&g) {
                 again.extend(grp.take_waiting());
+                // Its end is followed no more: nobody would take the records,
+                // and the same ones would be asked for at once, again and again.
+                if let Some(n) = grp.tail_at {
+                    self.tails.get_mut(&n).map(|t| t.remove(&g));
+                    self.tails_changed.insert(n);
+                }
             }
         }
         // A group restored as another: its waiting parts go there.

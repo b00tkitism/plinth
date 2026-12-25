@@ -131,9 +131,10 @@ impl Snapshot {
         g.hot.first().copied().filter(|(v, _)| !self.staying.contains(v))
     }
 
-    /// Whether a new group can be placed.
+    /// Whether a new group can be placed: each voter on its own server.
     fn fits_a_group(&self) -> bool {
-        self.voters.is_some_and(|v| self.servers.keys().filter(|n| !self.closed.contains(n)).count() >= v.get())
+        let open: BTreeSet<&String> = self.servers.iter().filter(|(n, _)| !self.closed.contains(n)).map(|(_, server)| server).collect();
+        self.voters.is_some_and(|v| open.len() >= v.get())
     }
 }
 
@@ -216,18 +217,14 @@ pub fn live_engines(view: &ClusterView) -> (BTreeMap<NodeId, String>, BTreeMap<N
     view.peers.iter().filter(|(n, _)| view.helpers.contains_key(n)).map(|(n, a)| (*n, a.clone())).partition(|(n, _)| !view.read_only(*n))
 }
 
-/// Hosts that let every voter of a 3-voter group sit on its own server.
-const SPREAD_HOSTS: usize = 3;
-
-/// Server of each engine: the host of its peer address, or the engine
-/// itself when fewer than `SPREAD_HOSTS` (3) hosts exist. A 1-voter group
-/// needs no spread: its voter is the engine with the fewest slots.
-pub fn servers_of(peers: &BTreeMap<NodeId, String>) -> BTreeMap<NodeId, String> {
-    let hosts: BTreeMap<NodeId, String> = peers.iter().map(|(n, a)| (*n, host_of(a).to_string())).collect();
-    if hosts.values().collect::<BTreeSet<_>>().len() >= SPREAD_HOSTS {
-        return hosts;
-    }
-    peers.keys().map(|n| (*n, format!("node{}", n.0))).collect()
+/// Server of each of `engines`: the host of its peer address. With every
+/// engine the DC ever had on one host, a test setup, each counts as a server.
+/// One that is down or closed says as much of that as any other: without it
+/// two copies of a group could go to one server.
+pub fn servers_of(view: &ClusterView, engines: impl IntoIterator<Item = NodeId>) -> BTreeMap<NodeId, String> {
+    let one_host = view.peers.values().map(|a| host_of(a)).collect::<BTreeSet<_>>().len() < 2;
+    let host = |n: &NodeId| view.peers.get(n).filter(|_| !one_host).map(|a| host_of(a).to_string());
+    engines.into_iter().map(|n| (n, host(&n).unwrap_or_else(|| format!("node{}", n.0)))).collect()
 }
 
 /// The host part of an address.
@@ -276,8 +273,7 @@ pub fn copies_of(view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)], mo
     });
     let holders = holders(view);
     let known: BTreeSet<NodeId> = view.peers.keys().copied().filter(|n| answered.contains(n) && !view.read_only(*n)).chain(holders).collect();
-    let addrs = known.iter().map(|n| (*n, view.peers.get(n).cloned().unwrap_or_else(|| format!("node{}", n.0)))).collect();
-    let engines = servers_of(&addrs).into_iter().map(|(n, server)| {
+    let engines = servers_of(view, known).into_iter().map(|(n, server)| {
         let presence = match () {
             () if answered.contains(&n) => Presence::Up,
             // Nobody waits for an engine that is to go anyway.
@@ -336,9 +332,8 @@ fn holders(view: &ClusterView) -> BTreeSet<NodeId> {
 /// at once (`copies::too_many_gone`), only how many servers that is. One an operator
 /// empties is not a surprise, and not among them.
 fn gone_readers(view: &ClusterView, gone: impl Fn(NodeId) -> bool) -> Result<BTreeSet<NodeId>, usize> {
-    let holding: BTreeMap<NodeId, String> = replica_holders(view).into_iter().map(|n| (n, view.peers.get(&n).cloned().unwrap_or_else(|| format!("node{}", n.0)))).collect();
-    let servers = servers_of(&holding);
-    let gone: BTreeSet<NodeId> = holding.into_keys().filter(|n| !view.drained(*n) && gone(*n)).collect();
+    let servers = servers_of(view, replica_holders(view));
+    let gone: BTreeSet<NodeId> = servers.keys().copied().filter(|n| !view.drained(*n) && gone(*n)).collect();
     let count = |nodes: &mut dyn Iterator<Item = &NodeId>| nodes.filter_map(|n| servers.get(n)).collect::<BTreeSet<_>>().len();
     match (count(&mut gone.iter()), count(&mut servers.keys())) {
         (n, of) if !copies::too_many_gone(n, of) => Ok(gone),
@@ -416,7 +411,7 @@ pub fn snapshot(view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)], mov
     }
     let (voting, reading) = live_engines(view);
     let closed = view.space.keys().chain(view.drains.keys()).copied().collect();
-    Snapshot { servers: servers_of(&voting), readers: servers_of(&reading), groups, moving, closed, drained: view.drains.keys().copied().collect(), gone: BTreeSet::new(), staying, refused: Refused::default(), voters: view.voters_per_group().ok().flatten() }
+    Snapshot { servers: servers_of(view, voting.into_keys()), readers: servers_of(view, reading.into_keys()), groups, moving, closed, drained: view.drains.keys().copied().collect(), gone: BTreeSet::new(), staying, refused: Refused::default(), voters: view.voters_per_group().ok().flatten() }
 }
 
 /// Read replica changes toward each led group's setting (at most one per
@@ -860,7 +855,7 @@ pub async fn create_groups<C: Cluster, K: Coord>(
     }
     let mut live = live_engines(view).0;
     live.retain(|n, _| !view.closed(*n));
-    let servers = servers_of(&live);
+    let servers = servers_of(view, live.into_keys());
     let mut place = placement(view, &servers);
     let statuses = statuses_of(&mover.cluster).await;
     if let Some(why) = older_etcd(&unknown_groups(mover, view, running(&statuses)).await?) {
@@ -871,7 +866,7 @@ pub async fn create_groups<C: Cluster, K: Coord>(
     for _ in 0..count {
         let n = voters.get();
         let chosen = place.place_group(n).ok_or_else(|| {
-            format!("fewer than {n} engines with helpers and room on their disk: with fewer than three servers the engines run voters = 1, and 3 from then on")
+            format!("fewer than {n} servers with an engine that has a helper and room on its disk: with fewer than three servers the engines run voters = 1, and 3 from then on")
         })?;
         let mut g = next.ok_or_else(|| format!("DC {}'s group ids are exhausted", mover.dc.0))?;
         if let (true, Some(node)) = (made.is_empty(), chosen.first()) {
@@ -1561,7 +1556,9 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         for (key, value) in map.get_prefix(keys.rescues_prefix()).await.map_err(|e| e.to_string())? {
             if let Some((g, r)) = keys.parse_rescue(&key, &value) {
                 asked.insert(g, value);
-                due.entry(g).or_insert_with(|| Lost::asked(view, g, r.node));
+                // The operator's word counts, also for a group that is due.
+                due.insert(g, Lost::asked(view, g, r.node));
+                found.remove(&g);
             }
         }
         for (key, value) in map.get_prefix(keys.restores_prefix()).await.map_err(|e| e.to_string())? {
@@ -1592,7 +1589,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             }
             let mut placing = ClusterView::clone(&view);
             placing.groups.extend(claimed.clone());
-            let done = restore::restore(&self.mover, &placing, g, lost, wall_ms()).await;
+            let done = restore::restore(&self.mover, &placing, g, lost, &mut self.refused, wall_ms()).await;
             if let Some(text) = asked.get(&g) {
                 self.answer_rescue(g, text, done.as_ref().err()).await?;
             }
@@ -1880,8 +1877,8 @@ pub(crate) mod tests {
 
     /// Engines 1..=n on `hosts` hosts (engine e on host (e-1) % hosts).
     fn servers(n: u64, hosts: u64) -> BTreeMap<NodeId, String> {
-        let peers: BTreeMap<NodeId, String> = (1..=n).map(|e| (NodeId(e), format!("127.0.0.{}:{}", (e - 1) % hosts, 8000 + e))).collect();
-        servers_of(&peers)
+        let peers = (1..=n).map(|e| (NodeId(e), format!("127.0.0.{}:{}", (e - 1) % hosts, 8000 + e))).collect();
+        servers_of(&ClusterView { peers, ..ClusterView::default() }, (1..=n).map(NodeId))
     }
 
     pub(crate) fn status(g: u64, role: Role, term: u64, commit: u64) -> GroupStatus {
@@ -2057,16 +2054,67 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn servers_are_hosts_unless_too_few() {
+    fn servers_are_hosts_unless_there_is_one() {
         let s = servers(6, 3);
         assert_eq!(s[&NodeId(1)], "127.0.0.0");
         assert_eq!(s[&NodeId(4)], "127.0.0.0");
         assert_eq!(s[&NodeId(6)], "127.0.0.2");
         let one_key = servers(4, 1);
         assert_eq!(one_key[&NodeId(2)], "node2", "every engine its own server");
-        let v6 = servers_of(&BTreeMap::from([(NodeId(1), "[::1]:1".to_string()), (NodeId(2), "[::2]:1".into()), (NodeId(3), "h3".into())]));
-        assert_eq!(v6[&NodeId(1)], "[::1]");
-        assert_eq!(v6[&NodeId(3)], "h3");
+        assert_eq!(servers(4, 2)[&NodeId(3)], "127.0.0.0", "two are too few for three copies, but two they are");
+        let peers = BTreeMap::from([(NodeId(1), "[::1]:1".to_string()), (NodeId(2), "[::1]:2".into()), (NodeId(3), "h3".into())]);
+        let view = ClusterView { peers, ..ClusterView::default() };
+        let v6 = servers_of(&view, [1, 3, 4].map(NodeId));
+        assert_eq!(v6.into_values().collect::<Vec<_>>(), ["[::1]", "h3", "node4"]);
+        assert_eq!(servers_of(&view, [1, 2].map(NodeId)).into_values().collect::<Vec<_>>(), ["[::1]", "[::1]"], "the third is only down");
+    }
+
+    /// Two engines on each of three servers, and nothing may go to the third
+    /// server for now: no group gets two of its voters on one server. The vshard
+    /// waits.
+    #[tokio::test]
+    async fn no_group_is_made_with_two_voters_on_a_server() {
+        let mut view = ClusterView::default();
+        for n in 1..=6 {
+            view.peers.insert(NodeId(n), format!("h{}:{n}", n.div_ceil(2)));
+            view.helpers.insert(NodeId(n), format!("h{}:{}", n.div_ceil(2), 100 + n));
+        }
+        for (g, voters) in [(1, [1, 3, 5]), (2, [2, 4, 6])] {
+            view.groups.insert(dc1(g), GroupMembers { voters: voters.map(NodeId).to_vec(), learners: vec![], restored: None });
+        }
+        runs(&mut view, Voters::THREE);
+        let open = view.clone();
+        view.drains = [5, 6].map(|n| (NodeId(n), String::new())).into();
+        let m = Mover { cluster: FakeCluster::default(), map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        let e = create_groups(&m, &view, 1, deadline_in(1)).await.unwrap_err();
+        assert!(e.contains("fewer than 3 servers"), "{e}");
+        view.helpers.retain(|n, _| n.0 <= 4);
+        assert!(create_groups(&m, &view, 1, deadline_in(1)).await.is_err(), "the third server is down");
+        assert!(m.map.get_prefix("").await.unwrap().is_empty());
+        for (view, fits) in [(&open, true), (&view, false)] {
+            assert_eq!(snapshot(view, &[], BTreeSet::new(), BTreeSet::new()).fits_a_group(), fits);
+        }
+        let made = create_groups(&m, &open, 1, deadline_in(1)).await.unwrap();
+        let voters = parse_group_value(&m.map.get(&m.keys.group_key(made[0])).await.unwrap().unwrap()).unwrap().voters;
+        assert_eq!(voters.iter().map(|n| n.0.div_ceil(2)).collect::<BTreeSet<_>>().len(), 3, "{voters:?}");
+    }
+
+    /// A DC that had one server gets a second one: a group gets two voters, on
+    /// both, and waits for a third server with the next.
+    #[test]
+    fn a_group_gets_no_two_copies_on_a_server_while_there_are_two() {
+        let mut view = ClusterView::default();
+        for n in 1..=4 {
+            view.peers.insert(NodeId(n), format!("h{}:{n}", n.div_ceil(2)));
+            view.helpers.insert(NodeId(n), format!("h{}:{}", n.div_ceil(2), 100 + n));
+        }
+        view.groups.insert(dc1(1), GroupMembers { voters: vec![NodeId(1), NodeId(3)], learners: vec![], restored: None });
+        runs(&mut view, Voters::THREE);
+        let members = Members { voters: vec![NodeId(1), NodeId(3)], learners: vec![] };
+        let of = |role| vec![GroupStatus { members: Some(members.clone()), ..status(1, role, 1, 50) }];
+        let statuses = [(NodeId(1), of(Role::Leader)), (NodeId(2), vec![]), (NodeId(3), of(Role::Keeper)), (NodeId(4), vec![])];
+        let plan = copies::plan(&copies_of(&view, &statuses, &BTreeSet::new(), |_| false, 100), true);
+        assert_eq!((plan.steps, plan.no_place), (vec![], vec![dc1(1)]));
     }
 
     #[test]
@@ -2095,10 +2143,7 @@ pub(crate) mod tests {
         let v = place_voters(&one, &BTreeMap::from([(NodeId(1), 5)]), &BTreeMap::new(), 3).unwrap();
         assert_eq!(v, vec![NodeId(2), NodeId(3), NodeId(4)]);
         assert_eq!(place_voters(&servers(2, 1), &BTreeMap::new(), &BTreeMap::new(), 3), None);
-        // Fewer servers than voters: reuse a server, still distinct engines.
-        let two: BTreeMap<NodeId, String> = (1..=4).map(|e| (NodeId(e), format!("h{}", e % 2))).collect();
-        let v = place_voters(&two, &BTreeMap::new(), &BTreeMap::new(), 3).unwrap();
-        assert_eq!(v.iter().collect::<BTreeSet<_>>().len(), 3);
+        assert_eq!(place_voters(&servers(4, 2), &BTreeMap::new(), &BTreeMap::new(), 3), None, "fewer servers than voters");
     }
 
     /// Make `count` groups by the rule.
@@ -2972,7 +3017,7 @@ pub(crate) mod tests {
         refused(&view, "set voters = 3 on every engine and restart one after the other").await;
         let mut few = view.clone();
         few.helpers.retain(|n, _| n.0 == 2);
-        refused(&few, "fewer than 3 engines").await;
+        refused(&few, "fewer than 3 servers").await;
         assert!(m.map.get_prefix("").await.unwrap().is_empty() && m.cluster.steps().is_empty(), "nothing recorded or started");
         runs(&mut view, Voters::THREE);
         assert_eq!(create_groups(&m, &view, 1, deadline_in(1)).await, Ok(vec![dc1(2)]));
@@ -3980,6 +4025,11 @@ pub(crate) mod tests {
         assert_eq!(gone(&view, 3).map(|g| g.len()), Ok(3));
         view.drains.insert(e(14), String::new());
         assert_eq!(gone(&view, 4).map(|g| g.len()), Ok(3));
+        // One server of two, with all its engines.
+        view.groups.retain(|g, m| m.learners.is_empty() || g.number() <= 14);
+        view.drains.clear();
+        view.peers.extend([(11, 1), (12, 1), (13, 2), (14, 2)].map(|(n, r)| (e(n), format!("r{r}:{n}"))));
+        assert_eq!(gone(&view, 2), Ok(BTreeSet::from([e(11), e(12)])));
     }
 
     /// A server of voters is gone and there is no other, for as long as that

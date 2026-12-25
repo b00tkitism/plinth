@@ -672,6 +672,9 @@ pub(crate) struct Leader<E: NodeEngine> {
     slice_inflight: bool,
     /// When the slice timer next asks `due_slice`.
     next_slice_check: Mono,
+    /// When a slice begins the next pass (`Tune::slice_ms` after the last one
+    /// did; at once on a new leader).
+    next_slice_pass: Mono,
     /// A snapshot is due: slices close the segment, and the snapshot
     /// begins in the apply turn of the closing slice.
     snapshot_wanted: bool,
@@ -877,6 +880,7 @@ impl<E: NodeEngine> Leader<E> {
             next_repair: sink.now,
             slice_inflight: false,
             next_slice_check: sink.now,
+            next_slice_pass: sink.now,
             snapshot_wanted: false,
             snapshot_whole: true,
             invalidating: BTreeSet::new(),
@@ -2224,8 +2228,7 @@ impl<E: NodeEngine> Leader<E> {
             Prepared::Command(mut cmd) => {
                 // The destinations' groups go into the log, so
                 // apply routes the same way on every replica.
-                self.check_restores(raw, env, sink);
-                fill_groups(&self.state, &mut cmd, env.routing, &self.retargeting);
+                self.fill_groups(&mut cmd, raw, env, sink);
                 if let Err(e) = self.state.outbox_check(&cmd) {
                     self.stats.refused.add(Refusal::OutboxCap);
                     self.finish(waiter, error_reply::<E>(e), env.routing, sink);
@@ -2852,8 +2855,8 @@ impl<E: NodeEngine> Leader<E> {
     /// held until the retarget applied (`retargeting`). Also if the state
     /// does not name the old group: a later leader may not know of the
     /// restore, and would send to it. Called before each command's
-    /// destinations are filled in, and by the tick. O(restored groups), only
-    /// when a restore is learned of.
+    /// destinations are filled in (`fill_groups`), and by the tick.
+    /// O(restored groups), only when a restore is learned of.
     fn check_restores(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let gen = env.routing.restored_gen();
         if gen == self.restored_seen {
@@ -2866,6 +2869,13 @@ impl<E: NodeEngine> Leader<E> {
                 self.propose_retarget(from, to, raw, env, sink);
             }
         }
+    }
+
+    /// Fill in the groups `cmd` sends to, behind the retargets of all restores
+    /// known by now.
+    fn fill_groups(&mut self, cmd: &mut E::Cmd, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        self.check_restores(raw, env, sink);
+        fill_groups(&self.state, cmd, env.routing, &self.retargeting);
     }
 
     fn propose_retarget(&mut self, from: GroupId, to: GroupId, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
@@ -3026,7 +3036,7 @@ impl<E: NodeEngine> Leader<E> {
                     self.stats.delivers += 1;
                     self.stats.delivered += cmd.delivery().map_or(1, |d| d.count());
                     // A delivery may send others on in its turn.
-                    fill_groups(&self.state, &mut cmd, env.routing, &self.retargeting);
+                    self.fill_groups(&mut cmd, raw, env, sink);
                     self.propose(cmd, Waiter::Deliver { stream, seq }, raw, env, sink)
                 }
                 // Always sent: a duplicate's re-ack replaces an ack the
@@ -3595,8 +3605,7 @@ impl<E: NodeEngine> Leader<E> {
     /// filled in. False if a destination has no room in the outbox: apply
     /// would refuse it, so it costs no log write; its turn comes again.
     fn propose_own(&mut self, mut cmd: E::Cmd, waiter: Waiter, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
-        self.check_restores(raw, env, sink);
-        fill_groups(&self.state, &mut cmd, env.routing, &self.retargeting);
+        self.fill_groups(&mut cmd, raw, env, sink);
         let room = self.state.outbox_check(&cmd).is_ok();
         if room {
             self.propose(cmd, waiter, raw, env, sink);
@@ -3676,9 +3685,10 @@ impl<E: NodeEngine> Leader<E> {
             return;
         }
         let now = self.batcher.stamp(sink.wall_ms);
-        let due = self.state.due_slice(now);
+        let due = self.state.due_slice(now, sink.now >= self.next_slice_pass);
+        let begins = !self.state.slice_more();
         // A closing slice writes everything: the budgeted ones go first.
-        let snapshot = self.snapshot_wanted && !self.snapshot_held(sink.now) && !self.state.slice_more();
+        let snapshot = self.snapshot_wanted && !self.snapshot_held(sink.now) && begins;
         let cmd = match (due, snapshot) {
             (Some(_), true) => E::Cmd::from(CoreCmd::Slice(Slice { close: true })),
             (None, true) if self.state.segment_open() => E::Cmd::from(CoreCmd::Slice(Slice { close: true })),
@@ -3689,6 +3699,9 @@ impl<E: NodeEngine> Leader<E> {
             (Some(cmd), false) => cmd,
             (None, false) => return,
         };
+        if begins {
+            self.next_slice_pass = sink.now.plus_ms(env.cfg.tune.slice_ms);
+        }
         self.slice_inflight = true;
         self.propose(cmd, Waiter::Slice { snapshot }, raw, env, sink);
     }

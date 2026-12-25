@@ -589,8 +589,7 @@ impl<E: ShellEngine> State<E> {
     /// `tune.slice_bytes` wait, or the last slice stopped at its budget),
     /// or the outbox is over its RAM cap (a slice then moves thousands of
     /// entries, so this is not often), or a key's dedup entries expired.
-    pub(crate) fn due_slice_impl(&self, now: LogTime) -> Option<E::Cmd> {
-        let interval = now >= self.sh.slice_at.plus_ms(self.sh.tune.slice_ms);
+    pub(crate) fn due_slice_impl(&self, now: LogTime, interval: bool) -> Option<E::Cmd> {
         let pending = self.eng.slice_pending(&self.sh).0;
         // A pass under way always gets its next slice, which may find
         // nothing left (the units moved away) and end it.
@@ -688,9 +687,6 @@ impl<E: ShellEngine> State<E> {
         self.sh.step_bytes = seg.step_len();
         // Index walks of the keys sliced start over: `add_run` bumped their
         // `walk_gen`; other keys' walks go on.
-        if start {
-            self.sh.slice_at = ctx.time;
-        }
         if !seg.has_records() {
             // Nothing written: only a close of an open segment is reported
             // (its trailer).

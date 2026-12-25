@@ -127,8 +127,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         if !self.planner.died && self.cfg.extra.rescues {
             self.lose_two();
         } else if !self.planner.died && self.rng.gen_bool(0.5) {
-            // With a second copy lost, a write only the two held is gone.
-            let whole = self.votes_in(i).into_iter().all(|g| self.others_whole(g, i)) && !self.have_a_last_copy(&[i]);
+            // With a second copy lost, a write only the two held is gone. An
+            // engine a copy is on its way to may vote already, by its leader:
+            // a group of two needs both.
+            let coming = self.nodes[i].machine.iter().flat_map(|m| m.debug_raft()).map(|(g, _)| g).filter(|_| self.cfg.extra.grows);
+            let whole = self.votes_in(i).into_iter().chain(coming).all(|g| self.others_whole(g, i)) && !self.have_a_last_copy(&[i]);
             if whole && self.out_nodes().len() < self.cfg.max_out {
                 let until = if self.rng.gen_bool(0.5) { u64::MAX } else { now + self.rng.gen_range(8_000..60_000) * MS };
                 self.note(format!("node {} dies{}", i + 1, if until == u64::MAX { " for good" } else { " for long" }));

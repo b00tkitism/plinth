@@ -181,8 +181,11 @@ impl Coord for EtcdCoord {
     }
 
     async fn holds(&self, key: &str, lease: i64) -> Result<bool, CoordError> {
-        use etcd_client::{Compare, CompareOp, Txn};
-        let txn = Txn::new().when(vec![Compare::lease(key, CompareOp::Equal, lease)]);
+        use etcd_client::{Compare, CompareOp, Txn, TxnOp};
+        // The read makes the members of etcd agree on the answer: a transaction
+        // without one is answered from what the asked member has, however old.
+        let read = vec![TxnOp::get(key, None)];
+        let txn = Txn::new().when(vec![Compare::lease(key, CompareOp::Equal, lease)]).and_then(read.clone()).or_else(read);
         let mut kv = self.client.kv_client();
         Ok(kv.txn(txn).await?.succeeded())
     }

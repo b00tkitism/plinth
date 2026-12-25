@@ -15,11 +15,7 @@ pub(crate) fn apply<M: KvMode>(sh: &mut Shell<KvOf<M>>, _ctx: Ctx, cmd: &KvCmd, 
         KvCmd::Debit { from, to, group, amount } => debit(sh, *from, *to, *group, *amount, fx),
         KvCmd::Deliver { stream, seq, key, item, unblocks, acked, unresolved, back } => {
             let entry = StreamEntry { seq: *seq, key: *key, item: item.clone(), unblocks: *unblocks };
-            // Unless the leader's map names the group of a credit's sender,
-            // the one that sent the credit: if the debited key moved since,
-            // that group's stream bounce (as for any entry) carries the
-            // refund on to the key's new home.
-            deliver(sh, *stream, entry, *acked, *unresolved, back.or(Some(stream.src_group)), fx)
+            deliver(sh, *stream, entry, *acked, *unresolved, *back, fx)
         }
         KvCmd::Ack(a) => {
             let moved_home = |b: Key| a.moved.iter().find(|m| m.key == b).map(|m| m.home);
@@ -96,7 +92,8 @@ fn deliver<M: KvMode>(sh: &mut Shell<KvOf<M>>, stream: StreamKey, entry: StreamE
 
 /// An entry this group takes: a credit to an existing key (one put at
 /// least once) adds to its balance, to a missing one goes back as a
-/// refund to the group its sender is in; a refund adds; a stamp sets an
+/// refund to `back`, the group its sender is in (`None`: held until the
+/// leader names it); a refund adds; a stamp sets an
 /// existing key's value.
 fn take<M: KvMode>(sh: &mut Shell<KvOf<M>>, key: Key, item: &KvItem, back: Option<GroupId>, fx: &mut Effects<KvOf<M>>) -> KvReply {
     match item {

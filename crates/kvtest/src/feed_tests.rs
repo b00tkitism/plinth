@@ -171,13 +171,13 @@ fn a_slice_stops_at_its_step_budget_and_the_next_is_due_at_once() {
     assert_eq!(fed_states(&h), 1, "the step stopped after one state");
     assert!(h.s.slice_more(), "states still wait");
     let at = LogTime(1_000 + h.index);
-    assert!(h.s.due_slice(at).is_some(), "the next slice is due at once, not after slice_ms");
+    assert!(h.s.due_slice(at, false).is_some(), "the next slice is due at once, not after slice_ms");
     for _ in 0..4 {
         h.slice(false);
     }
     assert_eq!(fed_states(&h), 5, "the next slices wrote the rest, one each");
     assert!(!h.s.slice_more(), "nothing waits");
-    assert!(h.s.due_slice(LogTime(1_000 + h.index)).is_none(), "and none is due before slice_ms");
+    assert!(h.s.due_slice(LogTime(1_000 + h.index), false).is_none(), "and none is due before slice_ms");
     assert_eq!(newest(&feed(&h.files)), h.applied());
 }
 
@@ -189,7 +189,7 @@ fn a_pass_with_nothing_left_still_gets_the_slice_that_ends_it() {
     assert!(h.s.slice_more());
     // What waited is gone, as when its units moved away.
     h.s.eng.fed.clear();
-    assert!(h.s.due_slice(LogTime(1_000 + h.index)).is_some(), "the pass must end, or no snapshot begins");
+    assert!(h.s.due_slice(LogTime(1_000 + h.index), false).is_some(), "the pass must end, or no snapshot begins");
     h.slice(false);
     assert!(!h.s.slice_more());
 }

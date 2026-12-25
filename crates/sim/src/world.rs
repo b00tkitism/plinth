@@ -1557,7 +1557,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 
     /// Now and then a file of node `i`, which just ended, is damaged: the
     /// log of a group whose other members hold all they ever did, so
-    /// nothing may be lost.
+    /// nothing may be lost. With `Extra::grows` none a second time before it
+    /// is whole again: what is left may be from when it was the only copy.
     fn damage_log(&mut self, i: usize) {
         // Numbers of its own: a seed without damage runs as before.
         let mut rng = ChaCha8Rng::seed_from_u64(self.cfg.seed ^ DAMAGE_SALT ^ self.now);
@@ -1565,7 +1566,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             return;
         }
         let group = |p: &str| p.strip_prefix("log/")?.split_once('/')?.0.parse().ok().map(GroupId);
-        let logs: Vec<(GroupId, String)> = self.nodes[i].disk.paths().filter_map(|p| Some((group(p)?, p.to_string()))).filter(|(g, _)| self.others_whole(*g, i)).collect();
+        let logs: Vec<(GroupId, String)> = self.nodes[i].disk.paths().filter_map(|p| Some((group(p)?, p.to_string()))).filter(|(g, _)| self.others_whole(*g, i) && !(self.cfg.extra.grows && self.behind.contains_key(&(*g, i)))).collect();
         let Some((g, path)) = logs.get(rng.gen_range(0..logs.len().max(1))) else { return };
         if let Some(what) = self.nodes[i].disk.damage(path, &mut rng) {
             self.note(format!("node {} file {path} damaged: {what}", i + 1));

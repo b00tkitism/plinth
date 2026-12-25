@@ -94,19 +94,21 @@ struct D {
     unblocks: bool,
     acked: u64,
     unresolved: bool,
+    /// The group of a credit's sender, as the leader's map names it.
+    back: Option<GroupId>,
 }
 
 impl D {
     fn cmd(self) -> KvCmd {
-        let D { stream, seq, key, item, unblocks, acked, unresolved } = self;
-        KvCmd::Deliver { stream, seq: StreamSeq(seq), key, item, unblocks, acked: StreamSeq(acked), unresolved, back: None }
+        let D { stream, seq, key, item, unblocks, acked, unresolved, back } = self;
+        KvCmd::Deliver { stream, seq: StreamSeq(seq), key, item, unblocks, acked: StreamSeq(acked), unresolved, back }
     }
 }
 
 /// A credit of `amount` to key `to`, entry `seq` of the inbound stream.
 fn d(seq: u64, to: u64, amount: u64) -> D {
     let item = KvItem::Credit { from: KeyAt { key: key(100), dc: DC }, amount };
-    D { stream: inbound(), seq, key: key(to), item, unblocks: false, acked: 0, unresolved: false }
+    D { stream: inbound(), seq, key: key(to), item, unblocks: false, acked: 0, unresolved: false, back: Some(OTHER) }
 }
 
 fn credit(seq: u64, to: u64, amount: u64) -> KvCmd {
@@ -157,7 +159,7 @@ fn a_credit_adds_to_a_key_and_comes_back_from_a_missing_one() {
     assert_eq!(fx.applied, vec![(inbound(), StreamSeq(1))]);
     assert_eq!(h.get(2), value(1, 1, INITIAL_BALANCE + 5));
     // Key 3 does not exist: the credit goes back as a refund, to the group
-    // that sent it.
+    // its sender is in.
     let (r, fx) = h.one(credit(2, 3, 7));
     assert_eq!(r, KvReply::Done { version: 0 });
     assert_eq!(h.get(3), value(0, 0, 0));
@@ -165,6 +167,9 @@ fn a_credit_adds_to_a_key_and_comes_back_from_a_missing_one() {
     assert_eq!((stream.dst_dc, stream.dst_group), (DC, OTHER));
     let sent: Vec<_> = h.s.outbox_from(stream, seq, 1).into_iter().map(|e| (e.key, e.item)).collect();
     assert_eq!(sent, vec![(key(100), KvItem::Refund { amount: 7 })]);
+    // While the leader cannot name that one, the refund waits here.
+    let (_, fx) = h.one(D { back: None, ..d(3, 3, 7) }.cmd());
+    assert!(fx.outbox.is_empty() && h.s.outbox_total() == 2);
 }
 
 #[test]

@@ -1147,6 +1147,34 @@ fn consumers_at_both_ends_of_trailing_marks_wait_and_get_the_next_record() {
     }
 }
 
+/// A group whose end is followed leaves the view: an operator broke its record.
+/// The next record is the last thing asked of its leader, and the group is as new
+/// once it is back.
+#[test]
+fn the_end_of_a_group_that_left_the_view_is_asked_for_no_more() {
+    let view = |voters: &[NodeId]| In::Groups(voters.iter().take(1).map(|_| GroupView { group: G1, voters: voters.to_vec(), restored_as: None }).collect());
+    let mut r = relay(&[(G1, None)]);
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    let out = asks(&mut r, 0, 1, &[p(G1, 10)], 5_000);
+    assert!(drive(&mut r, 0, out, &mut |o| l.answer(o)).is_empty() && l.tail.is_some());
+    let handle = |r: &mut Relay, input: In| {
+        let mut out = Vec::new();
+        r.handle(input, 1, &mut out);
+        out
+    };
+    let mut out = handle(&mut r, view(&[]));
+    out.extend(handle(&mut r, l.land(20)));
+    drive(&mut r, 1, out, &mut |o| l.answer(o));
+    assert!(l.tail.is_none(), "still followed");
+    let out = tick(&mut r, 2);
+    drive(&mut r, 2, out, &mut |o| l.answer(o));
+    let out = handle(&mut r, view(&[N2]));
+    drive(&mut r, 3, out, &mut |o| l.answer(o));
+    let out = asks(&mut r, 3, 2, &[p(G1, 10)], 5_000);
+    let got = drive(&mut r, 3, out, &mut |o| l.answer(o));
+    assert_eq!(chunks(&got[0].1)[0].records.last_after(), Some(p(G1, 20)));
+}
+
 /// The leader's "at the end" for an older position is overtaken by the
 /// record that landed after it: the consumer there does not wait for the
 /// record after that one.

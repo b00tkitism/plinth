@@ -62,12 +62,13 @@ pub fn learn(engine: &watch::Sender<Engine>, news: impl FnOnce(&mut Engine)) {
 }
 
 /// Whether another engine may be given the groups of `node`: by `view` its DC
-/// has one that takes voters, or had one when the time was recorded. While none
-/// is there nobody can restore them, and an etcd or a helper that is away has
-/// to stop nothing. This need not be known in time: a planner restores by
-/// itself only with a record, which comes last.
+/// has one that takes voters and has a helper, or had one when the time was
+/// recorded. While none is there nobody can restore them, and an etcd or a
+/// helper that is away has to stop nothing. (An address in etcd says nothing:
+/// that of an engine replaced for good stays.) This need not be known in time:
+/// a planner restores by itself only with a record, which comes last.
 pub fn needed(view: &ClusterView, node: NodeId) -> bool {
-    view.fenced_after(node).is_some() || view.peers.keys().any(|n| *n != node && !view.read_only(*n))
+    view.fenced_after(node).is_some() || view.helpers.keys().any(|n| *n != node && !view.read_only(*n))
 }
 
 /// The engine is about to hear of `after_ms` (0: never to fence itself): the
@@ -217,7 +218,10 @@ mod tests {
         assert!(!needed(&view, me));
         view.peers.insert(me, "p4:1".into());
         assert!(!needed(&view, me));
+        view.helpers.insert(me, "h4:1".into());
         view.peers.insert(other, "p5:1".into());
+        assert!(!needed(&view, me), "this one took the place of an engine that is gone for good");
+        view.helpers.insert(other, "h5:1".into());
         assert!(needed(&view, me));
         view.readers.insert(other, String::new());
         assert!(!needed(&view, me), "a read-only engine takes no voters");

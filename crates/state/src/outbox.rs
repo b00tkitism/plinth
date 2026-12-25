@@ -451,7 +451,11 @@ impl<I: Item> Outbox<I> {
                 self.tally.sub_held(e);
                 self.bytes = self.bytes.saturating_sub(held_ram(e));
             }
-            while let Some((at, entries)) = records.next_if(|(at, _)| h.next_records().next().is_some_and(|r| r.at == *at)) {
+            // A segment has the name of the log entry that opened it, so a
+            // place is one whatever group wrote it: a rescued group replays the
+            // log of the old one, and wrote these records under its own name.
+            let same = |a: &WarmRef, b: &WarmRef| (a.seg, a.offset, a.len) == (b.seg, b.offset, b.len);
+            while let Some((at, entries)) = records.next_if(|(at, _)| h.next_records().next().is_some_and(|r| same(&r.at, at))) {
                 self.take_record(&mut h, at, &entries);
                 first.extend(entries);
             }

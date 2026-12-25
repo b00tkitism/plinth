@@ -367,9 +367,6 @@ pub struct Shell<E: ShellEngine> {
     /// The warm segment slices append to (`None` after a close). Never open
     /// at a snapshot, so never encoded.
     pub seg: Option<warm::OpenSeg>,
-    /// Batch time of the slice that began the last pass (when the next one
-    /// is due; not encoded: after a restore a slice is due at once).
-    pub(crate) slice_at: LogTime,
     /// The last slice stopped at the group's `slice_step_bytes`: its pass
     /// goes on in the next one, whatever `slice_ms` says. Never set at a
     /// snapshot, so never encoded.
@@ -445,7 +442,6 @@ impl<E: ShellEngine> State<E> {
             units: E::new_units(group, tune),
             cursors: BTreeMap::new(),
             seg: None,
-            slice_at: LogTime(0),
             slice_more: false,
             spill_more: false,
             data_gen: 0,
@@ -633,12 +629,14 @@ impl<E: ShellEngine> State<E> {
     }
 
     // CONTRACT: replaces `due_warm_cut` and `warm_cut_at`.
-    /// The `Slice` to propose at leader time `now`, if one is due (data in
-    /// RAM and `tune.slice_ms` passed or `tune.slice_bytes` waiting, the
-    /// outbox over its RAM cap, or expired dedup entries; always after a
-    /// slice that stopped at the group's `slice_step_bytes`).
-    pub fn due_slice(&self, now: LogTime) -> Option<E::Cmd> {
-        self.due_slice_impl(now)
+    /// The `Slice` to propose at leader time `now`, if one is due: data in
+    /// RAM and `tune.slice_ms` over since the last pass (`interval`) or
+    /// `tune.slice_bytes` waiting, the outbox over its RAM cap, or expired
+    /// dedup entries; always after a slice that stopped at the group's
+    /// `slice_step_bytes`. The leader times the interval by its steady clock:
+    /// the group's time stands still after a clock that was ahead.
+    pub fn due_slice(&self, now: LogTime, interval: bool) -> Option<E::Cmd> {
+        self.due_slice_impl(now, interval)
     }
 
     /// True if the last slice stopped at the group's `slice_step_bytes`, or

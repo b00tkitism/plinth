@@ -322,6 +322,11 @@ mod tests {
     /// got those up to `sent` as a state from the leader; on disk it applied
     /// `applied`.
     fn old_log(sent: u64, applied: u64) -> Disk {
+        old_log_of(ConfState { voters: vec![1, 2, 3], ..Default::default() }, sent, applied)
+    }
+
+    /// The same of a group with the members `conf`.
+    fn old_log_of(conf: ConfState, sent: u64, applied: u64) -> Disk {
         let mut disk = Disk::default();
         let mut log = RaftLog::new(OLD, &Tune::default(), true);
         let mut out = Vec::new();
@@ -336,7 +341,6 @@ mod tests {
         write(&mut log, out);
         let entry = |index| Entry { term: 1, index, data: vec![7; 40].into(), ..Default::default() };
         let mut out = Vec::new();
-        let conf = ConfState { voters: vec![1, 2, 3], ..Default::default() };
         log.set_conf_state(LogIndex(0), conf.clone(), &mut out);
         if sent > 0 {
             let metadata = SnapshotMetadata { conf_state: Some(conf), index: sent, term: 1 };
@@ -405,6 +409,17 @@ mod tests {
         let (taken, second) = take_over(&mut disk);
         assert!(matches!(taken, Taken::Upto(_)), "{taken:?}");
         assert_eq!(second.committed, LogIndex(0));
+    }
+
+    /// The member was a learner, the second copy of a group whose only voter is
+    /// gone: it goes on with its log as a voter would.
+    #[test]
+    fn a_learner_goes_on_with_its_log() {
+        for sent in [0, 5] {
+            let conf = ConfState { voters: vec![2], learners: vec![1], ..Default::default() };
+            let taken = take(&mut old_log_of(conf, sent, 9));
+            assert!(matches!(taken, Taken::Upto(LogIndex(12))), "10 entries, its vote, and the other one's end: {taken:?}");
+        }
     }
 
     /// The power goes at any point of what the takeover writes to the log:

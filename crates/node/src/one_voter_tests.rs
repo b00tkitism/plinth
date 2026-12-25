@@ -436,6 +436,27 @@ fn a_batch_of_a_wrong_clock_does_not_confirm_that_clock() {
     assert!(off.abs() < 1_000, "{off} ms off");
 }
 
+/// The only server's clock was hours ahead for a while. The group's time
+/// stands still since it was set right, but its writes go to disk and into the
+/// feed as before, not hours later.
+#[test]
+fn a_clock_that_was_ahead_does_not_stop_the_feed() {
+    let tune = Tune { slice_ms: 200, snapshot_interval_ms: 600_000, ..Tune::default() };
+    let mut c = Lone::new(1, |cfg: EngineConfig| EngineConfig { tune: tune.clone(), ..cfg });
+    let k = key(42);
+    create_for(&mut c, G1, k);
+    c.w.wall_ahead_ms[0] = 6 * HOUR;
+    c.run_until(1_000, |_, _| false);
+    for (n, ahead_ms) in [(1, 6 * HOUR), (2, 0), (3, 0)] {
+        c.w.wall_ahead_ms[0] = ahead_ms;
+        assert!(matches!(c.ask(0, n, send(k, n)), KvReply::Done { .. }), "{}", c.w.describe());
+        let written = LogIndex(c.status(0, G1).commit.0);
+        let fed = c.run_until(2_000, |w, _| w.nodes[0].leader_state(G1).is_some_and(|s| s.last_fed().last.index > written));
+        assert!(fed, "write {n} is not in the feed: {}", c.w.describe());
+    }
+    assert!(ahead(&c, G1) > 5 * HOUR as i64, "the group's time never goes back");
+}
+
 /// The log is trimmed behind its snapshots, but never past a registered
 /// cursor: its consumer has not read those entries yet. Once the cursor
 /// moves on, so does the trim.
@@ -2621,6 +2642,19 @@ fn what_a_delivery_sends_on_goes_to_the_group_in_the_map() {
     c.run_until(500, |_, _| false);
     assert!(c.w.nodes[1].leader_state(G2).expect("leads").has_inbound(stream), "the credit was taken");
     assert_eq!(balance(&mut c, 0, 3, sender), before + 5, "{}", c.w.describe());
+
+    // That group is restored as another. The next credit comes with that news,
+    // before any tick: what is sent on goes behind the change of the names.
+    let refunds = |c: &Lone, g| c.w.nodes[1].leader_state(G2).is_some_and(|s| s.sh.outbox.streams.out.keys().any(|k| k.dst_group == g));
+    assert!(refunds(&c, G1));
+    c.w.control(c.helpers[1], &ToEngine::Admin(Admin::DropGroup { group: G1, to: G3 }));
+    let entries = vec![StreamEntry { seq: StreamSeq(2), key: nobody, item: plinth_kvtest::KvItem::Credit { from: KeyAt { key: sender, dc: DcId(1) }, amount: 5 }, unblocks: false }];
+    c.w.send_test(p, &to_bytes(&PeerMsg::Deliveries { stream, acked: StreamSeq(1), epoch: 0, bases: Vec::new(), entries, skipped: Vec::new(), restores: Vec::new() }));
+    c.run_until(2_000, |_, _| false);
+    assert!(c.w.nodes[1].leader_state(G2).is_some_and(|s| s.has_replaced(G1) && !s.names_group(G1)), "it names the lost group for ever");
+    let s = c.w.nodes[1].leader_state(G2).expect("leads");
+    let on = s.sh.outbox.streams.out.iter().find(|(k, _)| k.dst_group == G3).map(|(_, s)| s.last);
+    assert_eq!(on, Some(StreamSeq(2)), "one stream, with both: {:?} {:?}", s.sh.outbox.streams.out, s.sh.outbox.streams.held);
 }
 
 /// The applied-change feed of a lone voter's group, and of a restored one.

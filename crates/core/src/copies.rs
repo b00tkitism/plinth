@@ -73,6 +73,9 @@ const LEAD_ROUNDS: u32 = 6;
 /// The same for a new copy of a group: an engine takes none while it has files
 /// of an earlier member, which may last.
 const COPY_ROUNDS: u32 = 60;
+/// The same for a group to be restored: one that has no voter left serves
+/// nothing until then.
+const RESTORE_ROUNDS: u32 = 6;
 
 /// The engines that refused a step lately, each with the rounds left in which
 /// others are asked first.
@@ -80,6 +83,7 @@ const COPY_ROUNDS: u32 = 60;
 pub struct Refused {
     lead: BTreeMap<NodeId, u32>,
     copy: BTreeMap<(GroupId, NodeId), u32>,
+    restore: BTreeMap<NodeId, u32>,
 }
 
 impl Refused {
@@ -93,6 +97,11 @@ impl Refused {
         self.copy.insert((group, node), COPY_ROUNDS);
     }
 
+    /// `node` did not do its part of a group's restore.
+    pub fn did_not_restore(&mut self, node: NodeId) {
+        self.restore.insert(node, RESTORE_ROUNDS);
+    }
+
     /// Another round of the planner begins.
     pub fn next_round(&mut self) {
         let lasts = |left: &mut u32| {
@@ -102,6 +111,7 @@ impl Refused {
         };
         self.lead.retain(|_, left| lasts(left));
         self.copy.retain(|_, left| lasts(left));
+        self.restore.retain(|_, left| lasts(left));
     }
 
     /// Whether `node` refused to lead a group lately.
@@ -112,6 +122,11 @@ impl Refused {
     /// Whether `node` refused a copy of `group` lately.
     pub fn to_copy(&self, group: GroupId, node: NodeId) -> bool {
         self.copy.contains_key(&(group, node))
+    }
+
+    /// Whether `node` failed at a group's restore lately.
+    pub fn to_restore(&self, node: NodeId) -> bool {
+        self.restore.contains_key(&node)
     }
 }
 
@@ -289,22 +304,18 @@ impl<'a> Placement<'a> {
         }
     }
 
-    /// `n` engines for the voters of a new group, each on a different server
-    /// while servers last. `None` with fewer than `n` engines.
+    /// `n` engines for the voters of a new group, each on a different server.
+    /// `None` with fewer than `n` servers.
     pub fn place_group(&mut self, n: usize) -> Option<Vec<NodeId>> {
-        if self.servers.len() < n {
+        if self.per_server.len() < n {
             return None;
         }
         let mut chosen: Vec<NodeId> = Vec::with_capacity(n);
-        // On a new server while servers last, then any engine left.
-        for new_server_only in [true, false] {
-            while chosen.len() < n {
-                let used: BTreeSet<&str> = chosen.iter().filter_map(|c| self.servers.get(c).copied()).collect();
-                let open = |e: NodeId, s: &str| !chosen.contains(&e) && (!new_server_only || !used.contains(s));
-                let Some(e) = self.best(&chosen, open) else { break };
-                self.put(e, &chosen);
-                chosen.push(e);
-            }
+        while chosen.len() < n {
+            let used: BTreeSet<&str> = chosen.iter().filter_map(|c| self.servers.get(c).copied()).collect();
+            let e = self.best(&chosen, |_, s| !used.contains(s))?;
+            self.put(e, &chosen);
+            chosen.push(e);
         }
         Some(chosen)
     }
@@ -469,7 +480,10 @@ pub fn plan(c: &Copies, even: bool) -> CopyPlan {
     let leaving = |g: &GroupView| -> Option<NodeId> {
         let find = |f: &dyn Fn(NodeId) -> bool| g.voters.iter().copied().find(|v| f(*v));
         let first = |v| lost(g, v) && (replace_gone || c.is_drained(v) || !c.is_gone(v));
-        find(&first).or_else(|| find(&|v| c.is_drained(v)))
+        // One of two on a server, as a group has them that was made while
+        // servers were missing: that server's loss would stop it.
+        let doubled = |v| g.leader != Some(v) && !c.apart(v, &g.without(v));
+        find(&first).or_else(|| find(&|v| c.is_drained(v))).or_else(|| find(&doubled))
     };
     let mut slots: BTreeMap<NodeId, usize> = BTreeMap::new();
     let mut pairs = Pairs::new();
