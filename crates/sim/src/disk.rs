@@ -379,6 +379,16 @@ impl SimDisk {
         Some(if node.unreadable.is_empty() { Ok(node.data.clone()) } else { Err(IoError::Os(EIO)) })
     }
 
+    /// Whether a power loss now would leave the file at `path` as it is: its
+    /// name and all that was written to it are durable.
+    pub fn is_durable(&self, path: &str) -> bool {
+        let Some(inode) = self.names.get(path) else { return false };
+        let mut names = self.durable_names.clone();
+        self.journal.iter().filter(|(_, durable)| *durable).for_each(|(op, _)| op.apply(&mut names));
+        let pending = self.journal.iter().any(|(op, durable)| !durable && op.touches(parent(path)));
+        !pending && names.get(path) == Some(inode) && self.inodes.get(inode).is_some_and(|n| n.unsynced.is_empty())
+    }
+
     /// Write a whole file durably, name included (the fake helper's
     /// downloads: the real helper writes, fsyncs and renames). Only this
     /// name becomes durable: the engine's pending changes stay pending (the
@@ -867,6 +877,24 @@ mod tests {
         d.sync_inode(inode).unwrap();
         d.power_loss(&mut rng(), true);
         assert_eq!(d.read_path("x"), Some(b"late".to_vec()), "written and synced through the inode");
+    }
+
+    #[test]
+    fn a_file_is_durable_once_its_name_and_its_bytes_are() {
+        let mut d = SimDisk::new();
+        assert!(!d.is_durable("warm/1/a"));
+        let (f, _) = d.open("warm/1/a", true).unwrap();
+        d.write(f, 0, b"new").unwrap();
+        d.sync(f).unwrap();
+        assert!(!d.is_durable("warm/1/a"), "the name may vanish");
+        d.sync_dir("warm/1").unwrap();
+        assert!(d.is_durable("warm/1/a"));
+        d.write(f, 0, b"new").unwrap();
+        assert!(!d.is_durable("warm/1/a"), "written over and not synced");
+        d.sync(f).unwrap();
+        assert!(d.is_durable("warm/1/a"));
+        d.put_durable("warm/1/b", b"b".to_vec());
+        assert!(d.is_durable("warm/1/b"));
     }
 
     #[test]

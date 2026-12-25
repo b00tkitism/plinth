@@ -1789,9 +1789,12 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     }
 
     /// Whether a voter of its group, or of the one it was restored as, that
-    /// is not dead and not one of `but`, has the file `path` whole.
+    /// is not dead and not one of `but`, has the file `path` whole, also
+    /// after a power loss (a start may write good bytes over a damaged file
+    /// that it does not sync).
     fn held(&self, path: &str, but: &[usize]) -> bool {
-        let whole = |j: usize| self.nodes[j].disk.read_whole(path).is_some_and(|b| b.is_ok_and(|b| self.is_whole(path, &b)));
+        let read = |j: usize| self.nodes[j].disk.read_whole(path).is_some_and(|b| b.is_ok_and(|b| self.is_whole(path, &b)));
+        let whole = |j: usize| self.nodes[j].disk.is_durable(path) && read(j);
         let voters = crate::helper::group_of(path).and_then(|g| self.groups.get(&self.restored_as(g)));
         voters.is_some_and(|v| v.iter().any(|j| !but.contains(j) && !self.planner.is_dead(*j) && whole(*j)))
     }
