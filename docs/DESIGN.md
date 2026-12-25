@@ -1708,7 +1708,11 @@ Two checks gate client writes:
   `admission_target_ms` (10 ms), there is a standing queue rather than a
   burst, and the engine refuses one more sixteenth of new client writes, up
   to 15/16, so some writes always pass and give fresh samples. Each interval
-  that ends at or under the target lowers the share by one sixteenth. Refused
+  that ends at or under the target lowers the share by one sixteenth. A batch
+  that waits a whole interval for the engine's own disk or loop raises it too,
+  unless other writes passed in less. What waits only for the other voters of
+  its group does not count: that group refuses its own writes, and the
+  engine's other groups go on. Refused
   writes are every k-th check, spread evenly by a counter, with no
   randomness. A target of 0 turns this off.
 

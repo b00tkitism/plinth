@@ -125,10 +125,13 @@ const BASE_INTERVALS: usize = 100;
 /// `BASE_INTERVALS` intervals. If even the fastest write of the
 /// interval waited more than the target above the base, the queue is
 /// standing, not a burst, and the refused share of new client writes rises
-/// one step (up to 15/16). So does an interval in which a write stayed
-/// unapplied the whole interval long (a stalled disk or quorum: no write
-/// completes, which must not read as "no queue"). Any other interval lowers
-/// it one step; a whole interval without any event resets it to 0.
+/// one step (up to 15/16). So does an interval in which this engine itself
+/// left a batch unapplied for a whole interval (its disk or its loop stalls:
+/// no write completes, which must not read as "no queue"), unless another
+/// write passed it in less. Any other interval lowers it one step; a whole
+/// interval without any event resets it to 0. A group that waits for its
+/// other voters says nothing here: it refuses its own writes, and the other
+/// groups have nothing to do with it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WriteGate {
     /// 0 turns the gate off.
@@ -143,7 +146,7 @@ pub(crate) struct WriteGate {
     mins: [u64; BASE_INTERVALS],
     /// Slot of `mins` the next interval goes to.
     next_min: usize,
-    /// A write was unapplied for a whole interval during this one.
+    /// A batch was unapplied for a whole interval during this one.
     stalled: bool,
     /// Refused share of new client writes, in `SHARE_STEPS`ths.
     share: u8,
@@ -183,8 +186,8 @@ impl WriteGate {
         self.least_ns = Some(self.least_ns.map_or(waited, |l| l.min(waited)));
     }
 
-    /// A group's oldest proposed, unapplied batch was proposed at `oldest`
-    /// (its leader tells every tick while it has one). Unapplied for a
+    /// A group's oldest unapplied batch, proposed at `oldest`, waits for this
+    /// engine (its leader tells every tick while it has one). Unapplied for a
     /// whole interval: the pipeline stalls, and the interval counts as
     /// standing. Marked before rolling, so a stall also covers the interval
     /// that just ended.
@@ -226,7 +229,9 @@ impl WriteGate {
         let least = self.least_ns.take();
         self.mins[self.next_min] = least.unwrap_or(u64::MAX);
         self.next_min = (self.next_min + 1) % BASE_INTERVALS;
-        let standing = self.stalled || least.is_some_and(|l| l.saturating_sub(self.base_ns()) > self.target_ns);
+        let queued = least.is_some_and(|l| l.saturating_sub(self.base_ns()) > self.target_ns);
+        // What stalls one group only lets the others' writes pass.
+        let standing = queued || (self.stalled && least.is_none_or(|l| l >= self.interval_ns));
         self.share = if quiet && !self.stalled {
             0
         } else if standing {
@@ -531,6 +536,31 @@ mod tests {
         // still unapplied: a stall, not an idle engine.
         g.unapplied(Mono(1_290 * MS), Mono(1_550 * MS));
         assert_eq!(g.share(), 4);
+    }
+
+    /// One group's log stalls, and the others' writes pass as ever.
+    #[test]
+    fn a_stall_that_other_writes_pass_does_not_raise_the_share() {
+        let mut g = gate();
+        for i in 0..20 {
+            let at = 1_000 + i * 100;
+            done(&mut g, at + 10, 1);
+            g.unapplied(Mono(500 * MS), Mono((at + 50) * MS));
+        }
+        assert_eq!(g.share(), 0);
+    }
+
+    /// Every write waits longer than an interval, for so long that it is the
+    /// base: still a stall.
+    #[test]
+    fn a_stall_that_every_write_waits_for_raises_the_share() {
+        let mut g = gate();
+        for i in 0..20 {
+            let at = 1_000 + i * 100;
+            done(&mut g, at + 10, 150);
+            g.unapplied(Mono((at - 60) * MS), Mono((at + 50) * MS));
+        }
+        assert_eq!(g.share(), SHARE_MAX);
     }
 
     #[test]

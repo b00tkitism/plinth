@@ -302,9 +302,9 @@ fn a_leader_with_a_slow_log_answers_nothing_older_than_its_followers_serve() {
     }
 }
 
-/// Run for `ms`, every log sync of node `i` ending `late_ms[i]` late.
+/// Run for `ms`, every log sync of a node ending `late_ms(node, group)` late.
 /// `each_tick` runs whenever the clock moved.
-fn run_slow_disks<M: KvMode>(w: &mut WorldOf<M>, late_ms: [u64; 3], ms: u64, mut each_tick: impl FnMut(&mut WorldOf<M>)) {
+pub(crate) fn run_slow_disks<M: KvMode>(w: &mut WorldOf<M>, late_ms: impl Fn(usize, u64) -> u64, ms: u64, mut each_tick: impl FnMut(&mut WorldOf<M>)) {
     let (until, mut seen) = (w.now.plus_ms(ms), w.now);
     let mut late: Vec<(Mono, usize, Input)> = Vec::new();
     while w.now < until {
@@ -316,10 +316,15 @@ fn run_slow_disks<M: KvMode>(w: &mut WorldOf<M>, late_ms: [u64; 3], ms: u64, mut
             let (_, i, input) = late.remove(at);
             w.queue.push_front((i, input));
             w.step();
-        } else if let Some((i, input)) = w.queue.pop_front_if(|(i, input)| late_ms[*i] > 0 && matches!(input, Input::Synced { token, .. } if token.tag == tag::LOG)) {
-            late.push((w.now.plus_ms(late_ms[i]), i, input));
         } else {
-            w.step();
+            let wait = match w.queue.front() {
+                Some((i, Input::Synced { token, .. })) if token.tag == tag::LOG => late_ms(*i, token.group),
+                _ => 0,
+            };
+            match w.queue.pop_front_if(|_| wait > 0) {
+                Some((i, input)) => late.push((w.now.plus_ms(wait), i, input)),
+                None => _ = w.step(),
+            }
         }
     }
     w.queue.extend(late.into_iter().map(|(_, i, input)| (i, input)));
@@ -370,11 +375,9 @@ fn a_leader_whose_disk_hangs_hands_over() {
 #[test]
 fn a_group_is_not_passed_round_when_every_disk_is_slow() {
     let (mut w, _, a, client, key) = leased_cluster_of::<Early>();
-    let mut late = [2_500; 3];
-    late[a] = 4_000;
     let before = term(&w);
     let mut id = 100;
-    run_slow_disks(&mut w, late, 60_000, |w| {
+    run_slow_disks(&mut w, |i, _| if i == a { 4_000 } else { 2_500 }, 60_000, |w| {
         id += 1;
         let to = w.leader().filter(|l| *l != a).map_or(client, |l| w.connect_test(l, Listener::Client));
         w.send_test(to, &to_bytes(&ClientFrame::Request { id, request: send(key, id) }));

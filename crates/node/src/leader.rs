@@ -331,6 +331,11 @@ impl<T> Proposed<T> {
         self.queue.front().map(|(_, t)| t)
     }
 
+    /// The index of the oldest one.
+    fn oldest_index(&self) -> Option<u64> {
+        self.queue.front().map(|(i, _)| *i)
+    }
+
     /// Take all, oldest first.
     fn drain(&mut self) -> impl Iterator<Item = T> + '_ {
         self.queue.drain(..).map(|(_, t)| t)
@@ -549,6 +554,9 @@ pub(crate) struct Leader<E: NodeEngine> {
     map: Option<(MapEpoch, Vec<VShardId>)>,
     batcher: Batcher<E>,
     pending: Proposed<Pending<E::Cmd>>,
+    /// At the last tick the oldest of `pending` had waited for the other
+    /// voters past the admission budget (`tell_gate`).
+    quorum_late: bool,
     unapplied_bytes: usize,
     /// Reads of queries and cache fills.
     prepares: Reads<ReadFor<E::Then>, Continuation<E>>,
@@ -813,6 +821,7 @@ impl<E: NodeEngine> Leader<E> {
             map: None,
             batcher: Batcher::new(tune.batch_close_bytes, LogTime(0)),
             pending: Proposed::new(),
+            quorum_late: false,
             unapplied_bytes: 0,
             prepares: Reads::new(group, Lane::Prepares),
             writes: Reads::new(group, Lane::Writes),
@@ -1902,6 +1911,7 @@ impl<E: NodeEngine> Leader<E> {
         }
         let mut results = results.unwrap_or_default().into_iter();
         let committed = p.committed.unwrap_or(sink.now);
+        let mut newest = None;
         for (i, w) in p.waiters.into_iter().enumerate() {
             let r = results.next().unwrap_or_else(|| error_reply::<E>(CoreError::Invalid("no result for command".into())));
             // `retries` holds the commands refused as stale (`retry_request`).
@@ -1915,9 +1925,29 @@ impl<E: NodeEngine> Leader<E> {
             }
             if let Waiter::Client(_, decoded) | Waiter::Retry(_, decoded) = w {
                 self.stats.writes.record(decoded, p.at, committed, sink.now);
-                env.gate.completed(decoded, sink.now);
+                newest = newest.max(Some(decoded));
             }
             self.finish(w, r, env.routing, sink);
+        }
+        // The one that waited least.
+        if let Some(decoded) = newest.filter(|_| !self.quorum_late) {
+            env.gate.completed(decoded, sink.now);
+        }
+    }
+
+    /// Tell the engine's write gate of a batch that waits long, on the tick:
+    /// the gate must not read the missing completions as no queue. Only of
+    /// what waits for this engine, for its disk or, committed, for its loop:
+    /// slow voters are this group's own trouble. (While the loop is busy,
+    /// their answers may be what waits in it.)
+    fn tell_gate(&mut self, raw: &Raw, env: &mut Env<'_, E>, now: Mono) {
+        self.quorum_late = false;
+        let (Some(index), Some(oldest)) = (self.pending.oldest_index(), self.pending.oldest()) else { return };
+        let on_disk = index <= raw.raft.raft_log.persisted;
+        let waits_here = if env.busy || !on_disk { Some(oldest.at) } else { oldest.committed };
+        match waits_here {
+            Some(since) => env.gate.unapplied(since, now),
+            None => self.quorum_late = now.since(oldest.at) > env.cfg.tune.admission_budget_ms.saturating_mul(1_000_000),
         }
     }
 
@@ -3112,11 +3142,7 @@ impl<E: NodeEngine> Leader<E> {
             }
             return;
         }
-        // A batch unapplied for a whole interval is a stall: the write
-        // gate must not read the missing completions as no queue.
-        if let Some(p) = self.pending.oldest() {
-            env.gate.unapplied(p.at, sink.now);
-        }
+        self.tell_gate(raw, env, sink.now);
         self.expire_rounds(raw, env, sink);
         self.retarget_tick(trim_due, raw, env, sink);
         if trim_due || !self.strays_seen || self.unsettled() {
