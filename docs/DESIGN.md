@@ -527,6 +527,12 @@ unless the source turns out to have none. The next try then works.
 If the source was restored from a copy without the unit, an undone move has
 nowhere to go back to, and ends with the same alarm.
 
+A key whose home move was undone is served in its own DC before the mover asks
+anything of the target DC, which may be cut off: only the rest waits for that DC
+(`HomeMover::undone`), the target's `DropImport` and the end of the records.
+Until then the key serves, but cannot move again. If the target DC is gone for
+good, an operator deletes the record, `moves/u<key>` in the source DC's etcd.
+
 The step that ended a key's home move may be among the lost writes too, and
 then nobody sends it again.
 

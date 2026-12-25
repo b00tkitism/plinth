@@ -79,6 +79,12 @@ pub(crate) const LET_GO: &str = "WrongDc";
 const STILL_HERE: &[&str] = &[SERVED_AGAIN, "Moved {"];
 pub(crate) const SERVED_AGAIN: &str = "stale freeze";
 
+/// The epoch at which a key goes back to the source of a move that committed at
+/// `epoch`, to a target that was lost with it.
+fn swap_back(epoch: DirEpoch) -> DirEpoch {
+    DirEpoch(epoch.0 + 1)
+}
+
 /// The keys a group of DC `dc`, whose etcd `map` is, must not serve from an
 /// older snapshot: those noted as gone, and those whose move here is not over,
 /// which their old home still has. What a key came with, or anything later,
@@ -308,61 +314,81 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
         if intent.dir != self.dir.name() {
             return Err(format!("the move was made with the directory {:?}, which tells how it ends, not with {:?}", intent.dir, self.dir.name()));
         }
-        let unit = intent.unit;
-        let (from, to) = (intent.from, intent.to);
-        let (e, next) = (DirEpoch(intent.epoch), DirEpoch(intent.epoch + 1));
+        let (unit, e, next) = (intent.unit, DirEpoch(intent.epoch), DirEpoch(intent.epoch + 1));
         let mut home = self.dir.home(key).await.map_err(|e| e.to_string())?;
         if (home.dc, home.epoch) == (self.src_dc, e) {
             self.dir.cas_home(key, (self.src_dc, e), (self.src_dc, next)).await.map_err(|err| format!("abort swap: {err}"))?;
             home = self.dir.home(key).await.map_err(|e| e.to_string())?;
         }
-        let (heir, back) = (self.target_now(key, to).await?, DirEpoch(next.0 + 1));
-        let committed = (home.dc, home.epoch) == (self.dst_dc, next);
-        // The target was lost with the move committed to it, and restored as
-        // `heir` from before the import: then the source, which still has the
-        // key, serves it again.
-        let mut moved = committed && self.came(heir, to, unit, e).await? && self.serve(heir, to, unit, next).await?;
-        if committed && !moved {
-            if self.let_go(from, unit, next).await? {
-                // An older import is all there is, if any.
-                moved = self.serve(heir, to, unit, next).await?;
-                if !moved {
-                    self.dir.set_moving(key, false).await.map_err(|e| e.to_string())?;
-                    return Err(self.in_no_group(intent).await);
-                }
-            } else {
-                self.forget_left(key, next).await?;
-                self.dir.cas_home(key, (self.dst_dc, next), (self.src_dc, back)).await.map_err(|err| format!("swap back: {err}"))?;
-                home = self.dir.home(key).await.map_err(|e| e.to_string())?;
-            }
-        }
-        let undone = home.dc == self.src_dc && (home.epoch == next || (heir != to && home.epoch == back));
-        let outcome = if moved {
-            cluster::kept(&self.dst, heir, unit, next.0, self.deadline()).await?;
-            self.arrived(key, e).await?;
-            self.note_left(key, next).await?;
-            self.release(from, unit, next).await?;
-            Outcome::Moved(next)
-        } else if undone {
-            let source = self.src.restored_as(from);
-            let unfreeze = Admin::Unfreeze { group: source, unit, epoch: home.epoch.0 };
-            let lost = cluster::ask(&self.src, &self.src.voters(source), &unfreeze, &[NOT_HELD], self.deadline()).await?.is_some();
-            let older = cluster::drop_import(&self.dst, heir, unit, home.epoch.0, self.deadline()).await?;
-            // What it has may be the last copy if the source has none.
-            if older && !lost {
-                cluster::let_go(&self.dst, heir, unit, self.src_dc, home.epoch.0, self.deadline()).await?;
-            }
-            self.dir.set_moving(key, false).await.map_err(|e| e.to_string())?;
-            if lost {
-                return Err(self.in_no_group(intent).await);
-            }
-            Outcome::Aborted(home.epoch)
+        let swapped_back = (home.dc, home.epoch) == (self.src_dc, swap_back(next)) && self.recorded(unit, e).await?;
+        let outcome = if (home.dc, home.epoch) == (self.dst_dc, next) {
+            self.committed(intent, key).await?
+        } else if (home.dc, home.epoch) == (self.src_dc, next) || swapped_back {
+            self.undone(intent, key, home.epoch).await?
         } else {
             let _ = self.forget(unit, e).await;
             return Err(format!("intent (epoch {}) is stale, directory is DC {} epoch {}; removed", e.0, home.dc.0, home.epoch.0));
         };
         self.forget(unit, e).await?;
         Ok(outcome)
+    }
+
+    /// The directory names the target DC: the move ends there. If the target
+    /// was lost with the move committed to it, and restored from before the
+    /// import, the source, which still has the key, serves it again.
+    async fn committed(&self, intent: &MoveIntent, key: Key) -> Result<Outcome, String> {
+        let (unit, from, to) = (intent.unit, intent.from, intent.to);
+        let (e, next) = (DirEpoch(intent.epoch), DirEpoch(intent.epoch + 1));
+        let heir = self.target_now(key, to).await?;
+        if !(self.came(heir, to, unit, e).await? && self.serve(heir, to, unit, next).await?) {
+            if !self.let_go(from, unit, next).await? {
+                self.forget_left(key, next).await?;
+                let back = swap_back(next);
+                if !self.dir.cas_home(key, (self.dst_dc, next), (self.src_dc, back)).await.map_err(|err| format!("swap back: {err}"))? {
+                    return Err("the directory changed while the move was resolved".into());
+                }
+                return self.undone(intent, key, back).await;
+            }
+            // An older import is all there is, if any.
+            if !self.serve(heir, to, unit, next).await? {
+                self.dir.set_moving(key, false).await.map_err(|e| e.to_string())?;
+                return Err(self.in_no_group(intent).await);
+            }
+        }
+        cluster::kept(&self.dst, heir, unit, next.0, self.deadline()).await?;
+        self.arrived(key, e).await?;
+        self.note_left(key, next).await?;
+        self.release(from, unit, next).await?;
+        Ok(Outcome::Moved(next))
+    }
+
+    /// The directory names the source again, at `epoch`. It serves the key
+    /// before anything of the target DC is asked, which may be cut off or gone.
+    /// Then the target drops what it has.
+    async fn undone(&self, intent: &MoveIntent, key: Key, epoch: DirEpoch) -> Result<Outcome, String> {
+        let (unit, source) = (intent.unit, self.src.restored_as(intent.from));
+        let unfreeze = Admin::Unfreeze { group: source, unit, epoch: epoch.0 };
+        let lost = cluster::ask(&self.src, &self.src.voters(source), &unfreeze, &[NOT_HELD], self.deadline()).await?.is_some();
+        self.dir.set_moving(key, false).await.map_err(|e| e.to_string())?;
+        let heir = self.target_now(key, intent.to).await?;
+        let older = cluster::drop_import(&self.dst, heir, unit, epoch.0, self.deadline()).await?;
+        if lost {
+            // What the target has may be the last copy.
+            return Err(self.in_no_group(intent).await);
+        }
+        if older {
+            cluster::let_go(&self.dst, heir, unit, self.src_dc, epoch.0, self.deadline()).await?;
+        }
+        Ok(Outcome::Aborted(epoch))
+    }
+
+    /// Whether the move from epoch `began` is still recorded. Then no other
+    /// move of the key began since: a mover that comes late finds the directory
+    /// as another one left it.
+    async fn recorded(&self, unit: MoveUnit, began: DirEpoch) -> Result<bool, String> {
+        let name = self.keys.move_key(unit);
+        let record = self.intents.get(&name).await.map_err(|e| e.to_string())?;
+        Ok(record.and_then(|r| self.keys.parse_intent(&name, &r)).is_some_and(|i| i.epoch == began.0))
     }
 
     /// The group of the target DC that has the key now, if the key came: the
@@ -874,6 +900,43 @@ mod tests {
         for etcd in [&m.intents, &m.arrivals] {
             assert_eq!(etcd.get(&m.keys.move_key(U)).await.unwrap(), None);
         }
+    }
+
+    /// The target DC does not answer, its etcd neither: a key whose move was
+    /// undone, before the commit or by the swap back, is served in its own DC all
+    /// the same. The records go once the target DC is back.
+    #[tokio::test]
+    async fn an_undone_move_does_not_keep_the_key_from_its_own_dc() {
+        for (name, at, epoch) in [("cut", 3, 4), ("cut-later", 4, 4), ("cut-back", 5, 5)] {
+            let m = mover(name);
+            crashed(&m, 1, at).await;
+            m.arrivals.set_down(true);
+            assert!(m.recover().await[0].1.is_err());
+            let served = vec![Admin::Unfreeze { group: A, unit: U, epoch }];
+            assert_eq!((m.src.steps(), m.dst.steps()), (served, vec![]), "{name}");
+            assert_eq!(m.dir.home(KEY).await.unwrap(), Home { dc: DcId(1), epoch: DirEpoch(epoch), moving: false });
+            m.arrivals.set_down(false);
+            assert_eq!(recorded(&m).await, [true, true], "{name}");
+            assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(DirEpoch(epoch))))]);
+            assert_eq!(m.dst.steps(), vec![Admin::DropImport { group: B, unit: U, epoch }]);
+            assert_eq!(recorded(&m).await, [false, false], "{name}");
+        }
+    }
+
+    /// A mover that comes late, when the key went to the target DC and came home
+    /// again: the directory looks as after a swap back. That DC may still have
+    /// the key, frozen for the move home: nothing is asked of it.
+    #[tokio::test]
+    async fn a_late_mover_does_not_undo_a_move_home() {
+        let m = mover("round-trip");
+        crashed(&m, 1, 5).await;
+        let late = m.keys.parse_intent(&m.keys.move_key(U), "from=1;to=9;epoch=3;fromdc=1;todc=2;dir=app").expect("intent");
+        let home = "from=9;to=1;epoch=4;fromdc=2;todc=1;dir=app";
+        for etcd in [&m.intents, &m.arrivals] {
+            etcd.put(&m.keys.move_key(U), home).await.unwrap();
+        }
+        assert!(m.resolve(&late).await.unwrap_err().contains("stale"));
+        assert_eq!((m.src.steps(), m.dst.steps(), recorded(&m).await), (vec![], vec![], [true, true]));
     }
 
     /// The source was restored from a copy that had let the key go once: it
