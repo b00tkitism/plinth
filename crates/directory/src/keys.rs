@@ -40,6 +40,7 @@ pub struct EtcdKeys {
     peers: String,
     clients: String,
     helpers: String,
+    leases: String,
     readers: String,
     space: String,
     drains: String,
@@ -70,6 +71,7 @@ impl EtcdKeys {
             peers: under("peers/"),
             clients: under("clients/"),
             helpers: under("helpers/"),
+            leases: under("leases/"),
             readers: under("readers/"),
             space: under("space/"),
             drains: under("drains/"),
@@ -109,6 +111,11 @@ impl EtcdKeys {
     /// Helper admin addresses.
     pub fn helpers_prefix(&self) -> &str {
         &self.helpers
+    }
+
+    /// The etcd lease of each helper's last registration.
+    pub fn leases_prefix(&self) -> &str {
+        &self.leases
     }
 
     /// Read-only engines (`EngineConfig::read_only`).
@@ -666,7 +673,7 @@ mod tests {
         assert_eq!(k.group_key(GroupId(2)), "/engine/groups/2");
         assert_eq!(k.move_key(MoveUnit::VShard(VShardId(3))), "/engine/moves/v3");
         assert_eq!(k.planner_lock(), "/engine/planner");
-        for p in [k.peers_prefix(), k.clients_prefix(), k.helpers_prefix(), k.map_prefix(), k.groups_prefix(), k.moves_prefix(), k.left_prefix()] {
+        for p in [k.peers_prefix(), k.clients_prefix(), k.helpers_prefix(), k.leases_prefix(), k.map_prefix(), k.groups_prefix(), k.moves_prefix(), k.left_prefix()] {
             assert!(p.starts_with("/engine/") && p.ends_with('/'), "{p}");
         }
         assert_eq!(EtcdKeys::default().root(), "/plinth/");

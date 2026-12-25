@@ -479,6 +479,15 @@ given all its vshards away is due too: it may still have to deliver what they
 sent, and until it says that it has (`Drained`), their new groups hold back what
 they send since. Only one with no vshard and nothing in S3 is left alone.
 
+The wait is one without a break, also where nobody looked. A helper registers
+under a new etcd lease each time, and writes which one it is beside its entry in
+the same transaction (`leases/<node>`); that record stays when the lease ends.
+With another lease than at the last look the voter was back since, and the wait
+starts over. While etcd is away, or older than the groups that run ("An older
+etcd"), a server that is up cannot say so: the time from the planner's last look
+before that to its first one after it does not count. A round that restores many
+groups may take long, so each is looked at again when its turn comes.
+
 Servers that are gone together are in their boot after a power cut, or cut
 off, with all their data. So while more than max(1, a tenth) of the servers
 that hold 1-voter groups are gone at once, no group is due by itself; the
@@ -518,8 +527,9 @@ count in the planner):
    elsewhere. With no snapshot in
    S3 the restore stops here and G is untouched.
 3. **Fence.** G's etcd record loses its members and names G2, unless the
-   old voter's helper is registered again (one etcd transaction), and G2's
-   gets its engine as voter. Engines stop routing deliveries to G. If G's
+   old voter's helper is registered again or was since G was found due (one etcd
+   transaction, which compares its lease too), and G2's gets its engine as
+   voter. Engines stop routing deliveries to G. If G's
    old voter returns, its helper sends `DropGroup` for G before anything
    else, and an engine serves no request before its helper's first map,
    which the helper sends only once its view is loaded from etcd (the view
@@ -680,7 +690,8 @@ reach etcd, a fenced or restarted 1-voter engine therefore serves nothing.
 
 The bound: the registration lease lives at least until its last renewal
 began (time c), so the detector
-sees it missing from c at the earliest and restores from c + R. The last
+sees it missing from c at the earliest and restores from c + R (a helper that
+registered since has another lease, and its own c). The last
 keep-alive left before c + R/4, so the engine is fenced by c + 3R/4 plus a
 tick. R/4 is left for clock drift between the machines, the keep-alive
 period and local delays. A keep-alive may also wait in the socket while

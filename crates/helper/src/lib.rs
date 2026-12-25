@@ -127,7 +127,7 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
     let etcd = EtcdCoord::connect(&cfg.dc_etcd).await.map_err(|e| e.to_string())?;
     let (began, lease) = enroll(&etcd, &keys, &cfg).await?;
     let (renewed_tx, renewed) = watch::channel(Some(began));
-    tokio::spawn(keep_registered(etcd.clone(), node_key(keys.helpers_prefix(), cfg.node), cfg.admin_addr.clone(), lease, renewed_tx));
+    tokio::spawn(keep_registered(etcd.clone(), Registration::of(&keys, &cfg), lease, renewed_tx));
     // This DC's view only: no other DC is watched (docs/SCALE.md).
     let own = plinth_directory::spawn_etcd_view(cfg.dc_etcd.clone(), keys.clone(), Duration::from_secs(1));
     let discovery = match &cfg.discovery {
@@ -238,10 +238,29 @@ async fn enroll<K: Coord>(etcd: &K, keys: &EtcdKeys, cfg: &HelperConfig) -> Resu
     }
 }
 
+/// A helper's entry in its DC's etcd. It is leased: it goes away within
+/// `HELPER_LEASE_SECS` of the helper dying. Which lease it was stays there: a
+/// planner that waits for this helper sees that it was back meanwhile.
+struct Registration {
+    key: String,
+    addr: String,
+    lease_key: String,
+}
+
+impl Registration {
+    fn of(keys: &EtcdKeys, cfg: &HelperConfig) -> Self {
+        Self { key: node_key(keys.helpers_prefix(), cfg.node), addr: cfg.admin_addr.clone(), lease_key: node_key(keys.leases_prefix(), cfg.node) }
+    }
+
+    /// Write the entry under a new lease, which is returned.
+    async fn write<K: Coord>(&self, etcd: &K) -> Result<i64, coord::CoordError> {
+        etcd.put_leased(&self.key, &self.addr, &self.lease_key, HELPER_LEASE_SECS).await
+    }
+}
+
 /// Register the engine's and helper's addresses in the DC's etcd, and how long
 /// the engine may serve without this helper, before it hears of that. The
-/// helper's entry is leased: it goes away within
-/// `HELPER_LEASE_SECS` of this helper dying, so placement stops counting
+/// helper's entry goes with it ([`Registration`]), so placement stops counting
 /// the node. The engine's entries stay (the engine outlives a helper
 /// restart). Returns the lease.
 async fn register<K: Coord>(etcd: &K, keys: &EtcdKeys, cfg: &HelperConfig) -> Result<i64, coord::CoordError> {
@@ -254,18 +273,18 @@ async fn register<K: Coord>(etcd: &K, keys: &EtcdKeys, cfg: &HelperConfig) -> Re
     } else {
         etcd.delete(&reader).await?;
     }
-    etcd.put_leased(&node_key(keys.helpers_prefix(), cfg.node), &cfg.admin_addr, HELPER_LEASE_SECS).await
+    Registration::of(keys, cfg).write(etcd).await
 }
 
-/// Keep the helper's entry `key` registered: renew its lease three times
+/// Keep the helper registered: renew its lease three times
 /// per lease life, forever. `renewed` gets the start of each renewal that
 /// succeeded (the lease lives at least until then: `link::Fence`).
-async fn keep_registered<K: Coord>(etcd: K, key: String, value: String, lease: i64, renewed: watch::Sender<Option<tokio::time::Instant>>) {
+async fn keep_registered<K: Coord>(etcd: K, entry: Registration, lease: i64, renewed: watch::Sender<Option<tokio::time::Instant>>) {
     let mut lease = Some(lease);
     loop {
         tokio::time::sleep(Duration::from_secs(HELPER_LEASE_SECS.unsigned_abs() / 3)).await;
         let began = tokio::time::Instant::now();
-        let (next, ok) = renew(&etcd, &key, &value, lease).await;
+        let (next, ok) = renew(&etcd, &entry, lease).await;
         lease = next;
         if ok {
             renewed.send_replace(Some(began));
@@ -277,7 +296,7 @@ async fn keep_registered<K: Coord>(etcd: K, key: String, value: String, lease: i
 /// (`None`: register again next time) and whether the lease is known to
 /// live. A lease that expired anyway (etcd unreachable too long) is granted
 /// again with the entry written again.
-async fn renew<K: Coord>(etcd: &K, key: &str, value: &str, lease: Option<i64>) -> (Option<i64>, bool) {
+async fn renew<K: Coord>(etcd: &K, entry: &Registration, lease: Option<i64>) -> (Option<i64>, bool) {
     if let Some(id) = lease {
         match etcd.keep_alive(id).await {
             Ok(true) => return (Some(id), true),
@@ -289,7 +308,7 @@ async fn renew<K: Coord>(etcd: &K, key: &str, value: &str, lease: Option<i64>) -
             }
         }
     }
-    match etcd.put_leased(key, value, HELPER_LEASE_SECS).await {
+    match entry.write(etcd).await {
         Ok(id) => (Some(id), true),
         Err(e) => {
             eprintln!("plinth-helper: registering: {e}");
@@ -1002,13 +1021,15 @@ mod tests {
             vec![
                 ("/plinth/clients/281474976710660".to_string(), "c:1".to_string()),
                 ("/plinth/helpers/281474976710660".to_string(), "a:1".to_string()),
+                ("/plinth/leases/281474976710660".to_string(), "1".to_string()),
                 ("/plinth/peers/281474976710660".to_string(), "127.0.0.1:2".to_string()),
             ]
         );
-        // Only the helper's entry is leased; it goes with its lease.
+        // Only the helper's entry is leased; it goes with its lease, whose id
+        // stays.
         c.expire_leases();
         let left: Vec<String> = c.get_prefix("/plinth/").await.unwrap().into_iter().map(|(k, _)| k).collect();
-        assert_eq!(left, vec!["/plinth/clients/281474976710660".to_string(), "/plinth/peers/281474976710660".to_string()]);
+        assert_eq!(left, ["clients", "leases", "peers"].map(|k| format!("/plinth/{k}/281474976710660")));
         c.set_down(true);
         assert!(register(&c, &EtcdKeys::default(), &cfg).await.is_err());
     }
@@ -1026,24 +1047,25 @@ mod tests {
     #[tokio::test]
     async fn a_lost_registration_is_written_again() {
         let c = MemCoord::new();
-        let key = "/plinth/helpers/4";
-        let (lease, ok) = renew(&c, key, "a:1", None).await;
+        let entry = Registration { key: "/plinth/helpers/4".into(), addr: "a:1".into(), lease_key: "/plinth/leases/4".into() };
+        let (lease, ok) = renew(&c, &entry, None).await;
         let lease = lease.expect("registered");
         assert!(ok);
-        assert_eq!(renew(&c, key, "a:1", Some(lease)).await, (Some(lease), true), "renewed");
+        assert_eq!(renew(&c, &entry, Some(lease)).await, (Some(lease), true), "renewed");
         // Unreachable: the same lease is tried again later, not known alive
         // (no keep-alive to the engine counts on it).
         c.set_down(true);
-        assert_eq!(renew(&c, key, "a:1", Some(lease)).await, (Some(lease), false));
-        assert_eq!(renew(&c, key, "a:1", None).await, (None, false));
+        assert_eq!(renew(&c, &entry, Some(lease)).await, (Some(lease), false));
+        assert_eq!(renew(&c, &entry, None).await, (None, false));
         c.set_down(false);
         // Expired meanwhile: the entry is gone and is written again.
         c.expire_leases();
-        assert_eq!(c.get(key).await.unwrap(), None);
-        let (again, ok) = renew(&c, key, "a:1", Some(lease)).await;
+        assert_eq!(c.get(&entry.key).await.unwrap(), None);
+        let (again, ok) = renew(&c, &entry, Some(lease)).await;
         let again = again.expect("registered again");
         assert!(ok);
         assert_ne!(again, lease);
-        assert_eq!(c.get(key).await.unwrap().as_deref(), Some("a:1"));
+        assert_eq!(c.get(&entry.key).await.unwrap().as_deref(), Some("a:1"));
+        assert_eq!(c.get(&entry.lease_key).await.unwrap(), Some(again.to_string()), "it was away");
     }
 }

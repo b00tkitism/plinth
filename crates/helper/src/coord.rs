@@ -33,10 +33,11 @@ pub trait Coord: Send + Sync + 'static {
     fn put(&self, key: &str, value: &str) -> impl Future<Output = Result<(), CoordError>> + Send;
     /// Set `key` to `new` only if it is `expected` now (`None` = absent).
     fn cas(&self, key: &str, expected: Option<&str>, new: &str) -> impl Future<Output = Result<bool, CoordError>> + Send {
-        self.cas_unless(key, expected, new, &[])
+        self.cas_if(key, expected, new, &[])
     }
-    /// `cas`, refused too while one of the keys `unless` exists.
-    fn cas_unless(&self, key: &str, expected: Option<&str>, new: &str, unless: &[String]) -> impl Future<Output = Result<bool, CoordError>> + Send;
+    /// `cas`, refused too unless each of the keys `also` has the value beside it
+    /// (`None`: is absent).
+    fn cas_if(&self, key: &str, expected: Option<&str>, new: &str, also: &[(String, Option<String>)]) -> impl Future<Output = Result<bool, CoordError>> + Send;
     /// Create every key of `entries` in one transaction, only if none of
     /// them exists now; false (nothing written) otherwise. The caller keeps
     /// a call within etcd's ops-per-transaction limit.
@@ -47,8 +48,9 @@ pub trait Coord: Send + Sync + 'static {
     /// changed or is gone.
     fn delete_if(&self, key: &str, expected: &str) -> impl Future<Output = Result<bool, CoordError>> + Send;
     /// Set `key` under a new lease of `ttl_secs`: etcd removes the key once
-    /// the lease is not kept alive. Returns the lease.
-    fn put_leased(&self, key: &str, value: &str, ttl_secs: i64) -> impl Future<Output = Result<i64, CoordError>> + Send;
+    /// the lease is not kept alive. The lease, which no other call gets, is
+    /// written at `lease_key` with it, and stays there. Returns the lease.
+    fn put_leased(&self, key: &str, value: &str, lease_key: &str, ttl_secs: i64) -> impl Future<Output = Result<i64, CoordError>> + Send;
     /// Renew a lease; false if it expired (its keys are gone).
     fn keep_alive(&self, lease: i64) -> impl Future<Output = Result<bool, CoordError>> + Send;
 }
@@ -64,8 +66,8 @@ impl<T: Coord> Coord for std::sync::Arc<T> {
     fn put(&self, key: &str, value: &str) -> impl Future<Output = Result<(), CoordError>> + Send {
         (**self).put(key, value)
     }
-    fn cas_unless(&self, key: &str, expected: Option<&str>, new: &str, unless: &[String]) -> impl Future<Output = Result<bool, CoordError>> + Send {
-        (**self).cas_unless(key, expected, new, unless)
+    fn cas_if(&self, key: &str, expected: Option<&str>, new: &str, also: &[(String, Option<String>)]) -> impl Future<Output = Result<bool, CoordError>> + Send {
+        (**self).cas_if(key, expected, new, also)
     }
     fn create_all(&self, entries: &[(String, String)]) -> impl Future<Output = Result<bool, CoordError>> + Send {
         (**self).create_all(entries)
@@ -76,8 +78,8 @@ impl<T: Coord> Coord for std::sync::Arc<T> {
     fn delete_if(&self, key: &str, expected: &str) -> impl Future<Output = Result<bool, CoordError>> + Send {
         (**self).delete_if(key, expected)
     }
-    fn put_leased(&self, key: &str, value: &str, ttl_secs: i64) -> impl Future<Output = Result<i64, CoordError>> + Send {
-        (**self).put_leased(key, value, ttl_secs)
+    fn put_leased(&self, key: &str, value: &str, lease_key: &str, ttl_secs: i64) -> impl Future<Output = Result<i64, CoordError>> + Send {
+        (**self).put_leased(key, value, lease_key, ttl_secs)
     }
     fn keep_alive(&self, lease: i64) -> impl Future<Output = Result<bool, CoordError>> + Send {
         (**self).keep_alive(lease)
@@ -116,15 +118,15 @@ impl Coord for EtcdCoord {
         Ok(())
     }
 
-    async fn cas_unless(&self, key: &str, expected: Option<&str>, new: &str, unless: &[String]) -> Result<bool, CoordError> {
+    async fn cas_if(&self, key: &str, expected: Option<&str>, new: &str, also: &[(String, Option<String>)]) -> Result<bool, CoordError> {
         use etcd_client::{Compare, CompareOp, Txn, TxnOp};
-        // A key that never existed (or was deleted) has create revision 0.
-        let absent = |key: &str| Compare::create_revision(key, CompareOp::Equal, 0);
-        let mut compare = vec![match expected {
-            None => absent(key),
+        let is = |key: &str, value: Option<&str>| match value {
+            // A key that never existed (or was deleted) has create revision 0.
+            None => Compare::create_revision(key, CompareOp::Equal, 0),
             Some(v) => Compare::value(key, CompareOp::Equal, v),
-        }];
-        compare.extend(unless.iter().map(|k| absent(k)));
+        };
+        let mut compare = vec![is(key, expected)];
+        compare.extend(also.iter().map(|(k, v)| is(k, v.as_deref())));
         let txn = Txn::new().when(compare).and_then(vec![TxnOp::put(key, new, None)]);
         let mut kv = self.client.kv_client();
         Ok(kv.txn(txn).await?.succeeded())
@@ -152,10 +154,12 @@ impl Coord for EtcdCoord {
         Ok(kv.txn(txn).await?.succeeded())
     }
 
-    async fn put_leased(&self, key: &str, value: &str, ttl_secs: i64) -> Result<i64, CoordError> {
+    async fn put_leased(&self, key: &str, value: &str, lease_key: &str, ttl_secs: i64) -> Result<i64, CoordError> {
+        use etcd_client::{PutOptions, Txn, TxnOp};
         let mut client = self.client.clone();
         let lease = client.lease_grant(ttl_secs, None).await?.id();
-        client.put(key, value, Some(etcd_client::PutOptions::new().with_lease(lease))).await?;
+        let leased = TxnOp::put(key, value, Some(PutOptions::new().with_lease(lease)));
+        client.txn(Txn::new().and_then(vec![leased, TxnOp::put(lease_key, lease.to_string(), None)])).await?;
         Ok(lease)
     }
 
@@ -307,10 +311,11 @@ impl Coord for MemCoord {
         Ok(())
     }
 
-    async fn cas_unless(&self, key: &str, expected: Option<&str>, new: &str, unless: &[String]) -> Result<bool, CoordError> {
+    async fn cas_if(&self, key: &str, expected: Option<&str>, new: &str, also: &[(String, Option<String>)]) -> Result<bool, CoordError> {
         let mut g = self.check()?;
         Self::injected(&mut g)?;
-        if g.kv.get(key).map(Vec::as_slice) != expected.map(str::as_bytes) || unless.iter().any(|u| g.kv.contains_key(u)) {
+        let is = |key: &str, value: Option<&str>| g.kv.get(key).map(Vec::as_slice) == value.map(str::as_bytes);
+        if !is(key, expected) || !also.iter().all(|(k, v)| is(k, v.as_deref())) {
             return Ok(false);
         }
         g.set(key, new.as_bytes().to_vec());
@@ -345,11 +350,12 @@ impl Coord for MemCoord {
         Ok(true)
     }
 
-    async fn put_leased(&self, key: &str, value: &str, _ttl_secs: i64) -> Result<i64, CoordError> {
+    async fn put_leased(&self, key: &str, value: &str, lease_key: &str, _ttl_secs: i64) -> Result<i64, CoordError> {
         let mut g = self.check()?;
         g.last_lease += 1;
         let lease = g.last_lease;
         g.set(key, value.as_bytes().to_vec());
+        g.set(lease_key, lease.to_string().into_bytes());
         g.leases.insert(lease, vec![key.to_string()]);
         Ok(lease)
     }
@@ -379,15 +385,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mem_cas_unless_semantics() {
+    async fn mem_cas_if_semantics() {
         let c = MemCoord::new();
         c.put("k", "a").await.unwrap();
         c.put("u", "here").await.unwrap();
-        assert!(!c.cas_unless("k", Some("a"), "b", &["t".into(), "u".into()]).await.unwrap(), "`u` exists");
+        c.put("v", "1").await.unwrap();
+        let also = [("t".into(), None), ("u".into(), None), ("v".into(), Some("2".into()))];
+        assert!(!c.cas_if("k", Some("a"), "b", &also).await.unwrap(), "`u` exists");
         c.delete("u").await.unwrap();
-        assert!(!c.cas_unless("k", Some("x"), "b", &["t".into(), "u".into()]).await.unwrap(), "another value");
-        assert!(c.cas_unless("k", Some("a"), "b", &["t".into(), "u".into()]).await.unwrap());
+        assert!(!c.cas_if("k", Some("a"), "b", &also).await.unwrap(), "`v` is another");
+        c.put("v", "2").await.unwrap();
+        assert!(!c.cas_if("k", Some("x"), "b", &also).await.unwrap(), "another value");
+        assert!(c.cas_if("k", Some("a"), "b", &also).await.unwrap());
         assert_eq!(c.get("k").await.unwrap().as_deref(), Some("b"));
+        c.delete("v").await.unwrap();
+        assert!(!c.cas_if("k", Some("b"), "c", &also).await.unwrap(), "`v` is gone");
+    }
+
+    /// A key goes with its lease; which lease it was stays known.
+    #[tokio::test]
+    async fn mem_leased_semantics() {
+        let c = MemCoord::new();
+        let first = c.put_leased("k", "a", "l", 10).await.unwrap();
+        assert_eq!((c.get("k").await.unwrap().as_deref(), c.get("l").await.unwrap()), (Some("a"), Some(first.to_string())));
+        c.expire_leases();
+        assert_eq!((c.get("k").await.unwrap(), c.get("l").await.unwrap()), (None, Some(first.to_string())));
+        let second = c.put_leased("k", "a", "l", 10).await.unwrap();
+        assert_ne!(second, first);
+        assert_eq!(c.get("l").await.unwrap(), Some(second.to_string()));
     }
 
     #[tokio::test]

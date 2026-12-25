@@ -343,6 +343,8 @@ pub(crate) mod fake {
         pub says: Vec<(Admin, String)>,
         /// Engines without a helper: every step on one fails.
         pub gone: Vec<NodeId>,
+        /// What else happens while a base is stored.
+        pub meanwhile: Option<Box<dyn Fn() + Send + Sync>>,
     }
 
     impl FakeCluster {
@@ -381,6 +383,9 @@ pub(crate) mod fake {
             let index = *self.snapshots.get(&from).ok_or_else(|| format!("group {} {}", from.0, crate::restore::NO_SNAPSHOT))?;
             lock(&self.replaced).extend(replaces);
             lock(&self.bases).push((node, from, to));
+            if let Some(happens) = &self.meanwhile {
+                happens();
+            }
             Ok((index, 4))
         }
 

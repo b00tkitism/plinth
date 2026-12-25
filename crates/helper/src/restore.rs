@@ -14,7 +14,8 @@
 //! **Detector.** A group with one voter is due once that voter's helper has
 //! been missing from etcd (its registration lease ran out) for the
 //! `restore_after_ms` it recorded (`fence`), without a break, whether it owns
-//! vshards or not. Not while many servers are gone at once: those come back
+//! vshards or not. A break that nobody saw is known by the lease of its last
+//! registration. Not while many servers are gone at once: those come back
 //! (`Detector::due`). The decision is a pure function of the etcd view and a
 //! clock.
 //!
@@ -29,7 +30,8 @@
 //!    whose home left the DC (`left/`): S may be from before G let one go. With no snapshot the
 //!    restore stops here, and G is untouched.
 //! 3. Fence the old member: G's record loses its members and names G2,
-//!    and G2's record gets its engine as voter. An old voter's helper, if
+//!    unless the voter's helper registered since G was found due, and G2's
+//!    record gets its engine as voter. An old voter's helper, if
 //!    it returns, drops G before its engine gets a map (`link`), and passes
 //!    on no upload of G. A record not fenced yet whose voter is due again
 //!    is renewed, or replaced by a new claim if it has a base (see
@@ -67,58 +69,91 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::time::Instant;
 
-/// When each 1-voter group's voter was first seen missing.
+/// A 1-voter group whose voter's helper is missing.
+#[derive(Debug)]
+struct Missing {
+    voter: NodeId,
+    /// The lease of the last registration of that helper.
+    lease: Option<String>,
+    /// Since when, by `Detector::looked_ms`.
+    since: u64,
+}
+
+/// Which 1-voter groups lost their voter, and since when.
 #[derive(Debug, Default)]
 pub struct Detector {
-    missing_since: BTreeMap<GroupId, (NodeId, u64)>,
+    missing: BTreeMap<GroupId, Missing>,
     /// Those that own no vshard and never stored anything (`nothing_stored`).
     empty: BTreeSet<GroupId>,
-    /// When too many servers were last gone at once (`too_many_gone`).
-    many_at: Option<u64>,
+    /// Since when, by `looked_ms`, no more servers are gone than break at once
+    /// (`too_many_gone`).
+    few_since: Option<u64>,
     /// So many are, and a group waits longer than its time for that.
     held_back: Option<usize>,
     /// Engines that are gone and may serve their groups for ever.
     unfenced: BTreeSet<NodeId>,
+    /// The time that passed between looks ([`Self::due`]).
+    looked_ms: u64,
+    /// When the last one was, if the time since then counts.
+    last_look: Option<u64>,
+    /// There was one in this round.
+    looked: bool,
 }
 
 impl Detector {
+    /// A round begins. If the last one ended before its look, etcd was away or
+    /// put back from an older copy: a server that was up could not say so. Then
+    /// the time from the look before to the next one does not count.
+    pub fn round_begins(&mut self) {
+        if !std::mem::take(&mut self.looked) {
+            self.last_look = None;
+        }
+    }
+
+    /// The time that counts, at a look at `now_ms`.
+    fn look(&mut self, now_ms: u64) -> u64 {
+        self.looked = true;
+        let last = self.last_look.replace(now_ms).unwrap_or(now_ms);
+        self.looked_ms += now_ms.saturating_sub(last);
+        self.looked_ms
+    }
+
     /// The 1-voter groups of `view` whose voter's helper has been missing at
     /// `now_ms` for as long as it had recorded (`ClusterView::fenced_after`),
     /// with that voter: its engine serves none of them any more. Without a
     /// record it may for ever: no group of it is due, and after `after_ms` the
-    /// operator is told (`alarms`). A voter seen again, a group that changed
-    /// voter or left the view, starts over. A group
-    /// that owns no vshard is due too: what those it had sent may still wait
-    /// in its queues, and until that is delivered their new groups hold back
-    /// all they send since (`Drained`).
+    /// operator is told (`alarms`). A voter that was back, seen here or not
+    /// (`ClusterView::leases`), a group that changed voter or left the view,
+    /// starts over. A group that owns no vshard is due too: what those it had
+    /// sent may still wait in its queues, and until that is delivered their new
+    /// groups hold back all they send since (`Drained`).
     ///
     /// Servers that are gone together are in their boot after a power cut, or
     /// cut off: they have all their data, which a restore would give up. While
     /// more are gone than break at once no group is due, but those of an engine
-    /// an operator drains: it will not come back. After that the wait starts
-    /// over: the last servers of a power cut need no longer than the others.
+    /// an operator drains: it will not come back. Once few are gone again the
+    /// wait starts over: the last servers of a power cut may need as long as any.
     pub fn due(&mut self, view: &ClusterView, now_ms: u64, after_ms: u64) -> Vec<(GroupId, NodeId)> {
+        let now = self.look(now_ms);
         let lone_missing: BTreeMap<GroupId, NodeId> = lone_voters(view).filter(|(_, v)| !view.helpers.contains_key(v)).collect();
         let many = too_many_gone(view);
-        if many.is_some() {
-            self.many_at = Some(now_ms);
-        }
+        self.few_since = many.is_none().then(|| self.few_since.unwrap_or(now));
         self.held_back = None;
         self.unfenced.clear();
-        self.missing_since.retain(|g, (v, _)| lone_missing.get(g) == Some(v));
+        self.missing.retain(|g, m| lone_missing.get(g) == Some(&m.voter) && view.leases.get(&m.voter) == m.lease.as_ref());
         self.empty.retain(|g| lone_missing.contains_key(g) && !owns_any(view, *g));
         let mut due = Vec::new();
         for (g, v) in lone_missing {
-            let (_, since) = *self.missing_since.entry(g).or_insert((v, now_ms));
+            let since = self.missing.entry(g).or_insert_with(|| Missing { voter: v, lease: view.leases.get(&v).cloned(), since: now }).since;
             let fenced_after = view.fenced_after(v);
-            if now_ms.saturating_sub(since) < fenced_after.unwrap_or(after_ms) || self.empty.contains(&g) {
+            if now - since < fenced_after.unwrap_or(after_ms) || self.empty.contains(&g) {
                 continue;
             }
             let Some(after) = fenced_after else {
                 self.unfenced.insert(v);
                 continue;
             };
-            let few_for_long = self.many_at.is_none_or(|at| now_ms.saturating_sub(at) >= after);
+            let few_for_long = self.few_since.is_some_and(|since| now - since >= after);
             match few_for_long || view.drained(v) {
                 true => due.push((g, v)),
                 false => self.held_back = many,
@@ -244,16 +279,19 @@ pub async fn restore<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterVi
         release(mover, g).await?;
     }
     // The decision: from here on the old members are dropped wherever they
-    // return, and the new group's engine stays. Not while a gone voter's
-    // helper is registered: it came back since the group was due, and its
-    // engine serves the group (`link::Fence`).
+    // return, and the new group's engine stays. Not if a gone voter's helper
+    // registered since `view`, though it may be gone again: its engine served
+    // the group (`link::Fence`).
     let gone = GroupMembers { voters: vec![], learners: vec![], restored: Some(rec.to) };
     if !fenced(view, from, &rec) {
         if let Some(node) = lost.on {
             check_rescue(mover, view, from, lost, node).await?;
         }
-        let helpers: Vec<String> = rec.gone.iter().map(|v| node_key(mover.keys.helpers_prefix(), *v)).collect();
-        cas_group(mover, from, |m| m.is_some_and(|m| lost.is_of(m)), &gone, |m| *m == gone, &helpers).await?;
+        let away = |v: &NodeId| {
+            [(node_key(mover.keys.helpers_prefix(), *v), None), (node_key(mover.keys.leases_prefix(), *v), view.leases.get(v).cloned())]
+        };
+        let all_away: Vec<_> = rec.gone.iter().flat_map(away).collect();
+        cas_group(mover, from, |m| m.is_some_and(|m| lost.is_of(m)), &gone, |m| *m == gone, &all_away).await?;
     }
     let new = GroupMembers { voters: vec![rec.node], learners: vec![], restored: None };
     cas_group(mover, rec.to, |m| m == Some(&RESERVED), &new, |m| m.voters.contains(&rec.node), &[]).await?;
@@ -420,8 +458,8 @@ async fn put_record<C: Cluster, K: Coord>(mover: &Mover<C, K>, from: GroupId, re
     mover.map.put(&mover.keys.restore_key(from), &restore_value(rec)).await.map_err(|e| e.to_string())
 }
 
-/// Set group `g`'s record to `new` if `before` accepts it now, and not
-/// while one of the keys `unless` exists; done if it already is what `done`
+/// Set group `g`'s record to `new` if `before` accepts it now, and the keys
+/// `also` are as they say (`Coord::cas_if`); done if it already is what `done`
 /// accepts. Anything else is someone else's change.
 async fn cas_group<C: Cluster, K: Coord>(
     mover: &Mover<C, K>,
@@ -429,7 +467,7 @@ async fn cas_group<C: Cluster, K: Coord>(
     before: impl Fn(Option<&GroupMembers>) -> bool,
     new: &GroupMembers,
     done: impl Fn(&GroupMembers) -> bool,
-    unless: &[String],
+    also: &[(String, Option<String>)],
 ) -> Result<(), String> {
     let key = mover.keys.group_key(g);
     let text = mover.map.get(&key).await.map_err(|e| e.to_string())?;
@@ -437,7 +475,7 @@ async fn cas_group<C: Cluster, K: Coord>(
     if now.as_ref().is_some_and(&done) {
         return Ok(());
     }
-    if !before(now.as_ref()) || !mover.map.cas_unless(&key, text.as_deref(), &group_value(new), unless).await.map_err(|e| e.to_string())? {
+    if !before(now.as_ref()) || !mover.map.cas_if(&key, text.as_deref(), &group_value(new), also).await.map_err(|e| e.to_string())? {
         return Err(format!("group {} changed during its restore, or a voter of it is back: {:?}", g.0, now));
     }
     Ok(())
@@ -859,7 +897,25 @@ mod tests {
         assert!(d.due(&view(&[(1, &[4])], &[]), 20, 10).is_empty());
         assert_eq!(d.due(&view(&[(1, &[4])], &[]), 30, 10), vec![(dc1(1), NodeId(4))]);
         assert!(d.due(&view(&[(1, &[4])], &[4]), 40, 10).is_empty());
-        assert!(d.missing_since.is_empty(), "forgotten once not missing");
+        assert!(d.missing.is_empty(), "forgotten once not missing");
+    }
+
+    /// The voter's server was back and is gone again, and no look saw it: its
+    /// helper had another lease. The group may have taken writes meanwhile.
+    #[test]
+    fn a_return_that_no_look_saw_starts_the_wait_over() {
+        let gone = |lease: Option<&str>| {
+            let mut v = view(&[(1, &[1])], &[]);
+            v.leases = lease.map(|l| (NodeId(1), l.to_string())).into_iter().collect();
+            v
+        };
+        for before in [None, Some("7")] {
+            let mut d = Detector::default();
+            assert!(d.due(&gone(before), 0, 10).is_empty());
+            assert!(d.due(&gone(Some("8")), 10, 10).is_empty(), "it was back after {before:?}");
+            assert!(d.due(&gone(Some("8")), 19, 10).is_empty());
+            assert_eq!(d.due(&gone(Some("8")), 20, 10), vec![(dc1(1), NodeId(1))]);
+        }
     }
 
     /// A group that gave all its vshards away may still have to deliver what
@@ -933,6 +989,12 @@ mod tests {
 
     async fn members(m: &Mover<FakeCluster, MemCoord>, g: GroupId) -> Option<GroupMembers> {
         m.map.get(&m.keys.group_key(g)).await.unwrap().and_then(|t| parse_group_value(&t))
+    }
+
+    /// The helper of `node` registers, with the lease that is returned.
+    async fn back(m: &Mover<FakeCluster, MemCoord>, node: u64) -> String {
+        let key = |prefix: &str| node_key(prefix, NodeId(node));
+        m.map.put_leased(&key(m.keys.helpers_prefix()), "h:1", &key(m.keys.leases_prefix()), 10).await.unwrap().to_string()
     }
 
     /// A 1-voter group's voter is gone.
@@ -1138,22 +1200,26 @@ mod tests {
     /// groups): its engine serves the group, which stays its own.
     #[tokio::test]
     async fn a_voter_back_before_the_fence_keeps_its_group() {
-        let (m, v) = cluster().await;
-        m.map.put_leased(&node_key(m.keys.helpers_prefix(), NodeId(1)), "server1:2", 10).await.unwrap();
-        let e = restore(&m, &v, G1, &gone(1), 99).await.unwrap_err();
-        assert!(e.contains("a voter of it is back"), "{e}");
-        assert_eq!(members(&m, G1).await, Some(GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None }));
-        assert_eq!(map_of(&m, 1).await, (G1, MapEpoch(1)));
-        assert!(m.cluster.steps().is_empty());
-        // Past the fence the restore goes on, whoever is back.
-        m.map.expire_leases();
-        let start = Admin::RestoreGroup { group: GroupId(G3.0 + 1), from: G1, index: LogIndex(40), term: 4 };
+        let (m, mut v) = cluster().await;
+        let lease = back(&m, 1).await;
+        for again in ["it is there", "it is gone again"] {
+            let e = restore(&m, &v, G1, &gone(1), 99).await.unwrap_err();
+            assert!(e.contains("a voter of it is back"), "{e}");
+            assert_eq!(members(&m, G1).await, Some(GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None }), "{again}");
+            assert_eq!(map_of(&m, 1).await, (G1, MapEpoch(1)));
+            assert!(m.cluster.steps().is_empty());
+            m.map.expire_leases();
+        }
+        // Due after that, and past the fence, the restore goes on, whoever is
+        // back.
+        v.leases.insert(NodeId(1), lease);
+        let start = Admin::RestoreGroup { group: G3, from: G1, index: LogIndex(40), term: 4 };
         lock(&m.cluster.refuse).push(start);
         assert!(restore(&m, &v, G1, &gone(1), 100).await.is_err());
         let to = members(&m, G1).await.and_then(|g| g.restored).expect("fenced");
         lock(&m.cluster.refuse).clear();
         lock(&m.cluster.leader).insert(to, NodeId(3));
-        m.map.put_leased(&node_key(m.keys.helpers_prefix(), NodeId(1)), "server1:2", 10).await.unwrap();
+        back(&m, 1).await;
         assert!(restore(&m, &v, G1, &gone(1), 101).await.unwrap().starts_with("ALARM"));
         assert_eq!(map_of(&m, 1).await.0, to);
     }
@@ -1235,15 +1301,16 @@ mod tests {
     /// last copy hears a leader: the group stays as it is.
     #[tokio::test]
     async fn a_rescue_stops_at_its_fence_if_the_group_works_again() {
-        let (m, v) = lost_two().await;
+        let (m, mut v) = lost_two().await;
         let lost = Lost::asked(&v, G1, NodeId(3));
-        m.map.put_leased(&node_key(m.keys.helpers_prefix(), NodeId(2)), "h2:1", 10).await.unwrap();
+        let lease = back(&m, 2).await;
         let e = restore(&m, &v, G1, &lost, 99).await.unwrap_err();
         assert!(e.contains("a voter of it is back"), "{e}");
         assert_eq!(members(&m, G1).await.map(|g| g.voters.len()), Some(3));
         assert!(m.cluster.steps().is_empty() && map_of(&m, 1).await == (G1, MapEpoch(1)));
         // Gone again: a new claim, from the newest snapshot then.
         m.map.expire_leases();
+        v.leases.insert(NodeId(2), lease);
         lock(&m.cluster.leader).insert(dc1(4), NodeId(3));
         assert!(restore(&m, &v, G1, &lost, 100).await.is_ok());
         assert_eq!(lock(&m.cluster.replaced).clone(), vec![G3]);
@@ -1509,10 +1576,83 @@ mod tests {
         assert_eq!(alarms(&d.round(100_020).await.unwrap()).len(), 0, "said once a minute");
         only_missing(&tx, &[5]);
         d.round(100_025).await.unwrap();
+        d.round(100_034).await.unwrap();
         assert!(restored_groups(&d).await.is_empty(), "missing alone for a moment");
-        d.round(100_030).await.unwrap();
+        d.round(100_035).await.unwrap();
         assert_eq!(restored_groups(&d).await, [dc1(5)]);
         assert_eq!(members(&d.mover, dc1(4)).await.unwrap().voters, [NodeId(4)], "a server that came back serves again");
+    }
+
+    /// Etcd is away, or was put back from an older copy: whoever is up cannot say
+    /// so, and the planner does not look. What it saw before does not grow old
+    /// meanwhile: neither a voter that is missing, nor that many were.
+    #[tokio::test]
+    async fn a_time_without_a_look_does_not_count() {
+        for (away, before) in [(true, vec![5]), (false, vec![5]), (true, vec![2, 3, 4, 5])] {
+            let (mut d, tx) = five_servers(1).await;
+            only_missing(&tx, &before);
+            d.round(100_000).await.unwrap();
+            for now in [200_000, 300_000] {
+                if away {
+                    d.mover.map.set_down(true);
+                    assert!(d.round(now).await.is_err());
+                    d.mover.map.set_down(false);
+                } else {
+                    let unknown = crate::planner::tests::status(9, Role::Leader, 1, 1);
+                    d.mover.cluster.statuses.insert(NodeId(1), vec![unknown]);
+                    d.round(now).await.unwrap();
+                    d.mover.cluster.statuses.insert(NodeId(1), vec![]);
+                }
+            }
+            only_missing(&tx, &[5]);
+            for now in [400_000, 400_009] {
+                d.round(now).await.unwrap();
+                assert!(restored_groups(&d).await.is_empty(), "away {away}, {before:?}: it may have been back until {now}");
+            }
+            d.round(400_010).await.unwrap();
+            assert_eq!(restored_groups(&d).await, [dc1(5)]);
+        }
+    }
+
+    /// Server 5 comes back while a round restores the first of its groups, and
+    /// goes again. The second one, which was due as well, may have taken writes:
+    /// it waits anew.
+    #[tokio::test]
+    async fn a_return_during_a_long_round_keeps_the_groups_not_restored_yet() {
+        let (mut d, tx) = five_servers(1).await;
+        let (second, tx) = (dc1(6), Arc::new(tx));
+        let one = GroupMembers { voters: vec![NodeId(5)], learners: vec![], restored: None };
+        d.mover.map.put(&d.mover.keys.group_key(second), &group_value(&one)).await.unwrap();
+        d.mover.cluster.snapshots.insert(second, LogIndex(40));
+        tx.send_modify(|v| drop(Arc::make_mut(v).groups.insert(second, one.clone())));
+        only_missing(&tx, &[5]);
+        d.round(100_000).await.unwrap();
+        let etcd = tx.clone();
+        d.mover.cluster.meanwhile = Some(Box::new(move || {
+            etcd.send_modify(|v| drop(Arc::make_mut(v).leases.insert(NodeId(5), "7".into())));
+        }));
+        d.round(100_010).await.unwrap();
+        assert_eq!(restored_groups(&d).await, [dc1(5)]);
+        assert_eq!(members(&d.mover, second).await, Some(one));
+    }
+
+    /// The same, but the planner's view does not show it yet when the group's
+    /// turn comes: the fence asks etcd.
+    #[tokio::test]
+    async fn a_return_the_view_does_not_show_keeps_the_group() {
+        let (mut d, tx) = five_servers(1).await;
+        only_missing(&tx, &[5]);
+        d.round(100_000).await.unwrap();
+        d.mover.map.race_next_cas(&node_key(d.mover.keys.leases_prefix(), NodeId(5)), "7");
+        let lines = d.round(100_010).await.unwrap();
+        assert!(lines.iter().any(|l| l.contains("a voter of it is back")), "{lines:?}");
+        assert_eq!(members(&d.mover, dc1(5)).await.unwrap().voters, [NodeId(5)]);
+        // Seen now, it waits anew.
+        tx.send_modify(|v| drop(Arc::make_mut(v).leases.insert(NodeId(5), "7".into())));
+        for (now, restored) in [(100_020, 0), (100_029, 0), (100_030, 1)] {
+            d.round(now).await.unwrap();
+            assert_eq!(d.restored, restored, "at {now}");
+        }
     }
 
     /// The operator names a server that will not come back: its group is

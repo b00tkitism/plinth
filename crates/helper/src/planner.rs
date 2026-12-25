@@ -1091,6 +1091,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     /// nothing when another planner holds the lock.
     pub async fn round(&mut self, now_ms: u64) -> Result<Vec<String>, String> {
         let mut log = Vec::new();
+        self.detector.round_begins();
         // Etcd's view is not read yet (this node is in it once it is): nothing
         // is known of the groups, nor which were restored as others.
         if self.view.borrow().helpers.is_empty() || !self.hold_lock(now_ms).await? {
@@ -1437,9 +1438,14 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         if !by_itself && view.rescues.is_empty() && view.restores.is_empty() {
             return Ok(false);
         }
+        let began = Instant::now();
         let mut due: BTreeMap<GroupId, Lost> = BTreeMap::new();
+        let mut found: BTreeSet<GroupId> = BTreeSet::new();
         if by_itself {
-            due.extend(self.detector.due(view, now_ms, self.cfg.restore_after_ms).into_iter().map(|(g, v)| (g, Lost { gone: vec![v], on: None })));
+            for (g, v) in self.detector.due(view, now_ms, self.cfg.restore_after_ms) {
+                due.insert(g, Lost { gone: vec![v], on: None });
+                found.insert(g);
+            }
             let alarms = self.detector.alarms();
             if !alarms.is_empty() && self.may_alarm(now_ms) {
                 log.extend(alarms);
@@ -1459,17 +1465,27 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             if let (Some(g), Some(rec)) = (keys.parse_restore_key(&key), parse_restore_value(&value)) {
                 if !rec.done && restore::fenced(view, g, &rec) {
                     due.insert(g, Lost { on: (!one).then_some(rec.node), gone: rec.gone });
+                    found.remove(&g);
                 }
             }
         }
         // Each claim's new group goes into the view the next one places by,
         // so the restores of one round spread over the engines.
-        let mut placing = view.clone();
+        let mut claimed: BTreeMap<GroupId, GroupMembers> = BTreeMap::new();
         let mut any = false;
         for (&g, lost) in &due {
             if !self.renewed(log).await {
                 break;
             }
+            // The restores before this one took their time: a server may be back
+            // since, or many be gone.
+            let view = self.view.borrow().clone();
+            let now_ms = now_ms + began.elapsed().as_millis() as u64;
+            if found.contains(&g) && !self.detector.due(&view, now_ms, self.cfg.restore_after_ms).iter().any(|(d, _)| *d == g) {
+                continue;
+            }
+            let mut placing = ClusterView::clone(&view);
+            placing.groups.extend(claimed.clone());
             let done = restore::restore(&self.mover, &placing, g, lost, wall_ms()).await;
             if let Some(text) = asked.get(&g) {
                 self.answer_rescue(g, text, done.as_ref().err()).await?;
@@ -1481,7 +1497,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
                     log.push(line);
                     self.take_moves_of(g).await?;
                 }
-                Err(e) if lost.on.is_none() && e.contains(restore::NO_SNAPSHOT) && !restore::owns_any(view, g) => {
+                Err(e) if lost.on.is_none() && e.contains(restore::NO_SNAPSHOT) && !restore::owns_any(&view, g) => {
                     restore::unclaim(&self.mover, g).await?;
                     self.detector.nothing_stored(g);
                     log.push(format!("group {} is not restored: it owns no vshard and stored nothing", g.0));
@@ -1490,7 +1506,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             }
             let key = self.mover.keys.restore_key(g);
             if let Some(rec) = self.mover.map.get(&key).await.map_err(|e| e.to_string())?.and_then(|t| parse_restore_value(&t)) {
-                placing.groups.insert(rec.to, GroupMembers { voters: vec![rec.node], learners: vec![], restored: None });
+                claimed.insert(rec.to, GroupMembers { voters: vec![rec.node], learners: vec![], restored: None });
             }
         }
         // A restore that fails (no snapshot yet, say) does not hold up the
