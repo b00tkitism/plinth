@@ -272,12 +272,12 @@ pub struct Outbox<I> {
     /// Scratch of `merge`: the newest sequence per (key, merge key) in
     /// the frame. Empty between calls; its room is kept.
     newest: FastMap<(Key, u64), u64>,
-    /// Periodic sync: entries wait until a quorum of the voters holds the
-    /// batch that sequenced them on disk (`Outbox::durable`), so no
+    /// A voter syncs its log now and then: entries wait until a quorum of the
+    /// voters holds the batch that sequenced them on disk (`Outbox::durable`), so no
     /// destination applies an entry a lost sync window takes back; and a
     /// recorded mark waits for its record, so no destination drops a
     /// bounced entry whose record such a loss takes back.
-    /// `None` syncing on commit: what applied is durable.
+    /// `None` while all sync on commit: what applied is durable.
     gate: Option<Gate>,
 }
 
@@ -369,10 +369,24 @@ impl<I: Item> Outbox<I> {
         }
     }
 
-    /// No streams; an entry is sent only once the quorum-durable index
-    /// reaches the batch that sequenced it (periodic sync, `durable`).
+    /// From now on an entry is sent only once the quorum-durable index
+    /// reaches the batch that sequenced it (`durable`). All until now is
+    /// durable: each stream's entries up to the last one, and its recorded
+    /// mark (`so_far`).
+    pub fn gate(&mut self, so_far: impl Fn(StreamKey) -> (StreamSeq, StreamSeq)) {
+        self.gate = Some(Gate::default());
+        for (stream, s) in &mut self.streams {
+            let (last, mark) = so_far(*stream);
+            (s.open, s.mark) = (last.0, mark.0);
+        }
+    }
+
+    /// No streams, gated from the first one on (tests).
+    #[cfg(test)]
     pub fn gated() -> Self {
-        Self { gate: Some(Gate::default()), ..Self::new() }
+        let mut outbox = Self::new();
+        outbox.gate(|_| unreachable!("no stream"));
+        outbox
     }
 
     /// Merge the frame `entries` before it goes out (`Item::merge_key`):

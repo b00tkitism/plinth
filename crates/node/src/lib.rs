@@ -75,6 +75,8 @@ mod lost_tail_tests;
 #[cfg(test)]
 mod mirror_tests;
 #[cfg(test)]
+mod mixed_sync_tests;
+#[cfg(test)]
 mod member_start_tests;
 #[cfg(test)]
 mod one_voter_tests;
@@ -102,6 +104,7 @@ use crate::cache::{IndexCache, INDEX_SHARE};
 use crate::clock::{Clock, ServerClock};
 use crate::conns::{Conns, Kind};
 use crate::dirty::Dirty;
+use crate::durable::PeriodicNodes;
 use crate::env::{Env, SyncFsMarks};
 use crate::fds::{fd_budget, DiskReads};
 use crate::group::{conf_state, tick_ms, Group};
@@ -220,6 +223,7 @@ pub struct Node<E: NodeEngine> {
     /// Spare lists `feed_flush` swaps with the sink's.
     feed_done_scratch: Vec<feed::PartDone>,
     feed_landed_scratch: Vec<GroupId>,
+    periodic: PeriodicNodes,
     groups: Groups<Group<E>>,
     unread: Unread,
     dirty: Dirty,
@@ -371,6 +375,8 @@ impl<E: NodeEngine> Node<E> {
         let cache = E::cache_new(cache_bytes, &config.tune);
         let gate = WriteGate::new(config.tune.admission_target_ms, config.tune.admission_interval_ms);
         let (caps, peer_addr) = (learned::Caps::of(config.memory_mib).at_most(config.tune.learned_cap), config.peer_addr.clone());
+        let mut periodic = PeriodicNodes::default();
+        periodic.set(me, !config.sync_on_commit);
         Self {
             cfg: config,
             seed,
@@ -395,6 +401,7 @@ impl<E: NodeEngine> Node<E> {
             feeds: feed::FeedAsks::default(),
             feed_done_scratch: Vec::new(),
             feed_landed_scratch: Vec::new(),
+            periodic,
             groups: Groups::new(),
             unread: Unread::default(),
             dirty: Dirty::default(),
@@ -689,6 +696,7 @@ impl<E: NodeEngine> Node<E> {
             subs: &mut self.subs,
             sync_wanted: &mut self.sync_wanted,
             syncfs: &mut self.syncfs_marks,
+            periodic: &self.periodic,
             fenced: self.fenced,
             clock_checked: self.clock_checked,
             busy: self.busy,
@@ -1109,7 +1117,7 @@ impl<E: NodeEngine> Node<E> {
     /// every group it leads (a report lost with the link would wait for
     /// the group's next write).
     fn report_durable_again(&mut self, node: NodeId, sink: &mut Sink<E>) {
-        let marks: Vec<DurableMark> = self.groups.values().filter_map(|g| g.durable_for(node)).collect();
+        let marks: Vec<DurableMark> = self.groups.values().filter_map(|g| g.durable_for(node, self.cfg.sync_on_commit)).collect();
         if !marks.is_empty() {
             sink.peer.push((node, PeerMsg::Durable { marks }));
         }
@@ -1578,7 +1586,7 @@ impl<E: NodeEngine> Node<E> {
 
     /// What this engine tells the others of its DC once a second.
     fn beat<I>(&self) -> PeerMsg<I> {
-        PeerMsg::Beat { disk: self.disks.level(self.cfg.node), clock_ms: self.clock.server_ms() }
+        PeerMsg::Beat { disk: self.disks.level(self.cfg.node), clock_ms: self.clock.server_ms(), periodic: !self.cfg.sync_on_commit }
     }
 
     /// A group here waits for another server's clock (`Group::needs_nobody`),
@@ -1629,9 +1637,12 @@ impl<E: NodeEngine> Node<E> {
         match msg {
             // `forwarded` learned the standby's address, all it is for.
             PeerMsg::Hello { .. } | PeerMsg::Standby { .. } => {}
-            PeerMsg::Beat { disk, clock_ms } => {
+            PeerMsg::Beat { disk, clock_ms, periodic } => {
                 if from.is_in(self.cfg.dc) {
                     self.disks.set(from, disk);
+                    if self.periodic.set(from, periodic) {
+                        self.sync_changed(from, periodic);
+                    }
                     if self.clock.heard(from, clock_ms, sink.now) {
                         self.correct_clock(sink);
                     }
@@ -1738,7 +1749,9 @@ impl<E: NodeEngine> Node<E> {
             // Counted even while fenced: it only lets files already
             // written go on.
             PeerMsg::Durable { marks } => {
-                for m in marks {
+                // Of an earlier process of it, on a link that ends.
+                let stale = |m: &DurableMark| m.index == u64::MAX && self.periodic.contains(from);
+                for m in marks.into_iter().filter(|m| !stale(m)) {
                     if let Some(g) = self.groups.get_mut(&m.group) {
                         g.on_durable(from, m.index, m.term);
                         self.dirty.insert(m.group);
@@ -1756,6 +1769,15 @@ impl<E: NodeEngine> Node<E> {
             | PeerMsg::Follow { group, .. } => {
                 self.follower_peer_msg(group, from, msg, sink)
             }
+        }
+    }
+
+    /// The engine of `node` syncs otherwise than before: every group led
+    /// here may wait for its disk now, or no more.
+    fn sync_changed(&mut self, node: NodeId, periodic: bool) {
+        for (id, group) in self.groups.iter_mut() {
+            group.sync_changed(node, periodic);
+            self.dirty.insert(*id);
         }
     }
 
@@ -3781,7 +3803,7 @@ mod tests {
             // This server's clock is a day ahead.
             let ahead = n.clock.time(Mono(0), 2 * day);
             let mut s = sink();
-            n.peer_msg(nid(2), PeerMsg::Beat { disk: DiskSpace::Ok, clock_ms: day }, &mut s);
+            n.peer_msg(nid(2), PeerMsg::Beat { disk: DiskSpace::Ok, clock_ms: day, periodic: false }, &mut s);
             assert_eq!((s.wall_ms, n.clock.checked(s.now)), (ahead, false), "whose clock is that?");
             n.control(ToEngine::PeerAddr { node: nid(1), addr: "10.0.0.1:1".into() }, &mut s);
             n.control(ToEngine::PeerAddr { node: nid(2), addr: peer.into() }, &mut s);

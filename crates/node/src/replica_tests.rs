@@ -31,7 +31,12 @@ fn replicated_with(tune: Tune, sync_on_commit: bool) -> (World, Vec<u64>, usize,
 
 /// `replicated_with` of the test engine in mode `M`.
 pub(crate) fn replicated_of<M: KvMode>(tune: Tune, sync_on_commit: bool) -> (WorldOf<M>, Vec<u64>, usize, u64, Key) {
-    let w = WorldOf::<M>::with_config(4, move |c| EngineConfig { read_only: c.node == nid(4), tune: tune.clone(), sync_on_commit, ..c });
+    replicated_in(tune, move |_| sync_on_commit)
+}
+
+/// `replicated_of`, each node syncing on commit or not.
+pub(crate) fn replicated_in<M: KvMode>(tune: Tune, sync: impl Fn(NodeId) -> bool) -> (WorldOf<M>, Vec<u64>, usize, u64, Key) {
+    let w = WorldOf::<M>::with_config(4, |c| EngineConfig { read_only: c.node == nid(4), tune: tune.clone(), sync_on_commit: sync(c.node), ..c });
     let (mut w, mut helpers) = created_cluster_on(w);
     assert!(w.run_until(20_000, |w| w.leader().is_some_and(|l| w.serving(l))), "no serving leader: {}", w.describe());
     let l = w.leader().expect("leader");

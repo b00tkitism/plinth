@@ -1,6 +1,7 @@
 //! Shared, read-mostly context handed to groups and leaders on each call.
 
 use crate::admission::{MemoryLevel, WriteGate};
+use crate::durable::PeriodicNodes;
 use crate::fds::DiskReads;
 use crate::routing::Routing;
 use crate::space::Disks;
@@ -40,6 +41,8 @@ pub(crate) struct Env<'a, E: NodeEngine> {
     /// Periodic mode: the syncfs calls issued and landed, and the leaders
     /// waiting for one (`SyncFsMarks`).
     pub syncfs: &'a mut SyncFsMarks,
+    /// The engines that sync now and then.
+    pub periodic: &'a PeriodicNodes,
     /// The engine fenced itself (its helper went silent): leaders propose
     /// nothing of their own.
     pub fenced: bool,
@@ -54,6 +57,17 @@ pub(crate) struct Env<'a, E: NodeEngine> {
 }
 
 impl<E: NodeEngine> Env<'_, E> {
+    /// `group` waits for a log index to be durable. On an engine that syncs
+    /// now and then its own moves at the next syncfs landing: ask for one,
+    /// and step the group then. All others move with a message or with the
+    /// log's own sync, which step it anyway.
+    pub fn wait_for_syncfs(&mut self, group: GroupId) {
+        if !self.cfg.sync_on_commit {
+            self.syncfs.wait_for(group);
+            *self.sync_wanted = true;
+        }
+    }
+
     /// How long a batch behind one in flight stays open now, in us.
     pub fn batch_close_us(&self) -> u64 {
         let t = &self.cfg.tune;
@@ -122,16 +136,12 @@ impl HeldAnswers {
     }
 
     /// Move the answers the quorum-durable index `quorum` covers to `out`,
-    /// in order. While any waits, `group` waits to be stepped at the next
-    /// syncfs landing (its own durable index moves then).
-    pub fn release(&mut self, quorum: u64, marks: &mut SyncFsMarks, group: GroupId, out: &mut Vec<Admin>) {
+    /// in order.
+    pub fn release(&mut self, quorum: u64, out: &mut Vec<Admin>) {
         while self.held.front().is_some_and(|(index, _)| *index <= quorum) {
             if let Some((_, admin)) = self.held.pop_front() {
                 out.push(admin);
             }
-        }
-        if !self.held.is_empty() {
-            marks.wait_for(group);
         }
     }
 
@@ -147,27 +157,21 @@ mod tests {
     use super::*;
 
     /// An answer goes out once the quorum-durable index reaches its
-    /// entry, in order; while any waits the group is stepped at each
-    /// landing.
+    /// entry, in order.
     #[test]
     fn a_held_answer_goes_out_once_a_quorum_holds_its_entry() {
-        let g = GroupId(3);
         let step = |n: u64| Admin::DropGroup { group: GroupId(n), to: GroupId(0) };
-        let mut m = SyncFsMarks::default();
         let mut h = HeldAnswers::default();
         let mut out = Vec::new();
         h.hold(step(1), 5);
         h.hold(step(2), 7);
-        h.release(4, &mut m, g, &mut out);
+        h.release(4, &mut out);
         assert!(out.is_empty());
-        assert_eq!(m.waiting, vec![g]);
-        h.release(6, &mut m, g, &mut out);
-        assert_eq!(out, vec![step(1)]);
-        assert_eq!(m.waiting, vec![g], "the second waits, stepped once");
-        m.waiting.clear();
+        h.release(6, &mut out);
+        assert_eq!((&out, h.is_empty()), (&vec![step(1)], false), "the second waits");
         out.clear();
-        h.release(7, &mut m, g, &mut out);
-        assert_eq!((out, h.is_empty(), m.waiting.is_empty()), (vec![step(2)], true, true));
+        h.release(7, &mut out);
+        assert_eq!((out, h.is_empty()), (vec![step(2)], true));
     }
 
     /// The leadership ends: every held answer is handed back, in order.

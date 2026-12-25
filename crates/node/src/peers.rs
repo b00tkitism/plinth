@@ -727,7 +727,7 @@ mod tests {
 
     /// A small control frame (any would do).
     fn beat() -> plinth_core::peer::PeerMsg<()> {
-        plinth_core::peer::PeerMsg::Beat { disk: plinth_core::control::DiskSpace::Ok, clock_ms: 7 }
+        plinth_core::peer::PeerMsg::Beat { disk: plinth_core::control::DiskSpace::Ok, clock_ms: 7, periodic: false }
     }
 
     fn hello() -> PeerMsg {
@@ -1301,7 +1301,7 @@ mod tests {
         let got: Vec<(bool, PeerMsg)> = sends(&s.out).into_iter().flat_map(|(bulk, f)| f.into_iter().map(move |m| (bulk, m))).collect();
         assert_eq!(got, vec![
             (false, PeerMsg::Hello { node: NodeId(1), addr: "me:1".into() }),
-            (false, PeerMsg::Beat { disk: plinth_core::control::DiskSpace::Ok, clock_ms: 7 }),
+            (false, PeerMsg::Beat { disk: plinth_core::control::DiskSpace::Ok, clock_ms: 7, periodic: false }),
             (false, as_frame(&hb)),
             (false, ack),
             (true, as_frame(&a1)),
