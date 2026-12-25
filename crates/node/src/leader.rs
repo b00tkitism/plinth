@@ -2471,17 +2471,12 @@ impl<E: NodeEngine> Leader<E> {
                     }
                     ReadFor::Delivery(stream, _) => {
                         let applied = self.state.inbound_applied(stream);
-                        if let Some((to, applied)) = self.inbound.read_failed(stream, applied) {
-                            // Load: the whole stream waits. Silence
-                            // made the source time out and move away from
-                            // a healthy leader; `Resume` would resend at
-                            // once into the same full queue.
-                            let msg = if matches!(refusal, Refusal::ReadQueue | Refusal::ReadExpired | Refusal::Download) {
-                                PeerMsg::Paused { stream, ms: outbox::LOAD_PAUSE_MS }
-                            } else {
-                                PeerMsg::Resume { stream, applied, epoch: self.state.inbound_epoch(stream) }
-                            };
-                            sink.peer.push((to, msg));
+                        if let Some(to) = self.inbound.read_failed(stream, applied) {
+                            // The whole stream waits. Silence made the
+                            // source time out and move away from a healthy
+                            // leader; `Resume` would resend at once into
+                            // the same full queue, or the same bad file.
+                            sink.peer.push((to, PeerMsg::Paused { stream, ms: outbox::LOAD_PAUSE_MS }));
                         }
                     }
                 }

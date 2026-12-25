@@ -4,14 +4,14 @@
 //! started. A stream that stalls here is sent again after 10 s
 //! (`outbox::STREAM_QUIET_MS`), so a run that waits long enough hides both.
 
-use crate::cluster_tests::{activate, ask, World};
+use crate::cluster_tests::{activate, ask, World, WorldOf};
 use crate::testkit::*;
 use plinth_core::config::EngineConfig;
 use plinth_core::control::{Admin, ToEngine};
 use plinth_core::engine::StreamEntry;
 use plinth_core::io::{Input, Listener};
 use plinth_core::{DcId, GroupId, Key, KeyAt, MapEpoch, MoveUnit, StreamKey, StreamSeq};
-use plinth_kvtest::{key, KvItem, KvReply, KvRequest};
+use plinth_kvtest::{key, KvItem, KvMode, KvOf, KvReply, KvRequest, Probe, Ram, CONT, PROBE_PATH};
 use plinth_wire::{from_bytes, to_bytes, FrameReader};
 
 type PeerMsg = plinth_core::peer::PeerMsg<KvItem>;
@@ -33,7 +33,12 @@ fn there() -> Key {
 /// Nodes 1 to 3 run `GROUP`, which serves `here()`: the world, the helper
 /// connections and the leader.
 fn world(sync_on_commit: bool) -> (World, Vec<u64>, usize) {
-    let (mut w, helpers) = created_cluster_on(World::with_config(4, |c| EngineConfig { sync_on_commit, ..c }));
+    world_of::<Ram>(sync_on_commit)
+}
+
+/// `world` of the test engine in mode `M`.
+fn world_of<M: KvMode>(sync_on_commit: bool) -> (WorldOf<M>, Vec<u64>, usize) {
+    let (mut w, helpers) = created_cluster_on(crate::testkit::World::<KvOf<M>>::with_config(4, |c| EngineConfig { sync_on_commit, ..c }));
     w.frozen = Some(OTHER);
     assert!(w.run_until(20_000, |w| w.leader().is_some_and(|l| w.serving(l))), "no leader: {}", w.describe());
     let l = w.leader().expect("a leader");
@@ -46,14 +51,14 @@ fn world(sync_on_commit: bool) -> (World, Vec<u64>, usize) {
 }
 
 /// A connection to node `to` from the other end.
-fn connect(w: &mut World, to: usize) -> u64 {
+fn connect<M: KvMode>(w: &mut WorldOf<M>, to: usize) -> u64 {
     let conn = w.connect_test(to, Listener::Peer);
     w.send_test(conn, &to_bytes(&PeerMsg::Hello { node: nid(OTHER as u64 + 1), addr: String::new() }));
     conn
 }
 
 /// What the other end was sent since the last call.
-fn received(w: &mut World) -> Vec<PeerMsg> {
+fn received<M: KvMode>(w: &mut WorldOf<M>) -> Vec<PeerMsg> {
     let mut frames = FrameReader::new(64 << 20);
     for (_, input) in w.held.drain(..) {
         if let Input::Received { data, .. } = input {
@@ -190,6 +195,65 @@ fn a_recorded_mark_is_named_only_once_a_quorum_holds_it_on_disk() {
     w.run_until(2_500, |_| false);
     let (marks, _) = frames(&mut w);
     assert_eq!(marks.last(), Some(&1), "the mark was never named: {marks:?}");
+}
+
+/// A destination that did not answer two tries gets no entry again and again:
+/// it is asked, and once it answers all that waits for it goes out at once.
+#[test]
+fn a_destination_that_was_silent_is_asked_and_then_gets_everything() {
+    let stream = StreamKey { src_dc: DcId(1), src_group: GROUP, dst_dc: DcId(1), dst_group: FAR };
+    let (mut w, _, l) = world(true);
+    let client = w.connect_test(l, Listener::Client);
+    assert!(matches!(ask(&mut w, client, 1, KvRequest::Put { key: here(), value: 1, if_version: None }), KvReply::Done { .. }));
+    for id in 2..12 {
+        let transfer = KvRequest::Transfer { from: here(), to: KeyAt { key: there(), dc: DcId(1) }, amount: 1 };
+        assert!(matches!(ask(&mut w, client, id, transfer), KvReply::Done { .. }));
+    }
+    // The entries of every frame, from their first sequence on.
+    let frames = |w: &mut World| -> Vec<Vec<u64>> {
+        let entries = |m| match m {
+            PeerMsg::Deliveries { entries, .. } => Some(entries.iter().map(|e| e.seq.0).collect()),
+            _ => None,
+        };
+        received(w).into_iter().filter_map(entries).collect()
+    };
+    w.run_until(3_000, |_| false);
+    assert!(!frames(&mut w).is_empty());
+    w.run_until(10_000, |_| false);
+    let asked = frames(&mut w);
+    assert!((8..=12).contains(&asked.len()) && asked.iter().all(Vec::is_empty), "asked once a second: {asked:?}");
+
+    let destination = connect(&mut w, l);
+    let epoch = w.nodes[l].leader_state(GROUP).expect("it leads").outbox_epoch();
+    let ack = PeerMsg::Ack { stream, applied: StreamSeq(0), epoch, bounced: vec![], moved: vec![], owners: vec![], restores: vec![] };
+    w.send_test(destination, &to_bytes(&ack));
+    w.run_until(100, |_| false);
+    assert_eq!(frames(&mut w).concat(), (1..=10).collect::<Vec<_>>());
+}
+
+/// A delivery whose disk read fails waits a while at its source, however the
+/// read failed: `Resume` had the source send the whole window again at once,
+/// round after round, until the file was repaired.
+#[test]
+fn a_delivery_whose_read_fails_pauses_its_source() {
+    let stream = StreamKey { src_dc: DcId(1), src_group: FAR, dst_dc: DcId(1), dst_group: GROUP };
+    let (mut w, _, l) = world_of::<Probe<true, CONT>>(true);
+    let source = connect(&mut w, l);
+    let entry = StreamEntry { seq: StreamSeq(1), key: here(), item: KvItem::Refund { amount: 1 }, unblocks: false };
+    let frame = PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: vec![], entries: vec![entry], skipped: vec![], restores: vec![] };
+    for bad in [true, false] {
+        for d in &mut w.disks {
+            d.files.insert(PROBE_PATH.into(), vec![0]);
+            d.bad_under = bad.then(|| PROBE_PATH.into());
+        }
+        w.send_test(source, &to_bytes(&frame));
+        w.run_until(1_000, |_| false);
+        let answers: Vec<PeerMsg> = received(&mut w).into_iter().filter(|m| matches!(m, PeerMsg::Ack { .. } | PeerMsg::Resume { .. } | PeerMsg::Paused { .. })).collect();
+        match bad {
+            true => assert!(matches!(answers[..], [PeerMsg::Paused { ms: crate::outbox::LOAD_PAUSE_MS, .. }]), "{answers:?}"),
+            false => assert!(matches!(answers[..], [PeerMsg::Ack { applied: StreamSeq(1), .. }]), "{answers:?}"),
+        }
+    }
 }
 
 /// Bounced entries go back with every acknowledgement until the source names

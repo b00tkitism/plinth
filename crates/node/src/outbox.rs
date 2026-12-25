@@ -34,8 +34,8 @@ const NOT_HERE_PAUSE_MS: u64 = 50;
 /// `Paused` asked of a source when the state cannot judge a delivery now
 /// (still loading).
 pub const LATER_PAUSE_MS: u32 = 50;
-/// `Paused` asked of a source when a delivery's read was refused for load
-///: long enough for the disk queue to drain.
+/// `Paused` asked of a source when a delivery's read was refused for load, or
+/// failed: long enough for the disk queue to drain.
 pub const LOAD_PAUSE_MS: u32 = 200;
 /// Most decoded bytes of spilled records one `Outbox` keeps between frames
 /// (`OutStream::tail`); past it a record is read again per frame.
@@ -1600,15 +1600,15 @@ impl<I: Item> Inbound<I> {
     }
 
     /// The reads of a delivery failed: forget the queue; returns where to
-    /// send `Resume` or `Paused` (the caller picks by the failure).
-    pub fn read_failed(&mut self, stream: StreamKey, applied: StreamSeq) -> Option<(NodeId, StreamSeq)> {
+    /// send `Paused`.
+    pub fn read_failed(&mut self, stream: StreamKey, applied: StreamSeq) -> Option<NodeId> {
         let s = self.get_mut(stream)?;
         s.reading = false;
         s.stale_read = false;
         clear_queue(s);
         s.proposed = applied.0;
-        s.counts.resumes = s.counts.resumes.saturating_add(1);
-        Some((s.from, applied))
+        s.counts.paused = s.counts.paused.saturating_add(1);
+        Some(s.from)
     }
 
     /// A proposed `Deliver` reached its result. If it did not apply (it was
@@ -2817,7 +2817,7 @@ mod tests {
         d.script.borrow_mut().push(Prep::NeedRead(vec![], 1));
         let mut acts = Vec::new();
         i.on_deliveries(SK, StreamSeq(0), 0, &[], vec![refund(1)], Vec::new(), NodeId(7), &d, &mut acts);
-        assert_eq!(i.read_failed(SK, StreamSeq(0)), Some((NodeId(7), StreamSeq(0))));
+        assert_eq!(i.read_failed(SK, StreamSeq(0)), Some(NodeId(7)));
     }
 
     /// Rebase actions of `acts`: (epoch, base).
