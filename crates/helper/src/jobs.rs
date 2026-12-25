@@ -412,10 +412,14 @@ pub(crate) async fn sweep_files<F: EngineFiles, S: ObjectStore>(
                 continue;
             }
             if kind != Kind::Sec
-                && (parts_failed.contains(&(i, group, index)) || !parts.contains(&(group, index)))
-                && !side_stored(store.as_ref(), data_dir, group, index, now).await
+                && parts_failed.contains(&(i, group, index))
+                && !matches!(stored_side(store.as_ref(), group, index).await, Ok(Some(_)))
             {
                 eprintln!("plinth-helper: snapshot {} of group {} not swept to the store of DC {}: its side part is not there", index.0, group.0, store.dc().0);
+                continue;
+            }
+            if kind != Kind::Sec && !parts.contains(&(group, index)) && !side_stored(store.as_ref(), data_dir, group, index, now).await {
+                eprintln!("plinth-helper: snapshot {} of group {} not swept to the store of DC {}: its side part is lost", index.0, group.0, store.dc().0);
                 continue;
             }
             match sweep_one::<F, S>(store.as_ref(), i, data_dir, (group, kind, index), &mut sum, backoff, slots).await {
