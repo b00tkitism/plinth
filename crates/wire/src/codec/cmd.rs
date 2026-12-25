@@ -6,7 +6,7 @@ use plinth_core::cmd::{Batch, KeyMerge, CarriedFile, CarriedRun, CoreCmd, CoreCm
 use plinth_core::config::{FollowerApply, GroupTune};
 use plinth_core::engine::StreamEntry;
 use plinth_core::limits::CURSOR_NAME_MAX;
-use plinth_core::{Key, DcId, GroupId, LogIndex, LogTime, MoveUnit, StreamKey, StreamSeq};
+use plinth_core::{Key, DcId, GroupId, LogIndex, LogTime, MoveUnit, StreamKey, StreamSeq, VShardId};
 
 /// Encode a core command with its tag, inside an engine's command encoding.
 pub fn put_core_cmd(out: &mut Vec<u8>, cmd: CoreCmdRef<'_>) {
@@ -375,6 +375,11 @@ impl Wire for MoveCmd {
                 object.encode(out);
                 epoch.encode(out);
             }
+            MoveCmd::FreezeStray { vshard, epoch } => {
+                put_tag(out, 7);
+                vshard.encode(out);
+                epoch.encode(out);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
@@ -386,6 +391,7 @@ impl Wire for MoveCmd {
             4 => Ok(MoveCmd::Unfreeze { unit: MoveUnit::decode(r)?, epoch: r.u64()? }),
             5 => Ok(MoveCmd::DropImport { unit: MoveUnit::decode(r)?, epoch: r.u64()? }),
             6 => Ok(MoveCmd::ImportDelta { unit: MoveUnit::decode(r)?, object: ObjectRef::decode(r)?, epoch: r.u64()? }),
+            7 => Ok(MoveCmd::FreezeStray { vshard: VShardId::decode(r)?, epoch: r.u64()? }),
             tag => Err(DecodeError::BadTag { what: "MoveCmd", tag }),
         }
     }
@@ -577,6 +583,32 @@ mod tests {
         assert_eq!(EntryData::<u32>::decode(&mut Reader::new(&out)), Ok(trim));
         assert_eq!(EntryData::<u32>::decode(&mut Reader::new(&[0])), Err(DecodeError::BadTag { what: "EntryData", tag: 0 }));
         assert_eq!(EntryData::<u32>::decode(&mut Reader::new(&[3])), Err(DecodeError::BadTag { what: "EntryData", tag: 3 }));
+    }
+
+    /// Every move step round-trips; an unknown step tag is refused.
+    #[test]
+    fn move_steps_round_trip() {
+        let (unit, epoch) = (MoveUnit::VShard(VShardId(5)), 3);
+        let object = ObjectRef { key: "o".to_string(), len: 9, crc: 7 };
+        let steps = [
+            MoveCmd::Freeze { unit, epoch },
+            MoveCmd::Import { unit, object: object.clone() },
+            MoveCmd::Activate { unit, epoch },
+            MoveCmd::Release { unit, home: DcId(2), epoch },
+            MoveCmd::Unfreeze { unit, epoch },
+            MoveCmd::DropImport { unit, epoch },
+            MoveCmd::ImportDelta { unit, object, epoch },
+            MoveCmd::FreezeStray { vshard: VShardId(5), epoch },
+        ];
+        for (tag, step) in (0u8..).zip(steps) {
+            let mut out = Vec::new();
+            step.encode(&mut out);
+            assert_eq!(out[0], tag);
+            let mut r = Reader::new(&out);
+            assert_eq!(MoveCmd::decode(&mut r), Ok(step));
+            assert_eq!(r.finish(), Ok(()));
+        }
+        assert_eq!(MoveCmd::decode(&mut Reader::new(&[8])), Err(DecodeError::BadTag { what: "MoveCmd", tag: 8 }));
     }
 
     /// Every stream epoch step round-trips; an unknown step tag is refused.

@@ -1614,6 +1614,47 @@ fn a_unit_whose_entries_wait_for_its_last_move_is_not_frozen_again() {
     }
 }
 
+/// A group restored from a state in which entries of a vshard waited for its
+/// last move, those of a key of it for the key's too, and another key was on
+/// its way to another DC. The vshard went to another group since, so all that is
+/// over: the old copy is frozen, and the entries go, in order.
+#[test]
+fn a_vshard_that_left_after_the_restored_state_is_frozen_whatever_waits_in_it() {
+    const NEW: GroupId = GroupId(9);
+    let done = KvReply::Done { version: 0 };
+    let (vshard, moved) = (MoveUnit::VShard(key(1).vshard()), MoveUnit::Key(key(1)));
+    let leaving = (2..).map(key).find(|k| k.vshard() == key(1).vshard()).unwrap();
+    let debit = |amount| KvCmd::Debit { from: key(1), to: KeyAt { key: key(2), dc: DC }, group: Some(OTHER), amount };
+    let (mut old, mut far) = (H::of(OTHER, DC), away_group(moved));
+    old.put(1, 1, None);
+    let mut h = H { s: State::new(G, DC, &Tune::default()), index: 0 };
+    h.s.set_map(MapEpoch(2), &[key(1).vshard()]);
+    move_in(&mut old, &mut h, vshard, 2);
+    h.one(debit(1));
+    move_over(&mut h, &mut far, moved, 2);
+    move_in(&mut far, &mut h, moved, 3);
+    h.one(debit(2));
+    assert_eq!(h.one(mv(MoveCmd::Freeze { unit: MoveUnit::Key(leaving), epoch: 1 })).0, done);
+
+    let mut r = restored_as(&mut h, NEW);
+    let freeze = |epoch| mv(MoveCmd::FreezeStray { vshard: key(1).vshard(), epoch });
+    assert!(matches!(r.one(freeze(2)).0, KvReply::Err(CoreError::Invalid(_))), "served here since that move");
+    assert!(r.s.sh.key_served(key(1)));
+    assert_eq!(r.one(freeze(3)).0, done);
+    assert!(r.s.frozen(vshard));
+    let out = &r.s.sh.outbox.streams.out[&sk(NEW, OTHER)];
+    let amounts: Vec<u64> = out.entries.iter().map(|e| match e.entry.item { KvItem::Credit { amount, .. } => amount, _ => 0 }).collect();
+    assert_eq!(amounts, [1, 2]);
+    assert!(!r.s.drained(vshard), "they are on their way");
+    r.one(ack(sk(NEW, OTHER), out.last.0, restored_epoch(NEW)));
+    assert!(r.s.drained(vshard), "its new group waits for ever");
+    // The leader may propose it twice.
+    assert_eq!(r.one(freeze(3)).0, done);
+    assert_eq!(r.one(mv(MoveCmd::Release { unit: vshard, home: DC, epoch: 3 })).0, done);
+    assert!(r.s.frozen_keys().is_empty() && !r.s.sh.vshards.contains_key(&key(1).vshard()));
+    assert_eq!(r.one(freeze(3)).0, done, "gone");
+}
+
 // ----- a key that left and came back --------------------------------------
 
 /// A group for `unit` to move to: one of another DC for a key, a new one of

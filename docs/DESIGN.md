@@ -481,11 +481,15 @@ count in the planner):
    `Unfreeze` at e+1, as after an aborted move. A vshard that came to G
    after S is not in the snapshot: it is left unserved and named in the
    alarm. (Its move is over, so a snapshot of G had it once; one whose move
-   is still open is left to that move, below.) G2 takes no delivery before the
-   map names it for the first of them.
+   is still open is left to that move, below.)
    One that left G after S is still in G2: the map names its new
    group at a higher epoch, so G2 gets no request for it, and G2's leader
-   freezes it before any timer runs. It lets it go only when told to: it names
+   freezes it (`MoveCmd::FreezeStray`). Nothing refuses that: whatever a move's
+   `Freeze` waits for (a key on its way to another DC, entries held for the
+   vshard's last move) was over when G let the vshard go. G2 takes no delivery
+   and fires no timer before that applied, nor while the map still names G for
+   a vshard it has: a move out of G may just be committed. What the old copy
+   took would be lost with it. It lets it go only when told to: it names
    it to its helper (`GroupStatus::strays`), and the planner has it released
    once the new group has the vshard for good (`Admin::Kept`, "The vshard map
    and live moves").

@@ -43,7 +43,7 @@
 
 use std::collections::VecDeque;
 
-use plinth_core::cmd::{CoreCmdRef, HeldKey, LogCmd, MoveCmd, ObjectRef};
+use plinth_core::cmd::{CoreCmdRef, HeldKey, LogCmd, MoveCmd, ObjectRef, Requeue};
 use plinth_core::{DcId, GroupId, Key, LeftKey, MoveUnit, StreamKey, StreamSeq, VShardId};
 use plinth_wire::DecodeError;
 
@@ -260,6 +260,7 @@ impl<E: ShellEngine> State<E> {
             MoveCmd::Release { unit, home, epoch } => self.release(*unit, *home, *epoch, fx),
             MoveCmd::Unfreeze { unit, epoch } => self.unfreeze(*unit, *epoch, fx),
             MoveCmd::DropImport { unit, epoch } => self.drop_import(*unit, *epoch, fx),
+            MoveCmd::FreezeStray { vshard, epoch } => self.freeze_stray(ctx, *vshard, *epoch, fx),
         }
     }
 
@@ -334,6 +335,35 @@ impl<E: ShellEngine> State<E> {
                     }
                 }
             }
+        }
+        self.mark_unit(unit, epoch);
+        fx.moves.push(MoveEvent::Frozen(unit));
+        done0()
+    }
+
+    /// Stop serving `v`, which went to another group at `epoch`, after the state
+    /// this group was restored from. What refuses the `Freeze` of a move does not
+    /// here: a key that was frozen then is gone from this group too, and entries
+    /// that waited for the group `v` or a key of it came from wait no more. The
+    /// old group could let `v` go only once they had left.
+    fn freeze_stray(&mut self, ctx: Ctx, v: VShardId, epoch: u64, fx: &mut Effects<E>) -> CoreReply {
+        let unit = MoveUnit::VShard(v);
+        if self.stale_step(unit, epoch) {
+            return invalid("stale freeze: the unit has the move's epoch already");
+        }
+        if !self.sh.vshard_active(v) {
+            return done0();
+        }
+        if !self.slice_now(ctx, true, fx) {
+            return Err(CoreError::RetryLater { ms: 1 });
+        }
+        // The vshard's last: a key's entries held under it are the older ones,
+        // and go in front of those of the key's own hold that way.
+        let of_keys = self.sh.outbox.streams.held.keys().filter(|k| matches!(**k, HeldKey::Src(MoveUnit::Key(b)) if b.vshard() == v));
+        let keys = of_keys.copied().chain([HeldKey::Src(unit)]).map(|k| (k, None)).collect();
+        self.sh.outbox.requeue(&Requeue { keys }, &mut fx.outbox);
+        if let Some(vs) = self.sh.vshards.get_mut(&v) {
+            vs.status = UnitStatus::Frozen;
         }
         self.mark_unit(unit, epoch);
         fx.moves.push(MoveEvent::Frozen(unit));
@@ -771,6 +801,7 @@ impl<E: ShellEngine> State<E> {
             | MoveCmd::Unfreeze { unit, .. }
             | MoveCmd::DropImport { unit, .. }
             | MoveCmd::ImportDelta { unit, .. } => *unit,
+            MoveCmd::FreezeStray { vshard, .. } => MoveUnit::VShard(*vshard),
         };
         match unit {
             MoveUnit::Key(k) => f(bkey(k)),
