@@ -804,7 +804,7 @@ impl<P, C> Reads<P, C> {
             disk.slots.release(j.units);
             disk.downloads.end_waits(j.away);
         }
-        disk.slots.unqueued(waiting);
+        disk.slots.cancel(self.group, self.lane, waiting);
         self.away.clear();
         self.away_since.clear();
         self.opening.clear();

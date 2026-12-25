@@ -177,6 +177,8 @@ pub struct Scanned {
     pub records: Vec<(Range<usize>, FeedPos)>,
     /// Where the reader goes on.
     pub next: FeedPos,
+    /// The file offset where the scan started (`at`).
+    pub from: u64,
     /// The file offset up to which every frame was passed: where a read
     /// from `next` goes on, if the bytes held no feed record.
     pub passed: u64,
@@ -194,7 +196,7 @@ pub struct Scanned {
 
 impl Scanned {
     fn new(pos: FeedPos, at: u64) -> Self {
-        Self { wire: Vec::new(), records: Vec::new(), next: pos, passed: at, stop: Stop::WindowEnd, before: None, holes: Vec::new(), span: (0, 0) }
+        Self { wire: Vec::new(), records: Vec::new(), next: pos, from: at, passed: at, stop: Stop::WindowEnd, before: None, holes: Vec::new(), span: (0, 0) }
     }
 
     /// Fill the holes from `bytes`, the segment's bytes in `span`. False if
@@ -455,6 +457,15 @@ impl QuietSpans {
         let key = (owner, pos.seg);
         let q = match self.spans.get(&key) {
             Some(q) if (q.from..=q.to).contains(&pos.offset) => Quiet { from: q.from, to: to.max(q.to), trailer: trailer || q.trailer, before: q.before },
+            // A continuation window (`s.from > 0`) did not read the segment
+            // header (`s.before` is `None`): never start a span at 0 with a
+            // fabricated `before = 0`, which would skip `Stop::Gap`.
+            _ if pos.offset == 0 && s.from > 0 => {
+                if to <= s.from && !trailer {
+                    return;
+                }
+                Quiet { from: s.from, to, trailer, before: FeedMark::default() }
+            }
             _ => Quiet { from: pos.offset, to, trailer, before: s.before.unwrap_or_default().last },
         };
         if !self.spans.contains_key(&key) && self.spans.len() >= self.max {
@@ -481,7 +492,7 @@ mod quiet_tests {
     /// A scan that found no feed record up to `to`.
     fn found(to: u64, trailer: bool) -> Scanned {
         let stop = if trailer { Stop::Trailer } else { Stop::WindowEnd };
-        Scanned { stop, ..Scanned::new(FeedPos::start(GroupId(1)), to) }
+        Scanned { passed: to, stop, ..Scanned::new(FeedPos::start(GroupId(1)), 0) }
     }
 
     fn at(seg: u64, offset: u64) -> FeedPos {
@@ -729,6 +740,14 @@ impl FeedAsks {
         let mut over: Vec<ConnId> = self.asks.iter().filter(|(_, a)| a.over(now)).map(|(c, _)| *c).collect();
         over.sort_unstable();
         over.into_iter().filter_map(|c| self.asks.remove(&c)).map(|a| (a.c, a.reply())).collect()
+    }
+
+    /// Drop every parked ask (`left == 0`) so a fenced engine answers it
+    /// `NotReady` instead of waiting for its timer and answering stale data.
+    pub fn refuse_parked(&mut self) -> Vec<ClientRef> {
+        let mut parked: Vec<ConnId> = self.asks.iter().filter(|(_, a)| a.left == 0).map(|(c, _)| *c).collect();
+        parked.sort_unstable();
+        parked.into_iter().filter_map(|c| self.asks.remove(&c)).map(|a| a.c).collect()
     }
 
     /// The connection closed: its ask goes unanswered.

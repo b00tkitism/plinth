@@ -266,7 +266,7 @@ fn a_key_frozen_for_a_move_stays_frozen_after_a_rescue() {
     assert_eq!(c.step(LAST, start), Ok(()));
     serve_restored(&mut c, LAST, &[K]);
     let now = c.w.now;
-    let frozen = |c: &mut Lone| c.w.nodes[LAST].groups.get_mut(&G3).unwrap().take_status(now, 0, &mut 1).frozen;
+    let frozen = |c: &mut Lone| c.w.nodes[LAST].groups.get_mut(&G3).unwrap().take_status(now, 0, &mut 1, &mut 1).frozen;
     assert_eq!(frozen(&mut c), vec![(unit, 1)]);
     let refused = c.ask(LAST, 899, send(K, 4));
     assert!(matches!(refused, KvReply::Err(_)), "{refused:?}");
@@ -675,7 +675,7 @@ fn a_rescued_group_keeps_vshards_that_moved_away_until_it_is_told() {
         let mut v: Vec<_> = c.w.nodes[LAST].leader_state(G3).expect("leads").vshards().collect();
         v.sort_by_key(|x| x.0);
         let now = c.w.now;
-        let mut strays = c.w.nodes[LAST].groups.get_mut(&G3).expect("a member").take_status(now, 0, &mut 0).strays;
+        let mut strays = c.w.nodes[LAST].groups.get_mut(&G3).expect("a member").take_status(now, 0, &mut 0, &mut 1).strays;
         strays.sort_unstable();
         (v, strays)
     };

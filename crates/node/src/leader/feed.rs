@@ -363,6 +363,12 @@ impl<E: NodeEngine> Leader<E> {
     /// A feed read finished (or was refused): answer its part, or read on.
     fn feed_read_done(&mut self, done: ReadDone<FeedJob, ()>, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> Option<PartOut> {
         let ReadDone { purpose: mut job, result, .. } = done;
+        if env.fenced {
+            if let Ok(data) = result {
+                data.into_iter().for_each(plinth_core::buf::recycle);
+            }
+            return Some(PartOut::Busy);
+        }
         if let Some(group) = job.back {
             let Ok(data) = result else { return Some(PartOut::Busy) };
             data.into_iter().for_each(plinth_core::buf::recycle);

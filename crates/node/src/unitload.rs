@@ -351,7 +351,7 @@ impl UnitLoads {
             sink.out.push(Output::CloseFile { file });
         }
         disk.slots.release(self.held);
-        disk.slots.unqueued(self.waiting.len());
+        disk.slots.cancel(self.group, Lane::Units, self.waiting.len());
         self.held = 0;
         self.waiting.clear();
         self.opening.clear();

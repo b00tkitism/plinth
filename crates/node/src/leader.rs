@@ -156,6 +156,10 @@ const DEAD_BLOCKS_EVERY_MS: u64 = 30_000;
 /// frame. The rest of a group's list, and the other groups' lists, go with
 /// the next statuses.
 pub(crate) const DEAD_NAMES_MAX: usize = 1 << 14;
+/// Most warm segment indexes a status names across all groups (512 KiB), so
+/// `FromEngine::Status` stays well below `CLIENT_FRAME_MAX`; omitted segments
+/// remain protected by lowering the group's `warm_floor`.
+pub(crate) const KEEP_WARM_MAX: usize = 1 << 16;
 
 /// How often a leader tells which block files the members keep. A dead file
 /// is listed for an hour (`gc::DEAD_KEPT_MS`): a member that missed that
@@ -1028,8 +1032,12 @@ impl<E: NodeEngine> Leader<E> {
     /// hour of deaths, thousands of keys) once per `DEAD_BLOCKS_EVERY_MS`,
     /// `None` (not sent) between. `room`: how many files this status may
     /// still name; the rest of the list goes with the next ones.
-    pub fn gc_status(&mut self, now: Mono, wall_ms: u64, room: &mut usize, st: &mut GroupStatus) {
-        st.warm_floor = self.state.warm_floor();
+    pub fn gc_status(&mut self, now: Mono, wall_ms: u64, room: &mut usize, warm_room: &mut usize, st: &mut GroupStatus) {
+        let mut keep = self.keep_warm();
+        let omitted = (keep.len() > *warm_room).then(|| keep.split_off(*warm_room).into_iter().min()).flatten();
+        *warm_room -= keep.len();
+        st.keep_warm = keep;
+        st.warm_floor = self.state.warm_floor().into_iter().chain(omitted).min();
         let goes_on = self.dead_listed.is_some();
         if *room == 0 || !(goes_on || self.dead_blocks.due(now, DEAD_BLOCKS_EVERY_MS)) {
             return;
@@ -1145,7 +1153,7 @@ impl<E: NodeEngine> Leader<E> {
     pub fn debug_evict(&mut self) -> (u64, u64, u64) {
         self.state.sh.units.set_strict(true);
         self.check_pins();
-        self.state.evict_all_clean();
+        self.evict_all_clean();
         self.state.sh.units.cache_counts()
     }
 
@@ -1541,7 +1549,7 @@ impl<E: NodeEngine> Leader<E> {
     /// log (`APPLY_SLICE_BYTES` in a turn; a spare-time slice is smaller).
     pub fn apply(&mut self, raw: &mut Raw, limit: u64, budget: usize, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         self.apply_limit = limit;
-        if self.apply_blocked() {
+        if env.fenced || self.apply_blocked() {
             return;
         }
         let mut budget = budget;
@@ -1708,6 +1716,10 @@ impl<E: NodeEngine> Leader<E> {
         if self.spare() {
             // Applied with spare time, like the rest of its backlog.
             self.hold_read_back(entries);
+            return true;
+        }
+        if env.fenced {
+            self.chunk_rest = entries.into();
             return true;
         }
         self.read_ahead(&entries, raw, env, sink);
@@ -2289,6 +2301,7 @@ impl<E: NodeEngine> Leader<E> {
                 self.propose(cmd, waiter, raw, env, sink)
             }
             Prepared::Reply(r) => match waiter {
+                Waiter::Client(c, _) | Waiter::Retry(c, _) if env.fenced => sink.replies.push((c, error_reply::<E>(CoreError::NotReady))),
                 Waiter::Client(c, _) => self.answer_from_state(c, r, raw, env, sink),
                 waiter => self.finish(waiter, r, env.routing, sink),
             },
@@ -2305,6 +2318,10 @@ impl<E: NodeEngine> Leader<E> {
     /// what a follower serves (`shown`), or what another leader acknowledged
     /// since, which the lease or the next round rules out.
     fn answer_from_state(&mut self, c: ClientRef, r: E::Reply, raw: &Raw, env: &Env<'_, E>, sink: &mut Sink<E>) {
+        if env.fenced {
+            sink.replies.push((c, error_reply::<E>(CoreError::NotReady)));
+            return;
+        }
         if self.next_apply <= self.shown {
             self.stats.refused.add(Refusal::Behind);
             sink.replies.push((c, error_reply::<E>(admission::retry(0))));
@@ -2625,6 +2642,11 @@ impl<E: NodeEngine> Leader<E> {
     /// so far; a query that read the disk counts in the cold-read stats).
     #[allow(clippy::too_many_arguments)] // the query, what it is for, and the leader's context
     fn queried(&mut self, q: Queried<E>, c: ClientRef, mut cost: Cost, then: E::Then, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if env.fenced {
+            E::read_dropped(env.cache, self.group, then);
+            sink.replies.push((c, error_reply::<E>(CoreError::NotReady)));
+            return;
+        }
         match q {
             Queried::Reply(r) => {
                 if cost.rounds > 0 {
@@ -2700,6 +2722,28 @@ impl<E: NodeEngine> Leader<E> {
     /// A step's reads are back: continue it, once the units it reads are
     /// in RAM (`Unit::EVICT`; else it waits for them and runs here again).
     pub(super) fn read_continue(&mut self, purpose: ReadFor<E::Then>, cont: Continuation<E>, got: Got, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if env.fenced && !matches!(purpose, ReadFor::Prepare(_)) {
+            for b in got.1 {
+                plinth_core::buf::recycle(b);
+            }
+            match purpose {
+                ReadFor::Query(c, _, then) => {
+                    E::read_dropped(env.cache, self.group, then);
+                    sink.replies.push((c, error_reply::<E>(CoreError::NotReady)));
+                }
+                ReadFor::Fill(then) => E::read_dropped(env.cache, self.group, then),
+                ReadFor::Repair => self.repairs = self.repairs.saturating_sub(1),
+                ReadFor::Timer(timer) => {
+                    self.timers.remove(&timer);
+                }
+                ReadFor::Delivery(stream, _) => {
+                    let applied = self.state.inbound_applied(stream);
+                    let _ = self.inbound.read_failed(stream, applied);
+                }
+                ReadFor::Prepare(_) => unreachable!(),
+            }
+            return;
+        }
         if Self::evicting() {
             if let Some(p) = self.cont_units(&cont, env.disk, sink) {
                 self.unit_waiters.push((p, UnitWaiter::Cont(purpose, cont, got)));

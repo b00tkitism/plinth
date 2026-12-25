@@ -133,10 +133,11 @@ impl<E: NodeEngine> Leader<E> {
     /// leave until within it (`State::make_room`: a lap that found none is
     /// remembered).
     fn miss_fits(&mut self, keys: &[BKey]) -> bool {
-        if !self.state.make_room() {
+        let (export, waiting, apply_vshard) = self.keep_units();
+        let (vshards, units) = (&self.state.sh.vshards, &mut self.state.sh.units);
+        if !units.make_room_keep(|k| unit_kept(vshards, export, waiting, apply_vshard, k)) {
             return false;
         }
-        let units = &self.state.sh.units;
         units.pin_fits(units.need(keys))
     }
 
@@ -296,12 +297,18 @@ impl<E: NodeEngine> Leader<E> {
         }
         if self.apply_wait_vshard == Some(v) {
             self.apply_wait_vshard = None;
-            self.apply(raw, self.apply_limit, super::APPLY_SLICE_BYTES, env, sink);
+            if !env.fenced {
+                self.apply(raw, self.apply_limit, super::APPLY_SLICE_BYTES, env, sink);
+            }
         }
         let waits = |a: &Admin| matches!(a, Admin::Export { unit, .. } | Admin::ExportLive { unit, .. } | Admin::Kept { unit, .. } if unit_vshard(*unit) == v);
         if let Some(admin) = self.units_wait.take_if(|a| waits(a)) {
-            // Checks again; asks for what left RAM meanwhile.
-            self.admin(admin, raw, env, sink);
+            if env.fenced {
+                sink.admin_done(admin, Err("not ready".into()));
+            } else {
+                // Checks again; asks for what left RAM meanwhile.
+                self.admin(admin, raw, env, sink);
+            }
         }
     }
 
@@ -425,11 +432,32 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
+    /// Units an eviction must keep besides non-`Active` vshards: an active
+    /// export, a move step waiting for its units (`Export`, `ExportLive`,
+    /// `Kept`), or a vshard whose release/drop waits to apply.
+    fn keep_units(&self) -> (Option<MoveUnit>, Option<MoveUnit>, Option<VShardId>) {
+        let waiting = self.units_wait.as_ref().and_then(|a| match a {
+            Admin::Export { unit, .. } | Admin::ExportLive { unit, .. } | Admin::Kept { unit, .. } => Some(*unit),
+            _ => None,
+        });
+        (self.writer.export_unit(), waiting, self.apply_wait_vshard)
+    }
+
     /// Units over the RAM budget leave (a bounded number looked at).
     pub(super) fn evict_some(&mut self) {
         if Self::evicting() {
-            self.state.evict(EVICT_STEPS);
+            let (export, waiting, apply_vshard) = self.keep_units();
+            let (vshards, units) = (&self.state.sh.vshards, &mut self.state.sh.units);
+            units.evict_keep(EVICT_STEPS, |k| unit_kept(vshards, export, waiting, apply_vshard, k));
         }
+    }
+
+    /// Every clean unit leaves RAM except those being moved or loaded for a
+    /// move (`Leader::debug_evict`).
+    pub(super) fn evict_all_clean(&mut self) {
+        let (export, waiting, apply_vshard) = self.keep_units();
+        let (vshards, units) = (&self.state.sh.vshards, &mut self.state.sh.units);
+        units.evict_all_clean_keep(|k| unit_kept(vshards, export, waiting, apply_vshard, k));
     }
 
     /// An IO of the unit reads finished. Returns false if it was not ours.
@@ -491,7 +519,9 @@ impl<E: NodeEngine> Leader<E> {
         if let Some(p) = self.apply_wait.take() {
             if p.has(k) && self.all_in(&p, env.disk, sink) {
                 self.unpin(p);
-                self.apply(raw, self.apply_limit, super::APPLY_SLICE_BYTES, env, sink);
+                if !env.fenced {
+                    self.apply(raw, self.apply_limit, super::APPLY_SLICE_BYTES, env, sink);
+                }
             } else {
                 self.apply_wait = Some(p);
             }
@@ -504,6 +534,7 @@ impl<E: NodeEngine> Leader<E> {
             self.unpin(p);
             match w {
                 UnitWaiter::Write(c, at, req) => self.client_write_ready(c, at, req, raw, env, sink),
+                UnitWaiter::Read(c, _) if env.fenced => sink.replies.push((c, error_reply::<E>(CoreError::NotReady))),
                 UnitWaiter::Read(c, req) => self.serve_read(c, req, raw, env, sink),
                 UnitWaiter::Cont(purpose, cont, got) => self.read_continue(purpose, cont, got, raw, env, sink),
             }
@@ -514,11 +545,18 @@ impl<E: NodeEngine> Leader<E> {
                 continue;
             }
             self.unpin(p);
-            self.job_again(job, raw, env, sink);
+            if !env.fenced {
+                self.job_again(job, raw, env, sink);
+            }
         }
         for (stream, key) in std::mem::take(&mut self.unit_streams) {
             if key == k {
-                self.delivery_unit_in(stream, raw, env, sink);
+                if env.fenced {
+                    let applied = self.state.inbound_applied(stream);
+                    let _ = self.inbound.read_failed(stream, applied);
+                } else {
+                    self.delivery_unit_in(stream, raw, env, sink);
+                }
             } else {
                 self.unit_streams.push((stream, key));
             }
@@ -575,4 +613,17 @@ fn unit_vshard(unit: MoveUnit) -> VShardId {
         MoveUnit::VShard(v) => v,
         MoveUnit::Key(k) => k.vshard(),
     }
+}
+
+/// True if unit `k` must stay in RAM during eviction: its vshard is not
+/// `Active`, an export or move-unit load covers it, or apply waits for it.
+fn unit_kept(
+    vshards: &plinth_core::FastMap<VShardId, plinth_state::streams::VShard>,
+    export: Option<MoveUnit>,
+    waiting: Option<MoveUnit>,
+    apply_vshard: Option<VShardId>,
+    k: BKey,
+) -> bool {
+    let has = |u: Option<MoveUnit>| u == Some(MoveUnit::VShard(k.0)) || u == Some(MoveUnit::Key(k.1));
+    vshards.get(&k.0).is_some_and(|v| v.status != plinth_state::store::UnitStatus::Active) || has(export) || has(waiting) || apply_vshard == Some(k.0)
 }

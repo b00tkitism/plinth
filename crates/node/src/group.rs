@@ -2365,6 +2365,10 @@ impl<E: NodeEngine> Group<E> {
 
     fn log_read_done(&mut self, request: u64, entries: Vec<Entry>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         if let Some((c, after)) = self.read_logs.remove(&request) {
+            if env.fenced {
+                sink.replies.push((c, error_reply::<E>(CoreError::NotReady)));
+                return;
+            }
             // Trimmed while the disk was read.
             let reply = if entries.is_empty() {
                 CoreAnswer::Log { entries: Vec::new(), last: self.raft_log().map_or(after, log_start), trimmed: true }
@@ -2541,14 +2545,13 @@ impl<E: NodeEngine> Group<E> {
     /// vshards, the warm segments the local archive must keep and the GC
     /// parts (warm floor; dead block files at a slower cadence, and while
     /// there is `dead_room`: `Leader::gc_status`).
-    pub fn take_status(&mut self, now: Mono, wall_ms: u64, dead_room: &mut usize) -> GroupStatus {
+    pub fn take_status(&mut self, now: Mono, wall_ms: u64, dead_room: &mut usize, warm_room: &mut usize) -> GroupStatus {
         let mut st = self.status();
         if let Some(l) = self.leader.as_mut() {
             let (load, hot) = l.take_load();
             st.load = load;
             st.hot = hot;
-            st.keep_warm = l.keep_warm();
-            l.gc_status(now, wall_ms, dead_room, &mut st);
+            l.gc_status(now, wall_ms, dead_room, warm_room, &mut st);
             st.snap_floor = l.snap_floor();
             st.snap_whole = l.whole_snapshot();
             st.frozen = l.frozen_units();

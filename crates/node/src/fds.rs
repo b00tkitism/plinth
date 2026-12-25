@@ -645,8 +645,20 @@ impl ReadSlots {
     }
 
     /// Waiting jobs dropped (leadership lost).
+    #[cfg(any(test, feature = "testkit"))]
     pub fn unqueued(&mut self, n: usize) {
         self.queued = self.queued.saturating_sub(n);
+    }
+
+    /// Waiting jobs of `group`'s `lane` dropped (leadership lost): remove
+    /// their entries from the FIFOs so cancelled entries cannot stay at a
+    /// queue's front and trip the `READ_QUEUE_WAIT_MS` check.
+    pub fn cancel(&mut self, group: GroupId, lane: Lane, n: usize) {
+        self.queued = self.queued.saturating_sub(n);
+        let keep = |w: &SlotWaiter| !(w.group == group && w.lane == lane);
+        self.later.retain(keep);
+        let queue = if lane == Lane::Writes { &mut self.writes } else { &mut self.fresh };
+        queue.retain(keep);
     }
 
     /// A job in flight with `units` reads ended (done, failed or cancelled).

@@ -1258,7 +1258,8 @@ impl<E: NodeEngine> Node<E> {
             if self.conns.control().is_some() && self.list_seq.is_none() {
                 let (now, wall_ms) = (sink.now, sink.wall_ms);
                 let mut dead_room = leader::DEAD_NAMES_MAX;
-                let status = self.groups.values_mut().filter(|g| !g.awaits_start()).map(|g| g.take_status(now, wall_ms, &mut dead_room)).collect();
+                let mut warm_room = leader::KEEP_WARM_MAX;
+                let status = self.groups.values_mut().filter(|g| !g.awaits_start()).map(|g| g.take_status(now, wall_ms, &mut dead_room, &mut warm_room)).collect();
                 self.send_helper(FromEngine::Status(status), sink);
                 let mut kept_room = leader::KEPT_BLOCKS_MAX;
                 let kept: Vec<_> = self.groups.values_mut().filter_map(|g| g.leader_mut()?.kept_blocks(now, wall_ms, &mut kept_room)).collect();
@@ -1536,6 +1537,7 @@ impl<E: NodeEngine> Node<E> {
 
     fn feed_reply(&mut self, reply: feed::FeedReply) -> E::Reply {
         match reply {
+            feed::FeedReply::Feed { .. } if self.fenced => error_reply::<E>(CoreError::NotReady),
             feed::FeedReply::Feed { chunks, not_leader, rewound } => answer_reply::<E>(Ok(CoreAnswer::Feed { chunks, not_leader, rewound })),
             feed::FeedReply::Retry => error_reply::<E>(admission::retry(self.cfg.tune.admission_budget_ms)),
             feed::FeedReply::TooLarge => error_reply::<E>(CoreError::Invalid("a feed record is larger than a reply frame".into())),
@@ -2297,6 +2299,9 @@ impl<E: NodeEngine> Node<E> {
         }
         warn!(self.log, "no keep-alive from the helper: fenced until a new map"; "silent_ms" => silent_ms, "allowed_ms" => self.helper_silence_ms);
         self.fenced = true;
+        for c in self.feeds.refuse_parked() {
+            sink.replies.push((c, error_reply::<E>(CoreError::NotReady)));
+        }
         if let Some(conn) = self.conns.control() {
             self.close(conn, sink);
         }
@@ -2712,6 +2717,9 @@ impl<E: NodeEngine> Node<E> {
     /// answered "retry later" instead. O(1) per started, answered or stale
     /// entry. True if a job was answered (its reply is in `sink`).
     fn start_queued_reads(&mut self, sink: &mut Sink<E>) -> bool {
+        if self.fenced {
+            return false;
+        }
         let mut answered = false;
         while let Some((id, lane)) = self.disk.slots.next_waiter() {
             let (mut env, groups) = self.env();
