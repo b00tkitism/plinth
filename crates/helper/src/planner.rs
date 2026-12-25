@@ -366,18 +366,20 @@ fn holders(view: &ClusterView) -> BTreeSet<NodeId> {
     view.groups.iter().flat_map(|(g, m)| m.voters.iter().copied().chain(view.incoming(*g))).collect()
 }
 
-/// The read-only engines with replicas that are `gone`; if there are too many
-/// at once (`copies::too_many_gone`), those with a `stuck` one among them, only
-/// how many servers that is. One an operator empties is not a surprise, and not
-/// among them.
-fn gone_readers(view: &ClusterView, gone: impl Fn(NodeId) -> bool, stuck: &BTreeMap<GroupId, BTreeSet<NodeId>>) -> Result<BTreeSet<NodeId>, usize> {
+/// The read-only engines with replicas that are `gone`, and whether those with
+/// a `stuck` one are few enough too, or, if so many are gone at once
+/// (`copies::too_many_gone`), only how many servers that is. One an operator
+/// empties is not a surprise, and not among them.
+fn gone_readers(view: &ClusterView, gone: impl Fn(NodeId) -> bool, stuck: &BTreeMap<GroupId, BTreeSet<NodeId>>) -> Result<(BTreeSet<NodeId>, bool), usize> {
     let servers = servers_of(view, replica_holders(view));
     let gone: BTreeSet<NodeId> = servers.keys().copied().filter(|n| !view.drained(*n) && gone(*n)).collect();
     let stuck: BTreeSet<NodeId> = stuck.values().flatten().copied().filter(|n| !view.drained(*n)).collect();
     let count = |nodes: &mut dyn Iterator<Item = &NodeId>| nodes.filter_map(|n| servers.get(n)).collect::<BTreeSet<_>>().len();
-    match (count(&mut gone.union(&stuck)), count(&mut servers.keys())) {
-        (n, of) if !copies::too_many_gone(n, of) => Ok(gone),
-        (n, _) => Err(n),
+    let of = count(&mut servers.keys());
+    let few = !copies::too_many_gone(count(&mut gone.union(&stuck)), of);
+    match count(&mut gone.iter()) {
+        n if copies::too_many_gone(n, of) => Err(n),
+        _ => Ok((gone, few)),
     }
 }
 
@@ -1495,7 +1497,9 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             }
             let r = self.carry_out(&d, &view).await;
             match &d {
-                Decision::Transfer { group, to } if r.is_ok() => drop(self.given.insert(*group, (*to, now_ms))),
+                Decision::Transfer { group, to } if r.is_ok() => {
+                    self.given.insert(*group, (*to, now_ms));
+                }
                 _ if r.is_err() => self.planner.did_not_go(&d),
                 _ => {}
             }
@@ -1675,7 +1679,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     fn gone_readers(&mut self, view: &ClusterView, now_ms: u64, log: &mut Vec<String>) -> (BTreeSet<NodeId>, BTreeMap<GroupId, BTreeSet<NodeId>>) {
         let stuck = self.behind.stuck(now_ms, self.cfg.replace_after_ms);
         match gone_readers(view, |n| self.silent.gone(n, now_ms, self.cfg.replace_after_ms), &stuck) {
-            Ok(gone) => return (gone, stuck),
+            Ok((gone, few)) => return (gone, if few { stuck } else { BTreeMap::new() }),
             Err(n) if self.may_alarm(Waits::Replicas, now_ms) => {
                 log.push(format!("ALARM: {n} servers with read replicas are gone or cut off at once: their replicas are not made again by themselves; drain the engines that will not come back"));
             }
@@ -4908,20 +4912,21 @@ pub(crate) mod tests {
         }
         let stuck = |n: u64| BTreeMap::from([(dc1(n), BTreeSet::from([e(n)]))]);
         let gone = |view: &ClusterView, n: u64| gone_readers(view, |r| (11..11 + n).contains(&r.number()), &BTreeMap::new());
-        assert_eq!(gone_readers(&view, |r| r == e(11), &stuck(12)), Ok(BTreeSet::from([e(11)])));
-        assert_eq!(gone_readers(&view, |r| r == e(11) || r == e(12), &stuck(13)), Err(3), "one that gets nothing is cut off too");
-        assert_eq!(gone(&view, 2), Ok(BTreeSet::from([e(11), e(12)])));
+        assert_eq!(gone_readers(&view, |r| r == e(11), &stuck(12)), Ok((BTreeSet::from([e(11)]), true)));
+        let two = BTreeSet::from([e(11), e(12)]);
+        assert_eq!(gone_readers(&view, |r| two.contains(&r), &stuck(13)), Ok((two.clone(), false)), "one that gets nothing holds up only its like");
+        assert_eq!(gone(&view, 2), Ok((two, true)));
         assert_eq!(gone(&view, 3), Err(3));
         // Three engines on two servers, and one that is emptied anyway.
         view.peers.insert(e(12), "h11:2".into());
-        assert_eq!(gone(&view, 3).map(|g| g.len()), Ok(3));
+        assert_eq!(gone(&view, 3).map(|(g, _)| g.len()), Ok(3));
         view.drains.insert(e(14), String::new());
-        assert_eq!(gone(&view, 4).map(|g| g.len()), Ok(3));
+        assert_eq!(gone(&view, 4).map(|(g, _)| g.len()), Ok(3));
         // One server of two, with all its engines.
         view.groups.retain(|g, m| m.learners.is_empty() || g.number() <= 14);
         view.drains.clear();
         view.peers.extend([(11, 1), (12, 1), (13, 2), (14, 2)].map(|(n, r)| (e(n), format!("r{r}:{n}"))));
-        assert_eq!(gone(&view, 2), Ok(BTreeSet::from([e(11), e(12)])));
+        assert_eq!(gone(&view, 2), Ok((BTreeSet::from([e(11), e(12)]), true)));
     }
 
     /// A server of voters is gone and there is no other, for as long as that

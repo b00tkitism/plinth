@@ -10,6 +10,7 @@
 
 use crate::coord::{Coord, CoordError};
 use crate::files::{publish, tmp_path, write_synced};
+use plinth_core::control::ENGINE_LOCK;
 use plinth_core::NodeId;
 use plinth_directory::keys::{node_key, EtcdKeys};
 use std::path::Path;
@@ -35,9 +36,29 @@ pub fn lock(data_dir: &str) -> Result<std::fs::File, String> {
     }
 }
 
+/// Whether an engine runs on `data_dir`: it holds its lock file. (Taken here
+/// for a moment if not: an engine that starts then tries again.)
+fn engine_runs(data_dir: &str) -> Result<bool, String> {
+    use rustix::fs::{flock, FlockOperation};
+    let path = Path::new(data_dir).join(ENGINE_LOCK);
+    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(failed(e)),
+    };
+    match flock(&file, FlockOperation::NonBlockingLockShared) {
+        Ok(()) => Ok(false),
+        Err(rustix::io::Errno::WOULDBLOCK) => Ok(true),
+        Err(e) => Err(failed(e.into())),
+    }
+}
+
 /// Why a disk is not claimed.
 #[derive(Debug)]
 pub enum ClaimError {
+    /// No engine runs on it yet: worth another try.
+    Engine(String),
     /// etcd did not answer: worth another try.
     Etcd(CoordError),
     /// The disk is another node's, or fails.
@@ -52,8 +73,10 @@ impl From<CoordError> for ClaimError {
 
 /// Check that `data_dir` is the disk `node` started with, or record it as
 /// that. The file is durable before etcd names it, so a crash in between
-/// leaves nothing a restart does not finish. A line to log, if etcd does not
-/// know a disk that has an id.
+/// leaves nothing a restart does not finish. A new disk is recorded only once
+/// the engine runs on it: a wrong `data_dir` would take the node id, and the
+/// right one be refused later. A line to log, if etcd does not know a disk that
+/// has an id.
 pub async fn claim<K: Coord>(etcd: &K, keys: &EtcdKeys, node: NodeId, data_dir: &str) -> Result<Option<String>, ClaimError> {
     let mine = disk_id(data_dir).await.map_err(ClaimError::Disk)?;
     let key = node_key(keys.disks_prefix(), node);
@@ -63,6 +86,7 @@ pub async fn claim<K: Coord>(etcd: &K, keys: &EtcdKeys, node: NodeId, data_dir: 
         (Some(mine), Some(held)) if mine == held => return Ok(None),
         (_, Some(_)) => return Err(ClaimError::Disk(other_disk(node, data_dir))),
         (Some(mine), None) => mine,
+        (None, None) if !engine_runs(data_dir).map_err(ClaimError::Disk)? => return Err(ClaimError::Engine(no_engine(data_dir))),
         (None, None) => new_disk_id(data_dir).await.map_err(ClaimError::Disk)?,
     };
     if etcd.cas(&key, None, &id).await? {
@@ -70,6 +94,10 @@ pub async fn claim<K: Coord>(etcd: &K, keys: &EtcdKeys, node: NodeId, data_dir: 
     } else {
         Err(ClaimError::Disk(other_disk(node, data_dir)))
     }
+}
+
+fn no_engine(data_dir: &str) -> String {
+    format!("no engine runs on {data_dir} yet: either it is still to be started, or data_dir is not its own")
 }
 
 /// A first start that was cut short looks the same.
@@ -109,7 +137,7 @@ async fn new_disk_id(data_dir: &str) -> Result<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::coord::MemCoord;
     use crate::files::reset_tmp;
@@ -117,6 +145,34 @@ mod tests {
 
     fn node(n: u64) -> NodeId {
         NodeId::in_dc(DcId(1), n).unwrap()
+    }
+
+    /// An engine runs on `dir`, until the file is dropped.
+    pub(crate) fn engine_on(dir: &str) -> std::fs::File {
+        let file = std::fs::File::create(Path::new(dir).join(ENGINE_LOCK)).unwrap();
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+        file
+    }
+
+    /// The helper was started with another `data_dir` than its engine. It had
+    /// that recorded as the node's disk, and refused the right one for ever.
+    #[tokio::test]
+    async fn a_new_disk_is_claimed_once_its_engine_runs_on_it() {
+        let (c, keys) = (MemCoord::new(), EtcdKeys::default());
+        let (wrong, right) = (empty_disk("wrong").await, empty_disk("right").await);
+        let engine = engine_on(&right);
+        for why in ["never one", "one that ended"] {
+            let got = claim(&c, &keys, node(4), &wrong).await;
+            assert!(matches!(&got, Err(ClaimError::Engine(line)) if line.contains(&wrong)), "{why}: {got:?}");
+            drop(engine_on(&wrong));
+        }
+        assert_eq!((disk_id(&wrong).await, c.get(&node_key(keys.disks_prefix(), node(4))).await.unwrap()), (Ok(None), None));
+        assert_eq!(claim(&c, &keys, node(4), &right).await.unwrap(), None);
+        drop(engine);
+        assert_eq!(claim(&c, &keys, node(4), &right).await.expect("a known disk needs no engine"), None);
+        for dir in [wrong, right] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     /// A new, empty data directory.
@@ -146,10 +202,12 @@ mod tests {
     async fn an_empty_disk_does_not_take_over_a_used_node_id() {
         let (c, keys) = (MemCoord::new(), EtcdKeys::default());
         let first = empty_disk("first").await;
+        let _first = engine_on(&first);
         assert_eq!(claim(&c, &keys, node(4), &first).await.unwrap(), None);
         assert_eq!(claim(&c, &keys, node(4), &first).await.expect("a restart on the same disk"), None);
 
         let swapped = empty_disk("swapped").await;
+        let _swapped = engine_on(&swapped);
         let why = claim(&c, &keys, node(4), &swapped).await.unwrap_err();
         assert!(matches!(&why, ClaimError::Disk(why) if why.contains("belongs to another disk")), "{why:?}");
         assert_eq!(disk_id(&swapped).await, Ok(None), "the refused disk stays blank");
@@ -171,6 +229,7 @@ mod tests {
         }
         let (c, keys) = (MemCoord::new(), EtcdKeys::default());
         let dir = empty_disk("full").await;
+        let _engine = engine_on(&dir);
         let claimed = claim(&c, &keys, node(4), &dir).await;
         let id = disk_id(&dir).await;
         let _ = std::fs::remove_dir_all(dir);

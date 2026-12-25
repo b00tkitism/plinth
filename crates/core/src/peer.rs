@@ -298,6 +298,9 @@ pub enum PeerMsg<I> {
         /// Its log writes wait long for that disk: no leadership is handed
         /// to it.
         slow: bool,
+        /// Its helper is not in touch with etcd or S3 (`ToEngine::InTouch`):
+        /// none is either.
+        unfit: bool,
         /// What its server's clock says, in ms since the Unix epoch. Also
         /// sent first thing on a new link.
         clock_ms: u64,

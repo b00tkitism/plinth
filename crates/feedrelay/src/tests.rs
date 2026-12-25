@@ -9,7 +9,7 @@
 //! segments read past the restore point, a segment only the leader has
 //! skipped, unlanded bytes read.
 
-use crate::relay::{BACKOFF_MAX_MS, BACKOFF_MIN_MS, INFO_REFRESH_MS, S3_WAIT_MS, SETTLE_MS, STUCK_MS};
+use crate::relay::{BACKOFF_MAX_MS, BACKOFF_MIN_MS, INFO_REFRESH_MS, S3_JOBS_MAX, S3_WAIT_MS, SETTLE_MS, STUCK_MS};
 use crate::{Answer, Config, GroupView, In, Lane, Out, Relay, Upstream};
 use plinth_core::cmd::{CoreCmd, MoveCmd, Slice};
 use plinth_core::config::Tune;
@@ -238,7 +238,11 @@ fn hop_or_end(group: GroupId, hop: Option<FeedPos>, pos: FeedPos) -> FeedChunk {
 }
 
 fn relay(groups: &[(GroupId, Option<GroupId>)]) -> Relay {
-    let mut r = Relay::new(Config::default());
+    relay_of(Config::default(), groups)
+}
+
+fn relay_of(cfg: Config, groups: &[(GroupId, Option<GroupId>)]) -> Relay {
+    let mut r = Relay::new(cfg);
     let view = groups.iter().map(|&(group, restored_as)| GroupView { group, voters: vec![N1, N2], restored_as }).collect();
     r.handle(In::Groups(view), 0, &mut Vec::new());
     r
@@ -2107,4 +2111,81 @@ fn parts_that_wait_start_again_when_the_info_is_of_a_newer_term() {
     let got = drive(&mut r, now, out, &mut |o| node(term, &mut lists, o));
     assert_eq!(got.iter().map(|(c, _)| *c).collect::<Vec<_>>(), [2], "{got:?}");
     assert_eq!(l.back.iter().filter(|o| **o == 10).count(), 2, "the end asked again: {:?}", l.back);
+}
+
+/// Each group's cache has its own bound, and there may be thousands of
+/// groups: together they stay below `cache_total`. A group that is read keeps
+/// its records, however many others come and go.
+#[test]
+fn all_caches_together_are_bounded_and_the_group_read_last_keeps_its_own() {
+    const TOTAL: usize = 40_000;
+    let groups: Vec<_> = (1..=400).map(|g| (GroupId(g), None)).collect();
+    let mut r = relay_of(Config { cache_total: TOTAL, ..Config::default() }, &groups);
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    let mut read = |r: &mut Relay, now: u64, g: GroupId| {
+        let out = asks(r, now, 1, &[p(g, 3)], 0);
+        assert_eq!(drive(r, now, out, &mut |o| l.answer(o)).len(), 1);
+        l.back.len()
+    };
+    let (mut most, mut asked) = (0, read(&mut r, 0, G1));
+    for (i, &(g, _)) in groups.iter().enumerate().skip(1) {
+        let now = i as u64;
+        asked += 1;
+        assert_eq!(read(&mut r, now, g), asked, "the leader's");
+        assert_eq!(read(&mut r, now, G1), asked, "kept");
+        most = most.max(r.cached_bytes());
+    }
+    assert!(most <= TOTAL && most > TOTAL / 2, "{most}");
+    assert_eq!(read(&mut r, 1_000, G2), asked + 1, "read long ago: gone");
+}
+
+/// After an outage every group's reader may be behind, and each read there is
+/// a connection to S3 and an open file: only so many go at once, and the
+/// others get the places that come free. Once S3 fails they do not wait for
+/// one: the leaders serve them.
+#[test]
+fn only_so_many_reads_ask_s3_at_once() {
+    let n = 3 * S3_JOBS_MAX as u64;
+    let groups: Vec<_> = (1..=n).map(|g| (GroupId(g), None)).collect();
+    for from in [FeedPos::start(G1), p(G1, 3)] {
+        for hangs in [false, true] {
+            let mut r = relay(&groups);
+            let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+            let (mut open, mut total) = (std::collections::VecDeque::new(), 0);
+            let mut answer = |o: &Out, open: &mut std::collections::VecDeque<u64>| match o {
+                Out::Info { ask, groups, .. } => {
+                    let info = |g: &GroupId| FeedInfo { stored: LogIndex(9), ..info_of(*g) };
+                    Some(In::Info { ask: *ask, result: Ok((groups.iter().map(info).collect(), vec![])) })
+                }
+                Out::Fetch { req, ask: false, .. } => Some(In::Fetched { req: *req, asked: false, result: Ok(None) }),
+                Out::List { req, .. } | Out::Fetch { req, .. } => {
+                    open.push_back(*req);
+                    total += 1;
+                    assert!(open.len() <= S3_JOBS_MAX, "{} at once", open.len());
+                    None
+                }
+                o => l.answer(o),
+            };
+            let mut got = Vec::new();
+            for (g, _) in &groups {
+                let out = asks(&mut r, 0, g.0, &[FeedPos { group: *g, ..from }], 0);
+                got.extend(drive(&mut r, 0, out, &mut |o| answer(o, &mut open)));
+            }
+            assert_eq!((got.len(), open.len()), (0, S3_JOBS_MAX));
+            if hangs {
+                let out = tick(&mut r, S3_WAIT_MS);
+                got.extend(drive(&mut r, S3_WAIT_MS, out, &mut |o| answer(o, &mut open)));
+            }
+            while let Some(req) = open.pop_front().filter(|_| !hangs) {
+                let mut out = Vec::new();
+                r.handle(In::Fetched { req, asked: true, result: Ok(None) }, 1, &mut out);
+                got.extend(drive(&mut r, 1, out, &mut |o| answer(o, &mut open)));
+            }
+            let mut conns: Vec<u64> = got.iter().map(|(c, _)| *c).collect();
+            conns.sort_unstable();
+            assert_eq!(conns, (1..=n).collect::<Vec<_>>(), "from {from:?}, hangs: {hangs}");
+            assert!(got.iter().all(|(_, a)| chunks(a)[0].records.len() == 1));
+            assert_eq!(total, if hangs { S3_JOBS_MAX } else { n as usize });
+        }
+    }
 }

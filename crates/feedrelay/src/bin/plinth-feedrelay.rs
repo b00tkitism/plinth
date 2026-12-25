@@ -8,9 +8,9 @@
 //! cache_dir = "/var/lib/plinth/feedrelay"
 //! files_max = 256          # segments kept downloaded: more than the groups times the readers far behind
 //! cache_bytes = 8388608    # record bytes cached per group
-//! etcd = ["http://etcd1:2379"]
-//! etcd_root = "/plinth/dc1"
-//! [s3]                     # as the helper's [[s3]] entry for this DC
+//! cache_total = 2147483648 # bytes cached for all groups together
+//! etcd = ["http://etcd1:2379"] # this DC's, as the helpers' dc_etcd
+//! [s3]                     # as the helpers' [home_s3]
 //! ```
 
 use clap::Parser;
@@ -30,8 +30,9 @@ struct File {
     files_max: usize,
     #[serde(default = "cache_bytes")]
     cache_bytes: usize,
+    #[serde(default = "cache_total")]
+    cache_total: usize,
     etcd: Vec<String>,
-    etcd_root: String,
     s3: S3Config,
 }
 
@@ -41,6 +42,10 @@ fn files_max() -> usize {
 
 fn cache_bytes() -> usize {
     Config::default().cache_bytes
+}
+
+fn cache_total() -> usize {
+    Config::default().cache_total
 }
 
 #[derive(Parser)]
@@ -57,8 +62,8 @@ async fn main() -> Result<(), String> {
     let file: File = toml::from_str(&text).map_err(|e| format!("{}: {e}", args.config))?;
     let dc = file.s3.dc;
     let store = Arc::new(S3Store::new(&file.s3).await?);
-    let view = plinth_directory::spawn_etcd_view(file.etcd, plinth_directory::keys::EtcdKeys::new(&file.etcd_root), Duration::from_secs(1));
-    let relay = Config { cache_bytes: file.cache_bytes, ..Config::default() };
+    let view = plinth_directory::spawn_etcd_view(file.etcd, plinth_directory::keys::EtcdKeys::new(plinth_directory::keys::DEFAULT_ROOT), Duration::from_secs(1));
+    let relay = Config { cache_bytes: file.cache_bytes, cache_total: file.cache_total, ..Config::default() };
     let cfg = ShellConfig { listen: file.listen, dc, relay, cache_dir: file.cache_dir.into(), files_max: file.files_max };
     run::<KvCodec, _>(cfg, view, store).await
 }

@@ -444,6 +444,11 @@ fn a_copy_that_gets_no_further_is_made_elsewhere() {
     }
     let p = plan(&c, true);
     assert_eq!((p.too_many_gone, p.steps), (Some(2), vec![]));
+    // They do not hold up the copies of a server that is gone.
+    c.engine(2).presence = Presence::Gone;
+    let p = plan(&c, true);
+    assert_eq!((p.too_many_gone, p.steps), (Some(3), vec![add(1, 4), add(2, 5)]));
+    c.engine(2).presence = Presence::Up;
     c.engine(3).drained = true;
     assert_eq!(plan(&c, true).steps, vec![add(1, 4), add(2, 5)]);
 }

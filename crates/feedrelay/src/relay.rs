@@ -119,11 +119,19 @@ const QUIET_WINDOW: usize = 256 << 10;
 /// a group's refused positions for forgotten ones, whenever its length reaches a power of two from this one on.
 const COMPACT_FROM: usize = 16;
 
+/// Most reads that ask S3 at once: each is a connection and an open file, and
+/// after an outage every group may be behind. The others wait for a place.
+pub const S3_JOBS_MAX: usize = 32;
+
 /// Relay settings.
 #[derive(Clone, Debug)]
 pub struct Config {
     /// Record bytes cached per group.
     pub cache_bytes: usize,
+    /// Bytes cached for all groups together, with what the records take
+    /// beside their own bytes: past it, the groups read longest ago lose
+    /// theirs.
+    pub cache_total: usize,
     /// Most consumer asks held at once (one per connection); more are
     /// answered "retry later".
     pub asks_max: usize,
@@ -131,7 +139,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { cache_bytes: 8 << 20, asks_max: 100_000 }
+        Self { cache_bytes: 8 << 20, cache_total: 2 << 30, asks_max: 100_000 }
     }
 }
 
@@ -414,6 +422,8 @@ struct Group {
     /// Bumped by every reset: work begun before it starts again.
     epoch: u64,
     cache: Option<Cache>,
+    /// When a consumer last read from it.
+    read_at: u64,
     /// Where the relay follows the group's end, and until when (`tick`).
     tail: Option<FeedPos>,
     /// The answer to a tail ask said that nothing is written after `tail`,
@@ -579,6 +589,8 @@ struct Job {
     /// The S3 request in flight has failed if it is not answered by then.
     until: u64,
     s3: Use,
+    /// It has one of the `S3_JOBS_MAX` places.
+    placed: bool,
     /// The position the parts asked at.
     asked: FeedPos,
     /// Where the read is.
@@ -684,6 +696,11 @@ pub struct Relay {
     /// span holds across leaders and resets.
     quiet: QuietSpans,
     s3: S3,
+    /// The jobs with a place at S3, and those that wait for one, in order.
+    placed: usize,
+    unplaced: VecDeque<Job>,
+    /// Bytes cached since the caches were last measured (`trim`).
+    fresh: usize,
     stats: Stats,
 }
 
@@ -710,6 +727,9 @@ impl Relay {
             cooling: BTreeSet::new(),
             quiet: QuietSpans::new(QUIET_SEGMENTS_MAX),
             s3: S3::default(),
+            placed: 0,
+            unplaced: VecDeque::new(),
+            fresh: 0,
             stats: Stats::default(),
         }
     }
@@ -730,9 +750,9 @@ impl Relay {
         self.groups.values().map(|g| g.want_info.len() + g.parked.len() + g.back.iter().map(|(_, p)| p).chain(g.reading.values()).map(Vec::len).sum::<usize>()).sum()
     }
 
-    /// Record bytes cached in every group.
+    /// Bytes cached for every group (`Cache::held`).
     pub fn cached_bytes(&self) -> usize {
-        self.groups.values().filter_map(|g| g.cache.as_ref()).map(Cache::bytes).sum()
+        self.groups.values().filter_map(|g| g.cache.as_ref()).map(Cache::held).sum()
     }
 
     /// Handle one input at `now_ms`, appending what to do to `out`.
@@ -751,8 +771,30 @@ impl Relay {
             In::Groups(view) => self.set_groups(view, out),
             In::Tick => self.tick(out),
         }
+        self.place(out);
         self.answer_done(out);
         self.pump(out);
+        self.trim();
+    }
+
+    /// Hold no more than `cache_total`: every sixteenth of it cached, the
+    /// caches are measured and those read longest ago emptied.
+    fn trim(&mut self) {
+        let step = self.cfg.cache_total / 16;
+        if self.fresh <= step {
+            return;
+        }
+        self.fresh = 0;
+        let mut held: Vec<(u64, GroupId, usize)> = self.groups.iter().filter_map(|(g, grp)| Some((grp.read_at, *g, grp.cache.as_ref()?.held()))).collect();
+        let mut sum: usize = held.iter().map(|(_, _, n)| n).sum();
+        held.sort_unstable();
+        for (_, g, n) in held {
+            if sum <= self.cfg.cache_total - step {
+                return;
+            }
+            self.groups.get_mut(&g).and_then(|grp| grp.cache.as_mut()).expect("measured").clear();
+            sum -= n;
+        }
     }
 
     // ----- consumers ------------------------------------------------------
@@ -769,7 +811,7 @@ impl Relay {
         }
         let mut late: Vec<u64> = self.jobs.iter().filter(|(_, j)| j.until <= now).map(|(req, _)| *req).collect();
         late.sort_unstable();
-        for job in late.into_iter().filter_map(|req| self.jobs.remove(&req)).collect::<Vec<_>>() {
+        for job in late.into_iter().filter_map(|req| self.take_job(req)).collect::<Vec<_>>() {
             if self.job_valid(&job) {
                 self.job_failed(job);
             }
@@ -891,6 +933,7 @@ impl Relay {
         let now = self.now;
         let cache_bytes = self.cfg.cache_bytes;
         let grp = self.groups.get_mut(&sg).expect("serving");
+        grp.read_at = now;
         let cache = grp.cache.get_or_insert_with(|| Cache::new(cache_bytes));
         match cache.after(&pos, budget) {
             Some(Hit::Records(records, next, asks)) => {
@@ -957,7 +1000,7 @@ impl Relay {
         let s3 = self.s3.usable(now);
         // (S3 holds no more for a job that may not ask it: `back`.)
         let began = if s3 == Use::No { 0 } else { now };
-        let job = Job { group: sg, epoch: grp.epoch, began, until: now, s3, asked: pos, pos, at, src, below, budget, window: 0, step: Step::Window };
+        let job = Job { group: sg, epoch: grp.epoch, began, until: now, s3, placed: false, asked: pos, pos, at, src, below, budget, window: 0, step: Step::Window };
         self.settle(p, PartState::Pending);
         // The start, or nothing more in the segment: the next one.
         if pos.seg == LogIndex(0) || trailer {
@@ -1026,13 +1069,51 @@ impl Relay {
         if job.s3 == Use::No {
             return self.back_job(job);
         }
+        if !self.take_place(&mut job) {
+            return self.unplaced.push_back(job);
+        }
         let req = self.req();
         job.until = self.now + S3_WAIT_MS;
         out.push(Out::List { req, owner: job.src.owner, after: job.pos.seg, below: job.below });
         self.jobs.insert(req, job);
     }
 
-    /// Read `window` bytes of the job's segment (or its records' holes).
+    /// A place at S3 for `job`, if one is free.
+    fn take_place(&mut self, job: &mut Job) -> bool {
+        job.placed = job.s3 != Use::No && self.placed < S3_JOBS_MAX;
+        self.placed += usize::from(job.placed);
+        job.placed
+    }
+
+    /// The job that request `req` is of, out of its place.
+    fn take_job(&mut self, req: u64) -> Option<Job> {
+        let job = self.jobs.remove(&req)?;
+        self.placed -= usize::from(job.placed);
+        Some(job)
+    }
+
+    /// The jobs that wait for a place at S3 go on, as far as there are free
+    /// ones, or all at the leader once S3 fails.
+    fn place(&mut self, out: &mut Vec<Out>) {
+        while self.placed < S3_JOBS_MAX {
+            let Some(job) = self.unplaced.pop_front() else { return };
+            if !self.job_valid(&job) {
+                if job.s3 == Use::Try {
+                    self.s3.untried(self.now);
+                }
+            } else if job.s3 == Use::Yes && self.s3.fails > 0 {
+                self.back_job(Job { began: 0, s3: Use::No, ..job });
+            } else if matches!(job.step, Step::Next) {
+                self.list(job, out);
+            } else {
+                let window = job.window;
+                self.fetch(job, window, out);
+            }
+        }
+    }
+
+    /// Read `window` bytes of the job's segment (or its records' holes):
+    /// from a copy kept here, or S3 if the job has a place there.
     fn fetch(&mut self, mut job: Job, window: usize, out: &mut Vec<Out>) {
         let req = self.req();
         job.window = window.min(REPLY_MAX);
@@ -1041,7 +1122,8 @@ impl Relay {
             Step::Holes(s) => (s.span.0, (s.span.1 - s.span.0) as u32),
             _ => (job.at, job.window as u32),
         };
-        out.push(Out::Fetch { req, ask: job.s3 != Use::No, owner: job.src.owner, seg: job.pos.seg, offset, len });
+        let ask = self.take_place(&mut job);
+        out.push(Out::Fetch { req, ask, owner: job.src.owner, seg: job.pos.seg, offset, len });
         self.jobs.insert(req, job);
     }
 
@@ -1076,6 +1158,7 @@ impl Relay {
         grp.refused.remove(&key(&job.asked));
         let Some(last) = parts.pop() else {
             let span = Span { from: job.asked, records: chunk.records, next: chunk.next, at_end: 0 };
+            self.fresh += span.held();
             return grp.cache.get_or_insert_with(|| Cache::new(self.cfg.cache_bytes)).insert(span);
         };
         for p in parts {
@@ -1090,7 +1173,7 @@ impl Relay {
     }
 
     fn listed(&mut self, req: u64, result: Result<Option<LogIndex>, String>, out: &mut Vec<Out>) {
-        let Some(mut job) = self.jobs.remove(&req) else { return };
+        let Some(mut job) = self.take_job(req) else { return };
         if result.is_ok() {
             self.s3 = S3::default();
         }
@@ -1134,7 +1217,11 @@ impl Relay {
     }
 
     fn fetched(&mut self, req: u64, asked: bool, result: Result<Option<Vec<u8>>, String>, out: &mut Vec<Out>) {
-        let Some(mut job) = self.jobs.remove(&req) else { return };
+        let Some(mut job) = self.take_job(req) else { return };
+        if !job.placed && job.s3 != Use::No && result == Ok(None) {
+            // No copy is kept here.
+            return self.unplaced.push_back(job);
+        }
         if !asked {
             // A kept copy tells nothing of S3.
             if job.s3 == Use::Try {
@@ -1465,6 +1552,7 @@ impl Relay {
             again.append(&mut grp.parked);
         }
         let span = Span { from: asked.pos, records: c.records, next: c.next, at_end: if c.at_end { asked.asks } else { 0 } };
+        self.fresh += span.held();
         grp.cache.get_or_insert_with(|| Cache::new(self.cfg.cache_bytes)).insert(span);
         self.resolve_all(again, out);
     }

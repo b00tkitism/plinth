@@ -15,6 +15,17 @@ pub(crate) const SLOW_MS: u64 = 1_000;
 /// leadership comes to it in that time, so groups are not passed round.
 pub(crate) const SLOW_FOR_MS: u64 = 60_000;
 
+/// An engine that did not hear for this long that its helper is in touch with
+/// etcd and S3 (`ToEngine::InTouch`) is unfit to lead: longer than a restart of
+/// the helper takes.
+pub(crate) const UNFIT_MS: u64 = 4 * 60_000;
+
+/// After this long it hands its groups over: if etcd or S3 is away for all, the
+/// others have said so by then (each notices at another moment). And it is
+/// before the planner replaces the engine's members (10 minutes), whom it would
+/// not hear of.
+pub(crate) const UNFIT_LEAVES_MS: u64 = UNFIT_MS + 2 * 60_000;
+
 /// How long the log of one member has waited for this engine's disk: the
 /// newest entry when the wait began, and the ticks since. A process that
 /// stood still did not wait for its disk, so it is not measured by the clock.
@@ -49,6 +60,22 @@ pub(crate) struct Disks {
     short: Vec<(NodeId, DiskSpace)>,
     /// The engines whose disk is slow.
     slow: Vec<NodeId>,
+    /// Those whose helper is not in touch with etcd or S3.
+    unfit: Vec<NodeId>,
+    /// This engine is unfit for long (`UNFIT_LEAVES_MS`).
+    pub leaves: bool,
+}
+
+/// Put `node` on `list` or take it off. True if that changed it.
+fn note(list: &mut Vec<NodeId>, node: NodeId, on: bool) -> bool {
+    if list.contains(&node) == on {
+        return false;
+    }
+    match on {
+        true => list.push(node),
+        false => list.retain(|n| *n != node),
+    }
+    true
 }
 
 impl Disks {
@@ -77,14 +104,23 @@ impl Disks {
 
     /// Note whether the disk of `node` is slow. True if that changed.
     pub fn set_slow(&mut self, node: NodeId, slow: bool) -> bool {
-        if self.is_slow(node) == slow {
-            return false;
-        }
-        self.slow.retain(|n| *n != node);
-        if slow {
-            self.slow.push(node);
-        }
-        true
+        note(&mut self.slow, node, slow)
+    }
+
+    /// Note whether the helper of `node` is out of touch. True if that changed.
+    pub fn set_unfit(&mut self, node: NodeId, unfit: bool) -> bool {
+        note(&mut self.unfit, node, unfit)
+    }
+
+    /// Whether the helper of `node` is out of touch with etcd or S3.
+    pub fn is_unfit(&self, node: NodeId) -> bool {
+        self.unfit.contains(&node)
+    }
+
+    /// Whether `node` could do no better as a leader than one that hands over
+    /// for its slow disk or its helper.
+    pub fn no_better(&self, node: NodeId) -> bool {
+        self.is_slow(node) || self.is_unfit(node)
     }
 
     /// Whether the disk of `node` is slow.
@@ -110,8 +146,8 @@ impl Disks {
 
     /// The voter that takes the leadership of `group` over from this
     /// engine, if it leads: the most caught-up one in touch with it, at most
-    /// `lag` entries behind, whose disk is not at `Stop`. One on a slow disk
-    /// only if there is no other.
+    /// `lag` entries behind, whose disk is not at `Stop`. One on a slow disk,
+    /// or whose helper is out of touch, only if there is no other.
     pub fn successor<S: Storage>(&self, group: GroupId, raft: &raft::Raft<S>, lag: u64) -> Option<NodeId> {
         if raft.state != StateRole::Leader || raft.lead_transferee.is_some() {
             return None;
@@ -121,7 +157,7 @@ impl Disks {
             .filter(|(id, p)| **id != raft.id && p.recent_active && last.saturating_sub(p.matched) <= lag && prs.conf().voters().contains(**id))
             .map(|(id, p)| (p.matched, from_raft(group, *id)))
             .filter(|(_, node)| !self.stops(*node))
-            .max_by_key(|(matched, node)| (!self.is_slow(*node), *matched, std::cmp::Reverse(*node)))
+            .max_by_key(|(matched, node)| (!self.no_better(*node), *matched, std::cmp::Reverse(*node)))
             .map(|(_, node)| node)
     }
 }

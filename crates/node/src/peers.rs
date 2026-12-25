@@ -789,7 +789,7 @@ mod tests {
 
     /// A small control frame (any would do).
     fn beat() -> plinth_core::peer::PeerMsg<()> {
-        plinth_core::peer::PeerMsg::Beat { disk: plinth_core::control::DiskSpace::Ok, slow: false, clock_ms: 7, periodic: false }
+        plinth_core::peer::PeerMsg::Beat { disk: plinth_core::control::DiskSpace::Ok, slow: false, unfit: false, clock_ms: 7, periodic: false }
     }
 
     fn hello() -> PeerMsg {
@@ -1410,7 +1410,7 @@ mod tests {
         let got: Vec<(bool, PeerMsg)> = sends(&s.out).into_iter().flat_map(|(bulk, f)| f.into_iter().map(move |m| (bulk, m))).collect();
         assert_eq!(got, vec![
             (false, PeerMsg::Hello { node: NodeId(1), addr: "me:1".into() }),
-            (false, PeerMsg::Beat { disk: plinth_core::control::DiskSpace::Ok, slow: false, clock_ms: 7, periodic: false }),
+            (false, PeerMsg::Beat { disk: plinth_core::control::DiskSpace::Ok, slow: false, unfit: false, clock_ms: 7, periodic: false }),
             (false, as_frame(&vote)),
             (false, ack),
             (true, as_frame(&a1)),
@@ -1466,7 +1466,7 @@ mod tests {
         let t = connect_token(&s.out);
         let mut s = IoSink::new(broke.plus_ms(BRIEF_MS), 0, 40);
         assert_eq!(p.on_connected(t.seq, ConnId(7), &beat(), &mut s), Some(NodeId(2)));
-        let now = PeerMsg::Beat { disk: plinth_core::control::DiskSpace::Ok, slow: false, clock_ms: 7, periodic: false };
+        let now = PeerMsg::Beat { disk: plinth_core::control::DiskSpace::Ok, slow: false, unfit: false, clock_ms: 7, periodic: false };
         assert_eq!(sends(&s.out), vec![(false, vec![hello(), now]), (false, vec![as_frame(&vote)]), (false, vec![as_frame(&answer)])]);
     }
 

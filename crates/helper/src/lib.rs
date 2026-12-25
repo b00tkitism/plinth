@@ -95,6 +95,24 @@ const FIND_MOVE_MAX: Duration = Duration::from_secs(1);
 /// Every this many tries say what is waited for.
 const ENROLL_LOG_EVERY: u32 = 30;
 
+/// How often the home store is asked only to see that it answers.
+const ASK_STORE_EVERY: Duration = Duration::from_secs(30);
+
+/// Note when the home `store` last answered (`link::Fence::in_touch`): with a
+/// key that expired, or a port that is closed, nothing of this engine is stored,
+/// and another one can do better.
+async fn ask_store<S: ObjectStore>(store: Arc<S>, answered: watch::Sender<Option<tokio::time::Instant>>) {
+    while !answered.is_closed() {
+        let began = tokio::time::Instant::now();
+        match tokio::time::timeout(ASK_STORE_EVERY, store.list("snap/", None, 1)).await {
+            Ok(Ok(_)) => _ = answered.send_replace(Some(began)),
+            Ok(Err(e)) => eprintln!("plinth-helper: ALARM: the S3 store fails: {e}"),
+            Err(_) => eprintln!("plinth-helper: ALARM: the S3 store does not answer"),
+        }
+        tokio::time::sleep(ASK_STORE_EVERY).await;
+    }
+}
+
 /// How often a helper checks its DC's discovery entry.
 const PUBLISH_EVERY: Duration = Duration::from_secs(10);
 /// How often it says that another helper of the DC has other settings.
@@ -133,8 +151,20 @@ async fn publish_entry<C: Coord>(found: Arc<discovery::Discovery<C>>, cfg: Helpe
     }
 }
 
+/// Let this process have as many files open as it may: the usual limit at
+/// start, 1,024, is a fraction of that, and every request to a store and every
+/// file of a merge is one.
+pub fn raise_fd_limit() {
+    use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+    let limit = getrlimit(Resource::Nofile);
+    if let Err(e) = setrlimit(Resource::Nofile, Rlimit { current: limit.maximum, ..limit }) {
+        eprintln!("the limit of open files stays at {:?}: {e}", limit.current);
+    }
+}
+
 /// Run the helper until a fatal error.
 pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
+    raise_fd_limit();
     // First what only one helper of an engine can have: a second one ends
     // here, before it touches the files or the registration of the first.
     let _lock = disk::lock(&cfg.data_dir)?;
@@ -148,7 +178,10 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
     let etcd = EtcdCoord::connect(&cfg.dc_etcd).await.map_err(|e| e.to_string())?;
     let (began, lease) = enroll(&etcd, &keys, &cfg).await?;
     let (renewed_tx, renewed) = watch::channel(Some(began));
-    let fence = link::Fence::for_restores(cfg.planner.restore_after_ms, renewed, etcd.clone(), keys.clone());
+    let mut fence = link::Fence::for_restores(cfg.planner.restore_after_ms, renewed, etcd.clone(), keys.clone());
+    let (answered, answers) = watch::channel(None);
+    tokio::spawn(ask_store(stores[0].clone(), answered));
+    fence.stores = answers;
     let registration = Registration { etcd: etcd.clone(), keys: keys.clone(), cfg: cfg.clone(), lease: Some(lease), engine: fence.engine.clone() };
     tokio::spawn(registration.keep(renewed_tx));
     // This DC's view only: no other DC is watched (docs/SCALE.md).
@@ -209,6 +242,7 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
         move_slots,
         moving: watch::channel(BTreeSet::new()).0,
         reindex_slots: Arc::new(Semaphore::new(slots)),
+        merge_slots: Arc::new(Semaphore::new(MERGE_JOBS_MAX)),
         heal_slots: Arc::new(Semaphore::new(HEAL_JOBS_MAX)),
         store_slots,
         prune_slots,
@@ -248,11 +282,12 @@ async fn enroll<K: Coord>(etcd: &K, keys: &EtcdKeys, cfg: &HelperConfig) -> Resu
         let why = match tokio::time::timeout(ENROLL_TRY, attempt).await {
             Ok(Ok(lease)) => return Ok((began, lease)),
             Ok(Err(disk::ClaimError::Disk(why))) => return Err(why),
-            Ok(Err(disk::ClaimError::Etcd(e))) => e.to_string(),
-            Err(_) => "no answer".into(),
+            Ok(Err(disk::ClaimError::Etcd(e))) => format!("etcd: {e}"),
+            Ok(Err(disk::ClaimError::Engine(why))) => why,
+            Err(_) => "etcd: no answer".into(),
         };
         if tries % ENROLL_LOG_EVERY == 0 {
-            eprintln!("plinth-helper: waiting for etcd: {why}");
+            eprintln!("plinth-helper: waiting: {why}");
         }
         tries += 1;
         tokio::time::sleep(ENROLL_PAUSE).await;
@@ -556,6 +591,10 @@ const COMPARE_EVERY: Duration = Duration::from_secs(3600);
 /// How often snapshot files no restore reads any more are removed.
 const PRUNE_EVERY: Duration = Duration::from_secs(60);
 
+/// Snapshot merges at once: each reads up to `merge_after_deltas` files and
+/// more, and those of all groups may come together. Nobody waits for one.
+const MERGE_JOBS_MAX: usize = 4;
+
 /// Damaged files checked at once (each is read whole).
 const HEAL_JOBS_MAX: usize = 2;
 
@@ -605,6 +644,8 @@ struct Runtime<S, F> {
     /// Reindex jobs running at once (each holds up to
     /// `jobs::REINDEX_BYTES_MAX` of inputs in memory).
     reindex_slots: Arc<Semaphore>,
+    /// Snapshot merges at once (each reads all the files of one group's chain).
+    merge_slots: Arc<Semaphore>,
     /// Damaged files checked at once.
     heal_slots: Arc<Semaphore>,
     /// Per store, groups whose files are stored again at once.
@@ -759,9 +800,11 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
             }
             Action::Merge(group, upto) => {
                 let (cfg, events, stores) = (self.cfg.clone(), self.events.clone(), self.stores.clone());
+                let slots = self.merge_slots.clone();
                 // The leader here keeps a RAM cache: the base needs its sidecar.
                 let pidx = self.statuses.borrow().iter().any(|s| s.group == group && s.snap_floor.is_some());
                 tokio::spawn(async move {
+                    let Ok(_slot) = slots.acquire().await else { return };
                     let (data, after, pct) = (cfg.data_dir.clone(), cfg.upload.merge_after_deltas, cfg.upload.merge_delta_pct);
                     let result = tokio::task::spawn_blocking(move || jobs::merge_group(&data, group, upto, after, pct, pidx))
                         .await
@@ -1017,6 +1060,9 @@ mod tests {
             let mut start = std::pin::pin!(enroll(&c, &keys, &cfg));
             assert!(tokio::time::timeout(ENROLL_PAUSE * 3 / 2, &mut start).await.is_err(), "it goes on trying");
             c.set_down(false);
+            assert!(tokio::time::timeout(ENROLL_PAUSE * 3 / 2, &mut start).await.is_err(), "and for its engine");
+            assert_eq!(c.get(&node_key(keys.helpers_prefix(), cfg.node)).await.unwrap(), None);
+            let _engine = disk::tests::engine_on(&cfg.data_dir);
             tokio::time::timeout(ENROLL_PAUSE * 4, start).await.expect("in time").expect("registered");
         }
         assert_eq!(c.get(&node_key(keys.helpers_prefix(), cfg.node)).await.unwrap(), Some(cfg.admin_addr.clone()));
@@ -1049,6 +1095,7 @@ mod tests {
             kept: jobs::KeptLists::default(),
             left: jobs::LeftGroups::new(KEEPERS),
             reindex_slots: Arc::new(Semaphore::new(1)),
+            merge_slots: Arc::new(Semaphore::new(MERGE_JOBS_MAX)),
             heal_slots: Arc::new(Semaphore::new(HEAL_JOBS_MAX)),
             store_slots: Arc::new((0..2).map(|_| Semaphore::new(STORE_JOBS_MAX)).collect()),
             prune_slots: Arc::new((0..2).map(|_| Semaphore::new(PRUNE_JOBS_MAX)).collect()),
@@ -1096,6 +1143,23 @@ mod tests {
         .await;
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(told.is_ok(), "the engine heard nothing of {waits:?}");
+    }
+
+    /// The merges of all groups may be due together, and each opens every file
+    /// of its chain.
+    #[tokio::test]
+    async fn only_so_many_merges_run_at_once() {
+        let dir = std::env::temp_dir().join(format!("plinth-merges-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("snap/1")).unwrap();
+        let (rt, mut reported) = runtime(&dir, Vec::new()).await;
+        let others = rt.merge_slots.clone().acquire_many_owned(MERGE_JOBS_MAX as u32).await.unwrap();
+        rt.execute(Action::Merge(GroupId(1), plinth_core::LogIndex(9)));
+        assert!(tokio::time::timeout(Duration::from_millis(200), reported.recv()).await.is_err(), "it waits for the others");
+        drop(others);
+        let done = tokio::time::timeout(Duration::from_secs(5), reported.recv()).await;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(&done, Ok(Some(CoreEvent::MergeDone { result: Ok(None), .. }))), "{:?}", done.map(|d| d.is_some()));
+        assert_eq!(rt.merge_slots.available_permits(), MERGE_JOBS_MAX);
     }
 
     /// The slots of the store are taken by other uploads.

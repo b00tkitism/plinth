@@ -382,14 +382,15 @@ impl Copies {
         self.apart(node, keep) && !g.voters.contains(&node)
     }
 
-    /// The servers with an engine that is gone, or gets no further, and holds
-    /// voters, and of all that hold voters, how many there are.
-    fn gone_servers(&self) -> (usize, usize) {
+    /// How many servers have an engine that holds voters and is gone, that is
+    /// gone or gets no further, and that holds voters at all.
+    fn gone_servers(&self) -> (usize, usize, usize) {
         let holding: BTreeSet<NodeId> = self.groups.values().flat_map(|g| g.voters.iter().copied()).collect();
         let servers = |which: &dyn Fn(NodeId) -> bool| holding.iter().filter(|n| which(**n)).filter_map(|n| self.server(*n)).collect::<BTreeSet<_>>().len();
         let cut_off: BTreeSet<NodeId> = self.groups.values().flat_map(|g| g.voters.iter().copied().filter(|v| self.cut_off(g, *v))).collect();
         // One an operator empties is not a surprise.
-        (servers(&|n| cut_off.contains(&n) && !self.is_drained(n)), servers(&|_| true))
+        let surprise = |n| !self.is_drained(n);
+        (servers(&|n| self.is_gone(n) && surprise(n)), servers(&|n| cut_off.contains(&n) && surprise(n)), servers(&|_| true))
     }
 }
 
@@ -545,10 +546,12 @@ fn due<'a>(c: &Copies, place: &Placement<'_>, groups: impl Iterator<Item = (Grou
 /// empty ones, one at a time and only while nothing else is to be moved.
 pub fn plan(c: &Copies, even: bool) -> CopyPlan {
     let mut out = CopyPlan::default();
-    let (gone, holding) = c.gone_servers();
-    let replace_gone = !too_many_gone(gone, holding);
-    if !replace_gone {
-        out.too_many_gone = Some(gone);
+    // Those that get no further do not hold up the copies of those that are
+    // gone: one broken path between two servers makes both of them such.
+    let (gone, cut_off, holding) = c.gone_servers();
+    let (replace_gone, replace_stuck) = (!too_many_gone(gone, holding), !too_many_gone(cut_off, holding));
+    if !replace_stuck {
+        out.too_many_gone = Some(if replace_gone { cut_off } else { gone });
     }
     // Nothing is lost if it leaves: it is not there or gets no further, or its
     // engine has no member of the group.
@@ -556,7 +559,8 @@ pub fn plan(c: &Copies, even: bool) -> CopyPlan {
     // The voter that is to leave, one that is lost first.
     let leaving = |g: &GroupView| -> Option<NodeId> {
         let find = |f: &dyn Fn(NodeId) -> bool| g.voters.iter().copied().find(|v| f(*v));
-        let first = |v| lost(g, v) && (replace_gone || c.is_drained(v) || !c.cut_off(g, v));
+        let replaced = |v| if c.is_gone(v) { replace_gone } else { replace_stuck || !g.stuck.contains(&v) };
+        let first = |v| lost(g, v) && (c.is_drained(v) || replaced(v));
         // One of two on a server, as a group has them that was made while
         // servers were missing: that server's loss would stop it.
         let doubled = |v| g.leader != Some(v) && !c.apart(v, &g.without(v));

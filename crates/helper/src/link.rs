@@ -205,6 +205,10 @@ pub async fn run<K: Coord>(
 /// How often the link sends `ToEngine::KeepAlive`.
 pub const KEEPALIVE_MS: u64 = 1_000;
 
+/// How long ago etcd and S3 may have answered for a helper in touch with them:
+/// a few tries, one of which may fail.
+const IN_TOUCH: Duration = Duration::from_secs(90);
+
 /// The self-fence of 1-voter engines (`ToEngine::KeepAlive`). The planner
 /// restores a group once its voter's helper has been missing from etcd for
 /// that helper's `restore_after_ms` (R, as recorded: `fence`). The link sends
@@ -227,6 +231,8 @@ pub struct Fence<K> {
     pub etcd: K,
     /// Its keys.
     pub keys: EtcdKeys,
+    /// When the home S3 store last answered (`Self::in_touch`).
+    pub stores: watch::Receiver<Option<tokio::time::Instant>>,
     /// What the engine said, how far it is with `silence_ms`, and whether etcd
     /// has it (`Registration::record`).
     pub engine: watch::Sender<Engine>,
@@ -235,7 +241,8 @@ pub struct Fence<K> {
 impl<K: Coord> Fence<K> {
     /// The bounds for `restore_after_ms` (0: restores off, no fence).
     pub fn for_restores(restore_after_ms: u64, renewed: watch::Receiver<Option<tokio::time::Instant>>, etcd: K, keys: EtcdKeys) -> Self {
-        Self { silence_ms: restore_after_ms / 2, fresh_ms: restore_after_ms / 4, renewed, etcd, keys, engine: watch::Sender::new(Engine::default()) }
+        let stores = watch::channel(None).1;
+        Self { silence_ms: restore_after_ms / 2, fresh_ms: restore_after_ms / 4, renewed, stores, etcd, keys, engine: watch::Sender::new(Engine::default()) }
     }
 
     /// The engine `node` gets a fence once `views` shows that it needs one.
@@ -284,6 +291,12 @@ impl<K: Coord> Fence<K> {
     fn keep_alive(&self) -> Option<ToEngine> {
         let silence_ms = self.allowed_ms();
         (silence_ms == 0 || self.fresh().is_some()).then_some(ToEngine::KeepAlive { silence_ms })
+    }
+
+    /// Whether this helper reached etcd and S3 lately (`ToEngine::InTouch`).
+    fn in_touch(&self) -> bool {
+        let lately = |at: &watch::Receiver<Option<tokio::time::Instant>>| at.borrow().is_some_and(|at| at.elapsed() < IN_TOUCH);
+        lately(&self.renewed) && lately(&self.stores)
     }
 
     /// The groups restored so far, with the group each was restored as:
@@ -382,6 +395,9 @@ async fn session<K: Coord>(
             _ = keep.tick() => {
                 if let Some(m) = fence.keep_alive() {
                     write(&mut s, &m).await?;
+                }
+                if fence.in_touch() {
+                    write(&mut s, &ToEngine::InTouch).await?;
                 }
             }
             r = read(&mut s, &mut frames, &mut buf) => match r? {
@@ -597,6 +613,29 @@ mod tests {
         let off = Fence::for_restores(0, watch::channel(None).1, MemCoord::new(), EtcdKeys::default());
         off.look(&views(1), N6);
         assert_eq!(off.keep_alive(), Some(ToEngine::KeepAlive { silence_ms: 0 }), "restores off");
+    }
+
+    /// An engine leads on without a helper that reaches etcd and S3, so it has
+    /// to know whether its own does.
+    #[tokio::test(start_paused = true)]
+    async fn a_helper_is_in_touch_while_etcd_and_s3_answer() {
+        let now = || Some(tokio::time::Instant::now());
+        let ((etcd, renewed), (s3, stores)) = (watch::channel(None), watch::channel(None));
+        let mut fence = Fence::for_restores(0, renewed, MemCoord::new(), EtcdKeys::default());
+        fence.stores = stores;
+        assert!(!fence.in_touch());
+        etcd.send_replace(now());
+        assert!(!fence.in_touch(), "S3 never answered");
+        s3.send_replace(now());
+        assert!(fence.in_touch());
+        for silent in [&s3, &etcd] {
+            tokio::time::advance(IN_TOUCH / 2).await;
+            [&s3, &etcd].iter().for_each(|other| _ = other.send_replace(now()));
+            silent.send_replace(now().and_then(|at| at.checked_sub(IN_TOUCH)));
+            assert!(!fence.in_touch());
+            silent.send_replace(now());
+            assert!(fence.in_touch());
+        }
     }
 
     /// A helper cut off from etcd still holds its last view, in which its

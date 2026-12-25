@@ -385,6 +385,47 @@ fn a_group_is_not_passed_round_when_every_disk_is_slow() {
     assert_eq!((w.leader(), term(&w)), (Some(a), before), "{}", w.describe());
 }
 
+/// The helper of one engine is gone, or reaches etcd or S3 no more: the engine
+/// led on, with the members and the map of that moment, and no snapshot of its
+/// groups was stored. Now it hands over to one whose helper is in touch, and
+/// gets no leadership back until its own is too. With etcd or S3 away for all
+/// the groups stay where they are.
+#[test]
+fn an_engine_whose_helper_is_out_of_touch_leads_no_more() {
+    use crate::space::UNFIT_LEAVES_MS;
+    use plinth_core::control::{Admin, ToEngine};
+    let (mut w, helpers, a, _, _) = leased_cluster_of::<Early>();
+    let pass = |w: &mut WorldOf<Early>, ms: u64, in_touch: &dyn Fn(usize) -> bool| {
+        for _ in 0..ms / 5_000 {
+            // What their helpers were sent meanwhile is not read here.
+            helpers.iter().enumerate().filter(|(i, _)| in_touch(*i)).for_each(|(_, h)| w.control(*h, &ToEngine::InTouch));
+            w.run_until(5_000, |_| false);
+        }
+    };
+    let before = term(&w);
+    // Each notices at another moment.
+    pass(&mut w, 60_000, &|i| i != a);
+    pass(&mut w, 2 * UNFIT_LEAVES_MS, &|_| false);
+    assert_eq!((w.leader(), term(&w)), (Some(a), before), "nobody is better: {}", w.describe());
+    pass(&mut w, UNFIT_LEAVES_MS, &|_| true);
+    pass(&mut w, UNFIT_LEAVES_MS - 30_000, &|i| i != a);
+    assert_eq!((w.leader(), term(&w)), (Some(a), before), "a helper may be started again");
+    pass(&mut w, 60_000, &|i| i != a);
+    let to = w.leader().expect("a leader");
+    assert!(to != a, "{}", w.describe());
+    let back = |w: &mut WorldOf<Early>| {
+        let to_a = Admin::TransferLeader { group: GROUP, to: w.nodes[a].cfg.node };
+        w.control(helpers[to], &ToEngine::Admin(to_a));
+        w.run_until(100, |_| false);
+        format!("{:?}", admin_results(w, helpers[to]))
+    };
+    let answer = back(&mut w);
+    assert!(answer.contains("out of touch"), "{answer}");
+    pass(&mut w, 10_000, &|_| true);
+    let answer = back(&mut w);
+    assert!(answer.contains("Ok"), "{answer}");
+}
+
 /// A leader's process stands still for a moment while a write is under way:
 /// that time says nothing of its disk.
 #[test]

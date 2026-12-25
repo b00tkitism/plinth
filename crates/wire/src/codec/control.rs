@@ -93,6 +93,7 @@ impl Wire for ToEngine {
                 put_tag(out, 9);
                 silence_ms.encode(out);
             }
+            ToEngine::InTouch => put_tag(out, 17),
             ToEngine::NextSegment { request, result } => {
                 put_tag(out, 11);
                 request.encode(out);
@@ -153,6 +154,7 @@ impl Wire for ToEngine {
             }),
             8 => Ok(ToEngine::PeerGone { node: NodeId::decode(r)? }),
             9 => Ok(ToEngine::KeepAlive { silence_ms: r.u64()? }),
+            17 => Ok(ToEngine::InTouch),
             // At most the `max` the engine asked for: bounded by the frame.
             10 => Ok(ToEngine::DrainKeys { group: GroupId::decode(r)?, keys: r.vec("ToEngine.keys", usize::MAX)? }),
             11 => Ok(ToEngine::NextSegment { request: r.u64()?, result: Result::<Option<LogIndex>, String>::decode(r)? }),
@@ -767,6 +769,7 @@ mod tests {
             assert_eq!(from_bytes::<Admin>(&to_bytes(&admin)), Ok(admin.clone()));
             assert!(from_bytes::<Admin>(&to_bytes(&admin)[..2]).is_err(), "cut short: {admin:?}");
         }
+        assert_eq!(from_bytes::<ToEngine>(&to_bytes(&ToEngine::InTouch)).unwrap(), ToEngine::InTouch);
         let keep = ToEngine::KeepAlive { silence_ms: 15_000 };
         assert_eq!(from_bytes::<ToEngine>(&to_bytes(&keep)), Ok(keep));
         let kept = FromEngine::KeptAlive { silence_ms: 15_000 };

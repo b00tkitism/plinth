@@ -1,6 +1,6 @@
 //! The groups of this process: found by id in O(1), walked in id order
-//! (ticks, status and settle rounds step groups in the same order on
-//! every run).
+//! (status and settle rounds step groups in the same order on every run), or
+//! from one of them on (ticks).
 
 use plinth_core::{FastMap, GroupId};
 
@@ -70,6 +70,14 @@ impl<G> Groups<G> {
         self.list.iter_mut().map(|(id, g)| (&*id, g))
     }
 
+    /// Ids and groups in id order from the `first`-th on (counted round), then
+    /// those before it.
+    pub fn iter_mut_from(&mut self, first: usize) -> impl Iterator<Item = (&GroupId, &mut G)> {
+        let first = first % self.list.len().max(1);
+        let (before, from) = self.list.split_at_mut(first);
+        from.iter_mut().chain(before).map(|(id, g)| (&*id, g))
+    }
+
     /// Ids in order.
     pub fn keys(&self) -> impl Iterator<Item = &GroupId> {
         self.list.iter().map(|(id, _)| id)
@@ -104,6 +112,10 @@ mod tests {
         assert_eq!(ids, vec![1, 3, 5, 9]);
         assert_eq!(a.iter().collect::<Vec<_>>(), b.iter().collect::<Vec<_>>());
         assert_eq!(a.values().copied().collect::<Vec<_>>(), vec![10, 30, 50, 90]);
+        for (first, order) in [(0, [1, 3, 5, 9]), (1, [3, 5, 9, 1]), (3, [9, 1, 3, 5]), (6, [5, 9, 1, 3])] {
+            assert_eq!(a.iter_mut_from(first).map(|(id, _)| id.0).collect::<Vec<_>>(), order);
+        }
+        assert_eq!(Groups::<u8>::new().iter_mut_from(3).count(), 0);
     }
 
     #[test]

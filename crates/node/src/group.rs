@@ -1661,7 +1661,7 @@ impl<E: NodeEngine> Group<E> {
         }
         hand_over_if_removed(raw);
         self.tell_durable(env, sink);
-        self.leave_bad_disk(env, sink.now);
+        self.hand_over_if_unfit(env, sink.now);
         let Store::Running(raw) = &mut self.store else { return };
         if let Some(leader) = self.leader.as_mut() {
             leader.expire_downloads(raw, env, sink);
@@ -1678,22 +1678,24 @@ impl<E: NodeEngine> Group<E> {
     }
 
     /// This member's disk is full, or so slow that what the others committed
-    /// waits for it (a leader applies only what its own log holds): if it
-    /// leads, it hands over. From a slow disk not to another slow one: were
-    /// all slow, the group would go round between them.
-    fn leave_bad_disk(&mut self, env: &Env<'_, E>, now: Mono) {
+    /// waits for it (a leader applies only what its own log holds), or its
+    /// helper is out of touch: if it leads, it hands over. But for a full disk
+    /// not to one that is no better: were all slow, or etcd or S3 away for all,
+    /// the group would go round between them.
+    fn hand_over_if_unfit(&mut self, env: &Env<'_, E>, now: Mono) {
         let Store::Running(raw) = &mut self.store else { return };
         let log = &raw.raft.raft_log;
         self.disk_wait.tick(log.last_index(), log.persisted);
         let full = env.disks.stops(self.me);
         let slow = log.committed > log.persisted && self.disk_wait.ms(tick_ms(&self.tune)) >= SLOW_LEADER_MS;
-        if now < self.next_hand_over || !(full || slow) {
+        let unfit = env.disks.leaves;
+        if now < self.next_hand_over || !(full || slow || unfit) {
             return;
         }
         let Some(to) = env.disks.successor(self.id, &raw.raft, TRANSFER_LAG_MAX) else { return };
-        if full || !env.disks.is_slow(to) {
+        if full || !env.disks.no_better(to) {
             self.next_hand_over = now.plus_ms(HAND_OVER_EVERY_MS);
-            info!(self.log, "leadership handed over: this engine's disk is full or slow"; "group" => self.id.0, "to" => to.0, "full" => full, "slow" => slow);
+            info!(self.log, "leadership handed over: this engine's disk is full or slow, or its helper out of touch"; "group" => self.id.0, "to" => to.0, "full" => full, "slow" => slow, "unfit" => unfit);
             raw.transfer_leader(to_raft(self.id, to));
         }
     }
@@ -2446,10 +2448,11 @@ impl<E: NodeEngine> Group<E> {
             }
             Admin::TransferLeader { to, .. } => {
                 let id = to_raft(self.id, *to);
-                let slow = id != raw.raft.id && env.disks.is_slow(*to);
-                let fit = || match (self.answered.lacks(&raw.raft, id), slow) {
-                    (true, _) => Err(format!("no answer from node {} lately: is it up?", to.0)),
-                    (_, true) => Err(format!("the disk of node {} is slow", to.0)),
+                let other = id != raw.raft.id;
+                let fit = || match (self.answered.lacks(&raw.raft, id), other && env.disks.is_slow(*to), other && env.disks.is_unfit(*to)) {
+                    (true, ..) => Err(format!("no answer from node {} lately: is it up?", to.0)),
+                    (_, true, _) => Err(format!("the disk of node {} is slow", to.0)),
+                    (.., true) => Err(format!("the helper of node {} is out of touch with etcd or S3", to.0)),
                     _ => Ok(()),
                 };
                 let result = transfer_check(raw, self.id, *to).and_then(|()| fit());

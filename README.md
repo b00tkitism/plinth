@@ -196,11 +196,14 @@ Look at these before the first start:
 - `[backup_s3]` (helper, default none): without it the S3 store of the DC has the
   only copy of old snapshots, and of values that left the local disks. Its
   objects must survive the loss of a disk by the store's own means, or name the
-  store of another DC here.
+  store of another DC here. Added later, it gets only what is still on the local
+  disks: copy the home bucket into it first, the objects' metadata too. So also
+  before `[home_s3]` names another bucket.
 - `admin_addr`, `engine_client_addr` and `engine_peer_addr` (helper): where the
   other servers and the clients reach this one, not where it listens. With more
   than one server none is `127.0.0.1`.
-- The same on every helper of a DC: `[home_s3]`, `[discovery] claim` and
+- The same on every helper of a DC: `[home_s3]`, `[backup_s3]`, `[planner]`
+  (the helper that holds the lock plans for all), `[discovery] claim` and
   `feed_relay`.
 - The same on both sides: `node`, `dc` and `data_dir`; `read_only` of the engine
   and `engine_read_only` of its helper; `warm_window_ms` in the engine's `[tune]`
@@ -225,8 +228,8 @@ peer and admin ports, and etcd, on a network where only your own servers are.
   helper's config). The others still count a member by what it promised
   before, so an empty one under its old id could help elect a leader that
   lacks committed writes. The helper writes a random `disk-id` into the data
-  directory at its first start, keeps it in etcd under `disks/<node>`, and
-  does not start on another disk.
+  directory at its first start, once the engine runs on it, keeps it in etcd
+  under `disks/<node>`, and does not start on another disk.
 - With one voter per group, an engine needs its helper, and that needs etcd:
   after 7.5 minutes without etcd, or 5 without the helper, it stops serving
   until they are back, because the planner gives its groups to another engine
@@ -237,6 +240,10 @@ peer and admin ports, and etcd, on a network where only your own servers are.
   data is lost, put the newest copy back and see "An older etcd" in
   [docs/DESIGN.md](docs/DESIGN.md). A cluster on an empty etcd starts with empty
   disks and an empty bucket.
+- To move etcd to other machines, add its new members and remove the old ones.
+  Never start helpers on a copy while others still use the old etcd: each side
+  misses the other's helpers and gives their one-voter groups to its own
+  engines, while the old ones still serve them.
 - Start etcd with `--auto-compaction-mode=periodic --auto-compaction-retention=1h`.
   By default it keeps every old value for ever, and stops taking writes once
   they fill its quota (2 GiB).

@@ -151,10 +151,11 @@ impl<I: Wire> Wire for PeerMsg<I> {
                 put_tag(out, 19);
                 group.encode(out);
             }
-            PeerMsg::Beat { disk, slow, clock_ms, periodic } => {
+            PeerMsg::Beat { disk, slow, unfit, clock_ms, periodic } => {
                 put_tag(out, 20);
                 disk.encode(out);
                 slow.encode(out);
+                unfit.encode(out);
                 clock_ms.encode(out);
                 periodic.encode(out);
             }
@@ -205,7 +206,7 @@ impl<I: Wire> Wire for PeerMsg<I> {
             25 => Ok(PeerMsg::LoadsAlone { group: GroupId::decode(r)? }),
             18 => Ok(PeerMsg::Follow { group: GroupId::decode(r)?, term: r.u64()?, mode: FollowerApply::decode(r)?, durable: r.u64()? }),
             19 => Ok(PeerMsg::Standby { group: GroupId::decode(r)? }),
-            20 => Ok(PeerMsg::Beat { disk: DiskSpace::decode(r)?, slow: r.bool()?, clock_ms: r.u64()?, periodic: r.bool()? }),
+            20 => Ok(PeerMsg::Beat { disk: DiskSpace::decode(r)?, slow: r.bool()?, unfit: r.bool()?, clock_ms: r.u64()?, periodic: r.bool()? }),
             // A vshard list is bounded by the vshards of one DC.
             11 => Ok(PeerMsg::Locate { asker: GroupId::decode(r)?, vshards: r.vec("PeerMsg.vshards", plinth_core::VSHARDS as usize)? }),
             12 => Ok(PeerMsg::Located {
@@ -318,7 +319,7 @@ mod tests {
                 frame: Box::new(PeerMsg::DrainQuery { group: far, unit: MoveUnit::VShard(VShardId(2)), asker: GroupId(1) }),
             },
             PeerMsg::Forward { origin: NodeId(4), addr: "a:1".into(), hops: 1, frame: Box::new(PeerMsg::Standby { group: far }) },
-            PeerMsg::Beat { disk: DiskSpace::Low, slow: true, clock_ms: 1_800_000_000_000, periodic: true },
+            PeerMsg::Beat { disk: DiskSpace::Low, slow: true, unfit: true, clock_ms: 1_800_000_000_000, periodic: true },
             PeerMsg::Ack { stream: StreamKey { src_dc: DcId(1), src_group: GroupId(1), dst_dc: DcId(2), dst_group: far }, applied: StreamSeq(3), epoch: 1, bounced: vec![], moved: vec![], owners: vec![owner], restores: vec![Restore { from: GroupId(5), to: far }] },
         ];
         for m in msgs {

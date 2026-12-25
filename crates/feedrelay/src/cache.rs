@@ -33,6 +33,15 @@ pub struct Span {
     pub at_end: u64,
 }
 
+impl Span {
+    /// See [`Cache::held`]. (A record is a range of a buffer and a position.)
+    pub fn held(&self) -> usize {
+        const SPAN: usize = 2 * std::mem::size_of::<(Key, Span)>();
+        const RECORD: usize = std::mem::size_of::<(FeedPos, [usize; 3])>();
+        SPAN + self.records.len() * RECORD + self.records.wire_len()
+    }
+}
+
 /// What the cache holds after a position.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Hit {
@@ -74,6 +83,12 @@ impl Cache {
     /// Bytes of records held.
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// About the memory held: the records, and what a span and a record take
+    /// beside them.
+    pub fn held(&self) -> usize {
+        self.spans.iter().map(Span::held).sum()
     }
 
     /// Spans held (replaced ones too, until they are the oldest).

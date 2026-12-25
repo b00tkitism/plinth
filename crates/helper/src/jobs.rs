@@ -265,40 +265,51 @@ pub(crate) async fn put_and_verify<S: ObjectStore>(store: &S, key: &str, path: &
     })
 }
 
-/// Every local snapshot (delta and base) and warm file, of one group with
-/// `only`, as (group, kind, index), sorted. Directories that are not group
-/// ids are skipped; a missing `snap/` or `warm/` is empty.
-pub(crate) fn local_files(data_dir: &str, only: Option<GroupId>) -> Vec<(GroupId, Kind, LogIndex)> {
+/// The names in the directory `rel`; none if there is no such directory. One
+/// that cannot be read is an error: what it holds may be the last copy.
+fn names_in(data_dir: &str, rel: &str) -> Result<Vec<String>, String> {
+    let failed = |e: std::io::Error| format!("{rel}: {e}");
+    let entries = match std::fs::read_dir(Path::new(data_dir).join(rel)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(failed(e)),
+    };
+    let names = entries.map(|e| Ok(e.map_err(failed)?.file_name().into_string().ok()));
+    names.filter_map(Result::transpose).collect()
+}
+
+/// Every snapshot (delta and base) and warm file of `group` here, as (group,
+/// kind, index), sorted.
+pub(crate) fn group_files(data_dir: &str, group: GroupId) -> Result<Vec<(GroupId, Kind, LogIndex)>, String> {
     let mut out = Vec::new();
-    for top in ["snap", "warm"] {
-        let top_dir = Path::new(data_dir).join(top);
-        let groups: Vec<GroupId> = match only {
-            Some(group) => vec![group],
-            None => {
-                let Ok(groups) = std::fs::read_dir(&top_dir) else { continue };
-                groups.flatten().filter_map(|g| g.file_name().to_str()?.parse().ok().map(GroupId)).collect()
-            }
-        };
-        for group in groups {
-            let Ok(files) = std::fs::read_dir(top_dir.join(group.0.to_string())) else { continue };
-            for f in files.flatten() {
-                let Some(name) = f.file_name().to_str().map(str::to_string) else { continue };
-                let parsed = if top == "snap" { parse_snap_name(&name) } else { parse_warm_name(&name).map(|i| (Kind::Warm, i)) };
-                if let Some((kind, index)) = parsed {
-                    out.push((group, kind, index));
-                }
-            }
-        }
+    for name in names_in(data_dir, &format!("snap/{}", group.0))? {
+        out.extend(parse_snap_name(&name).map(|(kind, index)| (group, kind, index)));
     }
+    for name in names_in(data_dir, &format!("warm/{}", group.0))? {
+        out.extend(parse_warm_name(&name).map(|index| (group, Kind::Warm, index)));
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// [`group_files`] of every group, sorted. What cannot be read is logged and
+/// left out: the other groups' files do not wait for it.
+pub(crate) fn local_files(data_dir: &str) -> Vec<(GroupId, Kind, LogIndex)> {
+    let unread = |e: String| eprintln!("plinth-helper: ALARM: not read: {e}");
+    let mut groups = BTreeSet::new();
+    for top in ["snap", "warm"] {
+        let names = names_in(data_dir, top).map_err(unread).unwrap_or_default();
+        groups.extend(names.iter().filter_map(|name| name.parse().ok().map(GroupId)));
+    }
+    let mut out: Vec<_> = groups.into_iter().filter_map(|group| group_files(data_dir, group).map_err(unread).ok()).flatten().collect();
     out.sort();
     out
 }
 
 /// The block files of `group` here.
-pub(crate) fn local_blocks(data_dir: &str, group: GroupId) -> Vec<FileId> {
-    let Ok(entries) = std::fs::read_dir(Path::new(data_dir).join(format!("runs/{}", group.0))) else { return Vec::new() };
-    let paths = entries.flatten().filter_map(|e| e.file_name().to_str().map(|name| format!("runs/{}/{name}", group.0)));
-    paths.filter_map(|path| FileId::parse(&path)).collect()
+pub(crate) fn local_blocks(data_dir: &str, group: GroupId) -> Result<Vec<FileId>, String> {
+    let dir = format!("runs/{}", group.0);
+    Ok(names_in(data_dir, &dir)?.iter().filter_map(|name| FileId::parse(&format!("{dir}/{name}"))).collect())
 }
 
 /// True if `store` holds a verified copy under its key. A store
@@ -341,7 +352,7 @@ async fn present<S: ObjectStore>(store: &S, group: GroupId, index: LogIndex) -> 
 /// `Hello` and those uploads find the object already there. Returns how
 /// many uploads were made.
 pub async fn upload_sweep<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, backoff: Backoff, slots: &[Semaphore]) -> usize {
-    let files = local_files(data_dir, None);
+    let files = local_files(data_dir);
     let open = open_segments(&files);
     sweep_files::<F, S>(stores, data_dir, &files, &open, backoff, slots).await
 }
@@ -2102,9 +2113,10 @@ async fn drop_blocks<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, files: V
 }
 
 /// The local block files of `group`, sorted: those its members keep and the
-/// others.
+/// others. None if they cannot be listed: nothing is deleted then.
 fn split_blocks(data_dir: &str, group: GroupId, keep: &KeptBlocks) -> (Vec<FileId>, Vec<FileId>) {
-    let mut files = tokio::task::block_in_place(|| local_blocks(data_dir, group));
+    let files = tokio::task::block_in_place(|| local_blocks(data_dir, group));
+    let mut files = files.inspect_err(|e| eprintln!("plinth-helper: gc: {e}")).unwrap_or_default();
     files.sort_unstable();
     files.into_iter().partition(|id| keep.keeps(id))
 }
@@ -3906,7 +3918,7 @@ mod tests {
         s.insert(&sec_key(14, 14), b"part".to_vec());
         let [old, new] = stored_blocks(&s, [5, 9]);
         s.insert(&kept_blocks_key(g), kept(8, &[&old]).encode());
-        let here = |data: &str| (local_files(data, None), local_gens(data));
+        let here = |data: &str| (local_files(data), local_gens(data));
         let mut k = Keeper::new(HOUR);
         assert_eq!(k.sync(&s, &data, &keeper_status()).await, Ok(8));
         let all = here(&data);
@@ -4058,20 +4070,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         let _guard = Dir(d.clone());
         let data = d.to_string_lossy().to_string();
-        assert_eq!(local_files(&data, None), vec![], "no directories yet");
+        assert_eq!(local_files(&data), vec![], "no directories yet");
         put(&data, "snap/2/00000000000000000004.snap", b"s");
         put(&data, "snap/2/00000000000000000003.base", b"b");
         put(&data, "warm/7/00000000000000000001.seg", b"w");
         put(&data, "warm/7/notes.txt", b"x");
         put(&data, "snap/abc/00000000000000000001.snap", b"x");
         assert_eq!(
-            local_files(&data, None),
+            local_files(&data),
             vec![
                 (GroupId(2), Kind::Snap, LogIndex(4)),
                 (GroupId(2), Kind::Base, LogIndex(3)),
                 (GroupId(7), Kind::Warm, LogIndex(1)),
             ]
         );
+        // One group's directory cannot be read: the others' files are there.
+        std::fs::write(Path::new(&data).join("snap/7"), b"no directory").unwrap();
+        assert!(group_files(&data, GroupId(7)).is_err());
+        assert_eq!(local_files(&data).len(), 2);
     }
 
     const DAY: u64 = plinth_core::limits::DAY_MS;
@@ -5421,7 +5437,7 @@ mod tests {
 
     /// The gens of the block files of group 1 in `data`, sorted.
     fn local_gens(data: &str) -> Vec<u64> {
-        let mut gens: Vec<u64> = local_blocks(data, GroupId(1)).iter().map(|id| id.gen.0).collect();
+        let mut gens: Vec<u64> = local_blocks(data, GroupId(1)).unwrap().iter().map(|id| id.gen.0).collect();
         gens.sort_unstable();
         gens
     }
@@ -5619,7 +5635,7 @@ mod tests {
             s.insert(&f.key(), bytes.to_vec());
         }
         let left = |dir: &str| {
-            let mut gens: Vec<u64> = local_blocks(dir, g).iter().map(|id| id.gen.0).collect();
+            let mut gens: Vec<u64> = local_blocks(dir, g).unwrap().iter().map(|id| id.gen.0).collect();
             gens.sort_unstable();
             gens
         };

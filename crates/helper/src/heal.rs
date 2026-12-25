@@ -152,6 +152,15 @@ pub fn group_of(rel: &str) -> Option<GroupId> {
     })
 }
 
+/// Whether `e` tells nothing of the file read: this process or the machine had
+/// no descriptor or no memory left.
+fn not_of_the_file(e: &std::io::Error) -> bool {
+    const ENOMEM: i32 = 12;
+    const ENFILE: i32 = 23;
+    const EMFILE: i32 = 24;
+    matches!(e.raw_os_error(), Some(ENOMEM | ENFILE | EMFILE))
+}
+
 /// A read of the local file `rel` found damage, or its upload did: check it
 /// whole and, if it is damaged, put the first intact copy of `stores` in its
 /// place. True if it was replaced; false if it is whole or gone (the engine
@@ -162,6 +171,7 @@ pub async fn heal<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], data_dir: &
     match file.is_whole::<F>(&path).await {
         Ok(true) => return Ok(false),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if not_of_the_file(&e) => return Err(format!("{rel} not checked: {e}").into()),
         Ok(false) => eprintln!("plinth-helper: ALARM: {rel} is damaged"),
         Err(e) => eprintln!("plinth-helper: ALARM: {rel} is damaged: {e}"),
     }
@@ -193,7 +203,8 @@ pub async fn heal<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], data_dir: &
 /// them failed. Returns those replaced.
 pub async fn heal_snapshots<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, group: GroupId) -> Vec<String> {
     let mut replaced = Vec::new();
-    for (_, kind, index) in jobs::local_files(data_dir, Some(group)) {
+    let files = jobs::group_files(data_dir, group).inspect_err(|e| eprintln!("plinth-helper: not checked: {e}"));
+    for (_, kind, index) in files.unwrap_or_default() {
         if matches!(kind, Kind::Snap | Kind::Base) {
             heal_into::<F, S>(stores, data_dir, local_path(group, kind, index), &mut replaced).await;
         }
@@ -218,10 +229,10 @@ pub(crate) async fn heal_into<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>],
 
 /// The files of `group` here: those with an S3 key of their own, and its block
 /// files.
-fn files_here(data_dir: &str, group: GroupId) -> Vec<LocalFile> {
-    let (objects, blocks) = tokio::task::block_in_place(|| (jobs::local_files(data_dir, Some(group)), jobs::local_blocks(data_dir, group)));
-    let objects = objects.into_iter().map(|(group, kind, index)| LocalFile::Object(group, kind, index));
-    objects.chain(blocks.into_iter().map(LocalFile::Block)).collect()
+fn files_here(data_dir: &str, group: GroupId) -> Result<Vec<LocalFile>, String> {
+    let (objects, blocks) = tokio::task::block_in_place(|| (jobs::group_files(data_dir, group), jobs::local_blocks(data_dir, group)));
+    let objects = objects?.into_iter().map(|(group, kind, index)| LocalFile::Object(group, kind, index));
+    Ok(objects.chain(blocks?.into_iter().map(LocalFile::Block)).collect())
 }
 
 /// Those of `files`, of `group`, that `store` lacks, by one listing of each kind.
@@ -261,9 +272,9 @@ async fn not_listed<S: ObjectStore>(store: &S, group: GroupId, prefix: &str, mut
 }
 
 /// The segment of `group` here that the engine may still write.
-fn open_segment(data_dir: &str, group: GroupId) -> Option<LogIndex> {
-    let files = tokio::task::block_in_place(|| jobs::local_files(data_dir, Some(group)));
-    jobs::open_segments(&files).remove(&group)
+fn open_segment(data_dir: &str, group: GroupId) -> Result<Option<LogIndex>, String> {
+    let files = tokio::task::block_in_place(|| jobs::group_files(data_dir, group))?;
+    Ok(jobs::open_segments(&files).remove(&group))
 }
 
 /// A store lost files of `group` that it had confirmed, or never got them:
@@ -278,7 +289,7 @@ pub async fn store_again<F: EngineFiles, S: ObjectStore>(
 ) -> Result<usize, String> {
     let (mut objects, mut n) = (BTreeSet::new(), 0);
     for (store, slots) in stores.iter().zip(slots) {
-        for file in lacking(store.as_ref(), group, files_here(data_dir, group)).await? {
+        for file in lacking(store.as_ref(), group, files_here(data_dir, group)?).await? {
             // Dead ones too: a key that moved to another group may need them.
             let id = match file {
                 LocalFile::Block(id) => id,
@@ -295,7 +306,7 @@ pub async fn store_again<F: EngineFiles, S: ObjectStore>(
         }
     }
     let objects: Vec<_> = objects.into_iter().collect();
-    let open = open_segment(data_dir, group).map(|index| (group, index));
+    let open = open_segment(data_dir, group)?.map(|index| (group, index));
     Ok(n + jobs::sweep_files::<F, S>(stores, data_dir, &objects, &open.into_iter().collect(), backoff, slots).await)
 }
 
@@ -374,12 +385,12 @@ impl Comparison {
 /// written before `until`, and when they were. Not those that it is to lack:
 /// what `jobs::prune_stored` deleted there, and a segment still written.
 async fn overdue<S: ObjectStore>(store: &S, data_dir: &str, group: GroupId, until: SystemTime, now: SystemTime) -> Result<BTreeMap<LocalFile, SystemTime>, String> {
-    let files = lacking(store, group, files_here(data_dir, group)).await?;
+    let files = lacking(store, group, files_here(data_dir, group)?).await?;
     if files.is_empty() {
         return Ok(BTreeMap::new());
     }
     let first_base = jobs::first_at(store, group, Kind::Base, LogIndex(0)).await?;
-    let open = open_segment(data_dir, group);
+    let open = open_segment(data_dir, group)?;
     let now = LogTime(now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64));
     let wanted = |file: &LocalFile| match *file {
         LocalFile::Block(_) => true,
@@ -430,7 +441,7 @@ pub async fn store_history<F: EngineFiles, S: ObjectStore>(
     backoff: Backoff,
     slots: &[Semaphore],
 ) -> Result<usize, String> {
-    let mut files = files_here(data_dir, group);
+    let mut files = files_here(data_dir, group)?;
     files.retain(|file| matches!(file, LocalFile::Block(_) | LocalFile::Object(_, Kind::Warm, _)));
     let mut n = 0;
     for (store, slots) in stores.iter().zip(slots) {
@@ -646,7 +657,7 @@ mod tests {
             here.iter().for_each(|gen| d.put(&block(*gen).key(), b"block"));
             let lost: Vec<LocalFile> = here.iter().filter(|gen| [1000, 4000, 5001].contains(*gen)).map(|gen| LocalFile::Block(block(*gen))).collect();
             let lists = *crate::store::lock(&store.lists);
-            assert_eq!(lacking(&store, G, files_here(&d.0, G)).await.unwrap(), lost, "{here:?}");
+            assert_eq!(lacking(&store, G, files_here(&d.0, G).unwrap()).await.unwrap(), lost, "{here:?}");
             assert!(*crate::store::lock(&store.lists) - lists <= 2, "{here:?}");
             here.iter().for_each(|gen| std::fs::remove_file(Path::new(&d.0).join(block(*gen).key())).unwrap());
         }
@@ -888,6 +899,29 @@ mod tests {
         }
         assert_eq!(store_history::<Files, _>(&stores, &d.0, G, B, &SLOTS).await, Ok(0));
         assert_eq!(store_history::<Files, _>(&stores, &d.0, GroupId(2), B, &SLOTS).await, Ok(0), "no file here");
+    }
+
+    /// The process had no file descriptor left, or the disk failed: a
+    /// directory that could not be listed counted as empty, so everything was
+    /// said to be stored, and the engine removed the last copies.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_that_cannot_be_listed_are_not_said_to_be_stored() {
+        for unread in ["snap", "warm", "runs"] {
+            let d = Dir::new(&format!("unread-{unread}")).await;
+            d.put(&format!("{unread}/1"), b"not a directory");
+            let e = store_history::<Files, _>(&stores(), &d.0, G, B, &SLOTS).await.unwrap_err();
+            assert!(e.contains(&format!("{unread}/1")), "{e}");
+            assert!(store_again::<Files, _>(&stores(), &d.0, G, B, &SLOTS).await.is_err());
+        }
+    }
+
+    /// A process without a free descriptor took every file it could not open
+    /// for damaged, and fetched it again.
+    #[test]
+    fn an_error_of_the_process_is_no_damage() {
+        for (code, of_the_process) in [(24, true), (23, true), (12, true), (EIO, false), (13, false)] {
+            assert_eq!(not_of_the_file(&std::io::Error::from_raw_os_error(code)), of_the_process, "{code}");
+        }
     }
 
     /// The stores keep every segment and block file for good: to list them all

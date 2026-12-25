@@ -339,7 +339,7 @@ fn a_second_servers_clock_does_not_stop_the_time_of_groups_that_were_there() {
         let clock_ms = c.w.now.0 / 1_000_000;
         let peer = c.w.connect_test(0, Listener::Peer);
         c.w.send_test(peer, &to_bytes(&PeerMsg::Hello { node: nid(2), addr: String::new() }));
-        c.w.send_test(peer, &to_bytes(&PeerMsg::Beat { disk: DiskSpace::Ok, slow: false, clock_ms, periodic: false }));
+        c.w.send_test(peer, &to_bytes(&PeerMsg::Beat { disk: DiskSpace::Ok, slow: false, unfit: false, clock_ms, periodic: false }));
         c.run_until(10_000, |_, _| false);
         assert!(matches!(c.ask(0, n, send(k, n)), KvReply::Done { .. }), "{}", c.w.describe());
         let late = (c.w.now.0 / 1_000_000 + HOUR).abs_diff(c.w.nodes[0].leader_state(G1).expect("it leads").last_time().0);
@@ -369,7 +369,7 @@ fn hear_second_server(c: &mut Lone, ahead_ms: u64) {
     let peer = c.w.connect_test(0, Listener::Peer);
     let clock_ms = c.w.now.0 / 1_000_000 + ahead_ms;
     c.w.send_test(peer, &to_bytes(&PeerMsg::Hello { node: nid(2), addr: String::new() }));
-    c.w.send_test(peer, &to_bytes(&PeerMsg::Beat { disk: DiskSpace::Ok, slow: false, clock_ms, periodic: false }));
+    c.w.send_test(peer, &to_bytes(&PeerMsg::Beat { disk: DiskSpace::Ok, slow: false, unfit: false, clock_ms, periodic: false }));
 }
 
 /// How far the time of the newest batch of `g` on node 1 is ahead of the true
@@ -3230,6 +3230,40 @@ fn an_ack_whose_origin_was_evicted_goes_out_on_the_resend_at_cap_1() {
     c.w.send_test_frames(p, &read);
     c.run_until(500, |_, _| false);
     assert!(heard(&c) > 0, "the resend was acknowledged: {}", c.w.describe());
+}
+
+/// A helper takes so many reindex jobs at once and refuses the others. The
+/// groups asked in the order of their ids, so those with the lowest took every
+/// place that came free, and the others' runs were never folded.
+#[test]
+fn another_group_asks_for_its_reindex_job_first_each_time() {
+    use plinth_core::cmd::{RunFile, RunRef};
+    use plinth_core::control::FromEngine;
+    const GROUPS: u64 = 4;
+    let mut c = many_written(GROUPS, |cfg| EngineConfig { voters: Voters::ONE, ..cfg });
+    let helper = c.helpers[0];
+    let mut first = BTreeMap::new();
+    for _ in 0..12 {
+        for g in 1..=GROUPS {
+            let runs = (0..40).map(|n| RunRef { file: RunFile::Warm { group: GroupId(g), seg: LogIndex(0) }, offset: n * 10, len: 10 });
+            let leader = c.w.nodes[0].groups.get_mut(&GroupId(g)).and_then(|g| g.leader_mut()).expect("a leader");
+            leader.state_mut().eng.cold = vec![(key(g), runs.collect())];
+        }
+        c.w.take_frames(helper);
+        c.w.run_until(1_100, |_| false);
+        let asked: Vec<GroupId> = c.w.take_frames(helper).into_iter().filter_map(|f| match plinth_wire::from_bytes(&f) {
+            Ok(FromEngine::IndexRuns { group, .. }) => Some(group),
+            _ => None,
+        }).collect();
+        assert_eq!(asked.len(), GROUPS as usize, "{asked:?}");
+        *first.entry(asked[0]).or_insert(0) += 1;
+        for group in asked {
+            c.w.nodes[0].groups.get_mut(&group).and_then(|g| g.leader_mut()).expect("a leader").state_mut().eng.cold.clear();
+            c.w.control(helper, &ToEngine::IndexRunsFailed { group, keys: Vec::new(), over: true });
+        }
+        c.w.run_until(100_000, |_| false);
+    }
+    assert_eq!(first.len(), GROUPS as usize, "first to ask, how often: {first:?}");
 }
 
 /// After an outage of hours all groups have a full reindex job at once. Sent

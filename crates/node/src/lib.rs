@@ -115,7 +115,7 @@ use crate::peers::Peers;
 use crate::routing::Routing;
 use crate::spare::{Slice, SpareQueues};
 use crate::sink::{Class, ClientRef, Sink};
-use crate::space::{Disks, SLOW_FOR_MS, SLOW_MS};
+use crate::space::{Disks, SLOW_FOR_MS, SLOW_MS, UNFIT_LEAVES_MS, UNFIT_MS};
 use crate::subs::Subs;
 use crate::stats::{DiskBytes, NodeStats, RamReport, Refusal, WriteTimes};
 use crate::takeover::{SnapEnd, TakeOver, Taken};
@@ -297,6 +297,9 @@ pub struct Node<E: NodeEngine> {
     /// A spare-time copy here was not fresh at the last tick (or one was
     /// just built again): no given-up copy is built until every one is.
     copies_behind: bool,
+    /// Which group's tick is the first, from second to second another: the
+    /// helper takes so many reindex jobs, and those that ask first get them.
+    first_ticked: usize,
     next_status: Mono,
     /// Self-fence (1-voter engines): when the helper's last keep-alive
     /// came, how long the next may take (`ToEngine::KeepAlive`; 0 = no
@@ -304,6 +307,9 @@ pub struct Node<E: NodeEngine> {
     kept_alive: Mono,
     helper_silence_ms: u64,
     fenced: bool,
+    /// When the helper last was in touch with etcd and S3
+    /// (`ToEngine::InTouch`); from the first tick on.
+    in_touch: Option<Mono>,
     /// The loop is busy (`Input::Load`).
     busy: bool,
     /// What is known of this engine's disk and its peers'.
@@ -445,8 +451,10 @@ impl<E: NodeEngine> Node<E> {
             catch_up_bytes: sink::CATCH_UP_BYTES,
             spare_work: SpareQueues::default(),
             copies_behind: false,
+            first_ticked: 0,
             next_status: Mono(0),
             kept_alive: Mono(0),
+            in_touch: None,
             helper_silence_ms: 0,
             fenced: false,
             busy: false,
@@ -1206,9 +1214,11 @@ impl<E: NodeEngine> Node<E> {
         let second = sink.now >= self.next_status;
         if second {
             self.next_status = sink.now.plus_ms(STATUS_MS);
+            self.first_ticked = self.first_ticked.wrapping_add(1);
             self.merge_room = if self.conns.control().is_some() { leader::MERGE_ROOM } else { 0 };
             self.disk.drop_old_copies(sink.now, &mut sink.out);
             self.peers.close_idle(sink);
+            self.look_at_helper(sink.now);
             self.send_beats(sink);
             self.ask_for_clocks(sink);
             self.correct_clock(sink);
@@ -1257,13 +1267,14 @@ impl<E: NodeEngine> Node<E> {
                 }
             }
         }
+        let first = self.first_ticked;
         let (mut env, groups) = self.env();
         let mut rebuild = Vec::new();
         let budget_ns = env.cfg.tune.admission_budget_ms.saturating_mul(1_000_000);
         let mut behind = false;
         let mut slow = false;
         let mut closed = Vec::new();
-        for (id, g) in groups.iter_mut() {
+        for (id, g) in groups.iter_mut_from(first) {
             g.tick(second, &mut env, sink);
             if g.leaving() && g.close(&mut env, sink) {
                 closed.push((*id, g.past()));
@@ -1602,12 +1613,26 @@ impl<E: NodeEngine> Node<E> {
     /// What this engine tells the others of its DC once a second.
     fn beat<I>(&self) -> PeerMsg<I> {
         let me = self.cfg.node;
-        PeerMsg::Beat { disk: self.disks.level(me), slow: self.disks.is_slow(me), clock_ms: self.clock.server_ms(), periodic: !self.cfg.sync_on_commit }
+        PeerMsg::Beat { disk: self.disks.level(me), slow: self.disks.is_slow(me), unfit: self.disks.is_unfit(me), clock_ms: self.clock.server_ms(), periodic: !self.cfg.sync_on_commit }
     }
 
     fn send_beats(&self, sink: &mut Sink<E>) {
         for node in self.peers.up().filter(|n| n.is_in(self.cfg.dc)) {
             sink.peer.push((node, self.beat()));
+        }
+    }
+
+    /// Whether the helper reached etcd and S3 lately. The others hear of it
+    /// with the beat that follows, before any group here hands over.
+    fn look_at_helper(&mut self, now: Mono) {
+        let silent_ms = now.since(*self.in_touch.get_or_insert(now)) / 1_000_000;
+        let unfit = silent_ms >= UNFIT_MS;
+        self.disks.leaves = silent_ms >= UNFIT_LEAVES_MS;
+        if self.disks.set_unfit(self.cfg.node, unfit) {
+            match unfit {
+                true => warn!(self.log, "ALARM: this engine's helper is gone, or out of touch with etcd or S3: other engines are to take over its leaderships"; "ms" => silent_ms),
+                false => info!(self.log, "this engine's helper is in touch again"),
+            }
         }
     }
 
@@ -1685,10 +1710,11 @@ impl<E: NodeEngine> Node<E> {
         match msg {
             // `forwarded` learned the standby's address, all it is for.
             PeerMsg::Hello { .. } | PeerMsg::Standby { .. } => {}
-            PeerMsg::Beat { disk, slow, clock_ms, periodic } => {
+            PeerMsg::Beat { disk, slow, unfit, clock_ms, periodic } => {
                 if from.is_in(self.cfg.dc) {
                     self.disks.set(from, disk);
                     self.disks.set_slow(from, slow);
+                    self.disks.set_unfit(from, unfit);
                     if self.periodic.set(from, periodic) {
                         self.sync_changed(from, periodic);
                     }
@@ -2014,6 +2040,7 @@ impl<E: NodeEngine> Node<E> {
                     sink.helper.push(FromEngine::KeptAlive { silence_ms });
                 }
             }
+            ToEngine::InTouch => self.in_touch = Some(sink.now),
             ToEngine::MapChanges { dc, epoch, entries } => {
                 match self.routing.apply_changes(dc, epoch, &entries) {
                     Ok(newer) => self.tell_newer(newer, sink),
@@ -2036,6 +2063,7 @@ impl<E: NodeEngine> Node<E> {
                 self.peers.remove(node, sink);
                 self.disks.set(node, DiskSpace::Ok);
                 self.disks.set_slow(node, false);
+                self.disks.set_unfit(node, false);
             }
             ToEngine::DiskSpace(level) => {
                 if self.disks.set(self.cfg.node, level) {
@@ -3905,7 +3933,7 @@ mod tests {
             // This server's clock is a day ahead.
             let ahead = n.clock.time(Mono(0), 2 * day);
             let mut s = sink();
-            n.peer_msg(nid(2), PeerMsg::Beat { disk: DiskSpace::Ok, slow: false, clock_ms: day, periodic: false }, &mut s);
+            n.peer_msg(nid(2), PeerMsg::Beat { disk: DiskSpace::Ok, slow: false, unfit: false, clock_ms: day, periodic: false }, &mut s);
             assert_eq!((s.wall_ms, n.clock.checked(s.now)), (ahead, false), "whose clock is that?");
             n.control(ToEngine::PeerAddr { node: nid(1), addr: "10.0.0.1:1".into() }, &mut s);
             n.control(ToEngine::PeerAddr { node: nid(2), addr: peer.into() }, &mut s);

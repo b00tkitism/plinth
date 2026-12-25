@@ -118,6 +118,7 @@ enum Ev<C: FeedCodec> {
 
 /// Run the relay until its event channel closes or the view ends.
 pub async fn run<C: FeedCodec, S: ObjectStore>(cfg: ShellConfig, mut view: watch::Receiver<Arc<ClusterView>>, store: Arc<S>) -> Result<(), String> {
+    plinth_helper::raise_fd_limit();
     let listener = TcpListener::bind(&cfg.listen).await.map_err(|e| format!("listen {}: {e}", cfg.listen))?;
     empty_cache(&cfg.cache_dir).map_err(|e| format!("{}: {e}", cfg.cache_dir.display()))?;
     let (tx, mut rx) = mpsc::unbounded_channel::<Ev<C>>();
@@ -148,6 +149,9 @@ pub async fn run<C: FeedCodec, S: ObjectStore>(cfg: ShellConfig, mut view: watch
             changed = view.changed() => {
                 if changed.is_err() { return Ok(()); }
                 clients = view.borrow_and_update().clone();
+                if clients.groups.is_empty() {
+                    eprintln!("plinth-feedrelay: etcd names no group: this DC has none yet, or its helpers use another etcd");
+                }
                 In::Groups(groups_of(&clients))
             }
             _ = tick.tick() => In::Tick,

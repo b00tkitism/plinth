@@ -10,6 +10,10 @@ use crate::{
     DcId, GroupId, LogIndex, LogTime, MapEpoch, MoveUnit, NodeId, VShardId,
 };
 
+/// The file in its data directory that a running engine holds locked (`flock`):
+/// so the helper sees whether it is the engine's directory.
+pub const ENGINE_LOCK: &str = "LOCK";
+
 /// Most front doors a DC's discovery entry lists: enough to survive many
 /// failed nodes, few enough that the entry stays small.
 pub const FRONT_DOORS_MAX: usize = 16;
@@ -150,6 +154,11 @@ pub enum ToEngine {
         /// The silence after which the engine fences itself.
         silence_ms: u64,
     },
+    /// The helper reached etcd and the home S3 store lately: sent about every
+    /// second. An engine that got none for `UNFIT_MS` (`plinth_node`) hands its
+    /// leaderships to engines that do: it works with old members and an old map,
+    /// or no snapshot of its groups is stored and no member trims its log.
+    InTouch,
     // CONTRACT: added (RAM cache, owner Q14).
     /// Answer to `FromEngine::DrainKeys`: keys of `group` whose newest
     /// record in the local snapshot files refers to one of the files asked

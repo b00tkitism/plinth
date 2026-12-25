@@ -1567,7 +1567,8 @@ finds the groups, their voters and restores in the cluster view (etcd),
 the leader by asking a voter and following `not_leader` hints. Each
 position of an ask is served, in this order:
 - **from RAM**: the relay keeps each group's recent leader answers as the
-  leader sent them (ranges of the answers' buffers, 8 MiB a group), and
+  leader sent them (ranges of the answers' buffers, 8 MiB a group and 2 GiB
+  for all together: past that the groups read longest ago lose theirs), and
   serves a position from them only if the leader gave it (an answer's
   position, the position after one of its records, or its `next`). A
   consumer at the end waits there; the relay then keeps one parked ask
@@ -1600,7 +1601,9 @@ position of an ask is served, in this order:
   the feed off is crossed a segment an ask. While S3 fails, or leaves a
   request unanswered for 5 s, the positions go to the leader instead, but
   for one read at a time, after 10 ms doubling to 1 s, that tries whether S3
-  answers again. A segment the relay keeps a copy of is read from that
+  answers again. At most 32 reads ask S3 at once, the others wait for a place
+  or, once S3 fails, go to the leader. A segment the relay keeps a copy of is
+  read from that
   whatever S3 does, and such a read is no sign that S3 answers;
 - **from the leader**, as the last resort: one position per group at a
   time on its *back* connection, asked at once, and its answer kept for
@@ -2050,6 +2053,20 @@ leaders out (`Admin::TransferLeader` is refused), so with every disk slow the
 groups stay where they are instead of going round. The waits are counted in
 ticks: a process that stood still did not wait for its disk.
 
+**A helper that is out of touch.** An engine whose helper is gone, or reaches
+etcd or its S3 store no more, could lead on: with the members and the map of that
+moment, so that deliveries to a group whose copies moved since find nobody, and
+without a stored snapshot, so that no member trims its log. A helper in touch
+says so every second (`ToEngine::InTouch`; it asks the store something every 30
+seconds). An engine that heard nothing of the kind for four minutes says `ALARM`
+and tells the others (`PeerMsg::Beat`); after six it hands its groups over as from
+a slow disk, only to an engine whose helper is in touch. If etcd or S3 is away for
+all, each has said so by then, and nothing moves. If only the path between two
+engines is broken, both reach everything else: deliveries between groups led on
+the one and the other wait until it is back, and writes that send there are
+refused once `outbox_disk_cap_per_dst` is full. The planner names both (their
+members in each other's groups get no further), and nothing is lost.
+
 ## Members that come, forget and go
 
 **A new voter is a learner first.** `Admin::ChangeMembers` with a voter that
@@ -2255,7 +2272,8 @@ DC's group, whose members it would replace): the helper logs an alarm once
 and an operator removes it.
 
 A node id belongs to one disk (`crates/helper/src/disk.rs`). The helper gives
-the data directory a random id at its first start and records it in etcd under
+the data directory a random id at its first start, once the engine holds its lock
+there (a wrong directory would take the node's place), and records it in etcd under
 the node; on any other directory it does not start, and an engine without its
 helper is given no groups. Raft counts a voter by what it acknowledged and
 voted before, so a member that lost its disk must come back as a new one.

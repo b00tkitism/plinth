@@ -463,6 +463,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 self.helper_send(i, &ToEngine::NextSegment { request, result });
             }
             FromEngine::Status(list) => {
+                self.helper_send(i, &ToEngine::InTouch);
                 for s in list.iter().filter(|s| s.role == Role::Leader) {
                     self.collect(i, s);
                 }
