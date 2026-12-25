@@ -1,5 +1,5 @@
 //! The time this engine stamps on batches (docs/DESIGN.md, "Clocks"): the
-//! server's clock, checked against those of the other engines of the DC. A
+//! server's clock, checked against those of the DC's other servers. A
 //! group's time never goes back, so a clock that jumps ahead must not reach
 //! a batch.
 //!
@@ -7,10 +7,13 @@
 //! `base` that is set again once a second. Every engine tells the others
 //! what its server's clock says, once a second and first thing on a new
 //! link (`PeerMsg::Beat`), so a leader knows the clock of every engine that
-//! voted for it. While most of the clocks known agree, a clock that is not
-//! among them is not used: the engine goes on with the middle one's time.
+//! voted for it. The engines of one server all tell the same clock: it counts
+//! once, and never as another one for an engine of that server. While most of
+//! the clocks known agree, a clock that is not among them is not used: the
+//! engine goes on with the middle one's time.
 
 use plinth_core::{Mono, NodeId};
+use std::collections::BTreeMap;
 
 /// Clocks this far apart still agree. Servers whose clocks are kept in sync
 /// differ by milliseconds; a message that waited in a queue counts as that
@@ -44,8 +47,10 @@ pub(crate) struct Clock {
     agreed: bool,
     /// This server's clock at the last input.
     server_ms: u64,
-    /// The other engines' clocks.
+    /// What the other engines said, those of this server too.
     readings: Vec<Reading>,
+    /// Another server's clock was known at the last `correct`.
+    heard_other: bool,
     /// When this server's clock was last logged as wrong.
     alarmed: Option<Mono>,
 }
@@ -93,7 +98,7 @@ impl Clock {
     }
 
     fn compared(&self) -> bool {
-        self.agreed || !self.readings.is_empty()
+        self.agreed || self.heard_other
     }
 
     /// Whether to ask the others for their clocks, if a group here waits for
@@ -126,11 +131,27 @@ impl Clock {
         }
     }
 
-    /// Set the time again from the clocks known.
-    pub fn correct(&mut self, now: Mono) -> ServerClock {
+    /// The clock of each other server, as an engine there last told it.
+    /// `server`: an engine's server, `None` for this one's and if not known.
+    fn others<S: Ord>(&self, server: impl Fn(NodeId) -> Option<S>) -> Vec<i64> {
+        let mut last: BTreeMap<S, &Reading> = BTreeMap::new();
+        for r in &self.readings {
+            let Some(s) = server(r.node) else { continue };
+            let known = last.entry(s).or_insert(r);
+            if r.at > known.at {
+                *known = r;
+            }
+        }
+        last.into_values().map(|r| r.offset).collect()
+    }
+
+    /// Set the time again from the clocks known. `server` as in `others`.
+    pub fn correct<S: Ord>(&mut self, now: Mono, server: impl Fn(NodeId) -> Option<S>) -> ServerClock {
         self.readings.retain(|r| now.since(r.at) <= READING_MS * 1_000_000);
         let own = offset(self.server_ms, now);
-        let mut all: Vec<i64> = self.readings.iter().map(|r| r.offset).chain([own]).collect();
+        let mut all = self.others(server);
+        self.heard_other = !all.is_empty();
+        all.push(own);
         all.sort_unstable();
         // The lower one of two middle ones: a time behind ends by itself,
         // one ahead stays in the groups.
@@ -168,6 +189,11 @@ mod tests {
         Mono(ms * 1_000_000)
     }
 
+    /// Every engine on a server of its own.
+    fn apart(node: NodeId) -> Option<u64> {
+        Some(node.0)
+    }
+
     /// Engines whose servers' clocks are off by `off` ms, each telling the
     /// others once a second as they do.
     struct Dc {
@@ -196,7 +222,7 @@ mod tests {
                 }
             }
             for i in (0..self.off.len()).filter(|i| self.up[*i]) {
-                self.clocks[i].correct(at(self.now));
+                self.clocks[i].correct(at(self.now), apart);
             }
         }
 
@@ -261,16 +287,16 @@ mod tests {
         let wrong = T0 + HOUR as u64;
         assert_eq!(c.time(at(0), wrong), wrong, "nobody else known");
         assert!(c.heard(NodeId(2), T0, at(0)));
-        assert_eq!(c.correct(at(0)), ServerClock::Wrong(HOUR));
+        assert_eq!(c.correct(at(0), apart), ServerClock::Wrong(HOUR));
         assert_eq!(c.time(at(10), wrong + 10), T0 + 10, "the lower one of two");
         assert!(!c.heard(NodeId(2), T0 + 900, at(900)), "known");
         // Its own is the lower one: behind until a third speaks.
         let mut c = Clock::default();
         c.time(at(0), T0);
         c.heard(NodeId(2), wrong, at(0));
-        assert_eq!(c.correct(at(0)), ServerClock::Fine);
+        assert_eq!(c.correct(at(0), apart), ServerClock::Fine);
         c.heard(NodeId(3), wrong, at(0));
-        assert_eq!(c.correct(at(0)), ServerClock::Wrong(-HOUR));
+        assert_eq!(c.correct(at(0), apart), ServerClock::Wrong(-HOUR));
         assert_eq!(c.time(at(0), T0), wrong);
     }
 
@@ -326,7 +352,7 @@ mod tests {
         c.heard(NodeId(3), T0 + HOUR as u64, at(0));
         let late = READING_MS + 1;
         c.time(at(late), T0 + late);
-        assert_eq!(c.correct(at(late)), ServerClock::Fine);
+        assert_eq!(c.correct(at(late), apart), ServerClock::Fine);
         assert_eq!(c.time(at(late), T0 + late), T0 + late);
     }
 
@@ -340,7 +366,7 @@ mod tests {
             for n in [2, 3] {
                 c.heard(NodeId(n), T0 + s * 1_000, at(s * 1_000));
             }
-            match c.correct(at(s * 1_000)) {
+            match c.correct(at(s * 1_000), apart) {
                 ServerClock::Fine => {}
                 what => told.push((s, what)),
             }
@@ -355,7 +381,7 @@ mod tests {
         assert_eq!(c.time(Mono(u64::MAX), 0), 0);
         c.heard(NodeId(2), u64::MAX, Mono(u64::MAX));
         c.heard(NodeId(3), 0, Mono(0));
-        c.correct(Mono(u64::MAX));
+        c.correct(Mono(u64::MAX), apart);
         c.time(Mono(0), 5);
     }
 
@@ -372,7 +398,53 @@ mod tests {
         // Asked anew for a later group.
         assert!(!c.ask(at(80_000), || false) && c.ask(at(90_000), || true));
         assert!(!c.checked(at(99_999)));
-        c.heard(NodeId(2), T0, at(99_999));
+        assert!(c.heard(NodeId(2), T0, at(99_999)));
+        c.correct(at(99_999), apart);
         assert!(c.checked(at(99_999)) && !c.ask(at(100_000), || true));
+    }
+
+    /// Eight engines of a server tell one clock, not eight: neither its own
+    /// engines nor those of the other servers take it for most of them.
+    #[test]
+    fn the_engines_of_one_server_are_one_voice() {
+        let server = |own: u64| move |n: NodeId| Some(n.0 / 10).filter(|s| *s != own);
+        let wrong = T0 + HOUR as u64;
+        // On server 1, whose clock is wrong.
+        let mut c = Clock::default();
+        c.time(at(0), wrong);
+        for n in 12..19 {
+            c.heard(NodeId(n), wrong, at(0));
+        }
+        c.correct(at(0), server(1));
+        assert!(!c.checked(at(0)), "it heard nobody of another server");
+        c.heard(NodeId(21), T0, at(0));
+        assert_eq!(c.correct(at(0), server(1)), ServerClock::Wrong(HOUR));
+        assert!(c.checked(at(0)));
+        assert_eq!(c.time(at(0), wrong), T0);
+        // On server 2, which hears all of server 1 and one of server 3.
+        let mut c = Clock::default();
+        c.time(at(0), T0);
+        for n in (11..19).chain([31]) {
+            c.heard(NodeId(n), if n < 20 { wrong } else { T0 }, at(0));
+        }
+        assert_eq!(c.correct(at(0), server(2)), ServerClock::Fine);
+        assert_eq!(c.time(at(0), T0), T0);
+    }
+
+    /// The clock of a server was set right: its engine that said so last
+    /// counts, whichever was heard first.
+    #[test]
+    fn of_one_server_the_last_word_counts() {
+        for (first, last) in [(11, 12), (12, 11)] {
+            let mut c = Clock::default();
+            c.time(at(0), T0);
+            for n in [11, 12] {
+                c.heard(NodeId(n), T0 - HOUR as u64, at(0));
+            }
+            c.heard(NodeId(first), T0 - HOUR as u64, at(1));
+            c.heard(NodeId(last), T0, at(2));
+            c.correct(at(2), |n| Some(n.0 / 10));
+            assert_eq!(c.time(at(2), T0), T0, "{first} then {last}");
+        }
     }
 }

@@ -79,7 +79,7 @@ impl<E: LoneEngine> LoneOf<E> {
         // This DC's peers only, as the real helper.
         for (j, addr) in self.w.addrs.clone().into_iter().enumerate() {
             let (me, peer) = (&self.w.nodes[i].cfg, &self.w.nodes[j].cfg);
-            if i != j && me.dc == peer.dc {
+            if me.dc == peer.dc {
                 let node = peer.node;
                 self.w.control(h, &ToEngine::PeerAddr { node, addr });
             }

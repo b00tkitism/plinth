@@ -1557,7 +1557,7 @@ fn a_wrong_server_clock_reaches_no_batch() {
     w.wall_ahead_ms[to] = 11 * DAY;
     w.restart(to, config(to as u64 + 1));
     let helper = w.connect_test(to, Listener::Control);
-    for (j, addr) in w.addrs.clone().into_iter().enumerate().filter(|(j, _)| *j != to) {
+    for (j, addr) in w.addrs.clone().into_iter().enumerate() {
         w.control(helper, &ToEngine::PeerAddr { node: nid(j as u64 + 1), addr });
     }
     let entries = (0..VSHARDS as u16).map(|v| (VShardId(v), GROUP, MapEpoch(1))).collect();

@@ -745,11 +745,9 @@ pub fn created_cluster_on<E: NodeEngine>(mut w: World<E>) -> (World<E>, Vec<u64>
     let voters = vec![nid(1), nid(2), nid(3)];
     let group = w.group;
     let all: Vec<(VShardId, GroupId, MapEpoch)> = (0..VSHARDS as u16).map(|v| (VShardId(v), group, MapEpoch(1))).collect();
-    for (i, h) in helpers.iter().enumerate() {
+    for h in &helpers {
         for (j, addr) in w.addrs.clone().into_iter().enumerate() {
-            if i != j {
-                w.control(*h, &ToEngine::PeerAddr { node: nid(j as u64 + 1), addr });
-            }
+            w.control(*h, &ToEngine::PeerAddr { node: nid(j as u64 + 1), addr });
         }
         w.control(*h, &ToEngine::Map { dc: DcId(1), epoch: MapEpoch(1), entries: all.clone() });
         w.control(*h, &ToEngine::Admin(Admin::CreateGroup { group, voters: voters.clone(), learners: vec![] }));

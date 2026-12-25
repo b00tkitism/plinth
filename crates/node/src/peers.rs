@@ -109,6 +109,12 @@ pub(crate) fn peer_class<I>(msg: &PeerMsg<I>) -> Class {
     }
 }
 
+/// The server a peer address is on: its host. Engines of one server have
+/// different ports.
+fn server_of(addr: &str) -> &str {
+    addr.rsplit_once(':').map_or(addr, |(host, _)| host)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Idle,
@@ -234,6 +240,8 @@ pub(crate) struct Peers {
     /// as the helper names it (`set_addr`). Until then the one it listens
     /// at, which may be a wildcard.
     my_addr: String,
+    /// The server this process runs on, once the helper named its address.
+    my_server: Option<String>,
     links: FastMap<NodeId, Link>,
     by_conn: FastMap<ConnId, NodeId>,
     by_token: FastMap<u64, NodeId>,
@@ -266,6 +274,7 @@ impl Peers {
         Self {
             me,
             my_addr,
+            my_server: None,
             links: FastMap::default(),
             by_conn: FastMap::default(),
             by_token: FastMap::default(),
@@ -383,6 +392,7 @@ impl Peers {
     /// that happens soon.
     pub fn set_addr(&mut self, node: NodeId, addr: String, sink: &mut IoSink) {
         if node == self.me {
+            self.my_server = Some(server_of(&addr).to_string());
             self.my_addr = addr;
             return;
         }
@@ -681,9 +691,17 @@ impl Peers {
         self.by_conn.contains_key(&conn)
     }
 
-    /// Every peer the helper named: the engines of this DC.
-    pub fn named(&self) -> Vec<NodeId> {
-        self.links.iter().filter(|(n, l)| l.addr.is_some() && !self.learned.contains(n)).map(|(n, _)| *n).collect()
+    /// The server of engine `node`. `None` if it is this process's own, or if
+    /// the helper did not name both yet.
+    pub fn other_server(&self, node: NodeId) -> Option<&str> {
+        let mine = self.my_server.as_deref()?;
+        let theirs = server_of(self.links.get(&node)?.addr.as_deref()?);
+        (theirs != mine).then_some(theirs)
+    }
+
+    /// The engines of this DC on other servers.
+    pub fn on_other_servers(&self) -> Vec<NodeId> {
+        self.links.iter().filter(|(n, l)| !l.learned && self.other_server(**n).is_some()).map(|(n, _)| *n).collect()
     }
 
     /// The peers whose link is up.

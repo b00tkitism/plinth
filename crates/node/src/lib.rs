@@ -1527,15 +1527,15 @@ impl<E: NodeEngine> Node<E> {
         PeerMsg::Beat { disk: self.disks.level(self.cfg.node), clock_ms: self.clock.server_ms() }
     }
 
-    /// A group here waits for another engine's clock (`Group::needs_nobody`),
+    /// A group here waits for another server's clock (`Group::needs_nobody`),
     /// and a link opens only if there is something to say: tell some engines
-    /// this one's, each second others.
+    /// there this one's, each second others.
     fn ask_for_clocks(&mut self, sink: &mut Sink<E>) {
         let waits = || self.groups.values().any(|g| g.needs_nobody(self.cfg.voters));
         if !self.clock.ask(sink.now, waits) {
             return;
         }
-        let named = self.peers.named();
+        let named = self.peers.on_other_servers();
         let turn = (sink.now.0 / 1_000_000_000) as usize * CLOCKS_ASKED;
         for i in 0..named.len().min(CLOCKS_ASKED) {
             sink.peer.push((named[(turn + i) % named.len()], self.beat()));
@@ -1544,9 +1544,9 @@ impl<E: NodeEngine> Node<E> {
 
     /// Set the time again, for the rest of this turn too (`clock`).
     fn correct_clock(&mut self, sink: &mut Sink<E>) {
-        match self.clock.correct(sink.now) {
+        match self.clock.correct(sink.now, |node| self.peers.other_server(node)) {
             ServerClock::Fine => {}
-            ServerClock::Wrong(ahead_ms) => warn!(self.log, "ALARM: this server's clock is wrong, the other engines' is used"; "ahead_ms" => ahead_ms),
+            ServerClock::Wrong(ahead_ms) => warn!(self.log, "ALARM: this server's clock is wrong, the other servers' is used"; "ahead_ms" => ahead_ms),
             ServerClock::RightAgain => info!(self.log, "this server's clock is right again, and used"),
         }
         sink.wall_ms = self.clock.time(sink.now, self.clock.server_ms());
@@ -1864,7 +1864,11 @@ impl<E: NodeEngine> Node<E> {
             }
             // The helper names this DC's nodes only; node ids hold their
             // DC, so one of another DC is a broken helper and is ignored.
-            ToEngine::PeerAddr { node, addr } if node.is_in(self.cfg.dc) => self.peers.set_addr(node, addr, sink),
+            ToEngine::PeerAddr { node, addr } if node.is_in(self.cfg.dc) => {
+                self.peers.set_addr(node, addr, sink);
+                // Its clock may have come before: now its server is known.
+                self.correct_clock(sink);
+            }
             ToEngine::PeerAddr { node, .. } => warn!(self.log, "peer address of a node outside this DC ignored"; "node" => node.0),
             ToEngine::PeerGone { node } => {
                 self.peers.remove(node, sink);
@@ -3607,6 +3611,25 @@ mod tests {
         let Some(Output::Send { data, .. }) = out.first() else { panic!("no hello: {out:?}") };
         let hello = PeerMsg::Hello { node: nid(1), addr: "10.0.0.5:7101".into() };
         assert_eq!(from_bytes::<PeerFrame<Kv>>(&raw_frames(data)[0]), Ok(hello));
+    }
+
+    /// A peer's clock can come before the helper named that peer. It counts
+    /// once its server is known to be another one, and at once then: this
+    /// engine may campaign as soon as it knows the peers.
+    #[test]
+    fn a_clock_heard_early_counts_once_its_server_is_known() {
+        let day = 86_400_000;
+        for (peer, right) in [("10.0.0.2:1", true), ("10.0.0.1:2", false)] {
+            let mut n = Node::new(config(1), 1);
+            // This server's clock is a day ahead.
+            let ahead = n.clock.time(Mono(0), 2 * day);
+            let mut s = sink();
+            n.peer_msg(nid(2), PeerMsg::Beat { disk: DiskSpace::Ok, clock_ms: day }, &mut s);
+            assert_eq!((s.wall_ms, n.clock.checked(s.now)), (ahead, false), "whose clock is that?");
+            n.control(ToEngine::PeerAddr { node: nid(1), addr: "10.0.0.1:1".into() }, &mut s);
+            n.control(ToEngine::PeerAddr { node: nid(2), addr: peer.into() }, &mut s);
+            assert_eq!((s.wall_ms, n.clock.checked(s.now)), (if right { day } else { ahead }, right), "{peer}");
+        }
     }
 
     #[test]
