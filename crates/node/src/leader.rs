@@ -111,6 +111,10 @@ const SNAPSHOT_VERIFY_WAIT_MS: u64 = 60_000;
 /// more rarely, not once a minute.
 const SNAPSHOT_VERIFY_WAIT_MAX_MS: u64 = 3_600_000;
 
+/// How long a load waits for an answer of the stores before another voter
+/// may lead instead (`crate::handover`). A failed fetch does not wait.
+const STORES_LATE_MS: u64 = 60_000;
+
 /// Longest time a live move's base holds snapshots back (item 38): from
 /// the base's start to its delta. Past it snapshots go on and the delta is
 /// refused (the move aborts), so a stuck mover cannot stop snapshots.
@@ -469,6 +473,11 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// First index of this term; serving starts once it is applied.
     ready_at: u64,
     load: LoadStep,
+    /// When the load no longer waits for the stores alone (`None`: it asked
+    /// them for nothing yet).
+    stores_late_at: Option<Mono>,
+    /// `Leader::refused_chain`.
+    refused_chain: LogIndex,
     /// How the way to serving went, for the log.
     start: StartTimes,
     next_apply: u64,
@@ -708,6 +717,8 @@ impl<E: NodeEngine> Leader<E> {
             unserved_frames: 0,
             ready_at,
             load: LoadStep::Listing(token.seq),
+            stores_late_at: None,
+            refused_chain: LogIndex(0),
             next_apply: 1,
             handed: Handed::default(),
             apply_read: None,
@@ -1085,6 +1096,7 @@ impl<E: NodeEngine> Leader<E> {
             self.start_feed(files, index, chain, env, sink);
             return;
         }
+        self.stores_late_at.get_or_insert(sink.now.plus_ms(STORES_LATE_MS));
         let request = sink.fetch(self.group, Uploaded::Side { index, time: LogTime(0) }, None);
         self.load = LoadStep::FetchingSide { request, files, index, chain };
     }
@@ -1093,6 +1105,7 @@ impl<E: NodeEngine> Leader<E> {
     /// log's entries start after it): it merges the group's S3 chain up to
     /// the first snapshot index at or above it and says which.
     fn fetch_base(&mut self, needed: LogIndex, sink: &mut Sink<E>) {
+        self.stores_late_at.get_or_insert(sink.now.plus_ms(STORES_LATE_MS));
         let request = sink.fetch(self.group, Uploaded::Snapshot { index: needed }, None);
         self.load = LoadStep::Fetching { request, needed };
     }
@@ -1112,7 +1125,7 @@ impl<E: NodeEngine> Leader<E> {
             }
             Err(e) => {
                 warn!(self.log, "snapshot fetch failed, retrying"; "group" => self.group.0, "error" => e);
-                self.load = LoadStep::Retry(sink.now.plus_ms(FETCH_RETRY_MS));
+                self.load_again(sink);
             }
         }
     }
@@ -1124,9 +1137,27 @@ impl<E: NodeEngine> Leader<E> {
             Ok(()) => self.fetch_side(vec![path], covered, Chain::Base, env, sink),
             Err(e) => {
                 warn!(self.log, "keeping the fetched snapshot failed, retrying"; "group" => self.group.0, "error" => format!("{:?}", e));
-                self.load = LoadStep::Retry(sink.now.plus_ms(FETCH_RETRY_MS));
+                self.load_again(sink);
             }
         }
+    }
+
+    /// What this load needs of the stores did not come: start over soon.
+    fn load_again(&mut self, sink: &mut Sink<E>) {
+        self.stores_late_at = Some(sink.now);
+        self.load = LoadStep::Retry(sink.now.plus_ms(FETCH_RETRY_MS));
+    }
+
+    /// True if this member cannot load from its own disk, and the stores
+    /// did not help it: better another voter leads, if one can load.
+    pub fn stores_fail(&self, now: Mono) -> bool {
+        let waits = matches!(self.load, LoadStep::Fetching { .. } | LoadStep::FetchingSide { .. } | LoadStep::Retry(_));
+        waits && self.stores_late_at.is_some_and(|at| now >= at)
+    }
+
+    /// The index of the local snapshot chain this load refused (0: none).
+    pub fn refused_chain(&self) -> LogIndex {
+        self.refused_chain
     }
 
     fn start_feed(&mut self, files: Vec<String>, index: LogIndex, chain: Chain, env: &Env<'_, E>, sink: &mut Sink<E>) {
@@ -1209,6 +1240,7 @@ impl<E: NodeEngine> Leader<E> {
             return;
         };
         warn!(self.log, "local snapshot chain refused"; "group" => self.group.0, "index" => index.0, "why" => why);
+        self.refused_chain = index;
         // The chunks fed so far are not a state to build on.
         self.state = State::new(self.group, env.cfg.dc, &env.cfg.tune);
         if self.follow.is_some() {
@@ -2504,6 +2536,8 @@ impl<E: NodeEngine> Leader<E> {
             | PeerMsg::MemberAsk { .. }
             | PeerMsg::Member { .. }
             | PeerMsg::NotMember { .. }
+            | PeerMsg::LoadAsk { .. }
+            | PeerMsg::LoadsAlone { .. }
             | PeerMsg::Follow { .. } => {}
         }
     }
@@ -3854,7 +3888,7 @@ impl<E: NodeEngine> Leader<E> {
                 }
                 Err(e) => {
                     warn!(self.log, "side part fetch failed, retrying"; "group" => self.group.0, "index" => index.0, "error" => e);
-                    self.load = LoadStep::Retry(sink.now.plus_ms(FETCH_RETRY_MS));
+                    self.load_again(sink);
                 }
             }
             return true;

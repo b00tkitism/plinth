@@ -215,6 +215,13 @@ disk while S3 is away, as when one machine that ran both the leader and S3 lost
 its power. It waits a minute at most, and not at all on a disk that is `Low`:
 then it needs S3 for a takeover until its helper has caught up.
 
+A leader that needs S3 to load asks the voters once a fetch fails, or gets no
+answer for a minute, whether one of them can load from its own disk
+(`PeerMsg::LoadAsk`). One whose snapshot, side part and log fit together says so
+and gets the leadership. A local chain that a restore refused as damaged does
+not count again, so two members never pass the leadership back and forth. If
+nobody can, or the group has one voter, the leader goes on asking S3.
+
 ## Durability modes
 
 `sync_on_commit` is a top-level setting in each engine's config.

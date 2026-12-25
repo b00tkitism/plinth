@@ -126,6 +126,14 @@ impl<I: Wire> Wire for PeerMsg<I> {
                 group.encode(out);
                 ctx.encode(out);
             }
+            PeerMsg::LoadAsk { group } => {
+                put_tag(out, 24);
+                group.encode(out);
+            }
+            PeerMsg::LoadsAlone { group } => {
+                put_tag(out, 25);
+                group.encode(out);
+            }
             PeerMsg::Member { group, ctx, term } => {
                 put_tag(out, 23);
                 group.encode(out);
@@ -191,6 +199,8 @@ impl<I: Wire> Wire for PeerMsg<I> {
             21 => Ok(PeerMsg::NotMember { group: GroupId::decode(r)?, ctx: r.u64()? }),
             22 => Ok(PeerMsg::MemberAsk { group: GroupId::decode(r)?, ctx: r.u64()? }),
             23 => Ok(PeerMsg::Member { group: GroupId::decode(r)?, ctx: r.u64()?, term: r.u64()? }),
+            24 => Ok(PeerMsg::LoadAsk { group: GroupId::decode(r)? }),
+            25 => Ok(PeerMsg::LoadsAlone { group: GroupId::decode(r)? }),
             18 => Ok(PeerMsg::Follow { group: GroupId::decode(r)?, term: r.u64()?, mode: FollowerApply::decode(r)?, durable: r.u64()? }),
             19 => Ok(PeerMsg::Standby { group: GroupId::decode(r)? }),
             20 => Ok(PeerMsg::Beat { disk: DiskSpace::decode(r)?, clock_ms: r.u64()? }),
@@ -364,13 +374,14 @@ mod tests {
         let mut empty = with[..fields].to_vec();
         empty.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(PeerMsg::<u32>::decode(&mut Reader::new(&empty)), Ok(frame(Vec::new())));
-        assert_eq!(PeerMsg::<u32>::decode(&mut Reader::new(&[24])), Err(DecodeError::BadTag { what: "PeerMsg", tag: 24 }));
+        assert_eq!(PeerMsg::<u32>::decode(&mut Reader::new(&[26])), Err(DecodeError::BadTag { what: "PeerMsg", tag: 26 }));
     }
 
     #[test]
-    fn the_question_of_membership_round_trips() {
+    fn a_leaders_questions_and_their_answers_round_trip() {
         let (group, ctx) = (GroupId(3), u64::MAX);
-        for m in [PeerMsg::MemberAsk { group, ctx }, PeerMsg::Member { group, ctx, term: 9 }, PeerMsg::NotMember { group, ctx }] {
+        let member = [PeerMsg::MemberAsk { group, ctx }, PeerMsg::Member { group, ctx, term: 9 }, PeerMsg::NotMember { group, ctx }];
+        for m in member.into_iter().chain([PeerMsg::LoadAsk { group }, PeerMsg::LoadsAlone { group }]) {
             let bytes = crate::to_bytes::<PeerMsg<u32>>(&m);
             assert!((0..bytes.len()).all(|n| crate::from_bytes::<PeerMsg<u32>>(&bytes[..n]).is_err()));
             assert_eq!(crate::from_bytes(&bytes), Ok(m));

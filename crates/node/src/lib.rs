@@ -37,6 +37,7 @@ pub use group::RaftView;
 pub use learned::LearnedCounts;
 mod groups;
 mod handed;
+mod handover;
 mod leader;
 mod logging;
 mod mirror;
@@ -1700,6 +1701,8 @@ impl<E: NodeEngine> Node<E> {
             | PeerMsg::MemberAsk { group, .. }
             | PeerMsg::Member { group, .. }
             | PeerMsg::NotMember { group, .. }
+            | PeerMsg::LoadAsk { group }
+            | PeerMsg::LoadsAlone { group }
             | PeerMsg::Follow { group, .. } => {
                 self.follower_peer_msg(group, from, msg, sink)
             }

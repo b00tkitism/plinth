@@ -105,6 +105,8 @@ pub(crate) fn peer_class<I>(msg: &PeerMsg<I>) -> Class {
         | PeerMsg::MemberAsk { .. }
         | PeerMsg::Member { .. }
         | PeerMsg::NotMember { .. }
+        | PeerMsg::LoadAsk { .. }
+        | PeerMsg::LoadsAlone { .. }
         | PeerMsg::Follow { .. } => Class::Control,
     }
 }
