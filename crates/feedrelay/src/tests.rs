@@ -1466,6 +1466,58 @@ fn superseded_tail_reply_does_not_confirm_at_end_after_unfollow() {
     assert_eq!(chunks(&got[&3]), [records_to(G1, &[20], 20, true)]);
 }
 
+/// Even when no consumer is currently parked on a re-followed group, a late
+/// reply to a superseded `Lane::Tail` ask must not set `tail_ends = true` and
+/// hand a subsequent consumer a stale `at_end: true` from cache.
+#[test]
+fn superseded_tail_reply_does_not_mark_tail_ends_when_no_consumer_is_parked() {
+    let mut r = relay(&[(G1, None), (G2, None)]);
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    let old_tail = two_at_their_ends(&mut r, &mut l);
+    let out = asks(&mut r, 0, 4, &[p(G1, 5)], 0);
+    assert_eq!(drive(&mut r, 0, out, &mut |o| l.answer(o)).len(), 1);
+    let mut out = Vec::new();
+    r.handle(In::Closed { conn: 1 }, 1, &mut out);
+    let late = 3 * u64::from(plinth_core::feed::FEED_WAIT_MS_MAX);
+    let out = tick(&mut r, late);
+    assert!(out.iter().any(|o| matches!(o, Out::Read { ask, lane: Lane::Tail(0), from, .. } if *ask != old_tail && from.len() == 1 && from[0].pos.group == G2)));
+    l.ends.push(20);
+    l.written = 20;
+    // Conn 3 re-follows G1@10, then disconnects before the late old_tail reply arrives.
+    let out = asks(&mut r, late + 1, 3, &[p(G1, 10)], 0);
+    assert!(!out.iter().any(|o| matches!(o, Out::Answer { .. })));
+    let look_ask = out
+        .iter()
+        .find_map(|o| match o {
+            Out::Read { ask, lane: Lane::Tail(0), wait_ms: 0, .. } => Some(*ask),
+            _ => None,
+        })
+        .expect("fresh look on Lane::Tail(0)");
+    let mut out = Vec::new();
+    r.handle(In::Closed { conn: 3 }, late + 2, &mut out);
+    // Late reply to superseded old_tail arrives while G1 has no live parked parts.
+    let mut out = Vec::new();
+    r.handle(
+        In::Read { ask: old_tail, result: Ok((vec![end(G1, p(G1, 10)), end(G2, p(G2, 5))], vec![], vec![])) },
+        late + 3,
+        &mut out,
+    );
+    // Conn 5 asking G1@10 now must wait for the fresh look and see record 20, not cached at_end.
+    let out = asks(&mut r, late + 4, 5, &[p(G1, 10)], 0);
+    assert!(
+        !out.iter().any(|o| matches!(o, Out::Answer { conn: 5, .. })),
+        "superseded tail reply must not mark tail_ends=true for conn 5: {out:?}",
+    );
+    let mut out = Vec::new();
+    r.handle(
+        In::Read { ask: look_ask, result: Ok((vec![records_to(G1, &[20], 20, true), end(G2, p(G2, 5))], vec![], vec![])) },
+        late + 5,
+        &mut out,
+    );
+    let got: BTreeMap<u64, Answer> = drive(&mut r, late + 5, out, &mut |o| l.answer(o)).into_iter().collect();
+    assert_eq!(chunks(&got[&5]), [records_to(G1, &[20], 20, false)]);
+}
+
 /// The leader refuses the ask at a followed end: until it is asked again
 /// nobody follows the end, and a consumer that comes then hears of it only
 /// once the leader has said so again.
