@@ -241,9 +241,11 @@ pub(crate) fn header(bytes: &[u8]) -> Option<Header> {
 }
 
 /// True if the CRC of `type + payload` matches. `record` is the whole record.
+/// One without a payload was never written, whatever its CRC: that of a few
+/// left-over bytes can match by chance.
 pub(crate) fn crc_ok(h: &Header, record: &[u8]) -> bool {
     match record.get(8..) {
-        Some(body) => crc32c::crc32c(body) == h.crc,
+        Some(body) => h.len > 0 && crc32c::crc32c(body) == h.crc,
         None => false,
     }
 }

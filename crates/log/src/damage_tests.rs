@@ -347,6 +347,34 @@ fn a_crash_during_the_repair_loses_neither_the_mark_nor_the_vote() {
     crash_at_each_step(&good, &before, &name, at);
 }
 
+/// A sector ends in the bytes behind the mark (`STOP`), after each number of
+/// them. With seven of them zero already the rest was a record without a payload
+/// whose CRC is right, of no known type: the log never started again.
+#[test]
+fn a_power_loss_inside_the_bytes_behind_the_mark_is_survived() {
+    let mut mark = Vec::new();
+    record::write(&mut mark, &Record::Boot { boot: u64::MAX, synced: false });
+    record::write(&mut mark, &Record::HardState(hard(TERM, VOTE, LAST)));
+    let mut seen = std::collections::BTreeSet::new();
+    for size in 1..600 {
+        let mut good = voted(false);
+        let mut log = reopen(&mut good);
+        // The first fills a segment, the second moves the third.
+        for (i, size) in [(1, SEGMENT as usize), (2, size), (3, 60)] {
+            persist(&mut log, &mut good, 100 + i, vec![entry(LAST + i, TERM, size)], None);
+        }
+        settle(&mut good);
+        let before = held(&reopen(&mut good));
+        let name = good.segment_names().pop().unwrap();
+        let start = last_record(&good.files[&name]);
+        let left = 512 - (start + mark.len()) % 512;
+        if left < record::HEADER_LEN && seen.insert(left) {
+            crash_at_each_step(&good, &before, &name, start + record::HEADER_LEN + 4);
+        }
+    }
+    assert_eq!(seen.len(), record::HEADER_LEN - 1, "{seen:?}");
+}
+
 /// Repair `good` with byte `i` of `name` damaged, cut short after each step.
 fn crash_at_each_step(good: &FakeDisk, before: &[(u64, u64)], name: &str, i: usize) {
     let mut damaged = good.crashed_copy();
