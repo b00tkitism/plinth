@@ -514,8 +514,8 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                 let (cfg, events, stores, remote) = (self.cfg.clone(), self.events.clone(), self.stores.clone(), self.remote.clone());
                 let (found, open) = (self.discovery.clone(), self.open_remote);
                 tokio::spawn(async move {
-                    let others = remote::stores_for(&job.keys, cfg.dc, &remote, found.as_deref(), open).await;
-                    let result = jobs::fetch(&stores, &others, &cfg.data_dir, &job).await;
+                    let others = remote::stores_for(&job.keys, cfg.dc, &remote, found.as_deref(), open);
+                    let result = jobs::fetch_from_any_dc(&stores, others, &cfg.data_dir, &job).await;
                     let _ = events.send(CoreEvent::FetchDone { request: job.request, result }).await;
                 });
             }
@@ -901,6 +901,28 @@ mod tests {
             files: PhantomData,
         };
         (rt, reported)
+    }
+
+    /// A file named after another DC that this DC's store has is fetched
+    /// without discovery, which does not answer.
+    #[tokio::test]
+    async fn a_fetch_from_the_home_store_never_waits_for_discovery() {
+        use plinth_core::{DcId, GroupId, LogIndex};
+        let dir = std::env::temp_dir().join(format!("plinth-fetch-here-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        files::reset_tmp(&dir.to_string_lossy()).await.unwrap();
+        let store = Arc::new(store::MemStore::new(DcId(1)));
+        let (mut rt, mut reported) = runtime(&dir, vec![store.clone()]).await;
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let etcd = EtcdCoord::connect(&[format!("http://{}", silent.local_addr().unwrap())]).await.unwrap();
+        rt.discovery = Some(Arc::new(discovery::Discovery::new(etcd, "root".into(), 1)));
+        let key = files::object_key(GroupId::in_dc(DcId(2), 1).unwrap(), files::Kind::Warm, LogIndex(4));
+        store.insert(&key, b"moved here".to_vec());
+        rt.execute(Action::Fetch(core::FetchJob { request: 1, keys: vec![key], expect: None, base: None, side: None }));
+        let done = tokio::time::timeout(Duration::from_secs(5), reported.recv()).await.expect("in time");
+        assert!(matches!(done, Some(CoreEvent::FetchDone { request: 1, result: Ok(_) })));
+        assert_eq!(std::fs::read(dir.join("fetch/1")).unwrap(), b"moved here");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Storing files again waits as long as a store refuses them (it is full,

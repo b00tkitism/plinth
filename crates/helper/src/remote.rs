@@ -38,7 +38,7 @@ pub fn dcs_of_keys(keys: &[String], own: DcId) -> Vec<DcId> {
 }
 
 /// The stores of the other DCs `keys` name (a keyed fetch's fallback,
-/// `jobs::fetch`; base, side and latest-export fetches read this DC's
+/// `jobs::fetch_from_any_dc`; base and side fetches read this DC's
 /// stores only). Each DC's discovery entry is read again (a fetch from
 /// another DC is rare and slower than one etcd read; a failed read gives
 /// the cached entry), so a DC that moved its store is asked at the new

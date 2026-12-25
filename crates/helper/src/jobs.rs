@@ -17,6 +17,7 @@ use plinth_core::{Key, GroupId, LogIndex, LogTime};
 use plinth_core::cold::FileId;
 use plinth_state::warm::{follows, segment_path, SEG_HEAD_BYTES};
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -456,22 +457,36 @@ async fn sweep_one<F: EngineFiles, S: ObjectStore>(
     }
 }
 
-/// Find the object of a fetch in any store, download it, check its CRC and
-/// put it at `fetch/<request>`. Returns that relative path, and for a
-/// snapshot the index its base covers ([`fetch_base`]).
-///
-/// `remote` (other DCs' S3, read only) is tried only when no key is in this
-/// DC's `stores`: a key moved home from another DC keeps naming
-/// records in warm segments that DC's helper uploaded, and the move copies
-/// none of them (S3 keeps every segment forever). An unreachable remote
-/// store is an error like any other: the engine answers the read
-/// `RETRY_LATER` and asks again.
-pub async fn fetch<S: ObjectStore>(
+/// [`fetch`] from this DC's `stores`, and from those of other DCs (read only)
+/// if that failed: a key moved home from another DC may keep naming records in
+/// files that only that DC's S3 holds. `others` finds them, and is waited for
+/// only then. An unreachable one is an error like any other: the engine
+/// answers the read `RETRY_LATER` and asks again.
+pub async fn fetch_from_any_dc<S: ObjectStore>(
     stores: &[Arc<S>],
-    remote: &[Arc<S>],
+    others: impl Future<Output = Vec<Arc<S>>>,
     data_dir: &str,
     job: &FetchJob,
 ) -> Result<(String, Option<LogIndex>), FetchFailed> {
+    let failed = match fetch(stores, data_dir, job).await {
+        Err(e) => e,
+        found => return found,
+    };
+    let others = others.await;
+    if others.is_empty() {
+        return Err(failed);
+    }
+    match fetch(&others, data_dir, job).await {
+        Err(FetchFailed::Missing(_)) => Err(failed),
+        Err(e) => Err(failed.or(e)),
+        found => found,
+    }
+}
+
+/// Find the object of a fetch in one of `stores`, download it, check its CRC
+/// and put it at `fetch/<request>`. Returns that relative path, and for a
+/// snapshot the index its base covers ([`fetch_base`]).
+pub async fn fetch<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, job: &FetchJob) -> Result<(String, Option<LogIndex>), FetchFailed> {
     if let Some((group, needed)) = job.base {
         let (rel, covers) = fetch_base(stores, data_dir, job.request, group, needed).await?;
         return Ok((rel, Some(covers)));
@@ -483,14 +498,12 @@ pub async fn fetch<S: ObjectStore>(
     let keys = &job.keys;
     let rel = format!("fetch/{}", job.request);
     let mut last = FetchFailed::Missing(format!("none of {keys:?} found"));
-    for pass in [stores, remote] {
-        for key in keys {
-            for store in pass {
-                match download_verified(store.as_ref(), data_dir, key, &rel, job.expect).await {
-                    Ok(true) => return Ok((rel, None)),
-                    Ok(false) => {}
-                    Err(e) => last = last.or(e),
-                }
+    for key in keys {
+        for store in stores {
+            match download_verified(store.as_ref(), data_dir, key, &rel, job.expect).await {
+                Ok(true) => return Ok((rel, None)),
+                Ok(false) => {}
+                Err(e) => last = last.or(e),
             }
         }
     }
@@ -3167,27 +3180,27 @@ mod tests {
         b.insert("k2", b"two".to_vec());
         let stores = vec![a.clone(), b.clone()];
         let j = FetchJob { request: 4, keys: vec!["k1".into(), "k2".into()], expect: None, base: None, side: None };
-        assert_eq!(fetch(&stores, &[], &data, &j).await, Ok(("fetch/4".into(), None)));
+        assert_eq!(fetch(&stores, &data, &j).await, Ok(("fetch/4".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/4")).unwrap(), b"two");
         let missing = FetchJob { request: 5, keys: vec!["k9".into()], expect: None, base: None, side: None };
-        assert!(fetch(&stores, &[], &data, &missing).await.is_err());
+        assert!(fetch(&stores, &data, &missing).await.is_err());
         // A corrupt copy in the first store is skipped for a good one.
         put(&data, "src", b"three");
         *lock(&a.corrupt_next) = true;
         a.put_file("k3", &Path::new(&data).join("src"), 5, crc32c::crc32c(b"three"), false).await.unwrap();
         b.insert("k3", b"three".to_vec());
         let j = FetchJob { request: 6, keys: vec!["k3".into()], expect: None, base: None, side: None };
-        assert_eq!(fetch(&stores, &[], &data, &j).await, Ok(("fetch/6".into(), None)));
+        assert_eq!(fetch(&stores, &data, &j).await, Ok(("fetch/6".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/6")).unwrap(), b"three");
         // A block file must be what its name states, or it is not handed over.
         let id = FileId::of(GroupId(1), LogIndex(5), b"block");
         b.insert(&id.key(), b"other".to_vec());
         let j = FetchJob { request: 7, keys: vec![id.key()], expect: Some((id.len, id.crc)), base: None, side: None };
-        assert!(fetch(&stores, &[], &data, &j).await.unwrap_err().to_string().contains("not what its name states"));
+        assert!(fetch(&stores, &data, &j).await.unwrap_err().to_string().contains("not what its name states"));
         assert!(!Path::new(&data).join("fetch/7").exists());
         assert_eq!(tmp_files(&data), 0);
         a.insert(&id.key(), b"block".to_vec());
-        assert_eq!(fetch(&stores, &[], &data, &j).await, Ok(("fetch/7".into(), None)));
+        assert_eq!(fetch(&stores, &data, &j).await, Ok(("fetch/7".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/7")).unwrap(), b"block");
     }
 
@@ -3199,26 +3212,29 @@ mod tests {
         let (_d, data) = data("remote").await;
         let home = Arc::new(MemStore::new(DcId(2)));
         let other = Arc::new(MemStore::new(DcId(1)));
-        let (stores, remote) = (vec![home.clone()], vec![other.clone()]);
+        let (stores, remote) = (vec![home.clone()], async || vec![other.clone()]);
         let g = GroupId::in_dc(DcId(1), 1).unwrap();
         let seg = |i: u64| object_key(g, Kind::Warm, LogIndex(i));
         let job = |request: u64, i: u64| FetchJob { request, keys: vec![seg(i)], expect: None, base: None, side: None };
         // A hit in this DC never touches the other DC's store (it would fail).
         home.insert(&seg(4), b"here".to_vec());
         *lock(&other.fail_gets) = 1;
-        assert_eq!(fetch(&stores, &remote, &data, &job(1, 4)).await, Ok(("fetch/1".into(), None)));
+        assert_eq!(fetch_from_any_dc(&stores, remote(), &data, &job(1, 4)).await, Ok(("fetch/1".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/1")).unwrap(), b"here");
         assert_eq!(*lock(&other.fail_gets), 1, "the other DC's store was not asked");
         // Unreachable: an error (the engine answers RETRY_LATER and asks again).
         let missing = job(2, 5);
-        let e = fetch(&stores, &remote, &data, &missing).await.unwrap_err();
+        let e = fetch_from_any_dc(&stores, remote(), &data, &missing).await.unwrap_err();
         assert!(matches!(&e, FetchFailed::Failed(why) if why.contains("injected get failure")), "{e}");
         // Missing in every store: an error.
-        assert!(matches!(fetch(&stores, &remote, &data, &missing).await, Err(FetchFailed::Missing(_))));
+        assert!(matches!(fetch_from_any_dc(&stores, remote(), &data, &missing).await, Err(FetchFailed::Missing(_))));
+        // Not known missing while this DC's store fails.
+        *lock(&home.fail_gets) = 1;
+        assert!(matches!(fetch_from_any_dc(&stores, remote(), &data, &missing).await, Err(FetchFailed::Failed(_))));
         // Only the other DC's store holds it: served from there.
         other.insert(&seg(5), b"there".to_vec());
         let only_there = FetchJob { request: 3, ..missing.clone() };
-        assert_eq!(fetch(&stores, &remote, &data, &only_there).await, Ok(("fetch/3".into(), None)));
+        assert_eq!(fetch_from_any_dc(&stores, remote(), &data, &only_there).await, Ok(("fetch/3".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/3")).unwrap(), b"there");
         assert!(!Path::new(&data).join("fetch/2").exists());
         assert_eq!(tmp_files(&data), 0);
@@ -3986,16 +4002,16 @@ mod tests {
         b.insert(&sec_key(6, 60), b"part6".to_vec());
         let stores = vec![a.clone(), b.clone()];
         let job = |request, index| FetchJob { request, keys: vec![], expect: None, base: None, side: Some((GroupId(1), LogIndex(index))) };
-        assert_eq!(fetch(&stores, &[], &data, &job(1, 5)).await, Ok(("fetch/1".into(), None)));
+        assert_eq!(fetch(&stores, &data, &job(1, 5)).await, Ok(("fetch/1".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/1")).unwrap(), b"part5");
         // None stored (deleted: old): an empty file.
         put(&data, &local_path(GroupId(1), Kind::Snap, LogIndex(4)), &snapshot_at(4, LogTime(40)));
-        assert_eq!(fetch(&stores, &[], &data, &job(2, 4)).await, Ok(("fetch/2".into(), None)));
+        assert_eq!(fetch(&stores, &data, &job(2, 4)).await, Ok(("fetch/2".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/2")).unwrap(), b"");
         // A store error is an error, never "none".
         *lock(&b.fail_gets) = 1;
-        assert!(fetch(&stores, &[], &data, &job(3, 6)).await.is_err());
-        assert_eq!(fetch(&stores, &[], &data, &job(3, 6)).await, Ok(("fetch/3".into(), None)));
+        assert!(fetch(&stores, &data, &job(3, 6)).await.is_err());
+        assert_eq!(fetch(&stores, &data, &job(3, 6)).await, Ok(("fetch/3".into(), None)));
         assert_eq!(std::fs::read(Path::new(&data).join("fetch/3")).unwrap(), b"part6");
         assert_eq!(tmp_files(&data), 0);
     }
@@ -4699,7 +4715,7 @@ mod tests {
         assert!(!Path::new(&data).join("fetch/8").exists() && !Path::new(&data).join("fetch/6").exists());
         // Through `fetch`, as the core asks.
         let j = FetchJob { request: 7, keys: vec![], expect: None, base: Some((GroupId(1), LogIndex(5))), side: None };
-        assert_eq!(fetch(&stores, &[], &data, &j).await, Ok(("fetch/7".into(), Some(LogIndex(5)))));
+        assert_eq!(fetch(&stores, &data, &j).await, Ok(("fetch/7".into(), Some(LogIndex(5)))));
         assert_eq!(tmp_files(&data), 0);
     }
 
