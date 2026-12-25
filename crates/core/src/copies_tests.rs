@@ -22,6 +22,7 @@ fn dc(engines: u64, servers: u64, groups: &[[u64; 3]]) -> Copies {
     Copies {
         engines: (1..=engines).map(|e| (n(e), EngineView { server: format!("s{}", e % servers), ..EngineView::default() })).collect(),
         groups: groups.iter().zip(1..).map(|(v, id)| (g(id), group(v))).collect(),
+        refused: Refused::default(),
     }
 }
 
@@ -316,6 +317,74 @@ fn a_copy_that_cannot_take_the_lost_voters_place_is_given_up() {
     c.group(1).incoming.clear();
     c.group(1).caught_up.remove(&n(5));
     assert_eq!(plan(&c, true).steps, vec![CopyStep::Add { group: g(1), node: n(4) }]);
+}
+
+/// Whoever refused to lead is asked again only if the others did too.
+#[test]
+fn an_engine_that_refused_to_lead_is_asked_last() {
+    let mut c = dc(4, 4, &[[1, 2, 3]]);
+    c.engine(1).drained = true;
+    c.group(1).incoming = nodes(&[4]);
+    c.group(1).caught_up.insert(n(4));
+    let to = |c: &Copies| match plan(c, true).steps[..] {
+        [CopyStep::Lead { to, .. }] => to.0,
+        ref other => panic!("{other:?}"),
+    };
+    assert_eq!(to(&c), 2);
+    c.refused.did_not_lead(n(2));
+    for round in 1..=LEAD_ROUNDS {
+        c.refused.next_round();
+        assert_eq!(to(&c), 3, "round {round}");
+    }
+    c.refused.next_round();
+    assert_eq!(to(&c), 2, "long ago");
+    c.refused.did_not_lead(n(2));
+    // Engine 3 is emptied too: it leads for a while all the same.
+    c.engine(3).drained = true;
+    assert_eq!(to(&c), 3);
+    c.refused.did_not_lead(n(3));
+    assert_eq!(to(&c), 2, "both refused");
+}
+
+/// Whoever refused a group's copy is asked for it again only if no other is
+/// left, and after the groups that did not ask yet.
+#[test]
+fn an_engine_that_refused_a_copy_is_asked_last() {
+    let add = |group, node| CopyStep::Add { group: g(group), node: n(node) };
+    let mut c = dc(5, 5, &[[1, 2, 3]]).gone(1);
+    assert_eq!(plan(&c, true).steps, vec![add(1, 4)]);
+    c.refused.did_not_copy(g(1), n(4));
+    for _ in 0..COPY_ROUNDS {
+        c.refused.next_round();
+        assert_eq!(plan(&c, true).steps, vec![add(1, 5)]);
+    }
+    c.refused.next_round();
+    assert_eq!(plan(&c, true).steps, vec![add(1, 4)], "long ago");
+    // A rescued group too: it has only its last copy.
+    c.group(1).voters = nodes(&[2]);
+    assert_eq!(plan(&c, true).steps, vec![add(1, 3)]);
+    c.refused.did_not_copy(g(1), n(3));
+    assert_eq!(plan(&c, true).steps, vec![add(1, 4)]);
+    // Only engine 4 is left, for both groups.
+    let mut c = dc(4, 4, &[[1, 2, 3], [1, 2, 3]]).gone(1);
+    c.refused.did_not_copy(g(1), n(4));
+    assert_eq!(plan(&c, true).steps, vec![add(2, 4)]);
+    c.refused.did_not_copy(g(2), n(4));
+    assert_eq!(plan(&c, true).steps, vec![add(1, 4)], "both refused");
+    c.engine(4).filling = true;
+    let p = plan(&c, true);
+    assert_eq!((p.steps, p.no_place), (vec![], vec![g(1), g(2)]));
+}
+
+/// Evening out goes on with another group.
+#[test]
+fn copies_are_evened_out_past_an_engine_that_refused_one() {
+    let mut c = dc(4, 4, &[[1, 2, 3], [2, 3, 1], [3, 1, 2]]);
+    c.refused.did_not_copy(g(2), n(4));
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Add { group: g(3), node: n(4) }]);
+    c.refused.did_not_copy(g(3), n(4));
+    c.refused.did_not_copy(g(1), n(4));
+    assert_eq!(plan(&c, true), CopyPlan::default(), "nothing needs it");
 }
 
 /// Numbers from a seed (xorshift): the crate has no dependency for it.

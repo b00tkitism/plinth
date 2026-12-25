@@ -1900,13 +1900,21 @@ election timeouts, but for those that are still to join: the voters that leave
 would commit it, and nobody could commit anything after it. It refuses a
 transfer to a silent voter in the same way.
 
-Nothing is remembered between rounds. A learner on an engine that is not
+No step depends on what a planner remembers. A learner on an engine that is not
 read-only *is* a copy on its way, whoever added it. What a group's members are,
 its leader says (`GroupStatus::members`, absent while they change), and the
 group's key in etcd follows: a planner that ended between a change and its
 record leaves nothing the next one cannot go on with. A learner that nobody
 leaves for any more is removed (`Cancel`), and an engine finds out by itself
 that it is no member (above).
+
+An engine may refuse a step for long: a leadership while its disk is slow, a
+copy of a group while it has files of an earlier member. The planner remembers
+that for a while (`copies::Refused`: 6 rounds for leaderships, 60 for a copy of
+that group) and asks others first. If none is left for a group, it is asked
+again, but after the groups that others can take. To even out copies or leaders
+it is not asked at all meanwhile. A planner that takes over begins with an empty
+memory, which costs one more refusal.
 
 One damaged log and one engine gone for good at the same time leave a single
 good copy. The group then waits `Tune::lost_tail_alone_ms` (10 min) for the

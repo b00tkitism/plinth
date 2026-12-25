@@ -434,7 +434,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             (g, GroupView { busy: moving.contains(&g), ..view })
         });
         let groups = groups.collect();
-        Copies { engines, groups }
+        Copies { engines, groups, ..Copies::default() }
     }
 
     /// The admin steps of `step`, each with the node it goes to.
