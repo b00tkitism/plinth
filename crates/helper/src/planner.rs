@@ -2904,17 +2904,19 @@ pub(crate) mod tests {
     }
 
     /// A large vshard that fits a group stays where it is while its group grows
-    /// past the limit by less than its size: less has to move without it.
+    /// past the limit by less than its size: less has to move without it. If all
+    /// its bytes have to go, it goes first, also as the hottest of its group.
     #[test]
     fn a_large_vshard_moves_only_if_all_its_bytes_have_to_go() {
-        for (more, moves) in [(100, 0), (200, 1)] {
+        for (more, moves, hot) in [(100, 0, false), (100, 0, true), (200, 1, false), (200, 1, true)] {
             let mut dc = Played { groups: vec![small(1_000, 100).chain([(500, 200)]).collect(), small(2_000, 1).collect()], load: BTreeMap::new(), moved: vec![] };
             let mut p = Planner::new(cfg_512(), 0);
             dc.play(&mut p, |_| NewGroup::Made);
             assert_eq!(dc.moved, [(0, 500)], "it counts for an average one, and is known from then on");
             dc.groups[1].extend(small(4_000, more));
+            dc.load.extend(hot.then_some((500, 60)));
             dc.play(&mut p, |_| NewGroup::Made);
-            assert!(dc.moves_of(500) == 1 + moves && dc.fits(), "{more} more: {:?}", dc.moved);
+            assert!(dc.moves_of(500) == 1 + moves && dc.fits(), "{more} more, hot {hot}: {:?}", dc.moved);
         }
     }
 
