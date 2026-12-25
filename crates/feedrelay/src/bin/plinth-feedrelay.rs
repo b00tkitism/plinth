@@ -55,11 +55,20 @@ struct Args {
     config: String,
 }
 
+fn parse_config(text: &str) -> Result<File, String> {
+    let file: File = toml::from_str(text).map_err(|e| e.to_string())?;
+    if file.etcd.is_empty() || file.etcd.iter().any(|e| e.trim().is_empty()) {
+        return Err("etcd must list at least one endpoint".into());
+    }
+    file.s3.dc.check()?;
+    Ok(file)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), String> {
     let args = Args::parse();
     let text = std::fs::read_to_string(&args.config).map_err(|e| format!("{}: {e}", args.config))?;
-    let file: File = toml::from_str(&text).map_err(|e| format!("{}: {e}", args.config))?;
+    let file = parse_config(&text).map_err(|e| format!("{}: {e}", args.config))?;
     let dc = file.s3.dc;
     let store = Arc::new(S3Store::new(&file.s3).await?);
     let view = plinth_directory::spawn_etcd_view(file.etcd, plinth_directory::keys::EtcdKeys::new(plinth_directory::keys::DEFAULT_ROOT), Duration::from_secs(1));

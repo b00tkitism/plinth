@@ -29,11 +29,12 @@ use plinth_helper::store::ObjectStore;
 use plinth_wire::{frame_into, from_bytes, to_bytes, ClientFrame, FeedAnswer, FeedInfoAnswer, FrameReader, Wire};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Semaphore};
 
 /// How an engine's requests and replies carry the feed: its reply arms
 /// for `ReadFeed` and `FeedInfo`, and its "retry later".
@@ -100,8 +101,74 @@ pub struct ShellConfig {
     pub files_max: usize,
 }
 
+/// Bounded central event queue feeding the `Relay` event loop.
+const EVENT_QUEUE_MAX: usize = 4_096;
+/// Bounded outbound request queue per upstream engine link.
+const UPSTREAM_QUEUE_FRAMES: usize = 64;
+/// Most outbound reply frames queued for one consumer before it is cut as slow.
+const CONSUMER_QUEUE_FRAMES: usize = 64;
+/// Most outbound reply bytes queued for one consumer before it is cut as slow.
+const CONSUMER_QUEUE_BYTES: usize = plinth_core::limits::SEND_QUEUE_MAX;
+/// Quarter of the soft FD limit reserved for consumer connections, leaving the
+/// rest for upstream engine links, S3 connections, and cached segment files.
+const CONSUMER_FD_SHARE: u64 = 4;
+/// How long an unacknowledged answer to a consumer may stall before the kernel
+/// ends the connection. Longer than `DEAD_LINK` so a live, busy consumer
+/// reading a large answer is not cut prematurely, while a dead or blackholed
+/// consumer cannot hold a socket and send buffer indefinitely.
+const CONSUMER_USER_TIMEOUT: Duration = Duration::from_secs(30);
+
 type Frame<C> = ClientFrame<<C as FeedCodec>::Request, <C as FeedCodec>::Reply, <C as FeedCodec>::Push>;
-type Writer = mpsc::UnboundedSender<Vec<u8>>;
+type UpstreamWriter = mpsc::Sender<Vec<u8>>;
+
+/// Bounded outbound reply channel for one consumer connection. Dropping it
+/// signals `pipe` to abort any blocked socket write immediately.
+struct ConsumerWriter {
+    tx: mpsc::Sender<Vec<u8>>,
+    queued: Arc<AtomicUsize>,
+    _alive: oneshot::Sender<()>,
+}
+
+impl ConsumerWriter {
+    /// Enqueue `bytes` without blocking; returns `Err(())` if the consumer's
+    /// outbound frame or byte limit would be exceeded or the socket closed.
+    fn try_send(&self, bytes: Vec<u8>) -> Result<(), ()> {
+        let len = bytes.len();
+        let prev = self.queued.fetch_add(len, Ordering::Relaxed);
+        if prev.saturating_add(len) > CONSUMER_QUEUE_BYTES || self.tx.try_send(bytes).is_err() {
+            self.queued.fetch_sub(len, Ordering::Relaxed);
+            return Err(());
+        }
+        Ok(())
+    }
+}
+
+fn consumer_channel() -> (ConsumerWriter, mpsc::Receiver<Vec<u8>>, Arc<AtomicUsize>, oneshot::Receiver<()>) {
+    let (tx, rx) = mpsc::channel(CONSUMER_QUEUE_FRAMES);
+    let queued = Arc::new(AtomicUsize::new(0));
+    let (alive, cancel) = oneshot::channel();
+    (ConsumerWriter { tx, queued: queued.clone(), _alive: alive }, rx, queued, cancel)
+}
+
+/// Soft `RLIMIT_NOFILE` of this process (from `/proc/self/limits`, fallback 1024).
+fn soft_fd_limit() -> u64 {
+    std::fs::read_to_string("/proc/self/limits")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Max open files"))
+                .and_then(|l| l["Max open files".len()..].split_whitespace().next())
+                .and_then(|v| if v == "unlimited" { Some(1 << 20) } else { v.parse::<u64>().ok() })
+        })
+        .unwrap_or(1_024)
+}
+
+/// Most concurrent consumer connections allowed: at most `asks_max` and at
+/// most `fd_soft / CONSUMER_FD_SHARE` (at least 1).
+fn consumer_conns_max(asks_max: usize, fd_soft: u64) -> usize {
+    let by_fd = usize::try_from((fd_soft / CONSUMER_FD_SHARE).max(1)).unwrap_or(usize::MAX);
+    asks_max.max(1).min(by_fd)
+}
 
 /// An upstream connection: the node, and the lane (`None`: info asks).
 type Link = (NodeId, Option<Lane>);
@@ -110,26 +177,26 @@ type Link = (NodeId, Option<Lane>);
 /// `Ev::Lost` from an earlier connection cannot drop a newer one.
 #[derive(Default)]
 struct Links {
-    open: HashMap<Link, (u64, Writer)>,
+    open: HashMap<Link, (u64, UpstreamWriter)>,
     next: u64,
 }
 
 impl Links {
-    /// Send `bytes` on `link` if its current connection is still open; returns
-    /// `bytes` back if a new connection is needed.
+    /// Send `bytes` on `link` if its current connection is still open and has
+    /// room; returns `bytes` back if a new connection is needed.
     fn try_send(&self, link: &Link, bytes: Vec<u8>) -> Result<(), Vec<u8>> {
         match self.open.get(link) {
-            Some((_, w)) => w.send(bytes).map_err(|e| e.0),
+            Some((_, w)) => w.try_send(bytes).map_err(|e| e.into_inner()),
             None => Err(bytes),
         }
     }
 
-    /// Replace `link` with a new connection id and channel holding `bytes`.
-    fn open(&mut self, link: Link, bytes: Vec<u8>) -> (u64, mpsc::UnboundedReceiver<Vec<u8>>) {
+    /// Replace `link` with a new connection id and bounded channel holding `bytes`.
+    fn open(&mut self, link: Link, bytes: Vec<u8>) -> (u64, mpsc::Receiver<Vec<u8>>) {
         self.next += 1;
         let cid = self.next;
-        let (w, r) = mpsc::unbounded_channel();
-        let _ = w.send(bytes);
+        let (w, r) = mpsc::channel(UPSTREAM_QUEUE_FRAMES);
+        let _ = w.try_send(bytes);
         self.open.insert(link, (cid, w));
         (cid, r)
     }
@@ -145,7 +212,7 @@ impl Links {
 }
 
 enum Ev<C: FeedCodec> {
-    Conn(u64, Writer),
+    Conn(u64, ConsumerWriter),
     /// A consumer's request: its connection, the request's id, the request.
     Ask(u64, u64, C::Request),
     Closed(u64),
@@ -156,48 +223,58 @@ enum Ev<C: FeedCodec> {
 
 /// Run the relay until its event channel closes or the view ends.
 pub async fn run<C: FeedCodec, S: ObjectStore>(cfg: ShellConfig, mut view: watch::Receiver<Arc<ClusterView>>, store: Arc<S>) -> Result<(), String> {
+    if view.has_changed().is_err() {
+        return Err("cluster view closed".into());
+    }
+    cfg.dc.check()?;
     plinth_helper::raise_fd_limit();
     let listener = TcpListener::bind(&cfg.listen).await.map_err(|e| format!("listen {}: {e}", cfg.listen))?;
     empty_cache(&cfg.cache_dir).map_err(|e| format!("{}: {e}", cfg.cache_dir.display()))?;
-    let (tx, mut rx) = mpsc::unbounded_channel::<Ev<C>>();
-    tokio::spawn(accept::<C>(listener, tx.clone()));
+    let (tx, mut rx) = mpsc::channel::<Ev<C>>(EVENT_QUEUE_MAX);
+    let cap = consumer_conns_max(cfg.relay.asks_max, soft_fd_limit());
+    tokio::spawn(accept::<C>(listener, tx.clone(), cap));
     let start = Instant::now();
     let mut relay = Relay::new(cfg.relay.clone());
-    let mut consumers: HashMap<u64, Writer> = HashMap::new();
+    let mut consumers: HashMap<u64, ConsumerWriter> = HashMap::new();
     let mut links = Links::default();
     let files = Arc::new(Kept::default());
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     let mut out = Vec::new();
+    let mut pending_in: VecDeque<In> = VecDeque::new();
     let mut clients: Arc<ClusterView> = view.borrow().clone();
     relay.handle(In::Groups(groups_of(&clients)), 0, &mut out);
     loop {
-        let input = tokio::select! {
-            ev = rx.recv() => match ev {
-                None => return Ok(()),
-                Some(Ev::Conn(c, w)) => { consumers.insert(c, w); continue; }
-                Some(Ev::Closed(c)) => { consumers.remove(&c); In::Closed { conn: c } }
-                Some(Ev::Ask(c, id, request)) => match consumer_ask::<C>(c, id, request, &consumers) { Some(i) => i, None => continue },
-                Some(Ev::Reply(link, id, reply)) => match link.1 {
-                    None => In::Info { ask: id, result: C::info_answer(reply) },
-                    Some(_) => In::Read { ask: id, result: C::feed_answer(reply) },
-                },
-                Some(Ev::Lost(link, cid)) => {
-                    if !links.lost(&link, cid) {
-                        continue;
+        let input = if let Some(i) = pending_in.pop_front() {
+            i
+        } else {
+            tokio::select! {
+                ev = rx.recv() => match ev {
+                    None => return Ok(()),
+                    Some(Ev::Conn(c, w)) => { consumers.insert(c, w); continue; }
+                    Some(Ev::Closed(c)) => { consumers.remove(&c); In::Closed { conn: c } }
+                    Some(Ev::Ask(c, id, request)) => match consumer_ask::<C>(c, id, request, &mut consumers, &mut pending_in) { Some(i) => i, None => continue },
+                    Some(Ev::Reply(link, id, reply)) => match link.1 {
+                        None => In::Info { ask: id, result: C::info_answer(reply) },
+                        Some(_) => In::Read { ask: id, result: C::feed_answer(reply) },
+                    },
+                    Some(Ev::Lost(link, cid)) => {
+                        if !links.lost(&link, cid) {
+                            continue;
+                        }
+                        In::NodeLost { node: link.0 }
                     }
-                    In::NodeLost { node: link.0 }
+                    Some(Ev::Done(i)) => i,
+                },
+                changed = view.changed() => {
+                    if changed.is_err() { return Err("cluster view closed".into()); }
+                    clients = view.borrow_and_update().clone();
+                    if clients.groups.is_empty() {
+                        eprintln!("plinth-feedrelay: etcd names no group: this DC has none yet, or its helpers use another etcd");
+                    }
+                    In::Groups(groups_of(&clients))
                 }
-                Some(Ev::Done(i)) => i,
-            },
-            changed = view.changed() => {
-                if changed.is_err() { return Ok(()); }
-                clients = view.borrow_and_update().clone();
-                if clients.groups.is_empty() {
-                    eprintln!("plinth-feedrelay: etcd names no group: this DC has none yet, or its helpers use another etcd");
-                }
-                In::Groups(groups_of(&clients))
+                _ = tick.tick() => In::Tick,
             }
-            _ = tick.tick() => In::Tick,
         };
         relay.handle(input, start.elapsed().as_millis() as u64, &mut out);
         for o in out.drain(..) {
@@ -207,16 +284,18 @@ pub async fn run<C: FeedCodec, S: ObjectStore>(cfg: ShellConfig, mut view: watch
                         Answer::Feed(a) => C::feed_reply(a),
                         Answer::Retry => C::retry_reply(),
                     };
-                    if let Some(w) = consumers.get(&conn) {
-                        let _ = w.send(framed::<C>(&ClientFrame::Reply { id, reply }));
-                    }
+                    send_consumer(conn, framed::<C>(&ClientFrame::Reply { id, reply }), &mut consumers, &mut pending_in);
                 }
                 Out::Read { ask, node, lane, from, wait_ms } => {
                     let req = C::Request::from(CoreRequest::ReadFeed { from, wait_ms, max_bytes: crate::relay::REPLY_MAX as u32 });
-                    send_up::<C>((node, Some(lane)), ask, req, &clients, &mut links, &tx);
+                    if let Some(lost) = send_up::<C>((node, Some(lane)), ask, req, &clients, &mut links, &tx) {
+                        pending_in.push_back(lost);
+                    }
                 }
                 Out::Info { ask, node, groups } => {
-                    send_up::<C>((node, None), ask, C::Request::from(CoreRequest::FeedInfo { groups }), &clients, &mut links, &tx);
+                    if let Some(lost) = send_up::<C>((node, None), ask, C::Request::from(CoreRequest::FeedInfo { groups }), &clients, &mut links, &tx) {
+                        pending_in.push_back(lost);
+                    }
                 }
                 Out::Fetch { req, ask, owner, seg, offset, len } => {
                     let (store, tx, files, max) = (store.clone(), tx.clone(), files.clone(), cfg.files_max);
@@ -224,14 +303,14 @@ pub async fn run<C: FeedCodec, S: ObjectStore>(cfg: ShellConfig, mut view: watch
                     let path = segment_file(&cfg.cache_dir, owner, seg);
                     tokio::spawn(async move {
                         let (asked, result) = fetch(store.as_ref(), &key, path, (offset, len), ask, &files, max).await;
-                        let _ = tx.send(Ev::Done(In::Fetched { req, asked, result }));
+                        let _ = tx.send(Ev::Done(In::Fetched { req, asked, result })).await;
                     });
                 }
                 Out::List { req, owner, after, below } => {
                     let (store, tx) = (store.clone(), tx.clone());
                     tokio::spawn(async move {
                         let result = list(store.as_ref(), owner, after, below).await;
-                        let _ = tx.send(Ev::Done(In::Listed { req, result }));
+                        let _ = tx.send(Ev::Done(In::Listed { req, result })).await;
                     });
                 }
             }
@@ -250,14 +329,32 @@ fn framed<C: FeedCodec>(f: &Frame<C>) -> Vec<u8> {
     out
 }
 
+/// Send `bytes` to consumer `conn`, disconnecting it immediately if its
+/// bounded outbound queue is full or closed.
+fn send_consumer(conn: u64, bytes: Vec<u8>, consumers: &mut HashMap<u64, ConsumerWriter>, pending_in: &mut VecDeque<In>) {
+    if let Some(w) = consumers.get(&conn) {
+        if w.try_send(bytes).is_err() {
+            consumers.remove(&conn);
+            pending_in.push_back(In::Closed { conn });
+        }
+    }
+}
+
 /// A consumer's request: its `ReadFeed`, or "retry later" to anything else.
-fn consumer_ask<C: FeedCodec>(conn: u64, id: u64, request: C::Request, consumers: &HashMap<u64, Writer>) -> Option<In> {
+fn consumer_ask<C: FeedCodec>(
+    conn: u64,
+    id: u64,
+    request: C::Request,
+    consumers: &mut HashMap<u64, ConsumerWriter>,
+    pending_in: &mut VecDeque<In>,
+) -> Option<In> {
+    if !consumers.contains_key(&conn) {
+        return None;
+    }
     if let Some(CoreRequestRef::ReadFeed { from, wait_ms, max_bytes }) = request.core() {
         return Some(In::Ask { conn, id, from: from.to_vec(), wait_ms, max_bytes });
     }
-    if let Some(w) = consumers.get(&conn) {
-        let _ = w.send(framed::<C>(&ClientFrame::Reply { id, reply: C::retry_reply() }));
-    }
+    send_consumer(conn, framed::<C>(&ClientFrame::Reply { id, reply: C::retry_reply() }), consumers, pending_in);
     None
 }
 
@@ -276,18 +373,26 @@ fn end_if_dead(sock: &TcpStream) -> std::io::Result<()> {
     socket2::SockRef::from(sock).set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(second).with_interval(second).with_retries(2))
 }
 
+/// Configure a consumer socket: keepalive + nodelay, plus `TCP_USER_TIMEOUT`
+/// so a dead or blackholed consumer with unacknowledged reply bytes cannot
+/// hold a socket indefinitely.
+fn prepare_consumer(sock: &TcpStream) -> std::io::Result<()> {
+    end_if_dead(sock)?;
+    socket2::SockRef::from(sock).set_tcp_user_timeout(Some(CONSUMER_USER_TIMEOUT))
+}
+
 /// Connect to an engine.
 async fn connect(addr: &str) -> std::io::Result<TcpStream> {
     let sock = tokio::time::timeout(DEAD_LINK, TcpStream::connect(addr)).await.map_err(|_| std::io::ErrorKind::TimedOut)??;
     end_if_dead(&sock)?;
-    // The probes stop while an ask is unacknowledged. Not on a consumer's
-    // connection: the kernel ends one that is alive but does not read too,
-    // and answers are large.
+    // The probes stop while an ask is unacknowledged. Upstream links use the
+    // short `DEAD_LINK` timeout; consumer sockets use `CONSUMER_USER_TIMEOUT`.
     socket2::SockRef::from(&sock).set_tcp_user_timeout(Some(DEAD_LINK))?;
     Ok(sock)
 }
 
-async fn accept<C: FeedCodec>(listener: TcpListener, tx: mpsc::UnboundedSender<Ev<C>>) {
+async fn accept<C: FeedCodec>(listener: TcpListener, tx: mpsc::Sender<Ev<C>>, consumers_max: usize) {
+    let slots = Arc::new(Semaphore::new(consumers_max.max(1)));
     let mut next = 0u64;
     loop {
         let sock = match listener.accept().await {
@@ -299,38 +404,73 @@ async fn accept<C: FeedCodec>(listener: TcpListener, tx: mpsc::UnboundedSender<E
                 continue;
             }
         };
-        if end_if_dead(&sock).is_err() {
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            drop(sock);
+            continue;
+        };
+        if prepare_consumer(&sock).is_err() {
             continue;
         }
         next += 1;
         let conn = next;
-        let (w, r) = mpsc::unbounded_channel();
-        if tx.send(Ev::Conn(conn, w)).is_err() {
+        let (w, r, queued, cancel) = consumer_channel();
+        if tx.send(Ev::Conn(conn, w)).await.is_err() {
             return;
         }
         let tx = tx.clone();
         tokio::spawn(async move {
-            pipe::<C>(sock, r, |f| match f {
-                ClientFrame::Request { id, request } => tx.send(Ev::Ask(conn, id, request)).is_ok(),
-                // Each request of a batch is taken like a lone one.
-                ClientFrame::RequestBatch { items } => items.into_iter().all(|(id, request)| tx.send(Ev::Ask(conn, id, request)).is_ok()),
-                // Replies and pushes come from engines, never from a
-                // consumer: its connection is closed, as an engine would.
-                ClientFrame::Reply { .. } | ClientFrame::ReplyBatch { .. } | ClientFrame::Pushed { .. } | ClientFrame::Ended { .. } | ClientFrame::Started { .. } => false,
+            let _permit = permit;
+            pipe::<C, _>(sock, r, Some(queued), Some(cancel), |f| {
+                let tx = tx.clone();
+                async move {
+                    match f {
+                        ClientFrame::Request { id, request } => tx.send(Ev::Ask(conn, id, request)).await.is_ok(),
+                        // Each request of a batch is taken like a lone one.
+                        ClientFrame::RequestBatch { items } => {
+                            for (id, request) in items {
+                                if tx.send(Ev::Ask(conn, id, request)).await.is_err() {
+                                    return false;
+                                }
+                            }
+                            true
+                        }
+                        // Replies and pushes come from engines, never from a
+                        // consumer: its connection is closed, as an engine would.
+                        ClientFrame::Reply { .. } | ClientFrame::ReplyBatch { .. } | ClientFrame::Pushed { .. } | ClientFrame::Ended { .. } | ClientFrame::Started { .. } => false,
+                    }
+                }
             })
             .await;
-            let _ = tx.send(Ev::Closed(conn));
+            let _ = tx.send(Ev::Closed(conn)).await;
         });
     }
 }
 
 /// Write what comes on `out` to `sock`, and hand each frame read to
 /// `got`, until either side ends.
-async fn pipe<C: FeedCodec>(sock: TcpStream, mut out: mpsc::UnboundedReceiver<Vec<u8>>, mut got: impl FnMut(Frame<C>) -> bool) {
+async fn pipe<C: FeedCodec, F: std::future::Future<Output = bool>>(
+    sock: TcpStream,
+    mut out: mpsc::Receiver<Vec<u8>>,
+    queued: Option<Arc<AtomicUsize>>,
+    mut cancel: Option<oneshot::Receiver<()>>,
+    mut got: impl FnMut(Frame<C>) -> F,
+) {
     let (mut rd, mut wr) = sock.into_split();
     let mut writer = tokio::spawn(async move {
         while let Some(bytes) = out.recv().await {
-            if wr.write_all(&bytes).await.is_err() {
+            let len = bytes.len();
+            let ok = match cancel.as_mut() {
+                Some(c) => tokio::select! {
+                    biased;
+                    _ = c => false,
+                    r = wr.write_all(&bytes) => r.is_ok(),
+                },
+                None => wr.write_all(&bytes).await.is_ok(),
+            };
+            if let Some(q) = &queued {
+                q.fetch_sub(len, Ordering::Relaxed);
+            }
+            if !ok {
                 return;
             }
         }
@@ -348,17 +488,20 @@ async fn pipe<C: FeedCodec>(sock: TcpStream, mut out: mpsc::UnboundedReceiver<Ve
         };
         frames.push(&buf[..n]);
         loop {
-            match frames.next_payload() {
+            let f = match frames.next_payload() {
                 Ok(Some(p)) => match from_bytes::<Frame<C>>(p) {
-                    Ok(f) => {
-                        if !got(f) {
-                            break 'read;
-                        }
-                    }
+                    Ok(f) => f,
                     Err(_) => break 'read,
                 },
                 Ok(None) => break,
                 Err(_) => break 'read,
+            };
+            let ok = tokio::select! {
+                ok = got(f) => ok,
+                _ = &mut writer => false,
+            };
+            if !ok {
+                break 'read;
             }
         }
     }
@@ -366,39 +509,52 @@ async fn pipe<C: FeedCodec>(sock: TcpStream, mut out: mpsc::UnboundedReceiver<Ve
 }
 
 /// Send a request on an upstream link, connecting it first if needed.
-fn send_up<C: FeedCodec>(link: Link, id: u64, request: C::Request, view: &ClusterView, links: &mut Links, tx: &mpsc::UnboundedSender<Ev<C>>) {
+/// Returns `Some(In::NodeLost { .. })` when the link cannot be used so the
+/// event loop handles it directly without self-sending to bounded `tx`.
+fn send_up<C: FeedCodec>(link: Link, id: u64, request: C::Request, view: &ClusterView, links: &mut Links, tx: &mpsc::Sender<Ev<C>>) -> Option<In> {
     let bytes = framed::<C>(&ClientFrame::Request { id, request });
-    let Err(bytes) = links.try_send(&link, bytes) else { return };
+    let Err(bytes) = links.try_send(&link, bytes) else { return None };
     if links.open.remove(&link).is_some() {
-        // The previous connection ended before its `Ev::Lost` was processed:
-        // report `NodeLost` so `Relay` drops asks sent on it instead of
-        // overwriting the entry and swallowing the stale loss.
-        let _ = tx.send(Ev::Done(In::NodeLost { node: link.0 }));
-        return;
+        // The previous connection ended (or filled) before its `Ev::Lost` was
+        // processed: report `NodeLost` so `Relay` drops asks sent on it
+        // instead of overwriting the entry and swallowing the stale loss.
+        return Some(In::NodeLost { node: link.0 });
     }
     let Some(addr) = view.clients.get(&link.0).cloned() else {
-        let _ = tx.send(Ev::Done(In::NodeLost { node: link.0 }));
-        return;
+        return Some(In::NodeLost { node: link.0 });
     };
     let (cid, r) = links.open(link, bytes);
     let tx = tx.clone();
     tokio::spawn(async move {
         if let Ok(sock) = connect(&addr).await {
-            pipe::<C>(sock, r, |f| match f {
-                ClientFrame::Reply { id, reply } => tx.send(Ev::Reply(link, id, reply)).is_ok(),
-                // A leader sends the replies of one turn to a connection in
-                // one frame: an answer replaced on a lane, and the new
-                // ask's "retry later" or its answer, may come together.
-                ClientFrame::ReplyBatch { items } => items.into_iter().all(|(id, reply)| tx.send(Ev::Reply(link, id, reply)).is_ok()),
-                // A leader never asks, and the relay subscribes to nothing:
-                // anything else closes the link (its asks go again on a
-                // new one).
-                ClientFrame::Request { .. } | ClientFrame::RequestBatch { .. } | ClientFrame::Pushed { .. } | ClientFrame::Ended { .. } | ClientFrame::Started { .. } => false,
+            pipe::<C, _>(sock, r, None, None, |f| {
+                let tx = tx.clone();
+                async move {
+                    match f {
+                        ClientFrame::Reply { id, reply } => tx.send(Ev::Reply(link, id, reply)).await.is_ok(),
+                        // A leader sends the replies of one turn to a connection in
+                        // one frame: an answer replaced on a lane, and the new
+                        // ask's "retry later" or its answer, may come together.
+                        ClientFrame::ReplyBatch { items } => {
+                            for (id, reply) in items {
+                                if tx.send(Ev::Reply(link, id, reply)).await.is_err() {
+                                    return false;
+                                }
+                            }
+                            true
+                        }
+                        // A leader never asks, and the relay subscribes to nothing:
+                        // anything else closes the link (its asks go again on a
+                        // new one).
+                        ClientFrame::Request { .. } | ClientFrame::RequestBatch { .. } | ClientFrame::Pushed { .. } | ClientFrame::Ended { .. } | ClientFrame::Started { .. } => false,
+                    }
+                }
             })
             .await;
         }
-        let _ = tx.send(Ev::Lost(link, cid));
+        let _ = tx.send(Ev::Lost(link, cid)).await;
     });
+    None
 }
 
 /// Where `owner`'s segment `seg` is kept.
@@ -854,8 +1010,8 @@ mod tests {
         use plinth_core::feed::{FeedBytes, FeedChunk, FeedPos, FeedRecords};
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
-        let (tx, mut rx) = mpsc::unbounded_channel::<Ev<KvCodec>>();
-        tokio::spawn(accept::<KvCodec>(l, tx));
+        let (tx, mut rx) = mpsc::channel::<Ev<KvCodec>>(64);
+        tokio::spawn(accept::<KvCodec>(l, tx, 16));
         let mut consumer = TcpStream::connect(addr).await.unwrap();
         let Some(Ev::Conn(_, w)) = rx.recv().await else { panic!("no connection") };
         let pos = FeedPos::start(GroupId(4));
@@ -863,7 +1019,7 @@ mod tests {
         records.push(&FeedBytes::new(vec![7u8; 4 << 20]), 0..4 << 20, pos);
         let chunk = FeedChunk { group: GroupId(4), records, next: pos, at_end: false };
         let reply = plinth_kvtest::KvReply::Feed { chunks: vec![chunk], not_leader: vec![], rewound: vec![] };
-        w.send(framed::<KvCodec>(&ClientFrame::Reply { id: 1, reply })).unwrap();
+        w.try_send(framed::<KvCodec>(&ClientFrame::Reply { id: 1, reply })).unwrap();
         let busy = DEAD_LINK + Duration::from_secs(2);
         assert!(tokio::time::timeout(busy, rx.recv()).await.is_err(), "the relay gave the consumer up");
         let mut frames = FrameReader::new(plinth_core::limits::CLIENT_FRAME_MAX);
@@ -1061,8 +1217,8 @@ mod tests {
         let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sock = TcpStream::connect(up.local_addr().unwrap()).await.unwrap();
         let (mut peer, _) = up.accept().await.unwrap();
-        let (w, r) = mpsc::unbounded_channel();
-        let task = tokio::spawn(async move { pipe::<KvCodec>(sock, r, |_| true).await });
+        let (w, r) = mpsc::channel(4);
+        let task = tokio::spawn(async move { pipe::<KvCodec, _>(sock, r, None, None, |_| async { true }).await });
         drop(w);
         tokio::time::timeout(Duration::from_secs(2), task).await.expect("pipe did not exit after its writer dropped").unwrap();
         let mut b = [0u8; 1];
@@ -1081,16 +1237,16 @@ mod tests {
         view.clients.insert(NodeId(1), up.local_addr().unwrap().to_string());
         let link: Link = (NodeId(1), Some(Lane::Back));
         let mut links = Links::default();
-        let (tx, mut rx) = mpsc::unbounded_channel::<Ev<KvCodec>>();
+        let (tx, _rx) = mpsc::channel::<Ev<KvCodec>>(16);
         // First connection opens as cid1, then dies (its receiver drops).
         let (cid1, r1) = links.open(link, vec![1]);
         drop(r1);
         // First `send_up` sees the dead entry, removes it, and reports `NodeLost`.
-        send_up::<KvCodec>(link, 2, read_feed(), &view, &mut links, &tx);
-        assert!(matches!(rx.try_recv(), Ok(Ev::Done(In::NodeLost { node })) if node == NodeId(1)));
+        let lost = send_up::<KvCodec>(link, 2, read_feed(), &view, &mut links, &tx);
+        assert!(matches!(lost, Some(In::NodeLost { node }) if node == NodeId(1)));
         assert!(!links.open.contains_key(&link));
         // Next `send_up` opens cid2 before the delayed `Ev::Lost(link, cid1)` is processed.
-        send_up::<KvCodec>(link, 3, read_feed(), &view, &mut links, &tx);
+        assert!(send_up::<KvCodec>(link, 3, read_feed(), &view, &mut links, &tx).is_none());
         let (_peer, _) = tokio::time::timeout(Duration::from_secs(2), up.accept()).await.expect("reconnected").unwrap();
         // Stale loss from cid1 is ignored and leaves the new link open.
         assert!(!links.lost(&link, cid1));
@@ -1100,11 +1256,11 @@ mod tests {
         assert_ne!(cid2, cid1);
         assert!(links.lost(&link, cid2));
         assert!(!links.open.contains_key(&link));
-        // Missing address in cluster view reports NodeLost via Ev::Done.
+        // Missing address in cluster view reports NodeLost directly.
         view.clients.clear();
-        let (tx2, mut rx2) = mpsc::unbounded_channel::<Ev<KvCodec>>();
-        send_up::<KvCodec>(link, 4, read_feed(), &view, &mut links, &tx2);
-        assert!(matches!(rx2.try_recv(), Ok(Ev::Done(In::NodeLost { node })) if node == NodeId(1)));
+        let (tx2, _rx2) = mpsc::channel::<Ev<KvCodec>>(16);
+        let lost = send_up::<KvCodec>(link, 4, read_feed(), &view, &mut links, &tx2);
+        assert!(matches!(lost, Some(In::NodeLost { node }) if node == NodeId(1)));
     }
 
     /// Replacing a dead link in `send_up` (whose receiver dropped before its
@@ -1164,7 +1320,7 @@ mod tests {
         let (ask1, _) = drive_to_tail(&mut relay, std::mem::take(&mut out));
         let link: Link = (n1, Some(Lane::Tail(0)));
         let mut links = Links::default();
-        let (tx, mut rx) = mpsc::unbounded_channel::<Ev<KvCodec>>();
+        let (tx, mut rx) = mpsc::channel::<Ev<KvCodec>>(16);
         // cid1 carries ask1, then dies before Ev::Lost(link, cid1) is processed.
         let (cid1, r1) = links.open(link, vec![1]);
         drop(r1);
@@ -1173,9 +1329,15 @@ mod tests {
         let (ask2, from2) = drive_to_tail(&mut relay, std::mem::take(&mut out));
         assert_ne!(ask2, ask1);
         let req2 = KvRequest::Core(CoreRequest::ReadFeed { from: from2, wait_ms: FEED_WAIT_MS_MAX, max_bytes: 1 << 20 });
-        send_up::<KvCodec>(link, ask2, req2, &view, &mut links, &tx);
-        // Process the pending Ev::Lost(link, cid1) and any Ev::Done queued by send_up.
+        let immediate = send_up::<KvCodec>(link, ask2, req2, &view, &mut links, &tx);
+        // Process the immediate return from send_up, pending Ev::Lost(link, cid1), and any Ev::Done.
         let mut lost_reported = false;
+        if let Some(input) = immediate {
+            if matches!(input, In::NodeLost { node } if node == n1) {
+                lost_reported = true;
+            }
+            relay.handle(input, 10, &mut out);
+        }
         if links.lost(&link, cid1) {
             lost_reported = true;
             relay.handle(In::NodeLost { node: n1 }, 10, &mut out);
@@ -1366,6 +1528,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(res.is_err(), "closed cluster view must return Err, got {res:?}");
         assert!(kept, "cache_dir must not be wiped before rejecting a closed view");
+    }
+
+    /// Consumer sockets must enable `TCP_USER_TIMEOUT` (longer than
+    /// `DEAD_LINK` so busy consumers are not cut prematurely, while blackholed
+    /// consumers are reaped).
+    #[tokio::test]
+    async fn consumer_socket_enables_tcp_user_timeout() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let (sock, _) = l.accept().await.unwrap();
+        prepare_consumer(&sock).unwrap();
+        let s = socket2::SockRef::from(&sock);
+        assert_eq!(s.tcp_user_timeout().unwrap(), Some(CONSUMER_USER_TIMEOUT));
+        assert!(s.keepalive().unwrap() && sock.nodelay().unwrap());
     }
 
     /// Run the futures at once on this task, results in order.

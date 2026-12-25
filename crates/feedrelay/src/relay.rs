@@ -653,10 +653,13 @@ struct Upstreaming {
 }
 
 impl Upstreaming {
-    /// An ask sent at `now`. Its parts are sorted by the group their
-    /// position names, for `part`.
+    /// An ask sent at `now`. Its read parts are sorted by the group their
+    /// position names, for `part`; info parts keep their requested order so
+    /// deferred groups can be re-enqueued fairly.
     fn new(node: NodeId, lane: Option<Lane>, mut parts: Vec<Asked>, wait_ms: u32, now: u64) -> Self {
-        parts.sort_unstable_by_key(|a| a.pos.group);
+        if lane.is_some() {
+            parts.sort_unstable_by_key(|a| a.pos.group);
+        }
         Self { node, lane, parts, wait_ms, until: now + u64::from(wait_ms) + HUNG_MS }
     }
 
@@ -664,6 +667,38 @@ impl Upstreaming {
     fn part(&self, group: GroupId) -> Option<Asked> {
         let i = self.parts.binary_search_by_key(&group, |a| a.pos.group).ok()?;
         Some(self.parts[i])
+    }
+}
+
+/// Fair FIFO queue of groups waiting for a node's `FeedInfo` lane, with
+/// deduplication so each group is queued at most once per node.
+#[derive(Default)]
+struct InfoQueue {
+    order: VecDeque<GroupId>,
+    queued: BTreeSet<GroupId>,
+}
+
+impl InfoQueue {
+    fn push_back(&mut self, g: GroupId) {
+        if self.queued.insert(g) {
+            self.order.push_back(g);
+        }
+    }
+
+    fn push_front(&mut self, g: GroupId) {
+        if self.queued.insert(g) {
+            self.order.push_front(g);
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<GroupId> {
+        let g = self.order.pop_front()?;
+        self.queued.remove(&g);
+        Some(g)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.order.is_empty()
     }
 }
 
@@ -686,7 +721,7 @@ pub struct Relay {
     changed: Vec<GroupId>,
     /// Per node, the groups waiting for its info lane, and for its back
     /// lane in the order they came.
-    info_q: BTreeMap<NodeId, BTreeSet<GroupId>>,
+    info_q: BTreeMap<NodeId, InfoQueue>,
     back_q: BTreeMap<NodeId, VecDeque<GroupId>>,
     /// Nodes with groups newly queued or a lane just freed.
     ready: BTreeSet<NodeId>,
@@ -1416,13 +1451,40 @@ impl Relay {
                 return;
             }
         };
+        let mut answered = BTreeSet::new();
         for (g, hint) in not_leader {
+            answered.insert(g);
             // No hint, or itself (a leader not serving yet): wait first.
             let failed = hint.is_none_or(|h| h == up.node);
             self.reset(g, Some(hint), failed, out);
         }
+        let any_info = !infos.is_empty();
         for info in infos {
+            answered.insert(info.group);
             self.info(up.node, info, out);
+        }
+        // Requested groups absent from both `infos` and `not_leader`: if the
+        // leader returned at least one `FeedInfo`, it hit the reply budget and
+        // deferred the rest — clear `info_at` and re-enqueue at the front of
+        // `info_q` without resetting or backing off. If `infos` is empty, treat
+        // omitted groups as failed/backoff to avoid a tight spin.
+        let omitted: Vec<GroupId> = up.parts.iter().map(|a| a.group).filter(|g| !answered.contains(g)).collect();
+        if !omitted.is_empty() {
+            if any_info {
+                for g in omitted.into_iter().rev() {
+                    let Some(grp) = self.groups.get_mut(&g).filter(|grp| grp.info_at == Some(up.node)) else { continue };
+                    grp.info_at = None;
+                    if grp.leader == Some(up.node) && !grp.want_info.is_empty() && grp.retry_at <= self.now {
+                        self.info_q.entry(up.node).or_default().push_front(g);
+                    }
+                }
+            } else {
+                for g in omitted {
+                    if self.groups.get(&g).is_some_and(|grp| grp.info_at == Some(up.node)) {
+                        self.reset(g, Some(Some(up.node)), true, out);
+                    }
+                }
+            }
         }
     }
 
@@ -1442,8 +1504,8 @@ impl Relay {
     fn read_done(&mut self, ask: u64, result: Result<FeedAnswer, Upstream>, out: &mut Vec<Out>) {
         let Some(up) = self.upstream.remove(&ask) else { return };
         let tail = matches!(up.lane, Some(Lane::Tail(_)));
-        let active = self.lanes.get(&(up.node, up.lane)) == Some(&ask);
-        let look = up.wait_ms == 0;
+        let active_ask = self.lanes.get(&(up.node, up.lane)).copied();
+        let active = active_ask == Some(ask);
         if active {
             self.lanes.remove(&(up.node, up.lane));
         }
@@ -1480,7 +1542,17 @@ impl Relay {
         }
         for c in chunks {
             if let Some(asked) = current(self, c.group) {
-                self.chunk(asked, tail, active, look, c, out);
+                let superseded_same_pos = tail
+                    && !active
+                    && active_ask.and_then(|a| self.upstream.get(&a)).is_some_and(|u| {
+                        u.part(asked.pos.group).is_some_and(|a| {
+                            a.group == asked.group
+                                && a.pos == asked.pos
+                                && a.epoch == asked.epoch
+                                && a.tail_gen == asked.tail_gen
+                        })
+                    });
+                self.chunk(asked, tail, active, superseded_same_pos, c, out);
             }
         }
     }
@@ -1537,8 +1609,9 @@ impl Relay {
     }
 
     /// A leader's chunk for the position `asked` (`tail`: at a followed end;
-    /// `active`: still the current ask on its lane; `look`: `wait_ms == 0`).
-    fn chunk(&mut self, asked: Asked, tail: bool, active: bool, look: bool, c: FeedChunk, out: &mut Vec<Out>) {
+    /// `active`: still the current ask on its lane; `superseded_same_pos`: a
+    /// newer tail ask for this exact followed position is already active).
+    fn chunk(&mut self, asked: Asked, tail: bool, active: bool, superseded_same_pos: bool, c: FeedChunk, out: &mut Vec<Out>) {
         let Some(grp) = self.groups.get_mut(&asked.group) else { return };
         grp.answered();
         let moved = !c.records.is_empty() || c.next != asked.pos;
@@ -1561,8 +1634,16 @@ impl Relay {
         if newer {
             again.extend(grp.reset(&mut self.stats));
         }
-        if grp.tail.is_some_and(|t| t == asked.pos || later(&c.next, &t)) {
-            let newer_parked = look && grp.parked.iter().any(|p| p.1 > asked.asks && holds(&self.asks, *p));
+        if grp.tail == Some(asked.pos) && superseded_same_pos {
+            // A newer tail ask for this exact followed position is already
+            // active on this lane; only wake consumers that arrived before
+            // this superseded ask and let the active ask advance/confirm
+            // `tail` for newer parked consumers.
+            let (earlier, later): (Vec<_>, Vec<_>) = std::mem::take(&mut grp.parked).into_iter().partition(|p| p.1 <= asked.asks);
+            again.extend(earlier);
+            grp.parked = later;
+        } else if grp.tail.is_some_and(|t| t == asked.pos || later(&c.next, &t)) {
+            let newer_parked = !active || grp.parked.iter().any(|p| p.1 > asked.asks && holds(&self.asks, *p));
             let same_follow = grp.tail_gen == asked.tail_gen;
             grp.follow(c.next, c.at_end && tail && same_follow && !newer_parked);
             again.append(&mut grp.parked);
@@ -1577,7 +1658,7 @@ impl Relay {
     /// arrived before `asked` was sent are at the end; if any later part waits
     /// here, another look must confirm the end for it first.
     fn tail_ends(&mut self, asked: Asked) {
-        let Some(grp) = self.groups.get_mut(&asked.group).filter(|grp| grp.tail == Some(asked.pos) && !grp.tail_ends) else { return };
+        let Some(grp) = self.groups.get_mut(&asked.group).filter(|grp| grp.tail == Some(asked.pos) && grp.tail_gen == asked.tail_gen && !grp.tail_ends) else { return };
         grp.parked.retain(|p| holds(&self.asks, *p));
         let mut ready = Vec::new();
         let mut later = false;
@@ -1644,7 +1725,7 @@ impl Relay {
             let leader = grp.leader.filter(|_| !cooling);
             if let Some(n) = leader {
                 if !grp.want_info.is_empty() && grp.info_at != Some(n) {
-                    self.info_q.entry(n).or_default().insert(g);
+                    self.info_q.entry(n).or_default().push_back(g);
                     self.ready.insert(n);
                 }
                 if !grp.back.is_empty() && grp.back_at != Some(n) {
@@ -1704,7 +1785,7 @@ impl Relay {
         let Some(queue) = self.info_q.get_mut(&node) else { return Vec::new() };
         let mut groups = Vec::new();
         while groups.len() < SUBSCRIBE_GROUPS_MAX {
-            let Some(g) = queue.pop_first() else { break };
+            let Some(g) = queue.pop_front() else { break };
             let wants = self.groups.get(&g).is_some_and(|grp| grp.leader == Some(node) && grp.retry_at <= now && !grp.want_info.is_empty() && grp.info_at != Some(node));
             if wants {
                 groups.push(g);
@@ -1769,7 +1850,13 @@ impl Relay {
             let look = parts.iter().any(|(g, _)| self.groups.get(g).is_some_and(|grp| grp.look));
             let wait_ms = if look { 0 } else { FEED_WAIT_MS_MAX };
             let stays = self.lanes.get(&(node, Some(lane))).and_then(|a| self.upstream.get(a)).is_some_and(|u| {
-                let held = |(g, f): &(GroupId, FeedFrom)| u.part(f.pos.group).is_some_and(|a| a.group == *g && a.pos == f.pos && a.epoch == self.groups.get(g).map_or(0, |grp| grp.epoch));
+                let held = |(g, f): &(GroupId, FeedFrom)| {
+                    u.part(f.pos.group).is_some_and(|a| {
+                        a.group == *g
+                            && a.pos == f.pos
+                            && self.groups.get(g).is_some_and(|grp| a.epoch == grp.epoch && a.tail_gen == grp.tail_gen)
+                    })
+                };
                 u.wait_ms == 0 || (!look && u.parts.len() == parts.len() && parts.iter().all(held))
             });
             if !stays {
