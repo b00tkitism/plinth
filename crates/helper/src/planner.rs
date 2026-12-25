@@ -2161,6 +2161,13 @@ pub(crate) mod tests {
         c
     }
 
+    /// Etcd's records of the groups in `view`.
+    fn record_groups<C: Cluster>(m: &Mover<C, MemCoord>, view: &ClusterView) {
+        for (g, members) in &view.groups {
+            m.map.seed(&m.keys.group_key(*g), &group_value(members));
+        }
+    }
+
     /// The map holding these `(vshard, group, epoch)` entries.
     async fn put_map<C: Cluster>(m: &Mover<C, MemCoord>, entries: &[(u16, u64, u64)]) {
         for (v, g, e) in entries {
@@ -2176,6 +2183,7 @@ pub(crate) mod tests {
         lock(&c.leader).insert(dc1(2), NodeId(2));
         let view = view_for(&fake());
         let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        record_groups(&m, &view);
         put_map(&m, &[(1, 1, 1)]).await;
         let deadline = Instant::now() + Duration::from_secs(1);
         assert_eq!(dedicate(&m, &view, VShardId(1), Voters::THREE, deadline).await, Ok(dc1(2)));
@@ -2200,6 +2208,7 @@ pub(crate) mod tests {
         lock(&c.leader).insert(dc1(2), NodeId(2));
         let view = view_for(&fake());
         let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        record_groups(&m, &view);
         put_map(&m, &[(1, 1, 1), (2, 1, 1)]).await;
         let (_tx, rx) = watch::channel(Arc::new(view.clone()));
         let d = Driver::new(m, rx, NodeId(7), cfg());
@@ -2215,6 +2224,7 @@ pub(crate) mod tests {
         lock(&c.leader).insert(dc1(5), NodeId(3));
         let view = view_for(&c);
         let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        record_groups(&m, &view);
         put_map(&m, &[(2, 1, 1)]).await;
         assert_eq!(dedicate(&m, &view, VShardId(2), Voters::THREE, Instant::now() + Duration::from_secs(1)).await, Ok(dc1(5)));
         assert_eq!(m.map.get(&m.keys.group_key(dc1(6))).await.unwrap(), None, "no new group");
@@ -2243,6 +2253,7 @@ pub(crate) mod tests {
             c.voters.insert(dc1(6), vec![NodeId(4)]);
             lock(&c.leader).extend([(dc1(5), NodeId(3)), (dc1(6), NodeId(4))]);
             let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+            record_groups(&m, &view);
             put_map(&m, &[(2, 1, 1)]).await;
             assert_eq!(dedicate(&m, &view, VShardId(2), Voters::ONE, deadline_in(1)).await, Ok(dc1(to)), "{name}");
             let started: Vec<GroupId> = m.cluster.steps().iter().filter(|a| matches!(a, Admin::CreateGroup { .. })).map(Admin::group).collect();
@@ -2281,6 +2292,7 @@ pub(crate) mod tests {
         // Group 5's node 9 has no helper; group 6's start is refused.
         lock(&c.refuse).push(Admin::CreateGroup { group: dc1(6), voters: vec![NodeId(1), NodeId(2), NodeId(3)], learners: vec![] });
         let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        record_groups(&m, &view);
         put_map(&m, &[(1, 1, 1), (2, 1, 1)]).await;
         let deadline = Instant::now() + Duration::from_millis(300);
         assert_eq!(dedicate(&m, &view, VShardId(2), Voters::THREE, deadline).await, Ok(dc1(7)), "a new group");
@@ -2435,6 +2447,7 @@ pub(crate) mod tests {
         view.map.insert(VShardId(3), (dc1(2), MapEpoch(1)));
         let (_tx, rx) = plinth_directory::static_view(view);
         let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::ZERO };
+        record_groups(&m, &rx.borrow());
         put_map(&m, &[(1, 1, 1), (2, 1, 1), (3, 2, 1), (9, 1, 1)]).await;
         let cfg = PlannerConfig { max_group_state_mib: 1, transfers_per_round: 0, ..cfg() };
         let mut d = Driver { wait_on_takeover: false, clock: || 100_000, ..Driver::new(m, rx, NodeId(7), cfg) };

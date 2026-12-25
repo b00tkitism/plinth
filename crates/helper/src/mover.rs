@@ -15,7 +15,7 @@ use crate::cluster::{self, Cluster};
 use crate::coord::{Coord, CoordError};
 use crate::files::export_key;
 use crate::restore::{self, Has, NOT_HELD};
-use plinth_directory::keys::{intent_value, map_value, parse_group_value, parse_map_value, EtcdKeys, MoveIntent, MAP_TXN_OPS, unit_name};
+use plinth_directory::keys::{intent_value, map_value, parse_group_value, parse_map_value, EtcdKeys, GroupMembers, MoveIntent, MAP_TXN_OPS, unit_name};
 use std::collections::BTreeMap;
 use plinth_core::control::Admin;
 use plinth_core::{DcId, GroupId, MapEpoch, MoveUnit, VShardId};
@@ -85,6 +85,20 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
         }
     }
 
+    /// Etcd's record of `g`, with its text. An error if `g` has no voters by
+    /// it: no step for it would ever be done, nor undone. Asked before a
+    /// command names `g` anywhere. (The cluster's view may be behind.)
+    pub(crate) async fn record_of(&self, g: GroupId) -> Result<(String, GroupMembers), String> {
+        let text = self.map.get(&self.keys.group_key(g)).await.map_err(|e| e.to_string())?;
+        let text = text.ok_or_else(|| format!("group {} does not exist", g.0))?;
+        let members = parse_group_value(&text).ok_or_else(|| format!("the record of group {} is unreadable: {text:?}", g.0))?;
+        match members.restored {
+            Some(to) => Err(format!("group {} was lost and goes on as group {}: name that one", g.0, to.0)),
+            None if members.voters.is_empty() => Err(format!("group {} has no voters yet: it is being restored", g.0)),
+            None => Ok((text, members)),
+        }
+    }
+
     /// Set `v`'s entry to `new` if it is `old` now: one compare-and-swap of
     /// `v`'s key, so moves of other vshards never conflict with it.
     /// `Ok(false)`: `v` is not `old` (nothing written); an error leaves the
@@ -101,6 +115,7 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
     /// since the read) writes nothing and the read is done again; keys
     /// created by earlier transactions stay, as a repeat would write them.
     pub async fn assign(&self, vs: &[VShardId], g: GroupId) -> Result<(), String> {
+        self.record_of(g).await?;
         let mine = (g, MapEpoch(1));
         loop {
             let table = self.read_table().await?;
@@ -142,6 +157,8 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
         if self.cluster.restored_as(from) == self.cluster.restored_as(to) {
             return Err(format!("group {} is being restored: its vshards go to group {}", from.0, self.cluster.restored_as(from).0));
         }
+        self.record_of(from).await?;
+        self.record_of(to).await?;
         let mut intent = MoveIntent { unit, from, to, epoch: e.0, dcs: None, dir: String::new(), object: None };
         let ikey = self.keys.move_key(unit);
         let created = self.map.cas(&ikey, None, &intent_value(&intent)).await.map_err(|e| e.to_string())?;
@@ -371,7 +388,7 @@ mod tests {
     use crate::store::lock;
     use plinth_core::cmd::ObjectRef;
     use plinth_core::NodeId;
-    use plinth_directory::keys::{group_value, GroupMembers};
+    use plinth_directory::keys::group_value;
 
     const V: VShardId = VShardId(7);
     const U: MoveUnit = MoveUnit::VShard(V);
@@ -384,7 +401,17 @@ mod tests {
         c.voters.insert(B, vec![NodeId(3), NodeId(4)]);
         lock(&c.leader).insert(A, NodeId(2));
         lock(&c.leader).insert(B, NodeId(3));
-        Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::ZERO }
+        let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::ZERO };
+        record_groups(&m);
+        m
+    }
+
+    /// Etcd's records of the groups the fake cluster has.
+    fn record_groups(m: &Mover<FakeCluster, MemCoord>) {
+        for (g, voters) in &m.cluster.voters {
+            let members = GroupMembers { voters: voters.clone(), learners: vec![], restored: m.cluster.restored.get(g).copied() };
+            m.map.seed(&m.keys.group_key(*g), &group_value(&members));
+        }
     }
 
     async fn map_of(m: &Mover<FakeCluster, MemCoord>) -> Option<(GroupId, MapEpoch)> {
@@ -574,6 +601,33 @@ mod tests {
         m.map.put(&m.keys.map_key(V), "garbage").await.unwrap();
         assert!(m.move_vshard(V, B).await.unwrap_err().contains("unreadable"));
         assert!(m.cluster.steps().is_empty());
+    }
+
+    /// A group that does not exist, that was lost, or whose restore did not
+    /// start it yet: neither command names it anywhere, so the right one can
+    /// follow.
+    #[tokio::test]
+    async fn a_group_that_cannot_serve_is_refused_before_anything_is_written() {
+        let lost = GroupMembers { voters: vec![], learners: vec![], restored: Some(B) };
+        let claimed = GroupMembers { restored: None, ..lost.clone() };
+        for (record, why) in [(None, "does not exist"), (Some(lost), "goes on as group 2"), (Some(claimed), "has no voters")] {
+            let m = mover();
+            if let Some(r) = record {
+                m.map.put(&m.keys.group_key(GroupId(99)), &group_value(&r)).await.unwrap();
+            }
+            let e = m.assign(&[V], GroupId(99)).await.unwrap_err();
+            assert!(e.contains(why), "{e}");
+            assert_eq!(map_of(&m).await, None);
+            m.assign(&[V], A).await.unwrap();
+            let e = m.move_vshard(V, GroupId(99)).await.unwrap_err();
+            assert!(e.contains(why), "{e}");
+            assert_eq!(m.map.get(&m.keys.move_key(U)).await.unwrap(), None);
+            assert_eq!(m.move_vshard(V, B).await, Ok(Outcome::Moved(MapEpoch(2))));
+            // Nor is a vshard moved from there.
+            put_entry(&m, V, 99, 1).await;
+            assert!(m.move_vshard(V, B).await.unwrap_err().contains(why));
+            assert_eq!(m.map.get(&m.keys.move_key(U)).await.unwrap(), None);
+        }
     }
 
     #[tokio::test]
