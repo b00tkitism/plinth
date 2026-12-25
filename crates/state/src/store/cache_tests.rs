@@ -571,6 +571,56 @@ fn a_merged_base_is_adopted_once_no_snapshot_is_written_and_older_files_alias_to
     run::<2>();
 }
 
+/// The files a leadership wrote, and the bases it adopted, kept their page
+/// index and key filter in RAM after a newer base took their place.
+#[test]
+fn the_tables_of_a_file_go_once_a_newer_base_took_its_place() {
+    fn run<const M: u8>() {
+        let mut s = units::<M>();
+        let mut disk = Disk::default();
+        for id in 1..=2_000 {
+            s.edit(bk(id), |u| u.n = id as u32);
+        }
+        snapshot(&mut s, &mut disk, 10, true);
+        s.evict_all_clean();
+        let mut after_first = 0;
+        for round in 1..=100u64 {
+            let index = 10 + 10 * round;
+            ready(&mut s, &disk, bk(round));
+            s.edit(bk(round), |u| u.n = 7);
+            // A snapshot given up, then a delta the helper merges, or a
+            // whole one.
+            s.snapshot_start(LogIndex(index - 1));
+            s.file_writing(SnapFileId { index: LogIndex(index - 1), base: false }, true);
+            s.file_note(bk(round), 0);
+            s.snapshot_abort();
+            let whole = round % 10 == 0;
+            snapshot(&mut s, &mut disk, index, whole);
+            if !whole {
+                let base = merged(&disk, index);
+                let file = SnapFileId { index: LogIndex(index), base: true };
+                let (pages, filter) = crate::cache::index_file(&mut base.as_slice()).unwrap();
+                disk.0.insert(file, base);
+                assert!(s.adopt_base(file, pages, filter));
+            }
+            disk.0.retain(|f, _| f.index >= LogIndex(index));
+            s.evict_all_clean();
+            assert_eq!(s.cache_floor(), Some(LogIndex(index)), "mode {M}");
+            if round == 1 {
+                after_first = s.cache_ram();
+            }
+        }
+        assert!(s.cache_ram() <= after_first * 2, "mode {M}: {} bytes after one base, {} after 100", after_first, s.cache_ram());
+        for id in 1..=2_000 {
+            ready(&mut s, &disk, bk(id));
+            assert_eq!(s.get(&bk(id)).map(|u| u.n), Some(if id <= 100 { 7 } else { id as u32 }), "mode {M} key {id}");
+        }
+        assert_eq!(s.cache_violations(), 0);
+    }
+    run::<1>();
+    run::<2>();
+}
+
 /// `make_room_keep`: clean units leave until within the budget, however
 /// many were used lately; with only changed or pinned units left it says
 /// no, remembers the lap that found none, and forgets it once a pin goes

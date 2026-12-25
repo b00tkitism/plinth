@@ -785,8 +785,10 @@ The two levels differ only in what RAM keeps for a unit that left:
 Every snapshot file has a page index: the first key at or after each 4 KiB
 boundary, with its offset. Files are sorted by key, so a key's record is
 inside one page span and takes one read. A base's page index and key
-filter are kept beside it (the `.pidx` sidecar). An import that would not
-fit in the budget beside the changed units is refused and aborts the move.
+filter are kept beside it (the `.pidx` sidecar). Both stay in RAM until a
+newer base is adopted: it holds every record of the files it replaces.
+An import that would not fit in the budget beside the changed units is
+refused and aborts the move.
 
 ## Warm and cold tiers
 
