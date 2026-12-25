@@ -82,13 +82,11 @@ impl<E: ShellEngine> Shell<E> {
             match outcome {
                 Some(r) => result = Some(r),
                 None => {
-                    // A key that moved to another DC is not blocked: every
-                    // entry for it bounces while it is away, and its source
-                    // sends the unblocking entry to its new home, not here.
-                    if self.moved_to(key).is_none() {
-                        self.outbox.streams.block(stream, key);
-                        any_blocked = true;
-                    }
+                    // Also a key that is not here now: it may be back before
+                    // the entries behind this one come. They then bounce
+                    // once and come again, in order.
+                    self.outbox.streams.block(stream, key, self.time);
+                    any_blocked = true;
                     bounced.push(StreamEntry { seq: StreamSeq(seq), key, item: item.item(), unblocks: false });
                 }
             }

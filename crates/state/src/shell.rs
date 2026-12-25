@@ -46,16 +46,8 @@ impl<E: ShellEngine> Shell<E> {
             let held = held.values().flat_map(|h| h.iter()).any(|e| e.src.is_none_or(|s| unit_has(*unit, s)));
             here || !mark.at.is_empty() || held
         });
-        // A blocked key whose vshard is not here any more, or that moved
-        // to another DC, would bounce anyway: forget it (its requeued
-        // entries go to its new group or DC).
-        let gone = |b: &Key| keys.get(&bkey(*b)).is_none() && vshards.get(&b.vshard()).is_none_or(|vs| vs.away.contains_key(b));
-        if self.outbox.streams.blocked_keys > 0 {
-            for s in self.outbox.streams.inbound.values_mut() {
-                s.blocked.retain(|b| !gone(b));
-            }
-            self.outbox.streams.recount_blocked();
-        }
+        let left = |b: Key| keys.get(&bkey(b)).is_none() && vshards.get(&b.vshard()).is_none_or(|vs| vs.away.contains_key(&b));
+        self.outbox.streams.prune_blocked(self.time, left);
     }
 
     /// Room in the outbox for one entry to each of `dests`, going to the

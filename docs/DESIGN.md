@@ -1169,7 +1169,10 @@ key is not served there, its unit is frozen, or the entry was prepared while
 the key was not served. Bounced sequences go back in every acknowledgement
 until the source has moved past them, so a lost ack loses nothing. The key is
 then blocked on that stream: every later entry for it bounces too, until one
-marked `unblocks` arrives. No entry overtakes one that bounced.
+marked `unblocks` arrives. No entry overtakes one that bounced. A key that
+left stays blocked too, for 7 days after its last bounce: it may come back
+while entries sent before the bounce was heard of are still on their way. The
+first entry to a key that came back sooner may thus bounce once more.
 
 A key may move to another DC while entries for it are on their way to its old
 home or held for it. The source knows where each key's latest entry is

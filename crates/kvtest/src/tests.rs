@@ -245,7 +245,7 @@ fn a_skip_consumes_its_sequences_without_the_engine() {
     assert_eq!(fx.applied, vec![(inbound(), StreamSeq(4))]);
     let s = &h.s.sh.outbox.streams.inbound[&inbound()];
     assert_eq!((s.applied, s.bounced.len()), (StreamSeq(4), 1), "nothing bounced");
-    assert!(s.blocked.contains(&key(3)), "a blocked key stays blocked");
+    assert!(s.blocked.contains_key(&key(3)), "a blocked key stays blocked");
     assert_eq!(h.get(2), value(1, 1, INITIAL_BALANCE), "no engine call");
     h.one(stamp(5, 2, 7));
     assert_eq!((applied(&h), h.get(2)), (5, value(1, 7, INITIAL_BALANCE)));
@@ -355,7 +355,7 @@ fn an_unresolved_delivery_bounces_and_blocks_its_key_until_the_requeue() {
     h.one(D { unresolved: true, ..d(1, 2, 5) }.cmd());
     let s = &h.s.sh.outbox.streams.inbound[&inbound()];
     assert_eq!((s.applied, s.bounced.len()), (StreamSeq(1), 1));
-    assert!(s.blocked.contains(&key(2)));
+    assert!(s.blocked.contains_key(&key(2)));
     // Later entries for the key bounce too, until the requeued one.
     h.one(credit(2, 2, 5));
     assert_eq!(h.s.sh.outbox.streams.inbound[&inbound()].bounced.len(), 2);
@@ -1157,4 +1157,83 @@ fn a_unit_whose_entries_wait_for_its_last_move_is_not_frozen_again() {
         assert_eq!(h.one(requeue).1.outbox.len(), 1, "{unit:?}: the credit goes");
         assert_eq!(h.one(freeze).0, KvReply::Done { version: 0 }, "{unit:?}");
     }
+}
+
+// ----- a key that left and came back --------------------------------------
+
+/// A group for `unit` to move to: one of another DC for a key, a new one of
+/// this DC for a vshard.
+fn away_group(unit: MoveUnit) -> H {
+    match unit {
+        MoveUnit::Key(_) => H::of(GroupId::in_dc(DcId(2), 1).unwrap(), DcId(2)),
+        MoveUnit::VShard(_) => H { s: State::new(OTHER, DC, &Tune::default()), index: 0 },
+    }
+}
+
+/// Move `unit` from `from`, drained, to `to`, which serves it at `epoch`.
+fn move_over(from: &mut H, to: &mut H, unit: MoveUnit, epoch: u64) {
+    move_in(from, to, unit, epoch);
+    let home = to.s.sh.dc;
+    assert_eq!(from.one(mv(MoveCmd::Release { unit, home, epoch })).0, KvReply::Done { version: 0 });
+    let requeue = to.s.requeue_due(|_, _| None, &[unit], 16).expect("the unit's own hold ends");
+    to.one(requeue);
+}
+
+fn slice() -> KvCmd {
+    KvCmd::Core(CoreCmd::Slice(Slice { close: true }))
+}
+
+/// An entry bounced while its key was away. The key is back before the
+/// source sent the next one, which it had put on the stream already: that
+/// one bounces too, whether the source has heard of the first bounce
+/// (`acked`) or not, until the first comes again.
+#[test]
+fn an_entry_does_not_overtake_one_that_bounced_while_its_key_was_away() {
+    for unit in [MoveUnit::Key(key(1)), MoveUnit::VShard(key(1).vshard())] {
+        for heard in [false, true] {
+            let mut h = H::new();
+            h.put(1, 7, None);
+            h.put(2, 7, None);
+            let mut other = away_group(unit);
+            move_over(&mut h, &mut other, unit, 2);
+            h.one(credit(1, 1, 5));
+            // An entry of another key carries what the source has heard.
+            let other_key = (2..=8).find(|id| key(*id).vshard() != key(1).vshard()).unwrap();
+            h.one(D { acked: u64::from(heard), ..d(2, other_key, 1) }.cmd());
+            h.one(slice());
+            // The block survives a snapshot as well.
+            let mut h = restored_as(&mut h, G);
+            move_over(&mut other, &mut h, unit, 3);
+            let had = h.get(1);
+            h.one(D { acked: u64::from(heard), ..d(3, 1, 10) }.cmd());
+            assert_eq!(h.get(1), had, "{unit:?}, heard {heard}: 3 overtook 1");
+            h.one(D { unblocks: true, acked: 3, ..d(4, 1, 5) }.cmd());
+            h.one(D { acked: 3, ..d(5, 1, 10) }.cmd());
+            assert_eq!(h.get(1), value(1, 7, INITIAL_BALANCE + 15), "{unit:?}: both in order");
+        }
+    }
+}
+
+/// A key that left for good does not stay blocked for ever: a week after
+/// its last bounce the block goes, unless the source has not heard of the
+/// bounce yet. A key served here stays blocked.
+#[test]
+fn a_key_that_left_is_not_blocked_for_ever() {
+    const WEEK_MS: u64 = 7 * 24 * 3_600 * 1_000;
+    let unit = MoveUnit::Key(key(1));
+    let mut h = H::new();
+    h.put(1, 7, None);
+    h.put(2, 7, None);
+    move_over(&mut h, &mut away_group(unit), unit, 2);
+    h.one(credit(1, 1, 5));
+    h.one(D { unresolved: true, ..d(2, 2, 5) }.cmd());
+    let slice_at = |h: &mut H, ms: u64| {
+        h.index += 1;
+        h.s.apply(LogIndex(h.index), 1, LogTime(ms), &[slice()], &mut Effects::default());
+        [1, 2].map(|id| h.s.sh.outbox.streams.is_blocked(&inbound(), key(id)))
+    };
+    assert_eq!(slice_at(&mut h, WEEK_MS / 2), [true, true]);
+    assert_eq!(slice_at(&mut h, 2 * WEEK_MS), [true, true], "the source has not heard of the bounces");
+    h.one(skip(3, 3, 2));
+    assert_eq!(slice_at(&mut h, 3 * WEEK_MS), [false, true]);
 }

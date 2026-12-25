@@ -26,11 +26,12 @@
 //! order when it drains. A stream is then: spilled ranges, then RAM
 //! entries, consecutive.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use plinth_core::cmd::HeldKey;
 use plinth_core::engine::{Item, StreamEntry};
-use plinth_core::{KeyAt, Key, DcId, FastMap, GroupId, LogIndex, MoveUnit, StreamKey, StreamSeq};
+use plinth_core::limits::DAY_MS;
+use plinth_core::{KeyAt, Key, DcId, FastMap, GroupId, LogIndex, LogTime, MoveUnit, StreamKey, StreamSeq};
 #[cfg(any(test, feature = "testkit"))]
 use plinth_core::VShardId;
 use plinth_wire::DecodeError;
@@ -361,18 +362,25 @@ pub struct InStream<I> {
     /// ascending: every ack carries them again, so a lost ack loses none.
     /// Dropped once a delivery says the source's `acked` covers them.
     pub bounced: Vec<StreamEntry<I>>,
-    /// Keys with an entry bounced on this stream: every later entry for
-    /// one bounces too, until an entry marked `unblocks` arrives (the
-    /// bounced one, requeued). So no entry overtakes one that bounced.
-    pub blocked: BTreeSet<Key>,
+    /// Keys with an entry bounced on this stream, and when the last one
+    /// did: every later entry for one bounces too, until an entry marked
+    /// `unblocks` arrives (the bounced one, requeued). So no entry
+    /// overtakes one that bounced.
+    pub blocked: BTreeMap<Key, LogTime>,
     /// The source epoch this stream rebased into (`StreamEpoch::Rebase`):
     /// entries of only this epoch are taken.
     pub epoch: u64,
 }
 
+/// How long a key that left stays blocked after its last bounce: entries
+/// its source had put on the stream before it heard of the bounce may still
+/// come, and the key may be back by then. The bounced entry itself went to
+/// the key's new home, so nothing here says when the last of them came.
+const BLOCK_KEEP_MS: u64 = 7 * DAY_MS;
+
 impl<I> Default for InStream<I> {
     fn default() -> Self {
-        Self { applied: StreamSeq(0), bounced: Vec::new(), blocked: BTreeSet::new(), epoch: 0 }
+        Self { applied: StreamSeq(0), bounced: Vec::new(), blocked: BTreeMap::new(), epoch: 0 }
     }
 }
 
@@ -541,24 +549,24 @@ impl<I> Streams<I> {
         h.wait.iter().any(|(k, seq)| self.live(k, *seq))
     }
 
-    /// Inbound stream `stream` bounced an entry for `b`: later ones for
-    /// `b` bounce too until one marked `unblocks` arrives.
-    pub fn block(&mut self, stream: StreamKey, b: Key) {
-        if self.inbound.entry(stream).or_default().blocked.insert(b) {
+    /// Inbound stream `stream` bounced an entry for `b` at `now`: later
+    /// ones for `b` bounce too until one marked `unblocks` arrives.
+    pub fn block(&mut self, stream: StreamKey, b: Key, now: LogTime) {
+        if self.inbound.entry(stream).or_default().blocked.insert(b, now).is_none() {
             self.blocked_keys += 1;
         }
     }
 
     /// `b` takes entries on inbound stream `stream` again.
     pub fn unblock(&mut self, stream: StreamKey, b: Key) {
-        if self.inbound.get_mut(&stream).is_some_and(|s| s.blocked.remove(&b)) {
+        if self.inbound.get_mut(&stream).is_some_and(|s| s.blocked.remove(&b).is_some()) {
             self.blocked_keys = self.blocked_keys.saturating_sub(1);
         }
     }
 
     /// True if inbound stream `stream` bounces every entry for `b`.
     pub fn is_blocked(&self, stream: &StreamKey, b: Key) -> bool {
-        self.inbound.get(stream).is_some_and(|s| !s.blocked.is_empty() && s.blocked.contains(&b))
+        self.inbound.get(stream).is_some_and(|s| !s.blocked.is_empty() && s.blocked.contains_key(&b))
     }
 
     /// True if a stream, held entry, pending position or mark names group
@@ -635,6 +643,20 @@ impl<I> Streams<I> {
         Ok(())
     }
 
+    /// Drop the blocks at `now` of keys that left (`left`) and did not
+    /// bounce for `BLOCK_KEEP_MS`, unless the source has not recorded their
+    /// bounce yet. O(blocked keys).
+    pub(crate) fn prune_blocked(&mut self, now: LogTime, left: impl Fn(Key) -> bool) {
+        if self.blocked_keys == 0 {
+            return;
+        }
+        let old = now.minus_ms(BLOCK_KEEP_MS);
+        for InStream { blocked, bounced, .. } in self.inbound.values_mut() {
+            blocked.retain(|k, at| *at > old || !left(*k) || bounced.iter().any(|e| e.key == *k));
+        }
+        self.recount_blocked();
+    }
+
     /// Recount `blocked_keys` after inbound streams were dropped or
     /// decoded. O(inbound streams).
     pub(crate) fn recount_blocked(&mut self) {
@@ -687,7 +709,7 @@ impl<I> Streams<I> {
         let pending = hash_entry_bytes(std::mem::size_of::<(Key, (DcId, GroupId, StreamSeq))>());
         let held = btree_entry_bytes(std::mem::size_of::<(HeldKey, Held<I>)>());
         let marks = btree_entry_bytes(std::mem::size_of::<(MoveUnit, Mark)>());
-        let blocked = btree_entry_bytes(std::mem::size_of::<Key>());
+        let blocked = btree_entry_bytes(std::mem::size_of::<(Key, LogTime)>());
         // One wait position per held key (a key rarely has more).
         let wait = std::mem::size_of::<(StreamKey, StreamSeq)>();
         self.out.len() * out
@@ -730,8 +752,9 @@ impl<I> Streams<I> {
             put_u64(out, s.applied.0);
             put_vec(out, &s.bounced, put_entry::<C>);
             put_len(out, s.blocked.len());
-            for b in &s.blocked {
+            for (b, at) in &s.blocked {
                 put_key(out, *b);
+                put_time(out, *at);
             }
             put_u64(out, s.epoch);
         }
@@ -795,7 +818,7 @@ impl<I> Streams<I> {
             let k = get_stream_key(d)?;
             let applied = StreamSeq(d.u64()?);
             let bounced = d.vec("bounced", ENTRY_SHELL_MIN + C::MIN_BYTES, get_entry::<C>)?;
-            let blocked = d.vec("blocked", 9, get_key)?.into_iter().collect();
+            let blocked = d.vec("blocked", 17, |d| Ok((get_key(d)?, get_time(d)?)))?.into_iter().collect();
             let epoch = d.u64()?;
             s.inbound.insert(k, InStream { applied, bounced, blocked, epoch });
         }
