@@ -1595,9 +1595,20 @@ does, and tells the engine what it learned. It keeps the engine's view of the
 map, group members and peer addresses current, uploads and verifies snapshot
 files, warm segments and move exports, fetches objects, merges snapshot
 deltas, builds cold page files, keeps followers' local copies, removes local
-files no longer needed and runs vshard moves. A fetched file
-(`fetch/<request>`) is removed 5 minutes after its download: the engine opens
-it within 4, and reads on through its handle.
+files no longer needed and runs vshard moves.
+
+Some files no group's state names, so nothing in it tells when they may go.
+Once a minute, whether the engine runs or not, the helper removes them by the
+time of their last write:
+
+- a fetched file (`fetch/<request>`) 5 minutes after its download: the engine
+  opens it within 4, and reads on through its handle;
+- an unfinished file (`snap/<group>/*.tmp`, `move/*.tmp`) after 10 minutes. The
+  engine writes one without a pause and removes it itself if the write fails or
+  the leadership ends, so what is left is a crash's;
+- a move's export (`move/<unit>.exp`) after an hour. Only its upload reads it,
+  every later reader takes S3's copy, and a mover that still waits by then asks
+  for a new one.
 
 It sends the members of every DC's groups into one table in the engine,
 which is safe because group ids hold their DC. A group found in a DC's etcd

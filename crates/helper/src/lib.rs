@@ -369,9 +369,9 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
     tokio::spawn(async move {
         loop {
             let dir = data.clone();
-            let pass = tokio::task::spawn_blocking(move || jobs::clean_fetched(&dir, jobs::FETCHED_KEEP, std::time::SystemTime::now()));
-            if let Ok(Err(e)) = pass.await {
-                eprintln!("plinth-helper: removing fetched files: {e}");
+            let pass = tokio::task::spawn_blocking(move || jobs::clean_leftovers(&dir, std::time::SystemTime::now()));
+            for e in pass.await.unwrap_or_default() {
+                eprintln!("plinth-helper: removing files nobody wants: {e}");
             }
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
@@ -678,19 +678,42 @@ mod tests {
         assert!(rx.try_recv().is_err(), "exactly one event");
     }
 
-    /// Every import and every read of a file missing locally downloads a
-    /// whole object to `fetch/<request>`: the running helper removes it once
-    /// the engine has it open, or the disk fills up.
+    /// No state names a fetched file, an export or one that a crash left
+    /// unfinished, and the last two may be as large as a group's state: the
+    /// running helper removes them once nobody can still want them, or the
+    /// disk fills up.
     #[tokio::test(flavor = "multi_thread")]
-    async fn fetched_files_are_removed_after_a_while() {
-        let dir = std::env::temp_dir().join(format!("plinth-helper-fetched-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("fetch")).unwrap();
-        let put = |name: &str, age: Duration| {
-            let f = std::fs::File::create(dir.join("fetch").join(name)).unwrap();
-            f.set_modified(std::time::SystemTime::now() - age).unwrap();
+    async fn files_nobody_wants_any_more_are_removed_after_a_while() {
+        let dir = std::env::temp_dir().join(format!("plinth-helper-leftovers-{}", std::process::id()));
+        let (minute, hour) = (Duration::from_secs(60), Duration::from_secs(3_600));
+        let put = |(name, age): &(&str, Duration)| {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::File::create(path).unwrap().set_modified(std::time::SystemTime::now() - *age).unwrap();
         };
-        put("1", Duration::from_secs(3_600));
-        put("2", Duration::from_secs(1));
+        let old = [
+            ("fetch/1", hour),
+            ("snap/1/00000000000000000007.snap.tmp", hour),
+            ("snap/1/00000000000000000007.sec.tmp", hour),
+            ("snap/2/00000000000000000003.base.pidx", hour),
+            ("move/vshard-9.exp", 2 * hour),
+            ("move/vshard-8.exp.tmp", hour),
+        ];
+        let kept = [
+            // The engine may not have opened it yet.
+            ("fetch/2", minute),
+            // Being written.
+            ("snap/1/00000000000000000009.snap.tmp", minute),
+            ("move/vshard-7.exp.tmp", minute),
+            // Being uploaded.
+            ("move/vshard-6.exp", 30 * minute),
+            // Of the group's chain.
+            ("snap/1/00000000000000000005.base", 48 * hour),
+            ("snap/1/00000000000000000005.base.pidx", 48 * hour),
+            ("snap/1/00000000000000000006.snap", 48 * hour),
+            ("snap/1/00000000000000000006.sec", 48 * hour),
+        ];
+        old.iter().chain(&kept).for_each(put);
         let cfg = HelperConfig::parse(&format!(
             r#"
             node = 4
@@ -716,15 +739,15 @@ mod tests {
         let (_statuses, statuses) = watch::channel(Vec::new());
         let (events, _core) = mpsc::channel(16);
         spawn_background::<plinth_kvtest::Kv, _>(&cfg, &stores, slots, statuses, events);
+        let left = |files: &[(&'static str, Duration)]| files.iter().map(|(name, _)| *name).filter(|name| dir.join(name).exists()).collect::<Vec<_>>();
         let began = std::time::Instant::now();
-        while dir.join("fetch/1").exists() && began.elapsed() < Duration::from_secs(5) {
+        while !left(&old).is_empty() && began.elapsed() < Duration::from_secs(5) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let left = |name: &str| dir.join("fetch").join(name).exists();
-        let (old, young) = (left("1"), left("2"));
+        let (gone, stay) = (left(&old), left(&kept));
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(!old, "an hour old");
-        assert!(young, "the engine may not have opened it yet");
+        assert_eq!(gone, [""; 0]);
+        assert_eq!(stay, kept.map(|(name, _)| name));
     }
 
     fn test_config() -> HelperConfig {

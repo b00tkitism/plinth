@@ -549,22 +549,58 @@ impl From<FetchFailed> for String {
 /// A fetched file is removed this long after its download. The engine
 /// opens it within a round (the side part of a takeover once the snapshots
 /// before it are read) and reads on through the open handle; one still not
-/// opened by then is fetched again.
-pub const FETCHED_KEEP: Duration = Duration::from_secs(300);
+/// opened by then is fetched again. Every fetch has its own request id, so
+/// nothing refers to the file after its first open.
+const FETCHED_KEEP: Duration = Duration::from_secs(300);
 
-/// Remove the files under `fetch/` written `keep` ago or earlier. Nothing
-/// refers to one after its first open: every fetch has its own request id.
-pub fn clean_fetched(data_dir: &str, keep: Duration, now: SystemTime) -> std::io::Result<()> {
-    let entries = match std::fs::read_dir(Path::new(data_dir).join("fetch")) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        r => r?,
+/// A file the engine began (`*.tmp`) goes this long after its last write. It
+/// is written without a pause, and one that failed the engine removes: a crash
+/// left this one. (If not, its rename fails, and the engine writes it again.)
+const UNFINISHED_KEEP: Duration = Duration::from_secs(600);
+
+/// An export goes this long after it was written. Only its upload reads it:
+/// whoever needs it later reads S3's copy. A move that still waits for the
+/// upload gives up within minutes, and its next step writes a new export.
+const EXPORT_KEEP: Duration = Duration::from_secs(3_600);
+
+/// Remove the files that no group's state names once nobody can still want
+/// them: fetched files, exports, files that a crash left unfinished, and a
+/// base's sidecar without its base. Blocking: lists every group's snapshots.
+/// Returns what failed.
+pub fn clean_leftovers(data_dir: &str, now: SystemTime) -> Vec<String> {
+    let root = Path::new(data_dir);
+    let unfinished = |name: &str| name.ends_with(".tmp").then_some(UNFINISHED_KEEP);
+    let mut done = vec![
+        remove_old(&root.join("fetch"), now, |_| Some(FETCHED_KEEP)),
+        remove_old(&root.join("move"), now, |name| unfinished(name).or(Some(EXPORT_KEEP))),
+    ];
+    for group in std::fs::read_dir(root.join("snap")).into_iter().flatten().flatten() {
+        let dir = group.path();
+        let lone = |name: &str| name.strip_suffix(".pidx").is_some_and(|base| !dir.join(base).exists());
+        done.push(remove_old(&dir, now, |name| unfinished(name).or(lone(name).then_some(UNFINISHED_KEEP))));
+    }
+    done.into_iter().filter_map(Result::err).collect()
+}
+
+/// Remove the files in `dir` that were last written at least as long ago as
+/// `keep` says for their name (`None`: they stay).
+fn remove_old(dir: &Path, now: SystemTime, keep: impl Fn(&str) -> Option<Duration>) -> Result<(), String> {
+    use std::io::ErrorKind::NotFound;
+    let failed = |e: std::io::Error| format!("{}: {e}", dir.display());
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == NotFound => return Ok(()),
+        r => r.map_err(failed)?,
     };
     for e in entries {
-        let e = e?;
-        // The engine moves a fetched snapshot away: one gone meanwhile is fine.
+        let e = e.map_err(failed)?;
+        let Some(keep) = e.file_name().to_str().and_then(&keep) else { continue };
+        // The engine renames and removes files too: one gone meanwhile is fine.
         let Ok(written) = e.metadata().and_then(|m| m.modified()) else { continue };
         if now.duration_since(written).is_ok_and(|age| age >= keep) {
-            std::fs::remove_file(e.path())?;
+            match std::fs::remove_file(e.path()) {
+                Err(e) if e.kind() != NotFound => return Err(failed(e)),
+                _ => {}
+            }
         }
     }
     Ok(())
@@ -1451,10 +1487,13 @@ fn write_sidecar(data_dir: &str, dir: &Path, index: LogIndex) -> std::io::Result
     let base = std::fs::File::open(dir.join(file_name(Kind::Base, index)))?;
     let (pages, filter) = plinth_state::cache::index_file(&mut std::io::BufReader::new(base))?;
     let tmp = tmp_path(data_dir, "pidx");
-    std::fs::write(&tmp, plinth_state::cache::encode_sidecar(&pages, &filter))?;
-    std::fs::File::open(&tmp)?.sync_all()?;
-    std::fs::rename(&tmp, dir.join(sidecar_name(index)))?;
-    std::fs::File::open(dir)?.sync_all()
+    let write = || {
+        std::fs::write(&tmp, plinth_state::cache::encode_sidecar(&pages, &filter))?;
+        std::fs::File::open(&tmp)?.sync_all()?;
+        std::fs::rename(&tmp, dir.join(sidecar_name(index)))?;
+        std::fs::File::open(dir)?.sync_all()
+    };
+    write().inspect_err(|_| _ = std::fs::remove_file(&tmp))
 }
 
 /// True if a snapshot file at `index` is below `floor` (a RAM cache's
@@ -4524,6 +4563,19 @@ mod tests {
         assert!(removed.contains(&local_path(GroupId(1), Kind::Base, LogIndex(3))));
         assert!(!snap.join(sidecar_name(LogIndex(3))).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A full disk stops it part way: what it wrote does not stay.
+    #[tokio::test]
+    async fn a_sidecar_that_cannot_be_written_leaves_no_file() {
+        let (_d, data) = data("pidxfail").await;
+        let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
+        put(&data, &local_path(GroupId(1), Kind::Base, LogIndex(3)), &empty_snapshot(&mut st));
+        let dir = Path::new(&data).join("snap/1");
+        // Its name is taken.
+        std::fs::create_dir(dir.join(sidecar_name(LogIndex(3)))).unwrap();
+        assert!(write_sidecar(&data, &dir, LogIndex(3)).is_err());
+        assert_eq!(tmp_files(&data), 0);
     }
 
     /// Crash point `MergePidx` (the sim's helper merges no local bases):

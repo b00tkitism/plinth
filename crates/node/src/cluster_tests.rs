@@ -1598,6 +1598,52 @@ fn a_failed_snapshot_write_is_retried_and_the_chain_keeps_every_message() {
     assert!(!w.nodes[l].should_exit());
 }
 
+/// The unfinished files under `snap/` of node `i`.
+fn unfinished_snapshots(w: &World, i: usize) -> Vec<&str> {
+    w.disks[i].files.keys().filter(|p| p.starts_with("snap/") && p.ends_with(".tmp")).map(String::as_str).collect()
+}
+
+/// A snapshot that runs into a full disk gives back what it wrote: the next
+/// one has another name, and nobody would come back to this file.
+#[test]
+fn a_snapshot_that_fails_on_a_full_disk_leaves_no_file() {
+    let tune = Tune { snapshot_interval_ms: 2_000, ..Tune::default() };
+    let (mut w, helpers, l) = serving_cluster_with(tune);
+    let key = key(42);
+    activate(&mut w, helpers[l], key);
+    let client = w.connect_test(l, Listener::Client);
+    w.disks[l].full_under = Some("snap/".into());
+    for i in 1..=3 {
+        assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+        assert!(w.run_until(10_000, |w| !unfinished_snapshots(w, l).is_empty()), "no attempt {i}: {}", w.describe());
+        assert!(w.run_until(1_000, |w| unfinished_snapshots(w, l).is_empty()), "attempt {i} left {:?}", unfinished_snapshots(&w, l));
+    }
+    w.disks[l].full_under = None;
+    let written = |w: &World| w.disks[l].files.keys().any(|p| p.starts_with("snap/1/") && p.ends_with(".snap"));
+    assert!(w.run_until(70_000, |w| written(w)), "no snapshot: {}", w.describe());
+    assert_eq!(unfinished_snapshots(&w, l), [""; 0]);
+}
+
+/// The leadership moves while the leader writes a snapshot: the file it
+/// does not finish goes.
+#[test]
+fn a_leader_that_steps_down_leaves_no_unfinished_snapshot() {
+    let tune = Tune { snapshot_interval_ms: 2_000, ..Tune::default() };
+    let (mut w, helpers, l) = serving_cluster_with(tune);
+    let key = key(42);
+    activate(&mut w, helpers[l], key);
+    let client = w.connect_test(l, Listener::Client);
+    w.hold_syncs = Some((l, "snap/"));
+    assert!(matches!(ask(&mut w, client, 1, send(key, 1)), KvReply::Done { .. }));
+    assert!(w.run_until(10_000, |w| !unfinished_snapshots(w, l).is_empty()), "no snapshot begun: {}", w.describe());
+    let f = (l + 1) % 3;
+    w.control(helpers[l], &ToEngine::Admin(Admin::TransferLeader { group: GROUP, to: nid(f as u64 + 1) }));
+    assert!(w.run_until(10_000, |w| w.leader() == Some(f) && w.serving(f)), "no move to {f}: {}", w.describe());
+    w.land_held_syncs();
+    w.run_until(1_000, |_| false);
+    assert_eq!(unfinished_snapshots(&w, l), [""; 0]);
+}
+
 /// A member that crashed with an open segment left a partial file (no
 /// trailer). A later leader here restored from a snapshot taken after
 /// another leader closed that segment, so it never rewrites it: it must
