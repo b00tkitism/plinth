@@ -138,11 +138,12 @@ impl<C: Coord> Discovery<C> {
         Self { coord, root, cache: Mutex::new(Cache::new(memory_mib)) }
     }
 
-    /// `dc`'s entry: from the cache unless `fresh`, else read. A read that
-    /// fails, or finds nothing, gives the cached entry if any.
+    /// `dc`'s entry: from the cache unless `fresh` or it names no front door,
+    /// else read. A read that fails, or finds nothing, gives the cached entry
+    /// if any.
     pub async fn lookup(&self, dc: DcId, fresh: bool) -> Option<DcEntry> {
         if !fresh {
-            if let Some(e) = self.cache.lock().ok()?.get(dc) {
+            if let Some(e) = self.cache.lock().ok()?.get(dc).filter(|e| !e.doors.is_empty()) {
                 return Some(e);
             }
         }
@@ -205,6 +206,21 @@ mod tests {
         assert_eq!(d.lookup(DcId(2), true).await, Some(entry("a", 2)), "fresh");
         c.delete(&dc_key("root", DcId(2))).await.unwrap();
         assert_eq!(d.lookup(DcId(2), true).await, Some(entry("a", 2)), "gone or down: the cached entry");
+    }
+
+    /// An entry without front doors is no answer: it is read again until it has
+    /// some.
+    #[tokio::test]
+    async fn an_entry_without_doors_is_read_again() {
+        let d = Discovery::new(MemCoord::default(), "root".into(), 1);
+        let (key, none) = (dc_key("root", DcId(2)), DcEntry { doors: vec![], ..entry("a", 1) });
+        publish(&d.coord, &key, &none).await.unwrap();
+        assert_eq!(d.lookup(DcId(2), false).await, Some(none.clone()));
+        publish(&d.coord, &key, &entry("a", 1)).await.unwrap();
+        d.coord.set_down(true);
+        assert_eq!(d.lookup(DcId(2), false).await, Some(none), "discovery is down: what is known");
+        d.coord.set_down(false);
+        assert_eq!(d.lookup(DcId(2), false).await, Some(entry("a", 1)));
     }
 
     #[test]
