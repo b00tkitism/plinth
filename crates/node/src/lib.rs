@@ -2177,8 +2177,11 @@ impl<E: NodeEngine> Node<E> {
     /// The takeover came to an end, if `taken` is one: start the new group.
     fn taken(&mut self, taken: Option<Taken>, sink: &mut Sink<E>) {
         let Some(taken) = taken else { return };
-        let Some(TakeOver { from, to, admin, end, .. }) = self.takeover.take() else { return };
+        let Some(TakeOver { from, to, admin, end, damage, .. }) = self.takeover.take() else { return };
         let (seed, log) = (self.seed, self.log.clone());
+        if let Some(why) = damage {
+            warn!(log, "ALARM: the last copy's log is damaged: writes it held behind the damage are lost"; "group" => to.0, "old_group" => from.0, "why" => why);
+        }
         match taken {
             Taken::Failed(why) => {
                 sink.admin_done(admin, Err(format!("taking over the log of group {}: {why}", from.0)));

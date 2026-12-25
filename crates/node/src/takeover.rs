@@ -83,6 +83,8 @@ pub(crate) struct TakeOver {
     /// The old group's log, if it is here.
     log: Option<RaftLog>,
     last: LogIndex,
+    /// The damage the log was cut at: the last copy of what was behind it.
+    pub damage: Option<String>,
     step: Step,
 }
 
@@ -91,7 +93,7 @@ impl TakeOver {
     /// where the snapshot the group `to` is restored from ends, `me` this
     /// engine's raft id.
     pub fn start(from: GroupId, (to, end, me): (GroupId, SnapEnd, u64), admin: Admin, log: Option<RaftLog>, sink: &mut IoSink) -> Self {
-        let mut t = Self { from, to, admin, end, me, log, last: LogIndex(0), step: Step::Reading };
+        let mut t = Self { from, to, admin, end, me, log, last: LogIndex(0), damage: None, step: Step::Reading };
         match t.log.as_mut() {
             Some(log) => log.start(sink.now, &mut sink.out),
             None => t.mark(false, sink),
@@ -168,6 +170,7 @@ impl TakeOver {
 
     fn recovered(&mut self, sink: &mut IoSink) -> Result<(), String> {
         let Some(log) = self.log.as_mut() else { return Ok(()) };
+        self.damage = log.damage().map(str::to_string);
         let (last, (index, snapshot_term)) = (log.last_index().unwrap_or(0), self.end);
         // With the same term at the snapshot's end both hold the same
         // entries up to there. With another one, or none there, this log
@@ -374,8 +377,13 @@ mod tests {
         disk
     }
 
-    /// Take the old log over; the group's snapshot ends at 8.
     fn take(disk: &mut Disk) -> Taken {
+        take_damaged(disk).0
+    }
+
+    /// Take the old log over; the group's snapshot ends at 8. With the
+    /// damage it was cut at.
+    fn take_damaged(disk: &mut Disk) -> (Taken, Option<String>) {
         let mut sink = IoSink::new(Mono(0), 0, 0);
         let log = RaftLog::new(OLD, &Tune::default(), true);
         let admin = Admin::RestoreGroup { group: NEW, from: OLD, index: LogIndex(8), term: 1 };
@@ -386,13 +394,30 @@ mod tests {
             match inputs.pop_front() {
                 Some(input) => {
                     if let Some(taken) = t.on_input(input, &mut sink) {
-                        return taken;
+                        return (taken, t.damage);
                     }
                 }
                 None => t.tick(&mut sink),
             }
         }
         panic!("the takeover does not end");
+    }
+
+    /// Damage found only now took writes the last copy held: it is told,
+    /// whether or not the rest of the log is taken.
+    #[test]
+    fn damage_the_takeover_finds_is_told() {
+        assert_eq!(take_damaged(&mut old_log(0, 9)).1, None);
+        for (entry, taken) in [(10, true), (9, false)] {
+            let mut disk = old_log(0, 9);
+            let bytes = disk.files.get_mut(FILE).unwrap();
+            let data: Vec<usize> = (0..bytes.len() - 40).filter(|i| bytes[*i..*i + 40] == [7; 40]).collect();
+            assert_eq!(data.len(), 10);
+            bytes[data[entry - 1] + 5] = 8;
+            let (now, damage) = take_damaged(&mut disk);
+            assert_eq!(matches!(now, Taken::Upto(_)), taken, "{now:?}");
+            assert!(damage.is_some_and(|d| d.contains("damaged")), "entry {entry}");
+        }
     }
 
     /// The power goes at any point of what the takeover writes to the log:
