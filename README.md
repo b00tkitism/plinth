@@ -180,6 +180,12 @@ with: builds with it are repeatable, a new training run gives other bytes.
   lacks committed writes. The helper writes a random `disk-id` into the data
   directory at its first start, keeps it in etcd under `disks/<node>`, and
   does not start on another disk.
+- With one voter per group, an engine needs its helper, and that needs etcd:
+  after 7.5 minutes without etcd, or 5 without the helper, it stops serving
+  until they are back, because the planner gives its groups to another engine
+  after 10 (`restore_after_ms` in the helper's config). An engine that is the
+  only one of its datacenter serves on. See "Self-fence" in
+  [docs/DESIGN.md](docs/DESIGN.md).
 - Back etcd up. It alone says which group has which vshard, and no engine can
   tell. If its data is lost, put the newest copy back and see "An older etcd"
   in [docs/DESIGN.md](docs/DESIGN.md). A cluster on an empty etcd starts with
@@ -207,7 +213,7 @@ with: builds with it are repeatable, a new training run gives other bytes.
   lease timed by the machine's clock; if that clock stands still while the
   others run on, the leader may return old values for up to half an election
   timeout after it wakes. With leases off every read waits for a round to the
-  followers. Do not run 1-voter engines with `restore_after_ms` set on such
+  followers. Set `restore_after_ms = 0` for 1-voter engines on such
   machines: their self-fence trusts the same clock. Physical hosts,
   containers and stopped processes are fine.
 

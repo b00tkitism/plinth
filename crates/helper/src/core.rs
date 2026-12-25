@@ -57,6 +57,14 @@ fn carry_dead_lists(previous: &[GroupStatus], list: &mut [GroupStatus]) {
     }
 }
 
+/// `statuses` as another process gets them: without the dead files, which only
+/// this helper's GC reads. The parts of all lists may be more than fits in a
+/// frame; the rest came from the engine in one.
+fn without_dead_lists(statuses: &[GroupStatus]) -> Vec<GroupStatus> {
+    let without = |s: &GroupStatus| GroupStatus { dead_blocks: None, dead_goes_on: false, ..s.clone() };
+    statuses.iter().map(without).collect()
+}
+
 /// What a reindex job built (`jobs::reindex`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reindexed {
@@ -1004,7 +1012,7 @@ impl Core {
             AdminRequest::Status => {
                 // What a dead engine said last is no answer for it.
                 let _ = reply.send(match self.status_age {
-                    Some(0..STATUS_AGE_MAX) => AdminReply::Status(self.statuses.clone()),
+                    Some(0..STATUS_AGE_MAX) => AdminReply::Status(without_dead_lists(&self.statuses)),
                     _ => AdminReply::Done(Err("the engine sends no status".into())),
                 });
                 vec![]
@@ -1987,6 +1995,26 @@ mod tests {
         c.handle(CoreEvent::Engine(FromEngine::Status(vec![status(1, Role::Leader, 4, list.clone())])));
         let keeper = c.handle(CoreEvent::Engine(FromEngine::Status(vec![status(1, Role::Keeper, 4, None)])));
         assert_eq!(published(keeper), vec![None]);
+    }
+
+    /// More files died at the same time than names fit in a frame. The GC gets
+    /// them all; who asks for the status gets an answer.
+    #[test]
+    fn a_status_answer_fits_a_frame_however_many_files_are_dead() {
+        use plinth_core::limits::CLIENT_FRAME_MAX;
+        let mut c = core();
+        let mut published = vec![];
+        for part in 0..16_u64 {
+            let names = (0..15_000).map(|n| FileId { group: GroupId(1), gen: LogIndex(part * 15_000 + n), crc: u32::MAX, len: 1 << 40 }.key()).collect();
+            let status = GroupStatus { role: Role::Leader, dead_blocks: Some(names), dead_goes_on: part > 0, ..keeper_status() };
+            published = c.handle(CoreEvent::Engine(FromEngine::Status(vec![status])));
+        }
+        let [Action::Statuses(all)] = published.as_slice() else { panic!("{} actions", published.len()) };
+        assert_eq!(all[0].dead_blocks.as_ref().map(Vec::len), Some(240_000));
+        let answer = call(&mut c, AdminRequest::Status).1.try_recv().unwrap();
+        let bytes = plinth_wire::to_bytes(&answer).len();
+        assert!(bytes < CLIENT_FRAME_MAX, "an answer of {bytes} bytes");
+        assert_eq!(answer, AdminReply::Status(vec![GroupStatus { role: Role::Leader, ..keeper_status() }]));
     }
 
     #[test]

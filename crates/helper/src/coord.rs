@@ -53,6 +53,9 @@ pub trait Coord: Send + Sync + 'static {
     fn put_leased(&self, key: &str, value: &str, lease_key: &str, ttl_secs: i64) -> impl Future<Output = Result<i64, CoordError>> + Send;
     /// Renew a lease; false if it expired (its keys are gone).
     fn keep_alive(&self, lease: i64) -> impl Future<Output = Result<bool, CoordError>> + Send;
+    /// Whether `key` is there under `lease`. A lease that lives has it no more
+    /// once anybody deleted the key or wrote it anew.
+    fn holds(&self, key: &str, lease: i64) -> impl Future<Output = Result<bool, CoordError>> + Send;
 }
 
 /// Shared handles work as the store itself.
@@ -83,6 +86,9 @@ impl<T: Coord> Coord for std::sync::Arc<T> {
     }
     fn keep_alive(&self, lease: i64) -> impl Future<Output = Result<bool, CoordError>> + Send {
         (**self).keep_alive(lease)
+    }
+    fn holds(&self, key: &str, lease: i64) -> impl Future<Output = Result<bool, CoordError>> + Send {
+        (**self).holds(key, lease)
     }
 }
 
@@ -173,6 +179,13 @@ impl Coord for EtcdCoord {
             Err(e) => Err(e.into()),
         }
     }
+
+    async fn holds(&self, key: &str, lease: i64) -> Result<bool, CoordError> {
+        use etcd_client::{Compare, CompareOp, Txn};
+        let txn = Txn::new().when(vec![Compare::lease(key, CompareOp::Equal, lease)]);
+        let mut kv = self.client.kv_client();
+        Ok(kv.txn(txn).await?.succeeded())
+    }
 }
 
 /// In-memory coordination store for tests. Its fault hooks (`set_down`,
@@ -197,8 +210,8 @@ struct MemInner {
     race: Option<(String, String)>,
     /// Number of keys of each `create_all` call, in order.
     created: Vec<usize>,
-    /// Live leases and their keys.
-    leases: BTreeMap<i64, Vec<String>>,
+    /// Live leases and the key of each, while it has it.
+    leases: BTreeMap<i64, Option<String>>,
     /// Last lease id granted.
     last_lease: i64,
 }
@@ -230,9 +243,15 @@ impl MemCoord {
     /// Every lease expires now: their keys are removed.
     #[cfg(any(test, feature = "testkit"))]
     pub fn expire_leases(&self) {
+        let leases: Vec<i64> = crate::store::lock(&self.inner).leases.keys().copied().collect();
+        leases.into_iter().for_each(|lease| self.expire_lease(lease));
+    }
+
+    /// This lease expires now: its key is removed, if it still has one.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn expire_lease(&self, lease: i64) {
         let mut g = crate::store::lock(&self.inner);
-        let keys: Vec<String> = std::mem::take(&mut g.leases).into_values().flatten().collect();
-        for k in keys {
+        for k in g.leases.remove(&lease).into_iter().flatten() {
             g.kv.remove(&k);
         }
     }
@@ -286,7 +305,9 @@ impl MemCoord {
 }
 
 impl MemInner {
+    /// A write takes the key from the lease it was under, as in etcd.
     fn set(&mut self, key: &str, value: Vec<u8>) {
+        self.leases.values_mut().for_each(|held| *held = held.take().filter(|k| k != key));
         self.kv.insert(key.to_string(), value);
     }
 }
@@ -356,12 +377,17 @@ impl Coord for MemCoord {
         let lease = g.last_lease;
         g.set(key, value.as_bytes().to_vec());
         g.set(lease_key, lease.to_string().into_bytes());
-        g.leases.insert(lease, vec![key.to_string()]);
+        g.leases.insert(lease, Some(key.to_string()));
         Ok(lease)
     }
 
     async fn keep_alive(&self, lease: i64) -> Result<bool, CoordError> {
         Ok(self.check()?.leases.contains_key(&lease))
+    }
+
+    async fn holds(&self, key: &str, lease: i64) -> Result<bool, CoordError> {
+        let g = self.check()?;
+        Ok(g.kv.contains_key(key) && g.leases.get(&lease).is_some_and(|held| held.as_deref() == Some(key)))
     }
 }
 
@@ -413,6 +439,18 @@ mod tests {
         let second = c.put_leased("k", "a", "l", 10).await.unwrap();
         assert_ne!(second, first);
         assert_eq!(c.get("l").await.unwrap(), Some(second.to_string()));
+        // Written anew, it is the new lease's alone, and stays when the old ends.
+        let third = c.put_leased("k", "b", "l", 10).await.unwrap();
+        assert_eq!((c.holds("k", second).await, c.holds("k", third).await), (Ok(false), Ok(true)));
+        assert_eq!(c.keep_alive(second).await, Ok(true), "it lives without a key");
+        c.expire_lease(second);
+        assert_eq!((c.keep_alive(second).await, c.get("k").await.unwrap().as_deref()), (Ok(false), Some("b")));
+        c.delete("k").await.unwrap();
+        assert_eq!(c.holds("k", third).await, Ok(false));
+        c.put("k", "c").await.unwrap();
+        assert_eq!(c.holds("k", third).await, Ok(false), "written without a lease");
+        c.expire_leases();
+        assert_eq!(c.get("k").await.unwrap().as_deref(), Some("c"));
     }
 
     #[tokio::test]

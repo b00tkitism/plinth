@@ -16,6 +16,7 @@
 
 use crate::coord::Coord;
 use crate::core::CoreEvent;
+use crate::fence::{self, Stage};
 use plinth_directory::keys::{parse_group_value, EtcdKeys};
 use plinth_directory::ClusterView;
 use plinth_core::control::{Admin, DiskSpace, FromEngine, ToEngine};
@@ -185,6 +186,8 @@ pub async fn run<K: Coord>(
     mut space: watch::Receiver<DiskSpace>,
 ) {
     loop {
+        // Also while no engine answers: its record in etcd goes by that.
+        fence.look(&views.borrow(), node);
         let r = session(&addr, node, &mut views, &mut outgoing, &events, &fence, &mut space).await;
         if events.send(CoreEvent::EngineDown).await.is_err() {
             return;
@@ -208,9 +211,10 @@ pub const KEEPALIVE_MS: u64 = 1_000;
 /// engine is fenced at most 3R/4 after it, before any restore starts; R/4 is
 /// left for clock drift, the 1 s keep-alive period, its tick and local delays.
 /// A new connection's map ends the fence, so it goes only after
-/// `restored_now`.
+/// `restored_now`. An engine that is alone in its DC has no fence yet
+/// (`fence::needed`).
 pub struct Fence<K> {
-    /// The silence the engine allows (0: any).
+    /// The silence the engine allows once it has a fence (0: it never has).
     pub silence_ms: u64,
     /// The newest renewal a keep-alive needs.
     pub fresh_ms: u64,
@@ -220,14 +224,46 @@ pub struct Fence<K> {
     pub etcd: K,
     /// Its keys.
     pub keys: EtcdKeys,
-    /// The engine said that it keeps to `silence_ms`.
-    pub kept: watch::Sender<bool>,
+    /// How far the engine is with `silence_ms`.
+    pub(crate) stage: watch::Sender<Stage>,
 }
 
 impl<K: Coord> Fence<K> {
     /// The bounds for `restore_after_ms` (0: restores off, no fence).
     pub fn for_restores(restore_after_ms: u64, renewed: watch::Receiver<Option<tokio::time::Instant>>, etcd: K, keys: EtcdKeys) -> Self {
-        Self { silence_ms: restore_after_ms / 2, fresh_ms: restore_after_ms / 4, renewed, etcd, keys, kept: watch::Sender::new(false) }
+        Self { silence_ms: restore_after_ms / 2, fresh_ms: restore_after_ms / 4, renewed, etcd, keys, stage: watch::Sender::new(Stage::Off) }
+    }
+
+    /// The engine `node` gets a fence once `views` shows that it needs one.
+    fn look(&self, views: &Views, node: NodeId) {
+        if self.silence_ms > 0 && views.values().any(|v| fence::needed(v, node)) {
+            self.goes_on(Stage::Off, Stage::Told);
+        }
+    }
+
+    /// The engine said to which silence it keeps.
+    fn answered(&self, silence_ms: u64) {
+        if silence_ms == self.silence_ms {
+            self.goes_on(Stage::Told, Stage::Kept);
+        }
+    }
+
+    fn goes_on(&self, from: Stage, to: Stage) {
+        self.stage.send_if_modified(|stage| {
+            let goes = *stage == from;
+            if goes {
+                *stage = to;
+            }
+            goes
+        });
+    }
+
+    /// The silence the engine is to allow now (0: any).
+    fn allowed_ms(&self) -> u64 {
+        match *self.stage.borrow() {
+            Stage::Off => 0,
+            Stage::Told | Stage::Kept => self.silence_ms,
+        }
     }
 
     /// When the last renewal began, while a keep-alive may rely on it.
@@ -235,10 +271,11 @@ impl<K: Coord> Fence<K> {
         (*self.renewed.borrow()).filter(|at| at.elapsed() < Duration::from_millis(self.fresh_ms))
     }
 
-    /// The keep-alive to send now, if any. With restores off it is for an
-    /// engine whose last helper had them on: no silence counts any more.
+    /// The keep-alive to send now, if any. Without a fence it is for an engine
+    /// that had one with its last helper: no silence counts any more.
     fn keep_alive(&self) -> Option<ToEngine> {
-        (self.silence_ms == 0 || self.fresh().is_some()).then_some(ToEngine::KeepAlive { silence_ms: self.silence_ms })
+        let silence_ms = self.allowed_ms();
+        (silence_ms == 0 || self.fresh().is_some()).then_some(ToEngine::KeepAlive { silence_ms })
     }
 
     /// The groups restored so far, with the group each was restored as:
@@ -309,12 +346,13 @@ async fn session<K: Coord>(
         views.changed().await.map_err(|_| "views gone")?;
         current = views.borrow_and_update().clone();
     }
+    fence.look(&current, node);
     let mut sent = Sent::default();
     let mut first = Vec::new();
-    if fence.silence_ms > 0 && lone_voter(&current, node) {
+    if fence.allowed_ms() > 0 && lone_voter(&current, node) {
         first = sent.drops(fence.restored_now().await);
         // Before the map: an engine that serves knows its silence bound.
-        first.push(ToEngine::KeepAlive { silence_ms: fence.silence_ms });
+        first.push(ToEngine::KeepAlive { silence_ms: fence.allowed_ms() });
         current = views.borrow_and_update().clone();
     }
     first.extend(sent.diff(&current));
@@ -335,7 +373,7 @@ async fn session<K: Coord>(
                 }
             }
             r = read(&mut s, &mut frames, &mut buf) => match r? {
-                Some(FromEngine::KeptAlive { silence_ms }) if silence_ms == fence.silence_ms => drop(fence.kept.send_replace(true)),
+                Some(FromEngine::KeptAlive { silence_ms }) => fence.answered(silence_ms),
                 Some(msg) if !passed_on(&msg, &sent) => eprintln!("plinth-helper: upload of a restored group not passed on: {msg:?}"),
                 Some(msg) => events.send(CoreEvent::Engine(msg)).await.map_err(|_| "helper stopping")?,
                 None => return Err("engine closed the connection".into()),
@@ -343,6 +381,7 @@ async fn session<K: Coord>(
             r = views.changed() => {
                 r.map_err(|_| "views gone")?;
                 current = views.borrow_and_update().clone();
+                fence.look(&current, node);
                 for m in sent.diff(&current) {
                     write(&mut s, &m).await?;
                 }
@@ -371,8 +410,9 @@ mod tests {
     use crate::coord::MemCoord;
     use tokio::net::TcpListener;
 
-    /// DC 1's node 1, DC 2's nodes 5 and 6.
+    /// DC 1's nodes 1 and 2, DC 2's nodes 5 and 6.
     const N1: NodeId = NodeId((1 << GroupId::DC_SHIFT) | 1);
+    const N2: NodeId = NodeId((1 << GroupId::DC_SHIFT) | 2);
     const N5: NodeId = NodeId((2 << GroupId::DC_SHIFT) | 5);
     const N6: NodeId = NodeId((2 << GroupId::DC_SHIFT) | 6);
 
@@ -535,12 +575,14 @@ mod tests {
         let (tx, rx) = watch::channel(None);
         let fence = Fence::for_restores(30_000, rx, MemCoord::new(), EtcdKeys::default());
         assert_eq!((fence.silence_ms, fence.fresh_ms), (15_000, 7_500));
+        fence.look(&views(1), N6);
         assert_eq!(fence.keep_alive(), None, "never renewed");
         tx.send_replace(Some(tokio::time::Instant::now()));
         assert_eq!(fence.keep_alive(), Some(ToEngine::KeepAlive { silence_ms: 15_000 }));
         tx.send_replace(tokio::time::Instant::now().checked_sub(Duration::from_millis(7_500)));
         assert_eq!(fence.keep_alive(), None, "renewed too long ago");
         let off = Fence::for_restores(0, watch::channel(None).1, MemCoord::new(), EtcdKeys::default());
+        off.look(&views(1), N6);
         assert_eq!(off.keep_alive(), Some(ToEngine::KeepAlive { silence_ms: 0 }), "restores off");
     }
 
@@ -558,6 +600,7 @@ mod tests {
             let addr = listener.local_addr().unwrap().to_string();
             let mut old = view(1, dc1(2).0, 1);
             old.helpers.insert(N1, "h1:1".into());
+            old.peers.insert(N2, "n2:1".into());
             if !lone {
                 old.groups.get_mut(&dc1(2)).unwrap().voters.extend([N5, N6]);
             }
@@ -571,7 +614,7 @@ mod tests {
             etcd.put(&keys.group_key(dc1(2)), &plinth_directory::keys::group_value(&gone)).await.unwrap();
             etcd.set_down(true);
             let fence = Fence::for_restores(30_000, renewed, etcd.clone(), keys);
-            let mut kept = fence.kept.subscribe();
+            let mut stage = fence.stage.subscribe();
             tokio::spawn(run(addr, N1, view_rx, out_rx, ev_tx, fence, space));
             let (mut s, _) = listener.accept().await.unwrap();
             let mut frames = FrameReader::new(CLIENT_FRAME_MAX);
@@ -591,10 +634,77 @@ mod tests {
             assert!(matches!(early().await, Some(ToEngine::Map { .. })));
             // Only the engine knows which silence it keeps to.
             engine_write(&mut s, &FromEngine::KeptAlive { silence_ms: 60_000 }).await;
-            assert!(tokio::time::timeout(Duration::from_millis(100), kept.wait_for(|k| *k)).await.is_err(), "of the helper before");
+            assert!(tokio::time::timeout(Duration::from_millis(100), stage.wait_for(|s| *s == Stage::Kept)).await.is_err(), "of the helper before");
             engine_write(&mut s, &FromEngine::KeptAlive { silence_ms: 15_000 }).await;
-            assert!(kept.wait_for(|k| *k).await.is_ok());
+            assert!(stage.wait_for(|s| *s == Stage::Kept).await.is_ok());
         }
+    }
+
+    /// Nobody can restore the groups of an engine that is alone in its DC: it
+    /// gets its map from the last view while etcd is out of reach, and serves on
+    /// however long that is. Another engine comes: from the next renewal on it
+    /// has a fence, for good, whether the other one stays or not.
+    #[tokio::test]
+    async fn an_engine_alone_in_its_dc_serves_on_until_another_comes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let mut alone = view(1, dc1(2).0, 1);
+        alone.helpers.insert(N1, "h1:1".into());
+        let mut two = alone.clone();
+        two.peers.insert(N2, "n2:1".into());
+        let [alone, two] = [alone, two].map(|v| Arc::new(Views::from([(DcId(1), Arc::new(v))])));
+        let (view_tx, view_rx) = watch::channel(alone.clone());
+        let (_out_tx, out_rx) = mpsc::channel(16);
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let (_space_tx, space) = watch::channel(DiskSpace::Ok);
+        let (renewed_tx, renewed) = watch::channel(None);
+        let etcd = Arc::new(MemCoord::new());
+        etcd.set_down(true);
+        let fence = Fence::for_restores(30_000, renewed, etcd, EtcdKeys::default());
+        let stage = fence.stage.subscribe();
+        tokio::spawn(run(addr, N1, view_rx, out_rx, ev_tx, fence, space));
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut frames = FrameReader::new(CLIENT_FRAME_MAX);
+        engine_write(&mut s, &FromEngine::Hello { node: N1 }).await;
+        let first = tokio::time::timeout(Duration::from_secs(5), engine_read(&mut s, &mut frames)).await;
+        assert!(matches!(first, Ok(ToEngine::Map { .. })), "no map while etcd is out of reach: {first:?}");
+        let mut next = async |s: &mut TcpStream| loop {
+            let read = tokio::time::timeout(Duration::from_millis(1_500), engine_read(s, &mut frames)).await;
+            match read {
+                Ok(ToEngine::KeepAlive { silence_ms }) => return Some(silence_ms),
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        };
+        assert_eq!(next(&mut s).await, Some(0));
+        view_tx.send_replace(two);
+        while next(&mut s).await.is_some() {}
+        assert_eq!(*stage.borrow(), Stage::Told, "it hears of the fence only from a registered helper");
+        renewed_tx.send_replace(Some(tokio::time::Instant::now()));
+        assert_eq!(next(&mut s).await, Some(15_000));
+        view_tx.send_replace(alone);
+        for _ in 0..2 {
+            assert_eq!(next(&mut s).await, Some(15_000));
+        }
+        engine_write(&mut s, &FromEngine::KeptAlive { silence_ms: 0 }).await;
+        assert_eq!(next(&mut s).await, Some(15_000));
+        assert_eq!(*stage.borrow(), Stage::Told, "the answer to an earlier one");
+        engine_write(&mut s, &FromEngine::KeptAlive { silence_ms: 15_000 }).await;
+        assert_eq!(next(&mut s).await, Some(15_000));
+        assert_eq!(*stage.borrow(), Stage::Kept);
+    }
+
+    /// An engine that does not answer has its fence all the same, once another
+    /// one is there: a planner goes by its record.
+    #[tokio::test]
+    async fn an_engine_that_is_away_has_its_fence() {
+        let two = views(1);
+        let fence = Fence::for_restores(30_000, watch::channel(None).1, MemCoord::new(), EtcdKeys::default());
+        let mut stage = fence.stage.subscribe();
+        let ((_views, views), (_out, out), (events, _core), (_space, space)) = (watch::channel(Arc::new(two)), mpsc::channel(1), mpsc::channel(16), watch::channel(DiskSpace::Ok));
+        tokio::spawn(run("127.0.0.1:1".into(), N6, views, out, events, fence, space));
+        let told = tokio::time::timeout(Duration::from_secs(5), stage.wait_for(|s| *s == Stage::Told)).await;
+        assert!(matches!(told, Ok(Ok(_))));
     }
 
     #[tokio::test]

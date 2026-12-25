@@ -68,6 +68,7 @@ pub mod fuzz;
 use crate::config::HelperConfig;
 use crate::coord::{Coord, EtcdCoord};
 use crate::core::{Action, Core, CoreEvent};
+use crate::fence::Stage;
 use crate::jobs::Backoff;
 use crate::store::{ObjectStore, S3Store};
 use plinth_directory::keys::{node_key, EtcdKeys};
@@ -118,6 +119,10 @@ async fn publish_entry<C: Coord>(found: Arc<discovery::Discovery<C>>, cfg: Helpe
 
 /// Run the helper until a fatal error.
 pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
+    // First what only one helper of an engine can have: a second one ends
+    // here, before it touches the files or the registration of the first.
+    let _lock = disk::lock(&cfg.data_dir)?;
+    let listener = tokio::net::TcpListener::bind(&cfg.admin_addr).await.map_err(|e| format!("bind {}: {e}", cfg.admin_addr))?;
     files::reset_tmp(&cfg.data_dir).await.map_err(|e| format!("temp dir in {}: {e}", cfg.data_dir))?;
     let mut stores = vec![Arc::new(S3Store::new(&cfg.home_s3).await?)];
     if let Some(s) = &cfg.backup_s3 {
@@ -127,7 +132,9 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
     let etcd = EtcdCoord::connect(&cfg.dc_etcd).await.map_err(|e| e.to_string())?;
     let (began, lease) = enroll(&etcd, &keys, &cfg).await?;
     let (renewed_tx, renewed) = watch::channel(Some(began));
-    tokio::spawn(keep_registered(etcd.clone(), Registration::of(&keys, &cfg), lease, renewed_tx));
+    let fence = link::Fence::for_restores(cfg.planner.restore_after_ms, renewed, etcd.clone(), keys.clone());
+    let registration = Registration { etcd: etcd.clone(), keys: keys.clone(), cfg: cfg.clone(), lease: Some(lease), stage: fence.stage.subscribe(), recorded: None };
+    tokio::spawn(registration.keep(renewed_tx));
     // This DC's view only: no other DC is watched (docs/SCALE.md).
     let own = plinth_directory::spawn_etcd_view(cfg.dc_etcd.clone(), keys.clone(), Duration::from_secs(1));
     let discovery = match &cfg.discovery {
@@ -144,16 +151,12 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
 
     let (events_tx, mut events_rx) = mpsc::channel::<CoreEvent>(EVENTS_MAX);
     let (out_tx, out_rx) = mpsc::channel::<ToEngine>(OUTGOING_MAX);
-    let fence = link::Fence::for_restores(cfg.planner.restore_after_ms, renewed, etcd.clone(), keys.clone());
-    let fences_key = node_key(keys.fences_prefix(), cfg.node);
-    tokio::spawn(fence::once_kept(etcd.clone(), fences_key, cfg.planner.restore_after_ms, fence.kept.subscribe()));
     let marks = space::Marks { low_pct: cfg.disk_low_pct, stop_pct: cfg.disk_stop_pct };
     let (space_tx, space) = watch::channel(marks.first(&cfg.data_dir));
     tokio::spawn(space::watch(cfg.data_dir.clone(), marks, space_tx));
     tokio::spawn(space::publish(etcd.clone(), node_key(keys.space_prefix(), cfg.node), space.clone()));
     tokio::spawn(link::run(cfg.engine_control_addr.clone(), cfg.node, views, out_rx, events_tx.clone(), fence, space));
 
-    let listener = tokio::net::TcpListener::bind(&cfg.admin_addr).await.map_err(|e| format!("bind {}: {e}", cfg.admin_addr))?;
     tokio::spawn(proto::serve(listener, events_tx.clone()));
 
     let planner = planner(&cfg, &keys, etcd.clone(), own);
@@ -222,7 +225,7 @@ async fn enroll<K: Coord>(etcd: &K, keys: &EtcdKeys, cfg: &HelperConfig) -> Resu
             if let Some(line) = disk::claim(etcd, keys, cfg.node, &cfg.data_dir).await? {
                 eprintln!("plinth-helper: {line}");
             }
-            Ok::<_, disk::ClaimError>(register(etcd, keys, cfg).await?)
+            Ok::<_, disk::ClaimError>(register(etcd, keys, cfg, cfg.planner.restore_after_ms).await?)
         };
         // A step cut short is done over: both only write what is not there.
         let why = match tokio::time::timeout(ENROLL_TRY, attempt).await {
@@ -239,33 +242,16 @@ async fn enroll<K: Coord>(etcd: &K, keys: &EtcdKeys, cfg: &HelperConfig) -> Resu
     }
 }
 
-/// A helper's entry in its DC's etcd. It is leased: it goes away within
-/// `HELPER_LEASE_SECS` of the helper dying. Which lease it was stays there: a
-/// planner that waits for this helper sees that it was back meanwhile.
-struct Registration {
-    key: String,
-    addr: String,
-    lease_key: String,
-}
-
-impl Registration {
-    fn of(keys: &EtcdKeys, cfg: &HelperConfig) -> Self {
-        Self { key: node_key(keys.helpers_prefix(), cfg.node), addr: cfg.admin_addr.clone(), lease_key: node_key(keys.leases_prefix(), cfg.node) }
-    }
-
-    /// Write the entry under a new lease, which is returned.
-    async fn write<K: Coord>(&self, etcd: &K) -> Result<i64, coord::CoordError> {
-        etcd.put_leased(&self.key, &self.addr, &self.lease_key, HELPER_LEASE_SECS).await
-    }
-}
-
 /// Register the engine's and helper's addresses in the DC's etcd, and how long
-/// the engine may serve without this helper, before it hears of that. The
-/// helper's entry goes with it ([`Registration`]), so placement stops counting
-/// the node. The engine's entries stay (the engine outlives a helper
-/// restart). Returns the lease.
-async fn register<K: Coord>(etcd: &K, keys: &EtcdKeys, cfg: &HelperConfig) -> Result<i64, coord::CoordError> {
-    fence::before(etcd, &node_key(keys.fences_prefix(), cfg.node), cfg.planner.restore_after_ms).await?;
+/// the engine may serve without this helper (`serves_ms`, 0: for ever), before
+/// it hears of that. The
+/// helper's entry is leased: it goes away within `HELPER_LEASE_SECS` of the
+/// helper dying, so placement stops counting the node. Which lease it was stays
+/// there: a planner that waits for this helper sees that it was back meanwhile.
+/// The engine's entries stay too (the engine outlives a helper restart).
+/// Returns the lease.
+async fn register<K: Coord>(etcd: &K, keys: &EtcdKeys, cfg: &HelperConfig, serves_ms: u64) -> Result<i64, coord::CoordError> {
+    fence::before(etcd, &node_key(keys.fences_prefix(), cfg.node), serves_ms).await?;
     etcd.put(&node_key(keys.peers_prefix(), cfg.node), &cfg.engine_peer_addr).await?;
     etcd.put(&node_key(keys.clients_prefix(), cfg.node), &cfg.engine_client_addr).await?;
     let reader = node_key(keys.readers_prefix(), cfg.node);
@@ -274,47 +260,106 @@ async fn register<K: Coord>(etcd: &K, keys: &EtcdKeys, cfg: &HelperConfig) -> Re
     } else {
         etcd.delete(&reader).await?;
     }
-    Registration::of(keys, cfg).write(etcd).await
+    let (helper, lease) = (node_key(keys.helpers_prefix(), cfg.node), node_key(keys.leases_prefix(), cfg.node));
+    etcd.put_leased(&helper, &cfg.admin_addr, &lease, HELPER_LEASE_SECS).await
 }
 
-/// Keep the helper registered: renew its lease three times
-/// per lease life, forever. `renewed` gets the start of each renewal that
-/// succeeded (the lease lives at least until then: `link::Fence`).
-async fn keep_registered<K: Coord>(etcd: K, entry: Registration, lease: i64, renewed: watch::Sender<Option<tokio::time::Instant>>) {
-    let mut lease = Some(lease);
-    loop {
-        tokio::time::sleep(Duration::from_secs(HELPER_LEASE_SECS.unsigned_abs() / 3)).await;
-        let began = tokio::time::Instant::now();
-        let (next, ok) = renew(&etcd, &entry, lease).await;
-        lease = next;
-        if ok {
-            renewed.send_replace(Some(began));
-        }
-    }
+/// Keeps this helper registered ([`register`]).
+struct Registration<K> {
+    etcd: K,
+    keys: EtcdKeys,
+    cfg: HelperConfig,
+    /// The lease of the helper's entry; `None`: it is to be written anew.
+    lease: Option<i64>,
+    /// How far the engine is with fencing itself (`link::Fence`).
+    stage: watch::Receiver<Stage>,
+    /// The lease beside which the time for that was recorded.
+    recorded: Option<i64>,
 }
 
-/// One renewal of the registration; returns the lease to renew next time
-/// (`None`: register again next time) and whether the lease is known to
-/// live. A lease that expired anyway (etcd unreachable too long) is granted
-/// again with the entry written again.
-async fn renew<K: Coord>(etcd: &K, entry: &Registration, lease: Option<i64>) -> (Option<i64>, bool) {
-    if let Some(id) = lease {
-        match etcd.keep_alive(id).await {
-            Ok(true) => return (Some(id), true),
-            Ok(false) => eprintln!("plinth-helper: registration lease expired; registering again"),
-            // Not known to be gone: renewed next time.
-            Err(e) => {
-                eprintln!("plinth-helper: renewing the registration: {e}");
-                return (Some(id), false);
+impl<K: Coord> Registration<K> {
+    /// Renew the lease three times per lease life, forever. `renewed` gets the
+    /// start of each renewal that found the entry in place: a planner misses it
+    /// from then on at the earliest (`link::Fence`).
+    async fn keep(mut self, renewed: watch::Sender<Option<tokio::time::Instant>>) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(HELPER_LEASE_SECS.unsigned_abs() / 3)).await;
+            let began = tokio::time::Instant::now();
+            if self.renew().await {
+                renewed.send_replace(Some(began));
+                self.record().await;
             }
         }
     }
-    match entry.write(etcd).await {
-        Ok(id) => (Some(id), true),
-        Err(e) => {
-            eprintln!("plinth-helper: registering: {e}");
-            (None, false)
+
+    /// One renewal: whether the entry is in place. One that is lost, whatever
+    /// took it, is registered anew: nobody else does it, and without it a
+    /// planner restores the groups of an engine that works.
+    async fn renew(&mut self) -> bool {
+        if let Some(lease) = self.lease {
+            match self.lost(lease).await {
+                Ok(None) => return true,
+                Ok(Some(why)) => eprintln!("plinth-helper: ALARM: the registration of node {} in etcd was lost: {why}; registering again", self.cfg.node.0),
+                // Not known to be lost: renewed next time.
+                Err(e) => {
+                    eprintln!("plinth-helper: renewing the registration: {e}");
+                    return false;
+                }
+            }
         }
+        // An older etcd may have a record that the engine does not keep to.
+        let serves_ms = match *self.stage.borrow() {
+            Stage::Off => 0,
+            Stage::Told | Stage::Kept => self.cfg.planner.restore_after_ms,
+        };
+        self.lease = match register(&self.etcd, &self.keys, &self.cfg, serves_ms).await {
+            Ok(lease) => Some(lease),
+            Err(e) => {
+                eprintln!("plinth-helper: registering: {e}");
+                None
+            }
+        };
+        self.lease.is_some()
+    }
+
+    /// Renew `lease`, and why etcd has the helper's entry under it no more;
+    /// `None`: it has.
+    async fn lost(&self, lease: i64) -> Result<Option<&'static str>, coord::CoordError> {
+        if !self.etcd.keep_alive(lease).await? {
+            return Ok(Some("its lease ended (this helper stood still or was cut off from etcd for longer than that lives, or etcd was put back from an older copy)"));
+        }
+        if self.etcd.holds(&self.helper_key(), lease).await? {
+            return Ok(None);
+        }
+        let last = self.etcd.get(&self.lease_key()).await?;
+        Ok(Some(match last == Some(lease.to_string()) {
+            true => "somebody deleted its key",
+            false => "another one took its place (is a second helper of this node running?)",
+        }))
+    }
+
+    /// Record how long the engine serves without this helper, once it keeps to
+    /// that; anew with each registration, as etcd may be an older copy since.
+    async fn record(&mut self) {
+        if *self.stage.borrow() != Stage::Kept || self.recorded == self.lease {
+            return;
+        }
+        let registration = [(self.helper_key(), Some(self.cfg.admin_addr.clone())), (self.lease_key(), self.lease.map(|l| l.to_string()))];
+        let key = node_key(self.keys.fences_prefix(), self.cfg.node);
+        match fence::record(&self.etcd, &key, self.cfg.planner.restore_after_ms, &registration).await {
+            Ok(true) => self.recorded = self.lease,
+            // Lost since: the next renewal sees to it.
+            Ok(false) => {}
+            Err(e) => eprintln!("plinth-helper: recording how long the engine serves without a helper: {e}"),
+        }
+    }
+
+    fn helper_key(&self) -> String {
+        node_key(self.keys.helpers_prefix(), self.cfg.node)
+    }
+
+    fn lease_key(&self) -> String {
+        node_key(self.keys.leases_prefix(), self.cfg.node)
     }
 }
 
@@ -1108,7 +1153,7 @@ mod tests {
     async fn register_writes_three_addresses() {
         let cfg = test_config();
         let c = MemCoord::new();
-        register(&c, &EtcdKeys::default(), &cfg).await.unwrap();
+        register(&c, &EtcdKeys::default(), &cfg, 600_000).await.unwrap();
         let all = c.get_prefix("/plinth/").await.unwrap();
         assert_eq!(
             all,
@@ -1125,41 +1170,181 @@ mod tests {
         let left: Vec<String> = c.get_prefix("/plinth/").await.unwrap().into_iter().map(|(k, _)| k).collect();
         assert_eq!(left, ["clients", "leases", "peers"].map(|k| format!("/plinth/{k}/281474976710660")));
         c.set_down(true);
-        assert!(register(&c, &EtcdKeys::default(), &cfg).await.is_err());
+        assert!(register(&c, &EtcdKeys::default(), &cfg, 600_000).await.is_err());
     }
 
     /// The engine hears of a longer time only from a registered helper.
     #[tokio::test]
     async fn a_longer_time_without_a_helper_is_recorded_with_the_registration() {
         let (c, cfg) = (MemCoord::new(), test_config());
-        let key = "/plinth/fences/281474976710660";
-        c.put(key, "30000").await.unwrap();
-        register(&c, &EtcdKeys::default(), &cfg).await.unwrap();
-        assert_eq!(c.get(key).await.unwrap(), Some(cfg.planner.restore_after_ms.to_string()));
+        c.put(FENCE, "30000").await.unwrap();
+        register(&c, &EtcdKeys::default(), &cfg, 600_000).await.unwrap();
+        assert_eq!(c.get(FENCE).await.unwrap().as_deref(), Some("600000"));
+    }
+
+    const HELPER: &str = "/plinth/helpers/281474976710660";
+    const LEASE: &str = "/plinth/leases/281474976710660";
+    const FENCE: &str = "/plinth/fences/281474976710660";
+
+    /// The registration of `test_config`'s helper, written in `etcd`, and how
+    /// far its engine is with fencing itself.
+    async fn registered(etcd: &Arc<MemCoord>) -> (Registration<Arc<MemCoord>>, watch::Sender<Stage>) {
+        let (keys, cfg) = (EtcdKeys::default(), test_config());
+        let lease = register(etcd, &keys, &cfg, cfg.planner.restore_after_ms).await.unwrap();
+        let (engine, stage) = watch::channel(Stage::Told);
+        (Registration { etcd: etcd.clone(), keys, cfg, lease: Some(lease), stage, recorded: None }, engine)
     }
 
     #[tokio::test]
     async fn a_lost_registration_is_written_again() {
-        let c = MemCoord::new();
-        let entry = Registration { key: "/plinth/helpers/4".into(), addr: "a:1".into(), lease_key: "/plinth/leases/4".into() };
-        let (lease, ok) = renew(&c, &entry, None).await;
-        let lease = lease.expect("registered");
-        assert!(ok);
-        assert_eq!(renew(&c, &entry, Some(lease)).await, (Some(lease), true), "renewed");
+        let etcd = Arc::new(MemCoord::new());
+        let (mut r, _says) = registered(&etcd).await;
+        let first = r.lease.unwrap();
+        assert!(r.renew().await);
+        assert_eq!(r.lease, Some(first), "renewed");
         // Unreachable: the same lease is tried again later, not known alive
         // (no keep-alive to the engine counts on it).
-        c.set_down(true);
-        assert_eq!(renew(&c, &entry, Some(lease)).await, (Some(lease), false));
-        assert_eq!(renew(&c, &entry, None).await, (None, false));
-        c.set_down(false);
+        etcd.set_down(true);
+        assert!(!r.renew().await);
+        assert_eq!(r.lease, Some(first));
+        etcd.set_down(false);
         // Expired meanwhile: the entry is gone and is written again.
-        c.expire_leases();
-        assert_eq!(c.get(&entry.key).await.unwrap(), None);
-        let (again, ok) = renew(&c, &entry, Some(lease)).await;
-        let again = again.expect("registered again");
-        assert!(ok);
-        assert_ne!(again, lease);
-        assert_eq!(c.get(&entry.key).await.unwrap().as_deref(), Some("a:1"));
-        assert_eq!(c.get(&entry.lease_key).await.unwrap(), Some(again.to_string()), "it was away");
+        etcd.expire_leases();
+        assert_eq!(etcd.get(HELPER).await.unwrap(), None);
+        assert!(r.renew().await);
+        assert_ne!(r.lease, Some(first));
+        assert_eq!(etcd.get(HELPER).await.unwrap().as_deref(), Some("a:1"));
+        assert_eq!(etcd.get(LEASE).await.unwrap(), r.lease.map(|l| l.to_string()), "it was away");
+        r.lease = None;
+        etcd.set_down(true);
+        assert!(!r.renew().await && r.lease.is_none(), "registered next time");
+    }
+
+    /// Whatever took the entry from a helper that runs, its own lease goes on:
+    /// it writes the entry anew, as at its start, under a lease that tells a
+    /// planner that it is there. Until then no renewal counts.
+    #[tokio::test]
+    async fn a_running_helper_takes_back_an_entry_it_lost() {
+        async fn second_helper(etcd: &Arc<MemCoord>) {
+            let (second, _) = registered(etcd).await;
+            etcd.expire_lease(second.lease.unwrap());
+        }
+        for (deleted, cause) in [(false, "a second helper"), (true, "somebody deleted")] {
+            let etcd = Arc::new(MemCoord::new());
+            let (mut r, _says) = registered(&etcd).await;
+            let first = r.lease.unwrap();
+            match deleted {
+                true => etcd.delete(HELPER).await.unwrap(),
+                false => second_helper(&etcd).await,
+            }
+            assert_eq!(etcd.get(HELPER).await, Ok(None));
+            let left = etcd.get(LEASE).await.unwrap();
+            let why = r.lost(first).await.unwrap().expect("lost");
+            assert!(why.contains(cause), "{why}");
+            etcd.put("/plinth/peers/281474976710660", "another").await.unwrap();
+            assert!(r.renew().await);
+            assert_eq!(etcd.get(HELPER).await.unwrap().as_deref(), Some("a:1"));
+            assert_eq!(etcd.get(LEASE).await.unwrap(), r.lease.map(|l| l.to_string()));
+            assert_ne!(etcd.get(LEASE).await.unwrap(), left, "a planner that waits starts over");
+            assert_eq!(etcd.get("/plinth/peers/281474976710660").await.unwrap().as_deref(), Some("127.0.0.1:2"));
+            assert_eq!(r.lost(r.lease.unwrap()).await, Ok(None));
+        }
+    }
+
+    /// Two helpers that take the entry from each other for long: it is there
+    /// all the time or under a new lease, and each counts only the renewals
+    /// that found its own.
+    #[tokio::test(start_paused = true)]
+    async fn helpers_that_fight_for_an_entry_never_leave_it_away() {
+        let etcd = Arc::new(MemCoord::new());
+        let mut renewals = Vec::new();
+        for _ in 0..2 {
+            let (r, _) = registered(&etcd).await;
+            let (renewed, at) = watch::channel(None);
+            tokio::spawn(r.keep(renewed));
+            renewals.push(at);
+        }
+        let mut last = None;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert_eq!(etcd.get(HELPER).await.unwrap().as_deref(), Some("a:1"));
+            let lease = etcd.get(LEASE).await.unwrap();
+            assert_ne!(lease, last);
+            last = lease;
+        }
+        assert!(renewals.iter().all(|at| at.borrow().is_some()));
+    }
+
+    /// The time the engine keeps to is recorded once it says so, and again
+    /// after etcd was put back from a copy without it. Never beside another's
+    /// registration.
+    #[tokio::test]
+    async fn the_time_without_a_helper_is_recorded_with_each_registration() {
+        let etcd = Arc::new(MemCoord::new());
+        let (mut r, engine) = registered(&etcd).await;
+        let after = Some(r.cfg.planner.restore_after_ms.to_string());
+        r.record().await;
+        assert_eq!(etcd.get(FENCE).await, Ok(None), "the engine did not answer yet");
+        engine.send_replace(Stage::Kept);
+        etcd.set_down(true);
+        r.record().await;
+        etcd.set_down(false);
+        r.record().await;
+        assert_eq!(etcd.get(FENCE).await, Ok(after.clone()));
+        etcd.expire_leases();
+        etcd.delete(FENCE).await.unwrap();
+        r.record().await;
+        assert_eq!(etcd.get(FENCE).await, Ok(None), "recorded beside that lease already");
+        assert!(r.renew().await);
+        let (_second, _) = registered(&etcd).await;
+        r.record().await;
+        assert_eq!(etcd.get(FENCE).await, Ok(None), "another registered since");
+        assert!(r.renew().await);
+        r.record().await;
+        assert_eq!(etcd.get(FENCE).await, Ok(after));
+    }
+
+    /// An engine alone in its DC serves on however long its helper is silent. So
+    /// etcd has no record then, or a planner on the next engine would go by
+    /// it; nor after it was put back from a copy that has one.
+    #[tokio::test]
+    async fn an_engine_without_a_fence_leaves_no_record() {
+        let etcd = Arc::new(MemCoord::new());
+        let (mut r, engine) = registered(&etcd).await;
+        engine.send_replace(Stage::Off);
+        r.record().await;
+        assert_eq!(etcd.get(FENCE).await, Ok(None));
+        etcd.expire_leases();
+        etcd.put(FENCE, "600000").await.unwrap();
+        assert!(r.renew().await);
+        r.record().await;
+        assert_eq!(etcd.get(FENCE).await, Ok(None));
+    }
+
+    /// A helper is started again beside the one that runs, with the same
+    /// config or another admin address: it ends at once, and the files and the
+    /// registration of the first are as they were.
+    #[tokio::test]
+    async fn a_second_start_of_a_running_helper_ends_without_a_trace() {
+        let dir = std::env::temp_dir().join(format!("plinth-second-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.to_string_lossy().into_owned();
+        files::reset_tmp(&data).await.unwrap();
+        let part = files::tmp_path(&data, "part");
+        std::fs::write(&part, b"being written").unwrap();
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = test_config();
+        cfg.data_dir = data.clone();
+        cfg.dc_etcd = vec!["http://127.0.0.1:1".into()];
+        // Any variable that is set.
+        (cfg.home_s3.access_key_env, cfg.home_s3.secret_key_env) = ("PATH".into(), "PATH".into());
+        cfg.admin_addr = first.local_addr().unwrap().to_string();
+        let start = async |cfg: &HelperConfig| tokio::time::timeout(Duration::from_secs(5), run::<plinth_kvtest::Kv>(cfg.clone())).await.expect("it goes on to etcd").unwrap_err();
+        assert!(start(&cfg).await.contains("bind"));
+        let _lock = disk::lock(&data).unwrap();
+        cfg.admin_addr = "127.0.0.1:0".into();
+        assert!(start(&cfg).await.contains("another helper runs"));
+        assert!(part.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

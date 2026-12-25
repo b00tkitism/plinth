@@ -68,7 +68,8 @@ pub enum AdminReply {
     Done(Result<(), String>),
     /// Result of `Export`.
     Exported(Result<ObjectRef, String>),
-    /// Result of `Status`.
+    /// Result of `Status`: without `dead_blocks`, whose parts may be more in all
+    /// than fits in a frame.
     Status(Vec<GroupStatus>),
     /// Result of `RestoreBase`: the snapshot restored, by its index and the
     /// term of the log's entry there.
