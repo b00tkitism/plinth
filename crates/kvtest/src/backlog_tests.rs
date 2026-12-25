@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use plinth_core::cmd::{CoreCmd, DeliveryAck, HeldKey, MoveCmd, Requeue, Slice};
+use plinth_core::config::GroupTune;
 use plinth_core::engine::StreamEntry;
 use plinth_core::peer::MovedUnit;
 use plinth_core::{DcId, GroupId, KeyAt, LogIndex, LogTime, MoveUnit, StreamKey, StreamSeq, VShardId};
@@ -11,6 +12,8 @@ use plinth_state::streams::Mark;
 use plinth_state::{Effects, FileRead, OutboxNext};
 
 use super::*;
+
+mod order;
 
 const DC: DcId = DcId(1);
 /// The data centre that is away.
@@ -432,7 +435,10 @@ fn a_stray_vshards_entries_all_come_back_from_disk() {
 
 /// Entry `n` for `to` at DC `dc`, to the group that serves it.
 fn enqueue(h: &mut H, to: Key, dc: DcId, n: u64) {
-    let group = Some(group_of(to.vshard()));
+    enqueue_to(h, to, dc, Some(group_of(to.vshard())), n);
+}
+
+fn enqueue_to(h: &mut H, to: Key, dc: DcId, group: Option<GroupId>, n: u64) {
     h.s.sh.outbox.enqueue(key(1), KeyAt { key: to, dc }, group, KvItem::Refund { amount: n }, &mut Vec::new());
 }
 
@@ -459,6 +465,37 @@ fn a_key_that_moved_home_keeps_its_order_behind_a_queue() {
     let want: Vec<u64> = (0..=40_000).filter(|n| n % KEYS == 0).collect();
     assert_eq!(arrived, want);
     assert_eq!(h.s.outbox_total(), 0);
+}
+
+/// A vshard moved to another group while an entry of it is on its way to the
+/// old one. Those made since are on disk: they come back once that one
+/// arrived, and are not read over and over before.
+#[test]
+fn entries_behind_one_on_its_way_to_another_group_stay_on_disk() {
+    let to = key(1_000);
+    let near = (1_001..).map(key).find(|k| k.vshard() == to.vshard()).expect("a key");
+    let mut h = H::new();
+    h.one(KvCmd::Core(CoreCmd::SetGroupTune(GroupTune { outbox_ram_cap: 1, ..GroupTune::default() })));
+    enqueue_to(&mut h, to, FAR, Some(GroupId(99)), 0);
+    // The vshard's list begins with an entry that waits for nothing but its group.
+    enqueue_to(&mut h, near, FAR, None, 1);
+    for n in 2..20 {
+        enqueue(&mut h, to, FAR, n);
+    }
+    let all = |_, v: VShardId| Some(group_of(v));
+    let mut steps = 0;
+    loop {
+        h.slices();
+        let read = h.read_back(None, all).map(|(_, cmd)| cmd);
+        let Some(cmd) = h.s.requeue_due(all, &[], 16).or(read) else { break };
+        h.one(cmd);
+        steps += 1;
+        assert!(steps < 10, "over and over");
+    }
+    assert_eq!(h.held(), 18, "all but the first");
+    h.deliver(key(9), DC);
+    h.let_go(|_| ());
+    assert_eq!(h.sent()[&to], (2..20).collect::<Vec<_>>());
 }
 
 /// The same with the entry sent before delivered: later ones of the key are

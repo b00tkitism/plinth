@@ -7,18 +7,32 @@
 //! grows with the number of groups, not with vshards or keys.
 //!
 //! Source side: an entry gets its stream position when its command
-//! applies, unless it must wait; then it is *held* under a [`HeldKey`]:
+//! applies, unless it must wait; then it is *held* in the list of a
+//! [`HeldKey`]. These are the lists, in the order an entry goes through them:
 //! - `Src(unit)`: the unit was imported here and its old group has not yet
-//!   delivered what it sequenced for it (the leader asks it, `Drained`);
-//! - `Dst(dc, Key)`: an entry for that key bounced at its destination (the
-//!   key was not served there); later entries for the key wait behind it,
-//!   so the key gets them in order;
-//! - `Dst(dc, VShard)`: an entry for that vshard bounced (the vshard was
-//!   not served there), its entries are still pending on another group's
-//!   stream (the map changed), or its group is not known;
+//!   delivered what it sequenced for it (the leader asks it, `Drained`). The
+//!   list of its key comes before that of its vshard;
 //! - `Dc(dc)`: entries for any key of a DC, once many wait there for a group
-//!   that is not known (`apart_max`): the DC is away. They come behind those
-//!   under `Dst` keys, and leave as those find their groups.
+//!   that is not known (`apart_max`): the DC is away. They leave as those under
+//!   `Dst` keys find their groups;
+//! - `Dst(dc, VShard)`: the group of the vshard is not known, or an earlier
+//!   entry is still on its way to the group that had it before;
+//! - `Dst(dc, Key)`: an entry for that key bounced at its destination (the
+//!   key was not served there), and its vshard had no list.
+//!
+//! Entries for one key arrive in the order they were made (those of a unit in
+//! a `Src` list: in the order they leave it), as each list holds only later ones
+//! than the next, and a stream the oldest:
+//! - an entry goes on to a stream or to the back of a later list, never to an
+//!   earlier one. If one from a `Dst` list cannot go on a stream yet, it goes
+//!   back to its place in front of that list;
+//! - one that bounces goes to a `Dst` list, in front, behind those that bounced
+//!   before it. Nothing leaves the list until all that may bounce have
+//!   (`Held::wait`);
+//! - all of a key's entries held past the `Src` lists are for one DC, the one
+//!   its position names (`Streams::pending`), and in one `Dst` list at most: its
+//!   own if there is one, else its vshard's. If the key moved home they follow
+//!   all at once or not at all.
 //!
 //! The leader puts held entries back on streams with `Requeue`, in order.
 //!
@@ -447,6 +461,9 @@ thread_local! {
     /// Positions the prunes and snapshots of this thread walked, for tests of
     /// their cost.
     pub static POSITIONS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Most held entries one `Requeue` moves in this thread, for tests of what
+    /// happens between two parts.
+    pub static REQUEUE_PART: std::cell::Cell<usize> = const { std::cell::Cell::new(crate::outbox::REQUEUE_MAX) };
     /// Records of held entries put back on streams in this thread.
     pub static RECORDS_BACK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Outbox entries the snapshots of this thread wrote.
@@ -634,11 +651,12 @@ pub struct Held<I> {
     pub disk: HeldDisk,
     /// Entries held when made or requeued, in order.
     pub later: VecDeque<HeldEntry<I>>,
-    /// Per stream its bounced entries came back from: the stream's last
-    /// sequence when the bounce was recorded. Entries up to it for these
-    /// keys may still be on the way (the destination bounces them too):
-    /// the key is requeued only once each is consumed, so they come back
-    /// in front of `later` first.
+    /// The key is requeued only once each of these streams is consumed up to
+    /// that sequence. One its bounced entries came back from: up to its last
+    /// sequence when the bounce was recorded. Entries up to it for these keys
+    /// may still be on the way (the destination bounces them too), and come
+    /// back in front of `later` first. And the stream to another group that the
+    /// entry before the first one here went on.
     pub wait: Vec<(StreamKey, StreamSeq)>,
 }
 
@@ -673,6 +691,14 @@ impl<I> Held<I> {
     pub(crate) fn next_records(&self) -> impl Iterator<Item = &HeldSpill> {
         let next = if self.bounced.is_empty() && self.next.is_empty() { self.disk.records.len() } else { 0 };
         self.disk.records.iter().take(next)
+    }
+
+    /// Nothing leaves before `stream` is consumed up to `seq` (`wait`).
+    pub(crate) fn wait_for(&mut self, stream: StreamKey, seq: StreamSeq) {
+        match self.wait.iter_mut().find(|(k, _)| *k == stream) {
+            Some(w) => w.1 = w.1.max(seq),
+            None => self.wait.push((stream, seq)),
+        }
     }
 
     /// Number of entries, in RAM and on disk.
@@ -944,11 +970,13 @@ impl<I> Streams<I> {
         self.blocked_keys = self.inbound.values().map(|s| s.blocked.len()).sum();
     }
 
-    /// The group of `to`'s DC that has not consumed the key's latest entry
-    /// yet (`None`: free to go to any). `me` is this group.
-    pub(crate) fn pending_on(&self, me: Dst, to: KeyAt) -> Option<GroupId> {
+    /// The stream to `to`'s DC that has not consumed the key's latest entry
+    /// yet, and that entry's sequence (`None`: the next one is free to go to any
+    /// group). `me` is this group.
+    pub(crate) fn pending_on(&self, me: Dst, to: KeyAt) -> Option<(StreamKey, StreamSeq)> {
         let (dc, g, seq) = self.pending.get(to.key)?;
-        (*dc == to.dc && self.live(&stream_key(me, *dc, *g), *seq)).then_some(*g)
+        let stream = stream_key(me, *dc, *g);
+        (*dc == to.dc && self.live(&stream, *seq)).then_some((stream, *seq))
     }
 
     /// Where the key's latest entry is, if that is on its way to another DC
@@ -1440,7 +1468,7 @@ mod tests {
     fn pending_routes_until_consumed_then_is_dropped() {
         let mut s = sample();
         let at = |id, dc| KeyAt { key: Key::new(0, id), dc: DcId(dc) };
-        assert_eq!(s.pending_on(ME, at(6, 2)), Some(GroupId(2)));
+        assert_eq!(s.pending_on(ME, at(6, 2)).map(|(stream, _)| stream.dst_group), Some(GroupId(2)));
         assert_eq!(s.pending_on(ME, at(6, 1)), None, "another DC");
         assert_eq!(s.unfinished_elsewhere(ME, at(6, 1)), Some((DcId(2), Some(GroupId(2)))));
         assert_eq!(s.unfinished_elsewhere(ME, at(6, 2)), None);

@@ -1454,6 +1454,20 @@ moves at most 4,096 entries, so a data centre that comes back after hours
 stops no loop: what it leaves keeps its place, behind an entry that bounces
 again and before new ones, and the next one follows once it applied.
 
+Entries for one key arrive in the order they were made, whatever they waited
+for. What is on a stream is older than what is held for the key or its vshard,
+and that is older than what is in the queue of its DC (below). To keep it so, an
+entry that leaves a list goes on a stream or behind a later list; one that
+cannot go yet returns to its place in front, and one that bounced goes in front
+too. A key's entries are held for one DC at a time and in one list: its own,
+begun by a bounce while its vshard has none, else its vshard's. If the key moved
+home, the first entry that bounces takes the held ones along; if some of those
+may be on disk it stays with them instead, and bounces until they are back. One
+that bounces later follows the others, wherever the key lives by then. A list
+whose first entry has an older one of its key on the way to another group (the
+vshard moved) waits until that one is consumed. Entries of different source keys
+have no such order while some of them wait for the old group of their unit.
+
 The table of other DCs' groups is in process memory, so while a DC is away no
 group is known for an entry to it. The first 1,024 (a sixteenth of the RAM cap
 below) wait under their vshards, so that the leader asks for the owners of

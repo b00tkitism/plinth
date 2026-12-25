@@ -962,9 +962,9 @@ impl<E: ShellEngine> State<E> {
     }
 
     /// The `Requeue` the leader proposes now, if any: every `Dst` key whose
-    /// vshard `group_of(dc, vshard)` finds in the leader's map, unless that
-    /// vshard's entries are still pending on another group's stream (they
-    /// would only be held again), and every `Src` key whose unit is in
+    /// vshard `group_of(dc, vshard)` finds in the leader's map, unless earlier
+    /// entries are still on their way to another group (`Held::wait`), and
+    /// every `Src` key whose unit is in
     /// `drained` (its old group said so) and served here. An inactive
     /// import keeps its key: nothing is held under it yet, and a live
     /// move's delta import checks it (the source is drained once it
@@ -977,7 +977,7 @@ impl<E: ShellEngine> State<E> {
         drained: &[MoveUnit],
         max: usize,
     ) -> Option<E::Cmd> {
-        let mut room = outbox::REQUEUE_MAX;
+        let mut room = outbox::requeue_max();
         let mut keys = Vec::new();
         let mut lost = BTreeSet::new();
         for (key, h, group) in self.held_ready(&group_of, drained) {
@@ -985,10 +985,6 @@ impl<E: ShellEngine> State<E> {
                 break;
             }
             if h.next_records().next().is_some() && (h.begun || h.from.is_none()) {
-                continue;
-            }
-            let elsewhere = |e: &streams::HeldEntry<_>| group.is_some() && self.sh.outbox.streams.pending_on(self.sh.me(), e.to).is_some_and(|p| Some(p) != group);
-            if h.front().take(room).any(elsewhere) {
                 continue;
             }
             if group.is_none() {
@@ -1016,7 +1012,7 @@ impl<E: ShellEngine> State<E> {
         for (key, group, r) in in_turn.flat_map(|(key, h, group)| h.next_records().map(|r| (*key, *group, r))) {
             entries += r.entries as usize;
             bytes += r.at.len as usize;
-            let full = entries > outbox::REQUEUE_MAX || bytes > HELD_READ_BYTES || read.records.len() == HELD_READS_MAX;
+            let full = entries > outbox::requeue_max() || bytes > HELD_READ_BYTES || read.records.len() == HELD_READS_MAX;
             if full && !read.records.is_empty() {
                 break;
             }
@@ -1054,7 +1050,7 @@ impl<E: ShellEngine> State<E> {
         // Entries of no known group, by DC. The queues are the last keys.
         let mut lost: BTreeMap<DcId, u64> = BTreeMap::new();
         streams.held.iter().filter_map(move |(k, h)| {
-            // Entries a bounce waits for are still on the way (`Held::wait`).
+            // Entries these wait for are still on the way (`Held::wait`).
             if streams.waits(h) {
                 return None;
             }

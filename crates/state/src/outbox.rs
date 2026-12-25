@@ -23,6 +23,15 @@ use crate::warm::WarmRef;
 /// Most held entries one `Requeue` moves: a few milliseconds of its apply.
 pub(crate) const REQUEUE_MAX: usize = 4_096;
 
+/// `REQUEUE_MAX`, or what a test set for this thread.
+#[inline]
+pub(crate) fn requeue_max() -> usize {
+    #[cfg(any(test, feature = "testkit"))]
+    return crate::streams::REQUEUE_PART.get();
+    #[cfg(not(any(test, feature = "testkit")))]
+    REQUEUE_MAX
+}
+
 /// The source epoch of a leader of `term` in a group at epoch `now`.
 pub(crate) fn epoch_in_term(now: SourceEpoch, term: u64) -> SourceEpoch {
     now >> 64 << 64 | SourceEpoch::from(term)
@@ -99,46 +108,61 @@ impl<I: Item> Outbox<I> {
                 if !matches!(key, HeldKey::Src(_)) {
                     self.streams.note_held(self.me, e.to, e.group);
                 }
+                let starts = matches!(key, HeldKey::Dst(..)) && !self.streams.held.contains_key(&key);
+                let behind = if starts { self.behind(&e) } else { None };
                 self.hold(key, e, false);
+                if let (Some(h), Some((stream, seq))) = (self.streams.held.get_mut(&key), behind) {
+                    h.wait_for(stream, seq);
+                }
             }
             None => self.sequence(e, new),
         }
     }
 
-    /// The held key `e` must wait under, if any. In this order:
-    /// a held key of its source unit, the queue of its DC, a held key of its
-    /// destination key, of its destination vshard; then its group not known, or
-    /// an entry of its key still pending on another group's stream. Once one
-    /// entry of a key waits, every later one does, so order per key is kept.
-    ///
-    /// One that waited for its destination (`from`) is ahead of the first two.
-    /// One that waited for its source vshard is ahead of those that wait for
-    /// the key itself: they were made after the key moved here on its own.
+    /// The held key `e` must wait under, if any: the first list there is on its
+    /// way (`streams`, "Source side"), or a new one of its DC if many wait for
+    /// groups not known, or of its destination if its own is not known or it is
+    /// `behind` an entry on its way to another.
+    /// `from`: the list `e` was taken out of; it goes to a later one or, taken
+    /// from that of its destination, to the same one again.
     fn hold_key(&self, e: &HeldEntry<I>, from: Option<HeldKey>) -> Option<HeldKey> {
         let held = &self.streams.held;
-        let by_vshard = HeldKey::Dst(e.to.dc, MoveUnit::VShard(e.to.key.vshard()));
-        if !held.is_empty() {
+        if !held.is_empty() && matches!(from, None | Some(HeldKey::Src(_))) {
             let mut by_src = e.src.into_iter().flat_map(|s| [HeldKey::Src(MoveUnit::Key(s)), HeldKey::Src(MoveUnit::VShard(s.vshard()))]);
-            let behind_src = matches!(from, None | Some(HeldKey::Src(MoveUnit::Key(_))));
+            let behind_src = !matches!(from, Some(HeldKey::Src(MoveUnit::VShard(_))));
             if let Some(k) = by_src.find(|k| behind_src && held.contains_key(k)) {
                 return Some(k);
             }
             let by_dc = HeldKey::Dc(e.to.dc);
             let many_wait = || e.group.is_none() && self.tally.held((e.to.dc, UNKNOWN_GROUP)) >= self.tally.apart_max();
-            if matches!(from, None | Some(HeldKey::Src(_))) && (held.contains_key(&by_dc) || many_wait()) {
+            if held.contains_key(&by_dc) || many_wait() {
                 return Some(by_dc);
             }
-            let by_key = HeldKey::Dst(e.to.dc, MoveUnit::Key(e.to.key));
-            if let Some(k) = [by_key, by_vshard].into_iter().find(|k| held.contains_key(k)) {
-                return Some(k);
-            }
         }
-        let Some(group) = e.group else {
-            return Some(by_vshard);
+        let list = match from {
+            Some(list @ HeldKey::Dst(dc, _)) if dc == e.to.dc => list,
+            _ => self.dst_list(e.to),
         };
-        match self.streams.pending_on(self.me, e.to) {
-            Some(other) if other != group => Some(by_vshard),
-            _ => None,
+        (held.contains_key(&list) || e.group.is_none() || self.behind(e).is_some()).then_some(list)
+    }
+
+    /// The latest entry of `e`'s key, if that is still on its way to another
+    /// group than `e` goes to: its stream and sequence.
+    fn behind(&self, e: &HeldEntry<I>) -> Option<(StreamKey, StreamSeq)> {
+        let group = e.group?;
+        self.streams.pending_on(self.me, e.to).filter(|(stream, _)| stream.dst_group != group)
+    }
+
+    /// The list of destination `to`: its key's if there is one, else its
+    /// vshard's. A key's own begins only while none of its entries are in the
+    /// vshard's (`hold_bounced`, `rehome`), and takes all of them until it is
+    /// empty.
+    fn dst_list(&self, to: KeyAt) -> HeldKey {
+        let by_key = HeldKey::Dst(to.dc, MoveUnit::Key(to.key));
+        if self.streams.held.contains_key(&by_key) {
+            by_key
+        } else {
+            HeldKey::Dst(to.dc, MoveUnit::VShard(to.key.vshard()))
         }
     }
 
@@ -166,36 +190,34 @@ impl<I: Item> Outbox<I> {
         }
     }
 
-    /// Hold an entry the destination bounced on `stream`: with its key's
-    /// held entries, else its vshard's, else under its key. `last` is the
-    /// stream's last sequence now: entries up to it
-    /// for this key may still be on the way and bounce too, so the key
-    /// waits for them (`Held::wait`). For a key that moved home to another
-    /// DC, its entries held for the old home go first (`rehome`). If some may
-    /// be on disk, this one stays held for the old home too, in front of
-    /// them, and bounces there again until they are all back.
+    /// Hold an entry the destination bounced on `stream`, in the list of its
+    /// destination, or a new one of its key. `last` is the stream's last
+    /// sequence now: entries up to it for this key may still be on the way and
+    /// bounce too, so the key waits for them (`Held::wait`).
+    ///
+    /// The held entries of a key are all for one DC, which its position names.
+    /// The first entry that bounces after the key moved home (`e.to`) takes
+    /// those held for the old one along (`rehome`), unless some may be on disk:
+    /// then it stays for the old home too, in front of them, and bounces there
+    /// again until they are all back. If earlier ones went to another DC than
+    /// the stream's already, this one follows them, wherever the key lives now.
     fn hold_bounced(&mut self, mut e: HeldEntry<I>, stream: StreamKey, last: StreamSeq) {
-        if e.to.dc != stream.dst_dc {
-            if self.streams.held_apart(KeyAt { key: e.to.key, dc: stream.dst_dc }) {
-                self.rehome(e.to.key, stream.dst_dc, e.to.dc);
-            } else {
-                e.to.dc = stream.dst_dc;
-            }
+        let (key, home, sent) = (e.to.key, e.to.dc, stream.dst_dc);
+        e.to.dc = self.streams.pending.get(key).map_or(sent, |(dc, ..)| *dc);
+        if home != sent && e.to.dc == sent && self.streams.held_apart(e.to) {
+            self.rehome(key, sent, home);
+            e.to.dc = home;
         }
-        let by_key = HeldKey::Dst(e.to.dc, MoveUnit::Key(e.to.key));
-        let by_vshard = HeldKey::Dst(e.to.dc, MoveUnit::VShard(e.to.key.vshard()));
-        let key = if !self.streams.held.contains_key(&by_key) && self.streams.held.contains_key(&by_vshard) { by_vshard } else { by_key };
+        let list = Some(self.dst_list(e.to)).filter(|k| self.streams.held.contains_key(k));
+        let list = list.unwrap_or(HeldKey::Dst(e.to.dc, MoveUnit::Key(key)));
         // The key's place now, for its next entry (`unfinished_elsewhere`):
         // held for this DC, no more on `stream` (what still is, `wait`
         // covers). It was on a stream until its first entry bounced.
-        e.unblocks = self.streams.pending.get(e.to.key).is_none_or(|(.., seq)| seq.0 > 0);
-        self.streams.pending.insert(e.to.key, (e.to.dc, stream.dst_group, StreamSeq(0)));
-        self.hold(key, e, true);
-        if let Some(h) = self.streams.held.get_mut(&key) {
-            match h.wait.iter_mut().find(|(k, _)| *k == stream) {
-                Some(w) => w.1 = w.1.max(last),
-                None => h.wait.push((stream, last)),
-            }
+        e.unblocks = self.streams.pending.get(key).is_none_or(|(.., seq)| seq.0 > 0);
+        self.streams.pending.insert(key, (e.to.dc, stream.dst_group, StreamSeq(0)));
+        self.hold(list, e, true);
+        if let Some(h) = self.streams.held.get_mut(&list) {
+            h.wait_for(stream, last);
         }
     }
 
@@ -237,10 +259,7 @@ impl<I: Item> Outbox<I> {
             to.extend(from.into_iter().map(|e| moved(&mut self.tally, e)));
         }
         for (stream, last) in old.wait {
-            match h.wait.iter_mut().find(|(k, _)| *k == stream) {
-                Some(w) => w.1 = w.1.max(last),
-                None => h.wait.push((stream, last)),
-            }
+            h.wait_for(stream, last);
         }
     }
 
@@ -413,7 +432,7 @@ impl<I: Item> Outbox<I> {
         new: &mut Vec<(StreamKey, StreamSeq)>,
     ) {
         let mut records = records.into_iter().peekable();
-        let mut room = REQUEUE_MAX;
+        let mut room = requeue_max();
         for (key, group) in keys {
             if room == 0 {
                 return;
@@ -448,7 +467,7 @@ impl<I: Item> Outbox<I> {
                 let again = self.streams.held.remove(key).unwrap_or_default();
                 self.tally.sub_spillable(again.later.len());
                 h.put_back(again.later);
-                self.streams.held.insert(*key, Held { begun: true, wait: Vec::new(), ..h });
+                self.streams.held.insert(*key, Held { begun: true, wait: again.wait, ..h });
             }
         }
     }
@@ -926,6 +945,71 @@ mod tests {
         let entries = &o.streams.out[&stream].entries;
         assert!(entries.iter().map(|e| e.entry.item.0).eq(0..=SENT), "in the order they were made");
         assert!(entries.iter().enumerate().all(|(i, e)| e.entry.unblocks == (i == 0)), "the first one alone opens the key");
+    }
+
+    /// A key's vshard moved to another group of its DC. One part of the key's
+    /// bounced entries is let go while another key's entry waits there for the
+    /// old group: that part does not wait with it, behind its own rest.
+    #[test]
+    fn a_part_does_not_go_behind_its_own_rest_as_its_vshard_waits() {
+        const SENT: u32 = 6_000;
+        let mut o = Outbox::<Note>::new((DcId(1), GroupId(1)));
+        let (key, src) = (Key::new(0, 7), Key::new(0, 1));
+        let near = (8..).map(|id| Key::new(0, id)).find(|k| k.vshard() == key.vshard()).unwrap();
+        let to = |key| KeyAt { key, dc: DcId(2) };
+        let mut new = Vec::new();
+        for n in 0..SENT {
+            o.enqueue(src, to(key), Some(GroupId(9)), Note(n), &mut new);
+        }
+        let old = new[0].0;
+        let bounce_all = |o: &mut Outbox<Note>| {
+            let entries: Vec<_> = o.streams.out[&old].entries.iter().map(|e| e.entry.clone()).collect();
+            o.ack(old, 0, o.streams.out[&old].last, &entries, |_| None).unwrap();
+        };
+        bounce_all(&mut o);
+        o.enqueue(src, to(near), Some(GroupId(9)), Note(SENT), &mut new);
+        o.enqueue(src, to(near), Some(GroupId(8)), Note(SENT + 1), &mut new);
+        let by_vshard = HeldKey::Dst(DcId(2), MoveUnit::VShard(key.vshard()));
+        let due = [by_vshard, HeldKey::Dst(DcId(2), MoveUnit::Key(key))].map(|k| (k, Some(GroupId(8))));
+        new.clear();
+        o.requeue(&due, Vec::new(), &[], &mut new);
+        assert!(o.streams.held.contains_key(&by_vshard), "it waits for the old group");
+        bounce_all(&mut o);
+        while !o.streams.held.is_empty() {
+            o.requeue(&due, Vec::new(), &[], &mut new);
+        }
+        let (of_near, of_key): (Vec<_>, Vec<_>) = order(&o, &new).into_iter().map(|(_, n)| n).partition(|n| *n >= SENT);
+        assert!(of_key.into_iter().eq(0..SENT), "in the order they were made");
+        assert_eq!(of_near, [SENT, SENT + 1]);
+    }
+
+    /// The first of a key's entries bounces as the key moved home. Before the
+    /// second does, a queue for the old home begins, the key is back there, or
+    /// it moved on: the second follows the first, whatever its answer says.
+    #[test]
+    fn a_later_bounce_follows_the_first_wherever_the_key_is_by_then() {
+        for (queue, home) in [(true, Some(2)), (false, None), (false, Some(3)), (true, Some(3)), (true, None)] {
+            let mut o = Outbox::<Note>::new((DcId(1), GroupId(1)));
+            let (key, src) = (Key::new(0, 7), Key::new(0, 1));
+            let mut new = Vec::new();
+            for n in [1, 2] {
+                o.enqueue(src, KeyAt { key, dc: DcId(1) }, Some(GroupId(2)), Note(n), &mut new);
+            }
+            let old = new[0].0;
+            let sent: Vec<_> = o.streams.out[&old].entries.iter().map(|e| e.entry.clone()).collect();
+            o.ack(old, 0, StreamSeq(1), &sent[..1], |_| Some(DcId(2))).unwrap();
+            if queue {
+                for n in 0..=o.tally.apart_max() {
+                    o.enqueue(src, KeyAt { key: Key::new(0, 100 + n), dc: DcId(1) }, None, Note(0), &mut new);
+                }
+                assert!(o.streams.held.contains_key(&HeldKey::Dc(DcId(1))));
+            }
+            o.ack(old, 0, StreamSeq(2), &sent[1..], |_| home.map(DcId)).unwrap();
+            new.clear();
+            let due = [1, 2, 3].map(|dc| (HeldKey::Dst(DcId(dc), MoveUnit::Key(key)), Some(GroupId(u64::from(dc)))));
+            o.requeue(&due, Vec::new(), &[], &mut new);
+            assert_eq!(order(&o, &new), [(2, 1), (2, 2)], "queue {queue}, home {home:?}");
+        }
     }
 
     /// The old group's log ends with entries that may never have been
