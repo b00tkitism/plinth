@@ -1743,6 +1743,13 @@ impl<E: NodeEngine> Group<E> {
         self.leaving = true;
     }
 
+    /// The time of the newest batch in a group that is led here, in ms.
+    /// `None` while its state loads, or with no batch.
+    pub fn newest_time(&self) -> Option<u64> {
+        let leader = self.leader.as_ref().filter(|l| !l.loading())?;
+        Some(leader.applied_time().0).filter(|ms| *ms > 0)
+    }
+
     /// Whether this member is the only voter of a rescued group.
     pub fn needs_nobody(&self, voters: Voters) -> bool {
         voters != Voters::ONE && self.raft_log().is_some_and(RaftLog::is_alone)

@@ -1606,10 +1606,15 @@ impl<E: NodeEngine> Node<E> {
 
     /// Set the time again, for the rest of this turn too (`clock`).
     fn correct_clock(&mut self, sink: &mut Sink<E>) {
-        match self.clock.correct(sink.now, |node| self.peers.other_server(node)) {
+        // Groups of three voters hear another clock before they have a leader.
+        let newest = || (self.cfg.voters == Voters::ONE).then(|| self.groups.values().filter_map(Group::newest_time).max()).flatten();
+        match self.clock.correct(sink.now, |node| self.peers.other_server(node), newest) {
             ServerClock::Fine => {}
             ServerClock::Wrong(ahead_ms) => warn!(self.log, "ALARM: this server's clock is wrong, the other servers' is used"; "ahead_ms" => ahead_ms),
-            ServerClock::RightAgain => info!(self.log, "this server's clock is right again, and used"),
+            ServerClock::Unclear { apart_ms, ahead_ms } => {
+                warn!(self.log, "ALARM: the servers' clocks differ, and too few agree to tell which is wrong"; "apart_ms" => apart_ms, "this_ahead_of_the_time_used_ms" => ahead_ms);
+            }
+            ServerClock::RightAgain => info!(self.log, "this server's clock is used, and no other one contradicts it any more"),
         }
         sink.wall_ms = self.clock.time(sink.now, self.clock.server_ms());
     }

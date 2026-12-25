@@ -196,9 +196,14 @@ those of its own server.
 - No majority, as with two servers left that differ, or one that hears no
   other: the engine's time goes on as it was. One that never had a majority
   yet, as after its start, takes the lower of two: a time that is behind waits
-  at the group's newest batch until a third server is heard.
+  at the group's newest batch until a third server is heard. Nobody can say
+  which of two clocks is right, so the `ALARM` of both servers says only that
+  they differ.
 - An engine that never heard another server, as with one-voter groups, follows
-  its own clock. A group rescued from its last copy has one voter too, for a
+  its own clock. Its groups have that time, so after 10 s alone it goes on by
+  it, whatever a second server says. One that hears a second server earlier,
+  as after a restart, takes the clock that is nearer to the newest time in its
+  groups (`Clock::settle`). A group rescued from its last copy has one voter too, for a
   while: it has no leader until its engine heard another server, or for 10 s
   (`Clock::checked`).
 
