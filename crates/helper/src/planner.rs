@@ -33,7 +33,7 @@ use crate::homemove::{left_keys, LET_GO, SERVED_AGAIN};
 use crate::mover::{record_of, Mover, Outcome};
 use crate::proto::FreeId;
 use crate::restore::{self, Detector, Lost};
-use plinth_directory::keys::{group_value, left_value, node_key, parse_group_value, parse_rescue_value, parse_restore_value, rescue_value, unit_name, EtcdKeys, GroupMembers, MoveIntent, Rescue};
+use plinth_directory::keys::{group_value, left_value, node_key, parse_group_value, parse_rescue_value, rescue_value, restore_value, unit_name, EtcdKeys, GroupMembers, MoveIntent, Rescue};
 use plinth_directory::ClusterView;
 use plinth_core::config::Voters;
 use plinth_core::control::{Admin, GroupStatus, Members, Role};
@@ -181,10 +181,14 @@ pub enum Decision {
 /// A line about what waits for an operator is logged at most this often, each
 /// on its own.
 const ALARM_EVERY_MS: u64 = 60_000;
+/// Wrong records of etcd named one by one each time.
+const WRONG_LISTED: usize = 10;
 
 /// What may wait for an operator, for as long as he takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Waits {
+    /// Records in etcd that a person wrote and nobody can act on.
+    Records,
     /// The planner, for the records an older etcd lacks.
     Etcd,
     /// Copies of groups of several voters.
@@ -889,12 +893,51 @@ async fn unknown_groups<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &Cluste
     running.retain(|g, _| g.is_in(mover.dc) && !view.groups.get(g).is_some_and(started));
     let mut unknown = BTreeMap::new();
     for (g, node) in running {
-        let record = mover.map.get(&mover.keys.group_key(g)).await.map_err(|e| e.to_string())?;
-        if !record.as_deref().and_then(parse_group_value).as_ref().is_some_and(started) {
+        let key = mover.keys.group_key(g);
+        let record = mover.map.get(&key).await.map_err(|e| e.to_string())?;
+        if !record.and_then(|text| mover.keys.parse_group(&key, &text)).is_some_and(|(_, m)| started(&m)) {
             unknown.insert(g, node);
         }
     }
     Ok(unknown)
+}
+
+/// The records in etcd that nobody can act on, with what is wrong: those that
+/// cannot be read, those by which nobody serves a group's vshards, and
+/// engines to empty that this DC never had. A person wrote them: the shell may
+/// have cut a value without quotes at a `;`.
+fn wrong_records(view: &ClusterView, keys: &EtcdKeys) -> Vec<String> {
+    let unreadable = view.unreadable.iter().map(|(key, value)| {
+        let form = keys.expected(key, value).unwrap_or_default();
+        format!("{key} cannot be read, and is passed over: it is {value:?}, and should be {form}")
+    });
+    let owners: BTreeMap<GroupId, VShardId> = view.map.iter().rev().map(|(v, (g, _))| (*g, *v)).collect();
+    let unserved = owners.into_iter().filter(|(g, _)| view.voters(*g).is_empty() && !restore_goes_on(view, *g)).map(|(g, v)| {
+        let (group, restore) = (keys.group_key(g), keys.restore_key(g));
+        let group = shown(view, group, view.groups.get(&g).map(group_value));
+        let restore = shown(view, restore, view.restores.get(&g).map(restore_value));
+        format!("nobody serves the vshards of group {} (vshard {} is one), and no restore of it goes on: {group}, {restore}", g.0, v.0)
+    });
+    let never_here = view.drains.keys().filter(|n| !view.peers.contains_key(n)).map(|n| {
+        format!("{} is to empty an engine that this DC never had", node_key(keys.drains_prefix(), *n))
+    });
+    unreadable.chain(unserved).chain(never_here).collect()
+}
+
+/// `key` with its value, as `view` has it.
+fn shown(view: &ClusterView, key: String, value: Option<String>) -> String {
+    match (view.unreadable.get(&key), value) {
+        (Some(_), _) => format!("{key} cannot be read"),
+        (None, Some(value)) => format!("{key} is {value:?}"),
+        (None, None) => format!("{key} is not there"),
+    }
+}
+
+/// Whether a restore that is not done gives away the vshards of `g`: that of
+/// `g`, or of a group before it that was restored as `g`.
+fn restore_goes_on(view: &ClusterView, g: GroupId) -> bool {
+    let mut undone = view.restores.iter().filter(|(from, r)| !r.done && restore::fenced(view, **from, r));
+    undone.any(|(from, _)| *from <= g && view.restored_as(*from) == view.restored_as(g))
 }
 
 /// What these `unknown` groups say, if there are any.
@@ -1134,9 +1177,11 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         }
         let statuses = statuses_of(&self.mover.cluster).await;
         let view = self.view.borrow().clone();
+        self.name_wrong_records(&view, now_ms, &mut log);
         if !self.etcd_is_current(&view, &statuses).await? {
             let why = older_etcd(&self.unknown).filter(|_| self.may_alarm(Waits::Etcd, now_ms));
-            return Ok(why.map(|w| format!("ALARM: {w}; the planner does nothing until then")).into_iter().collect());
+            log.extend(why.map(|w| format!("ALARM: {w}; the planner does nothing until then")));
+            return Ok(log);
         }
         self.finish_moves(&mut log).await?;
         let view = self.view.borrow().clone();
@@ -1265,6 +1310,19 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             }
         }
         (plan.steps, copies)
+    }
+
+    /// Say what is wrong in etcd: only an operator can put it right.
+    fn name_wrong_records(&mut self, view: &ClusterView, now_ms: u64, log: &mut Vec<String>) {
+        let wrong = wrong_records(view, &self.mover.keys);
+        if wrong.is_empty() || !self.may_alarm(Waits::Records, now_ms) {
+            return;
+        }
+        let more = wrong.len().saturating_sub(WRONG_LISTED);
+        log.extend(wrong.into_iter().take(WRONG_LISTED).map(|w| format!("ALARM: {w}")));
+        if more > 0 {
+            log.push(format!("ALARM: {more} more records in etcd are wrong"));
+        }
     }
 
     /// Whether an alarm about `what`, which lasts, is to be logged now, and not
@@ -1492,7 +1550,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         let (map, keys) = (&self.mover.map, &self.mover.keys);
         let mut asked: BTreeMap<GroupId, String> = BTreeMap::new();
         for (key, value) in map.get_prefix(keys.rescues_prefix()).await.map_err(|e| e.to_string())? {
-            if let (Some(g), Some(r)) = (keys.parse_rescue_key(&key), parse_rescue_value(&value)) {
+            if let Some((g, r)) = keys.parse_rescue(&key, &value) {
                 asked.insert(g, value);
                 due.entry(g).or_insert_with(|| Lost::asked(view, g, r.node));
             }
@@ -1500,7 +1558,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         for (key, value) in map.get_prefix(keys.restores_prefix()).await.map_err(|e| e.to_string())? {
             // A stopped restore past its fence is finished; one before it
             // waits until its group is due again.
-            if let (Some(g), Some(rec)) = (keys.parse_restore_key(&key), parse_restore_value(&value)) {
+            if let Some((g, rec)) = keys.parse_restore(&key, &value) {
                 if !rec.done && restore::fenced(view, g, &rec) {
                     due.insert(g, Lost { on: (!one).then_some(rec.node), gone: rec.gone });
                     found.remove(&g);
@@ -1549,9 +1607,9 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
                 }
             }
             let key = self.mover.keys.restore_key(g);
-            let rec = self.mover.map.get(&key).await.map_err(|e| e.to_string())?.and_then(|t| parse_restore_value(&t));
+            let rec = self.mover.map.get(&key).await.map_err(|e| e.to_string())?.and_then(|t| self.mover.keys.parse_restore(&key, &t));
             // One that was lost in turn holds no engine's place any more.
-            if let Some(rec) = rec.filter(|r| view.restored_as(r.to) == r.to) {
+            if let Some((_, rec)) = rec.filter(|(_, r)| view.restored_as(r.to) == r.to) {
                 claimed.insert(rec.to, GroupMembers { voters: vec![rec.node], learners: vec![], restored: None });
             }
         }
@@ -3506,6 +3564,128 @@ pub(crate) mod tests {
         assert!(!parse_group_value(&text).unwrap().voters.contains(&e(1)), "{text}");
         set_drained(&d.mover.map, &d.mover.keys, e(1), false, Voters::THREE).await.unwrap();
         assert_eq!(d.mover.map.get(&key).await.unwrap(), None);
+    }
+
+    /// The lines about records in etcd that are wrong, of a round after `typed`
+    /// was put there. Group 5 owns vshard 3.
+    async fn told_of(d: &mut Driver<FakeCluster, MemCoord>, tx: &tokio::sync::watch::Sender<Arc<ClusterView>>, typed: &[(String, String)], now: u64) -> Vec<String> {
+        let keys = d.mover.keys.clone();
+        let owned = (keys.map_key(VShardId(3)), map_value(dc1(5), MapEpoch(1)));
+        for (key, value) in [owned].iter().chain(typed) {
+            d.mover.map.put(key, value).await.unwrap();
+            tx.send_modify(|v| _ = Arc::make_mut(v).apply(&keys, key, Some(value)));
+        }
+        d.round(now).await.unwrap().into_iter().filter(|l| l.starts_with("ALARM") && l.contains(keys.root())).collect()
+    }
+
+    /// Group 5 was restored as group 7, and an operator writes that into an
+    /// older etcd. Whatever he gets wrong, or his shell takes for itself, is
+    /// named with its key, in either kind of DC.
+    #[tokio::test]
+    async fn restore_records_typed_wrong_are_named() {
+        let whole = format!("to={};node={};gone={};at=0;end=9,0", dc1(7).0, e(4).0, e(1).0);
+        let to = |n: u64| format!("voters=;learners=;restored={}", dc1(n).0);
+        let cut = format!("to={}", dc1(7).0);
+        let cases: [(String, Option<String>, &[&str]); 8] = [
+            (to(7), Some(whole.clone()), &[]),
+            (to(7), Some(cut.clone()), &["restores", "cannot be read", &cut]),
+            (to(7), None, &["restores", "is not there"]),
+            (to(7), Some(format!("{whole};done=1")), &["restores", "done=1"]),
+            (to(8), Some(whole.clone()), &["restores", "groups", "restored="]),
+            ("voters=".into(), Some(whole.clone()), &["groups", "\"voters=;learners=\""]),
+            (to(5), Some(whole.clone()), &["groups", "cannot be read"]),
+            ("".into(), None, &["groups", "is \"voters=;learners=\""]),
+        ];
+        for voters in [Voters::ONE, Voters::THREE] {
+            for (group, restore, says) in &cases {
+                let (mut d, tx) = dc_of_four(PlannerConfig { voters, ..cfg() }).await;
+                let keys = d.mover.keys.clone();
+                let mut typed = vec![(keys.group_key(dc1(7)), format!("voters={};learners=", e(4).0)), (keys.group_key(dc1(5)), group.clone())];
+                typed.extend(restore.iter().map(|r| (keys.restore_key(dc1(5)), r.clone())));
+                let lines = told_of(&mut d, &tx, &typed, 100_000).await;
+                assert_eq!(lines.is_empty(), says.is_empty(), "{group}, {restore:?}: {lines:?}");
+                for part in *says {
+                    assert!(lines.iter().any(|l| l.contains(part)), "{group}, {restore:?}: no {part} in {lines:?}");
+                }
+            }
+        }
+    }
+
+    /// While a restore gives a group's vshards to another nothing is wrong, also
+    /// if that one was lost and restored in turn; once it is done, they stay
+    /// where nobody serves them.
+    #[test]
+    fn vshards_of_a_lost_group_are_no_wrong_record_while_its_restore_goes_on() {
+        let keys = EtcdKeys::default();
+        let mut v = view_of_four();
+        let lost = |to: u64| GroupMembers { restored: Some(dc1(to)), ..GroupMembers::default() };
+        v.groups.extend([(dc1(5), lost(7)), (dc1(7), lost(8)), (dc1(8), GroupMembers { voters: vec![e(4)], ..GroupMembers::default() })]);
+        v.map = [(1, 1), (2, 8), (3, 5), (4, 7), (5, 7)].map(|(vs, g)| (VShardId(vs), (dc1(g), MapEpoch(1)))).into();
+        let restore = |to: u64, done: bool| RestoreRecord { to: dc1(to), node: e(4), gone: vec![e(1)], at_ms: 0, end: None, done, replaces: None };
+        for (first, second, unserved) in [(false, false, vec![]), (false, true, vec![]), (true, false, vec![5]), (true, true, vec![5, 7])] {
+            v.restores = [(dc1(5), restore(7, first)), (dc1(7), restore(8, second))].into();
+            let wrong = wrong_records(&v, &keys);
+            assert_eq!(wrong.len(), unserved.len(), "{first} {second}: {wrong:?}");
+            for (g, line) in unserved.iter().zip(&wrong) {
+                assert!(line.contains(&keys.group_key(dc1(*g))) && line.contains(&keys.restore_key(dc1(*g))), "{line}");
+            }
+        }
+    }
+
+    /// The record of a group that runs is unreadable: the planner makes no step, as
+    /// for any group etcd does not know, and names the record.
+    #[tokio::test]
+    async fn an_unreadable_record_of_a_running_group_is_named_while_the_planner_waits() {
+        for value in ["voters=1 2 3".to_string(), format!("voters=;learners=;restored={}", dc1(1).0)] {
+            let (mut d, tx) = dc_of_four(cfg()).await;
+            let key = d.mover.keys.group_key(dc1(1));
+            let lines = told_of(&mut d, &tx, &[(key.clone(), value)], 100_000).await;
+            assert!(lines.iter().any(|l| l.contains(&key) && l.contains("cannot be read")), "{lines:?}");
+            assert_eq!(d.unknown.keys().collect::<Vec<_>>(), [&dc1(1)]);
+            assert_eq!(new_steps(&d), vec![]);
+        }
+    }
+
+    /// Many at once: some by name, and how many more there are.
+    #[tokio::test]
+    async fn many_wrong_records_are_named_in_part() {
+        let (mut d, tx) = dc_of_four(cfg()).await;
+        let key = |g: u64| d.mover.keys.rescue_key(dc1(g));
+        let typed: Vec<_> = (0..WRONG_LISTED as u64 + 2).map(|g| (key(g), "4".to_string())).chain([(d.mover.keys.map_key(VShardId(3)), map_value(dc1(1), MapEpoch(2)))]).collect();
+        for (k, v) in &typed {
+            d.mover.map.put(k, v).await.unwrap();
+        }
+        let keys = d.mover.keys.clone();
+        tx.send_modify(|view| typed.iter().for_each(|(k, v)| _ = Arc::make_mut(view).apply(&keys, k, Some(v))));
+        let lines = d.round(100_000).await.unwrap();
+        let alarms: Vec<&String> = lines.iter().filter(|l| l.starts_with("ALARM")).collect();
+        assert_eq!(alarms.len(), WRONG_LISTED + 1, "{alarms:?}");
+        assert!(alarms[WRONG_LISTED].contains("2 more"), "{alarms:?}");
+    }
+
+    /// The same for every other key a person may write.
+    #[tokio::test]
+    async fn other_keys_typed_wrong_are_named() {
+        let (mut d, tx) = dc_of_four(cfg()).await;
+        let mut typed = vec![(d.mover.keys.group_key(dc1(5)), group_value(&view_of_four().groups[&dc1(1)]))];
+        assert_eq!(told_of(&mut d, &tx, &typed, 100_000).await, Vec::<String>::new());
+        let wrong = [("rescues/5", "3"), ("rescues/five", "node=3"), ("map/3", "5:2"), ("map/00004", "5"), ("groups/6", "voters=1 2 3"), ("moves/v3", "from=1"), ("drains/four", ""), ("drains/99", ""), ("left/u1", "2")];
+        typed.extend(wrong.iter().map(|(k, v)| (format!("{}{k}", d.mover.keys.root()), v.to_string())));
+        let lines = told_of(&mut d, &tx, &typed, 200_000).await;
+        for (key, value) in wrong {
+            assert!(lines.iter().any(|l| l.contains(key) && (value.is_empty() || l.contains(&format!("{value:?}")))), "{key}: {lines:?}");
+        }
+        assert_eq!(lines.len(), wrong.len(), "{lines:?}");
+        assert_eq!(told_of(&mut d, &tx, &typed, 201_000).await, Vec::<String>::new(), "once a minute");
+        // Another key, then all of them put right.
+        assert_eq!(told_of(&mut d, &tx, &typed, 300_000).await, lines);
+        for (key, _) in wrong {
+            let key = format!("{}{key}", d.mover.keys.root());
+            d.mover.map.delete(&key).await.unwrap();
+            let keys = d.mover.keys.clone();
+            tx.send_modify(|v| _ = Arc::make_mut(v).apply(&keys, &key, None));
+        }
+        assert_eq!(told_of(&mut d, &tx, &typed[..1], 400_000).await, Vec::<String>::new());
     }
 
     /// The disk of engine 2 is slow for as long as it likes: engine 3 takes the

@@ -16,7 +16,7 @@
 
 use crate::coord::Coord;
 use crate::core::CoreEvent;
-use plinth_directory::keys::{parse_group_value, EtcdKeys};
+use plinth_directory::keys::EtcdKeys;
 use plinth_directory::ClusterView;
 use plinth_core::control::{Admin, DiskSpace, FromEngine, ToEngine};
 use plinth_core::limits::CLIENT_FRAME_MAX;
@@ -252,7 +252,7 @@ impl<K: Coord> Fence<K> {
                 let fresh = Duration::from_millis(self.fresh_ms);
                 match tokio::time::timeout(fresh, self.etcd.get_prefix(self.keys.groups_prefix())).await {
                     Ok(Ok(records)) if began.elapsed() < fresh => {
-                        return records.iter().filter_map(|(k, v)| Some((self.keys.parse_group_key(k)?, parse_group_value(v)?.restored?))).collect();
+                        return records.iter().filter_map(|(k, v)| self.keys.parse_group(k, v)).filter_map(|(g, m)| Some((g, m.restored?))).collect();
                     }
                     Ok(Err(e)) => eprintln!("plinth-helper: reading the group records before the engine's map: {e}"),
                     _ => {}

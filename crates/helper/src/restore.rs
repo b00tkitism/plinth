@@ -64,7 +64,7 @@ use crate::store::{unix_ms, verifies, ObjectStore};
 use plinth_core::control::{Admin, Role};
 use plinth_core::copies;
 use plinth_core::{DcId, GroupId, LeftKey, LogIndex, LogTime, MapEpoch, MoveUnit, NodeId, VShardId};
-use plinth_directory::keys::{group_value, join_nodes, node_key, parse_group_value, parse_restore_value, restore_value, EtcdKeys, GroupMembers, MoveIntent, RestoreRecord};
+use plinth_directory::keys::{group_value, join_nodes, node_key, parse_group_value, restore_value, EtcdKeys, GroupMembers, MoveIntent, RestoreRecord};
 use plinth_directory::ClusterView;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -517,7 +517,7 @@ async fn read_record<K: Coord>(etcd: &K, keys: &EtcdKeys, from: GroupId) -> Resu
     let key = keys.restore_key(from);
     match etcd.get(&key).await.map_err(|e| e.to_string())? {
         None => Ok(None),
-        Some(text) => parse_restore_value(&text).map(Some).ok_or_else(|| format!("{key} is unreadable: {text:?}")),
+        Some(text) => keys.parse_restore(&key, &text).map(|(_, rec)| Some(rec)).ok_or_else(|| format!("{key} is unreadable: {text:?}")),
     }
 }
 
@@ -948,7 +948,7 @@ mod tests {
     use super::*;
     use plinth_core::{MapEpoch, VShardId};
     use plinth_core::control::{GroupStatus, Members, ToEngine};
-    use plinth_directory::keys::{intent_value, parse_rescue_value, GroupMembers, MoveIntent, Rescue};
+    use plinth_directory::keys::{intent_value, parse_rescue_value, parse_restore_value, GroupMembers, MoveIntent, Rescue};
 
     fn view(groups: &[(u64, &[u64])], helpers: &[u64]) -> ClusterView {
         let mut v = ClusterView::default();

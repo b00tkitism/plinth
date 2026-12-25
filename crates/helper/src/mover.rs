@@ -15,7 +15,7 @@ use crate::cluster::{self, Cluster};
 use crate::coord::{Coord, CoordError};
 use crate::files::export_key;
 use crate::restore::{self, Has, NOT_HELD};
-use plinth_directory::keys::{intent_value, map_value, parse_group_value, parse_map_value, EtcdKeys, GroupMembers, MoveIntent, MAP_TXN_OPS, unit_name};
+use plinth_directory::keys::{intent_value, map_value, parse_map_value, EtcdKeys, GroupMembers, MoveIntent, MAP_TXN_OPS, unit_name};
 use std::collections::BTreeMap;
 use plinth_core::control::Admin;
 use plinth_core::{DcId, GroupId, MapEpoch, MoveUnit, VShardId};
@@ -62,9 +62,10 @@ pub struct Mover<C, K> {
 /// step for it would ever be done, nor undone. Asked before a command names `g`
 /// anywhere. (The cluster's view may be behind.)
 pub(crate) async fn record_of<K: Coord>(map: &K, keys: &EtcdKeys, g: GroupId) -> Result<(String, GroupMembers), String> {
-    let text = map.get(&keys.group_key(g)).await.map_err(|e| e.to_string())?;
+    let key = keys.group_key(g);
+    let text = map.get(&key).await.map_err(|e| e.to_string())?;
     let text = text.ok_or_else(|| format!("group {} does not exist", g.0))?;
-    let members = parse_group_value(&text).ok_or_else(|| format!("the record of group {} is unreadable: {text:?}", g.0))?;
+    let (_, members) = keys.parse_group(&key, &text).ok_or_else(|| format!("the record of group {} is unreadable: {text:?}", g.0))?;
     match members.restored {
         Some(to) => Err(format!("group {} was lost and goes on as group {}: name that one", g.0, to.0)),
         None if members.voters.is_empty() => Err(format!("group {} has no voters yet: it is being restored", g.0)),
@@ -311,32 +312,23 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
     /// just read, which names the groups restored since: etcd's group records
     /// tell the rest.
     async fn restored_as(&self, g: GroupId) -> Result<GroupId, String> {
-        let mut now = self.cluster.restored_as(g);
-        loop {
-            let record = self.map.get(&self.keys.group_key(now)).await.map_err(|e| e.to_string())?;
-            match record.as_deref().and_then(parse_group_value).and_then(|m| m.restored) {
-                Some(to) => now = to,
-                None => return Ok(now),
-            }
-        }
+        let known = self.cluster.restored_as(g);
+        Ok(self.restores_of(known).await?.last().copied().unwrap_or(known))
     }
 
     /// `g` and the groups it was restored as since, one after the other, by etcd's
-    /// records. A new group has a higher id than any before it: a record that
-    /// says otherwise was written by hand, and would be followed in a circle.
+    /// records: each has a higher id ([`EtcdKeys::parse_group`]). An error if one
+    /// of them cannot be read.
     pub(crate) async fn restores_of(&self, g: GroupId) -> Result<Vec<GroupId>, String> {
         let (mut chain, mut last) = (vec![g], g);
         loop {
             let key = self.keys.group_key(last);
             let record = self.map.get(&key).await.map_err(|e| e.to_string())?;
-            match record.as_deref().and_then(parse_group_value).and_then(|m| m.restored) {
-                Some(to) if to <= last => return Err(format!("{key} is wrong: group {} cannot have been restored as group {}, which is no later one", last.0, to.0)),
-                Some(to) => {
-                    chain.push(to);
-                    last = to;
-                }
-                None => return Ok(chain),
-            }
+            let Some(text) = record else { return Ok(chain) };
+            let (_, members) = self.keys.parse_group(&key, &text).ok_or_else(|| format!("{key} is unreadable: {text:?}"))?;
+            let Some(to) = members.restored else { return Ok(chain) };
+            chain.push(to);
+            last = to;
         }
     }
 
@@ -663,9 +655,9 @@ mod tests {
     /// follow.
     #[tokio::test]
     async fn a_group_that_cannot_serve_is_refused_before_anything_is_written() {
-        let lost = GroupMembers { voters: vec![], learners: vec![], restored: Some(B) };
+        let lost = GroupMembers { voters: vec![], learners: vec![], restored: Some(GroupId(100)) };
         let claimed = GroupMembers { restored: None, ..lost.clone() };
-        let records = [(None, "does not exist"), (Some(group_value(&lost)), "goes on as group 2"), (Some(group_value(&claimed)), "has no voters"), (Some("garbage".into()), "unreadable")];
+        let records = [(None, "does not exist"), (Some(group_value(&lost)), "goes on as group 100"), (Some(group_value(&claimed)), "has no voters"), (Some("garbage".into()), "unreadable")];
         for (record, why) in records {
             let m = mover();
             if let Some(text) = record {
@@ -744,7 +736,7 @@ mod tests {
         assert!(m.cluster.steps().is_empty());
     }
 
-    /// A move whose source was restored meanwhile (as group 3) ends as the
+    /// A move whose source was restored meanwhile (as group `C`) ends as the
     /// map says, its steps sent to the new group.
     #[tokio::test]
     async fn a_move_ends_after_its_source_was_restored() {
@@ -752,7 +744,7 @@ mod tests {
         // restore gave it (before or after the mover's own swap back).
         for epoch in [6, 7] {
             let m = restored(A);
-            crashed_at(&m, (3, epoch)).await;
+            crashed_at(&m, (C.0, epoch)).await;
             assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(MapEpoch(epoch))))]);
             assert_eq!(m.cluster.steps(), vec![unfreeze(C, epoch), Admin::DropImport { group: B, unit: U, epoch }]);
         }
@@ -974,7 +966,7 @@ mod tests {
             }
             m.cluster.voters.clear();
             m.cluster.restored.extend(known.map(|g| (B, g)));
-            crashed_at(&m, (3, 8)).await;
+            crashed_at(&m, (C.0, 8)).await;
             assert!(m.recover().await[0].1.is_err());
             assert!(m.map.get(&m.keys.move_key(U)).await.unwrap().is_some(), "kept; known {known:?}");
             assert_eq!((m.cluster.steps(), map_of(&m).await), (vec![], entry(C, 8)));
@@ -983,6 +975,25 @@ mod tests {
             assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Moved(MapEpoch(8))))]);
             assert_eq!(m.cluster.steps(), vec![unfreeze(C, 8), kept(C, 8), release(A, 8)]);
         }
+    }
+
+    /// The record of the lost target says that it goes on as itself: written by
+    /// hand, and wrong. The move is kept, and its key is named.
+    #[test]
+    fn a_move_to_a_group_restored_as_itself_ends_with_an_error() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let run = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+            run.block_on(async {
+                let m = mover();
+                let circle = GroupMembers { voters: vec![], learners: vec![], restored: Some(B) };
+                m.map.put(&m.keys.group_key(B), &group_value(&circle)).await.unwrap();
+                crashed_at(&m, (B.0, 6)).await;
+                tx.send((m.recover().await.remove(0).1, m.keys.group_key(B))).unwrap();
+            });
+        });
+        let (ended, key) = rx.recv_timeout(Duration::from_secs(5)).expect("it goes round and round");
+        assert!(ended.as_ref().is_err_and(|e| e.contains(&key)), "{ended:?}");
     }
 
     /// Only the steps that end a move reach a restored group: a move does
@@ -1001,7 +1012,7 @@ mod tests {
         assert_eq!(m.cluster.steps(), vec![unfreeze(C, 6)]);
     }
 
-    const C: GroupId = GroupId(3);
+    const C: GroupId = GroupId(5);
 
     /// `mover` with group `old` restored as `C`.
     fn restored(old: GroupId) -> Mover<FakeCluster, MemCoord> {
@@ -1046,7 +1057,7 @@ mod tests {
     #[tokio::test]
     async fn recover_stale_intent_is_removed_without_steps() {
         let m = mover();
-        crashed_at(&m, (3, 9)).await;
+        crashed_at(&m, (C.0, 9)).await;
         let r = m.recover().await;
         assert!(r[0].1.is_err());
         assert!(m.cluster.steps().is_empty());

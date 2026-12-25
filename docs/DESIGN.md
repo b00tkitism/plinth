@@ -850,7 +850,7 @@ entries G acknowledged after S are lost with G's writes after S.
 
 A group of three that lost two voters for good cannot go on: one copy is no
 majority, and no program can tell a server that is gone from one that is cut
-off. An operator can. The key `rescues/<G>` with the value `node=N` asks for
+off. An operator can: `etcdctl put /plinth/rescues/<G> 'node=<N>'` asks for
 the rescue of G on engine N, which has the last copy. The planner carries it
 out and deletes the key; while it cannot, it writes the reason behind the
 request (`waits=`).
@@ -911,7 +911,7 @@ serves at once, syncing every write. The planner then makes its other copies,
 one at a time, as for any group ([Copies](#copies)); it never goes back below
 two. The other groups with one copy on the gone servers are not touched by
 the rescue. If the planner leaves them alone because too many servers are
-gone, the operator empties those (`drains/<node>`).
+gone, the operator empties those (`etcdctl put /plinth/drains/<node> ''`).
 
 The first member of G2 may lose the end of its log when it is no longer alone:
 to damage, or, in periodic mode, to a power loss. What is left may still say
@@ -934,15 +934,24 @@ run`; `create_groups` refuses too. The planner goes on once every group that
 runs has its record.
 
 The best way out is a newer copy: the data of any etcd member. Without one an
-operator writes what is missing:
-- A group made since: `groups/<G2>` (`voters=N;learners=`) and the vshards that
-  moved there, `map/<v>` = `<G2>:<epoch>`, one above the epoch in the copy for
-  each move since.
+operator writes what is missing. The quotes belong to the commands: the shell
+ends a value without them at the first `;`.
+- A group G2 made since on engine N, and each vshard that moved there (in 5
+  digits), at an epoch one above that in the copy for each move since:
+  ```
+  etcdctl put /plinth/groups/<G2> 'voters=<N>;learners='
+  etcdctl put /plinth/map/<vshard> '<G2>:<epoch>'
+  ```
 - A group G restored since as G2 on engine N, which the planner's alarm of then
-  names: `groups/<G>` = `voters=;learners=;restored=<G2>`, `restores/<G>` =
-  `to=<G2>;node=N;gone=<old voter>;at=0;end=<snapshot>,0`, and
-  `groups/<G2>` last. The planner then finishes that restore again: G2 runs, and
-  gets every vshard the copy still gives G.
+  names, with the snapshot's index. The group record of G2 comes last:
+  ```
+  etcdctl put /plinth/groups/<G> 'voters=;learners=;restored=<G2>'
+  etcdctl put /plinth/restores/<G> 'to=<G2>;node=<N>;gone=<old voter>;at=0;end=<snapshot>,0'
+  etcdctl put /plinth/groups/<G2> 'voters=<N>;learners='
+  ```
+  The planner then finishes that restore again: G2 runs, and gets every vshard
+  the copy still gives G. If G2 was restored in turn as G3, that takes the same
+  three records.
 
 With any copy restart the helpers after that, one by one: each writes its
 addresses and its time without a helper (`fences/<node>`, "Self-fence") again.
@@ -962,6 +971,26 @@ whose disk has an id that etcd does not know logs an alarm at its start
 Moves since the copy between groups that it knows are not noticed: the map names
 the old group, which answers `Moved`. So take a copy after every change of the
 map that matters, and keep the log lines of the planner.
+
+### Records written by hand
+
+What a person writes in etcd may be wrong, and most of it only the planner acts
+on. Once a minute it says what nobody can act on, as an `ALARM` with the key,
+its value and what is wrong (`planner::wrong_records`):
+- A key or value under the root that cannot be read, with the form it should
+  have (`EtcdKeys::expected`; every view keeps these, `ClusterView::unreadable`).
+  A map entry stays as it was until then; of others nobody knows anything. A
+  group is restored as one with a higher id, as every new one gets. A record
+  that names itself or an earlier one is therefore not read either: whoever
+  followed it would go round in a circle.
+- A group that has vshards by the map but no voters, while no restore gives them
+  to another. So a value cut at its first `;` does not go unnoticed
+  (`voters=`), nor a missing restore record, one that says `done=1` too soon, or
+  one that names another group than the group's own record.
+- A `drains/<node>` for an engine that never registered.
+
+A rescue or restore that can be read but not be carried out says why in every
+round.
 
 ## The units map and snapshots
 
@@ -1872,7 +1901,8 @@ new one. Copies move for three reasons, in this order:
   a tenth of them are gone at once, none is replaced and an alarm is raised:
   that is a broken network rather than broken servers. An engine that answers
   but has no member of the group (its disk is new) gets the copy again.
-- **An operator empties an engine** (the key `drains/<node>`): it gives all its
+- **An operator empties an engine** (`etcdctl put /plinth/drains/<node> ''`, and
+  `etcdctl del` to take that back): it gives all its
   copies away and gets none. Refused for an engine that never registered, and
   with one voter per group for one that runs: no copy leaves it by itself.
 - **To even out** (`even_copies`), while nothing else moves: one copy at a time

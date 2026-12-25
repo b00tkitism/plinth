@@ -9,12 +9,16 @@
 //! - `<root>peers/<node>` -> engine peer address
 //! - `<root>clients/<node>` -> engine client address
 //! - `<root>helpers/<node>` -> helper admin address
+//! - `<root>leases/<node>` -> the etcd lease of the helper's last registration (it stays when that ends)
 //! - `<root>readers/<node>` -> `` (the engine is read-only: read replicas only)
 //! - `<root>space/<node>` -> `low` or `stop` (the engine's disk is filling up; no key: enough room)
+//! - `<root>drains/<node>` -> `` (an operator empties the engine)
 //! - `<root>disks/<node>` -> random id of the data directory the node started with
 //! - `<root>fences/<node>` -> how long, in ms, the engine's groups of one voter wait for a missing helper before
 //!   they are restored elsewhere: the engine serves them no longer by then (no key: it may for ever)
-//! - `<root>groups/<group>` -> `voters=1,2,3;learners=7`
+//! - `<root>groups/<group>` -> `voters=1,2,3;learners=7`, or `voters=;learners=;restored=9` once lost and restored as another
+//! - `<root>restores/<group>` -> how far the restore of a lost group is (see [`restore_value`])
+//! - `<root>rescues/<group>` -> `node=3`: an operator asks to start the group again there (see [`Rescue`])
 //! - `<root>moves/<unit>` -> move intent (see [`MoveIntent`])
 //! - `<root>left/<unit>` -> a key whose home left the DC (see [`left_value`])
 //! - `<root>planner` -> the placement planner's lock
@@ -22,6 +26,9 @@
 //! Node ids and group ids hold their DC (`NodeId::in_dc`,
 //! `GroupId::in_dc`), so no two DCs share one; vshard ids repeat in every
 //! DC.
+//!
+//! A person may write some of these by hand. What cannot be read then is never
+//! passed over in silence ([`EtcdKeys::expected`]).
 
 use plinth_core::cmd::ObjectRef;
 use plinth_core::{DcId, DirEpoch, GroupId, Key, LeftKey, LogIndex, MapEpoch, MoveUnit, NodeId, VShardId, VSHARDS};
@@ -174,6 +181,11 @@ impl EtcdKeys {
         key.strip_prefix(self.rescues.as_str())?.parse().ok().map(GroupId)
     }
 
+    /// The rescue stored under `key`, and its group.
+    pub fn parse_rescue(&self, key: &str, value: &str) -> Option<(GroupId, Rescue)> {
+        Some((self.parse_rescue_key(key)?, parse_rescue_value(value)?))
+    }
+
     /// Key of the restore of `group` (the group whose voters are gone).
     pub fn restore_key(&self, group: GroupId) -> String {
         format!("{}{}", self.restores, group.0)
@@ -182,6 +194,13 @@ impl EtcdKeys {
     /// The group of a restore key.
     pub fn parse_restore_key(&self, key: &str) -> Option<GroupId> {
         key.strip_prefix(self.restores.as_str())?.parse().ok().map(GroupId)
+    }
+
+    /// The restore record stored under `key`, and the group that was lost. The
+    /// new group is a later one, as in [`Self::parse_group`].
+    pub fn parse_restore(&self, key: &str, value: &str) -> Option<(GroupId, RestoreRecord)> {
+        let (group, record) = (self.parse_restore_key(key)?, parse_restore_value(value)?);
+        (record.to > group).then_some((group, record))
     }
 
     /// The placement planner's lock.
@@ -213,6 +232,14 @@ impl EtcdKeys {
         key.strip_prefix(self.groups.as_str())?.parse().ok().map(GroupId)
     }
 
+    /// The members stored under `key`, and their group. A group is restored as
+    /// one with a higher id, as every new one gets: a record that names another
+    /// is refused, for whoever followed it would go round in a circle.
+    pub fn parse_group(&self, key: &str, value: &str) -> Option<(GroupId, GroupMembers)> {
+        let (group, members) = (self.parse_group_key(key)?, parse_group_value(value)?);
+        members.restored.is_none_or(|to| to > group).then_some((group, members))
+    }
+
     /// Key of a move intent.
     pub fn move_key(&self, unit: MoveUnit) -> String {
         format!("{}{}", self.moves, unit_name(unit))
@@ -239,6 +266,34 @@ impl EtcdKeys {
         let MoveUnit::Key(key) = parse_unit_name(key.strip_prefix(self.left.as_str())?)? else { return None };
         let (dc, epoch) = value.strip_prefix("to=")?.split_once(";epoch=")?;
         Some(LeftKey { key, dc: DcId(dc.parse().ok()?), epoch: DirEpoch(epoch.parse().ok()?) })
+    }
+
+    /// What `key` should look like, with its value, if it cannot be read as it
+    /// is. `None` for one that can, and for one that is none of these keys.
+    pub fn expected(&self, key: &str, value: &str) -> Option<&'static str> {
+        let under = |prefix: &str| key.starts_with(prefix);
+        let (reads, form) = if under(&self.map) {
+            (self.parse_map_key(key).is_some() && parse_map_value(value).is_some(), "map/<vshard, 5 digits> with '<group>:<epoch>'")
+        } else if under(&self.groups) {
+            (self.parse_group(key, value).is_some(), "groups/<group> with 'voters=<nodes>;learners=<nodes>', and ';restored=<group>' for a later group")
+        } else if under(&self.restores) {
+            (self.parse_restore(key, value).is_some(), "restores/<group> with 'to=<later group>;node=<node>;gone=<nodes>;at=<ms>;end=<index>,<term>'")
+        } else if under(&self.rescues) {
+            (self.parse_rescue(key, value).is_some(), "rescues/<group> with 'node=<node>'")
+        } else if under(&self.moves) {
+            (self.parse_intent(key, value).is_some(), "moves/<unit> with 'from=<group>;to=<group>;epoch=<epoch>'")
+        } else if under(&self.left) {
+            (self.parse_left(key, value).is_some(), "left/<unit of a key> with 'to=<dc>;epoch=<epoch>'")
+        } else {
+            let prefix = self.per_node().into_iter().find(|p| under(p))?;
+            (parse_node_key(prefix, key).is_some(), "a key that ends in the number of a node")
+        };
+        (!reads).then_some(form)
+    }
+
+    /// The prefixes of the keys that each node has.
+    fn per_node(&self) -> [&str; 9] {
+        [&self.peers, &self.clients, &self.helpers, &self.leases, &self.readers, &self.space, &self.drains, &self.disks, &self.fences]
     }
 }
 
