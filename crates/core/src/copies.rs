@@ -412,6 +412,10 @@ pub fn plan(c: &Copies, even: bool) -> CopyPlan {
                 true => CopyStep::Swap { group, out: None, node },
                 false => CopyStep::Cancel { group, node },
             }
+        } else if leaving(g).is_some_and(|v| lost(g, v) && !fits(v)) {
+            // It shares a server with a voter that stays: the lost one's
+            // copy has to go elsewhere, and only one is made at a time.
+            CopyStep::Cancel { group, node }
         } else {
             match leaving(g).filter(|v| fits(*v)).or_else(nobody_waits) {
                 None => CopyStep::Cancel { group, node },

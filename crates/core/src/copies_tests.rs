@@ -301,6 +301,20 @@ fn a_move_holds_up_no_copy_that_is_lost() {
     assert_eq!(plan(&c, true).steps, vec![CopyStep::Add { group: g(1), node: n(4) }]);
 }
 
+/// A copy on its way inside one server (the voter there was to give its
+/// place) cannot take that of a voter that is lost meanwhile: it is given up
+/// for one that can.
+#[test]
+fn a_copy_that_cannot_take_the_lost_voters_place_is_given_up() {
+    let mut c = dc(8, 4, &[[1, 2, 3]]).gone(2);
+    c.group(1).incoming = nodes(&[5]);
+    c.group(1).caught_up.insert(n(5));
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Cancel { group: g(1), node: n(5) }]);
+    c.group(1).incoming.clear();
+    c.group(1).caught_up.remove(&n(5));
+    assert_eq!(plan(&c, true).steps, vec![CopyStep::Add { group: g(1), node: n(4) }]);
+}
+
 /// Numbers from a seed (xorshift): the crate has no dependency for it.
 struct Rng(u64);
 
