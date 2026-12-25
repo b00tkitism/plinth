@@ -749,6 +749,39 @@ fn a_snapshot_with_a_long_outbox_has_no_long_record() {
     assert!(plinth_state::snapfile::verify(&mut &short[..]).is_err());
 }
 
+/// With a long backlog a snapshot walks the positions of its entries a few at a
+/// time, and none in the step it begins in. It holds those of that step, though
+/// entries come and go before it has written them.
+#[test]
+fn a_snapshot_walks_a_backlog_in_short_steps() {
+    use plinth_state::streams::POSITIONS_WALKED;
+    const BACKLOG: usize = 100_000;
+    let mut h = H::new();
+    let send = |h: &mut H, to: u64| {
+        let to = KeyAt { key: key(to), dc: DC };
+        h.s.sh.outbox.enqueue(key(1), to, Some(OTHER), KvItem::Refund { amount: 1 }, &mut Vec::new());
+    };
+    (0..BACKLOG as u64).for_each(|i| send(&mut h, 1_000 + i));
+    let then = h.s.sh.outbox.streams.clone();
+    POSITIONS_WALKED.set(0);
+    h.s.snapshot_begin().unwrap();
+    assert_eq!(POSITIONS_WALKED.get(), 0);
+    let mut file = Vec::new();
+    let mut longest = 0;
+    while let Some(chunk) = h.s.snapshot_next(1) {
+        file.extend(chunk);
+        longest = longest.max(POSITIONS_WALKED.replace(0));
+        let n = file.len() as u64;
+        send(&mut h, 1_000 + n % 50_000);
+        send(&mut h, 1_000_000 + n);
+        h.one(ack(sk(G, OTHER), n / 100, 0));
+    }
+    assert!(longest > 0 && longest < BACKLOG / 5, "{longest} in one step");
+    let mut s = State::new(G, DC, &Tune::default());
+    s.restore_chunk(&file).unwrap();
+    assert!(s.sh.outbox.streams == then);
+}
+
 /// A restored base (`snapfile::regroup`) loads into the new group with the
 /// old group's side part, and into no other group; merged with the new
 /// group's deltas it is a plain base of the new group. A delta cannot be

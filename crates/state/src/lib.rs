@@ -37,6 +37,7 @@ pub mod hooks;
 pub mod moves;
 mod outbox;
 pub mod inbound;
+pub mod positions;
 pub mod shell;
 pub mod snapshot;
 pub mod store;
@@ -1095,6 +1096,7 @@ impl<E: ShellEngine> State<E> {
     /// later `snapshot_begin` confirmed it.
     pub fn snapshot_abort(&mut self) {
         self.sh.snap = None;
+        self.sh.outbox.streams.pending.snapshot_abort();
         self.eng.side_drop();
         self.sh.units.snapshot_abort();
     }

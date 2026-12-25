@@ -776,8 +776,13 @@ chain, since a missing delta would silently drop units. A restored base
 The leader writes a delta every `snapshot_interval_ms` (60 s). It first closes
 the open warm segment, so a snapshot point is always a segment boundary. The
 snapshot is written in slices between batches, and copy-on-write makes it
-exactly the state at the moment it began. An engine may add a side part to
-each snapshot; the core frames it and checks its place in the chain.
+exactly the state at the moment it began. That holds for the units and for the
+outbox's positions: there is one for each key with an entry on its way, so
+millions while another DC is away, and `Positions` keeps the old one of a key
+that changes before it is written. The rest outside the units is encoded in the
+step the snapshot begins in, the outbox entries in RAM among it. An engine may
+add a side part to each snapshot; the core frames it and checks its place in the
+chain.
 
 The helper uploads and verifies each file. A snapshot's upload waits until
 every warm segment at or below its index is verified, so no loadable snapshot

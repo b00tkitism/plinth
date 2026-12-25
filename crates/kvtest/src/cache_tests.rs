@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use plinth_core::cmd::{CoreCmd, MoveCmd};
 use plinth_core::{KeyAt, DcId, DirEpoch, GroupId, LeftKey, LogIndex, LogTime, MapEpoch, MoveUnit, VShardId};
 use plinth_state::cache::{Evict, Locate, SnapFileId, SpanRead};
+use plinth_state::codec::read_record_io;
 use plinth_state::store::Loaded;
 use plinth_state::Effects;
 
@@ -308,6 +309,51 @@ fn a_chain_with_a_gap_is_refused() {
     refused::<Ram>();
     refused::<PerKey>();
     refused::<IndexOnly>();
+}
+
+/// A snapshot that lacks a record of its global part, or has the first one late,
+/// is refused: it would load as a group without its streams.
+#[test]
+fn a_snapshot_without_all_of_its_global_part_is_refused() {
+    fn loads<M: KvMode>(records: &[Vec<u8>]) -> bool {
+        let mut file = Vec::new();
+        records.iter().for_each(|r| put_record(&mut file, r));
+        let mut s = StateOf::<M>::new(G, DC, &Tune::default());
+        if M::EVICT != Evict::Off {
+            s.restore_open(SnapFileId { index: LogIndex(1), base: true });
+        }
+        s.restore_chunk(&file).is_ok()
+    }
+    fn refused<M: KvMode>(entries: u64) {
+        let mut c = C::<M>::new();
+        c.apply(vec![KvCmd::Put { key: key(1), value: 7, if_version: None }]);
+        for i in 0..entries {
+            let to = KeyAt { key: key(1_000 + i), dc: DC };
+            c.s.sh.outbox.enqueue(key(1), to, Some(GroupId(2)), KvItem::Refund { amount: 1 }, &mut Vec::new());
+        }
+        c.snapshot(true);
+        let mut file = &c.disk.values().next_back().unwrap()[..];
+        let records: Vec<Vec<u8>> = std::iter::from_fn(|| read_record_io(&mut file).unwrap()).collect();
+        assert!(loads::<M>(&records));
+        let global: Vec<usize> = (0..records.len()).filter(|i| records[*i][0] == 2).collect();
+        assert!(global.len() >= if entries == 0 { 2 } else { 4 }, "{global:?}");
+        for i in &global {
+            let mut without = records.clone();
+            without.remove(*i);
+            assert!(!loads::<M>(&without), "{:?}, {entries} entries: without record {i} of {global:?}", M::EVICT);
+        }
+        let mut late = records.clone();
+        late.swap(global[0], global[1]);
+        assert!(!loads::<M>(&late), "{:?}, {entries} entries: the first one late", M::EVICT);
+        let mut none = records;
+        none.retain(|r| r[0] != 2);
+        assert!(!loads::<M>(&none), "{:?}, {entries} entries: without any", M::EVICT);
+    }
+    for entries in [0, 20_000] {
+        refused::<Ram>(entries);
+        refused::<PerKey>(entries);
+        refused::<IndexOnly>(entries);
+    }
 }
 
 #[test]

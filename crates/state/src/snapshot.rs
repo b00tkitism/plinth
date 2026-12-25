@@ -6,7 +6,8 @@
 //! - `global` is everything outside keys (vshards with their streams and
 //!   outbox, cursors, the newest batch time), written whole in every file.
 //!   The outbox may be long, so it is cut into records of `GLOBAL_PART`
-//!   bytes; the last one says so.
+//!   bytes. Records with the positions of the outbox follow (`Positions`,
+//!   encoded a few at a time); the last one says so.
 //! - key records are the keys changed since the previous snapshot, in key
 //!   order; a tombstone is a key removed since then (release, dropped import).
 //! - `end` repeats the covered log index and counts the key records.
@@ -42,6 +43,7 @@ use plinth_wire::DecodeError;
 use crate::cache::{Evict, SnapFileId};
 use crate::codec::*;
 use crate::hooks::{ShellEngine, SideTag};
+use crate::positions::Positions;
 use crate::store::{BKey, Unit, WholeStep};
 use crate::streams::VShard;
 use crate::{CursorState, State};
@@ -54,9 +56,14 @@ pub(crate) const REC_END: u8 = 5;
 
 const SNAP_MAGIC: &[u8; 4] = b"MSSN";
 // The format version, the only one read.
-const SNAP_VERSION: u8 = 23;
+const SNAP_VERSION: u8 = 24;
 /// Bytes of the global part in one record.
 const GLOBAL_PART: usize = 1 << 20;
+/// The parts of the global part, as the last byte of its records says: all but
+/// the outbox's positions, those, and the last of those.
+const PART_SHORT: u8 = 0;
+const PART_POSITIONS: u8 = 1;
+const PART_LAST: u8 = 2;
 /// Written by the engine: keys changed since the previous snapshot.
 const KIND_DELTA: u8 = 0;
 /// Written by `merge_files`: every key.
@@ -121,16 +128,28 @@ fn put_global_part(out: &mut Vec<u8>, global: &[u8], at: usize) -> usize {
     let end = at.saturating_add(GLOBAL_PART).min(global.len());
     put_record_with(out, |out| {
         put_u8(out, REC_GLOBAL);
-        put_bool(out, end == global.len());
         out.extend_from_slice(global.get(at..end).unwrap_or_default());
+        put_u8(out, PART_SHORT);
     });
     end
 }
 
-/// A record of the global part: true if it is the last one, and its piece.
-fn global_part(payload: &[u8]) -> Result<(bool, &[u8]), DecodeError> {
+/// Append the record holding the next of the outbox's positions; true if it is
+/// the last one.
+fn put_positions_part(out: &mut Vec<u8>, positions: &mut Positions) -> bool {
+    let mut last = false;
+    put_record_with(out, |out| {
+        put_u8(out, REC_GLOBAL);
+        last = positions.put_some(out);
+        put_u8(out, if last { PART_LAST } else { PART_POSITIONS });
+    });
+    last
+}
+
+/// A record of the global part: which part it is of, and its piece.
+fn global_part(payload: &[u8]) -> Result<(u8, &[u8]), DecodeError> {
     match payload {
-        [REC_GLOBAL, last @ (0 | 1), piece @ ..] => Ok((*last == 1, piece)),
+        [REC_GLOBAL, piece @ .., part @ (PART_SHORT | PART_POSITIONS | PART_LAST)] => Ok((*part, piece)),
         _ => Err(DecodeError::Invalid("not a global record")),
     }
 }
@@ -161,7 +180,7 @@ fn follower_apply_of(tag: u8) -> Result<FollowerApply, DecodeError> {
 pub(crate) fn test_file(group: GroupId, since: LogIndex, index: LogIndex, records: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();
     put_record(&mut out, &header_record(KIND_DELTA, Header { group, since, index, term: 1, from: None }));
-    put_global_part(&mut out, &[], 0);
+    put_positions_part(&mut out, &mut Positions::default());
     for r in records {
         put_record(&mut out, r);
     }
@@ -273,9 +292,10 @@ fn parse_origin(d: &mut Dec<'_>) -> Result<Origin, DecodeError> {
 pub struct SnapRun {
     pending: Vec<u8>,
     /// The global part as of the start, written up to `global_at`; freed
-    /// once written.
+    /// once written. The outbox's positions follow it.
     global: Vec<u8>,
     global_at: usize,
+    positions_done: bool,
     /// Bytes handed out so far (the file offset of the next chunk).
     written: u64,
     /// A whole snapshot could not read a file it merges (`snapshot_failed`).
@@ -290,8 +310,12 @@ pub struct SnapRun {
 #[derive(Default)]
 pub struct RestoreRun {
     stream: RecordStream,
-    /// The pieces of the global part read so far; empty once it is whole.
+    /// The pieces of the file's global part read so far, but for the outbox's
+    /// positions; empty once decoded.
     global: Vec<u8>,
+    /// How many of the positions are still missing; none before the rest of
+    /// the global part is decoded.
+    positions: Option<u64>,
     /// Inside a file (a snapshot or the side part).
     pub in_file: bool,
     /// The index of the file being read.
@@ -352,7 +376,7 @@ impl<E: ShellEngine> State<E> {
             put_u16(&mut out, v.0);
             vs.encode(&mut out);
         }
-        self.sh.outbox.streams.encode::<E>(&mut out);
+        self.sh.outbox.streams.encode_short::<E>(&mut out);
         put_len(&mut out, self.sh.cursors.len());
         for (name, c) in &self.sh.cursors {
             put_str(&mut out, name);
@@ -363,20 +387,28 @@ impl<E: ShellEngine> State<E> {
         self.sh.units.cold.encode_dead(&mut out);
         self.sh.feed_history.encode(&mut out);
         crate::feed::put_feed_pos(&mut out, &self.sh.last_fed);
+        put_u64(&mut out, self.sh.outbox.streams.pending.len() as u64);
         out
     }
 
-    /// The next record of the global part: the last one decodes it.
+    /// The next record of the global part. The first one with positions of the
+    /// outbox decodes what came before.
     fn restore_global(&mut self, payload: &[u8]) -> Result<(), DecodeError> {
-        let (last, piece) = global_part(payload)?;
-        self.sh.restore.global.extend_from_slice(piece);
-        if !last {
+        let (part, piece) = global_part(payload)?;
+        if part == PART_SHORT {
+            self.sh.restore.global.extend_from_slice(piece);
             return Ok(());
         }
-        let global = std::mem::take(&mut self.sh.restore.global);
-        let mut d = Dec::new(&global);
-        self.decode_global(&mut d)?;
-        d.finish()
+        if self.sh.restore.positions.is_none() {
+            let global = std::mem::take(&mut self.sh.restore.global);
+            let mut d = Dec::new(&global);
+            self.decode_global(&mut d)?;
+            d.finish()?;
+        }
+        let read = self.sh.outbox.streams.pending.read_some(&mut Dec::new(piece))?;
+        let missing = self.sh.restore.positions.and_then(|n| n.checked_sub(read));
+        self.sh.restore.positions = Some(missing.ok_or(DecodeError::Invalid("more outbox positions than were written"))?);
+        Ok(())
     }
 
     fn decode_global(&mut self, d: &mut Dec<'_>) -> Result<(), DecodeError> {
@@ -401,7 +433,7 @@ impl<E: ShellEngine> State<E> {
             let v = VShardId(d.u16()?);
             self.sh.vshards.insert(v, VShard::decode(d)?);
         }
-        self.sh.outbox.streams = crate::streams::Streams::decode::<E>(d)?;
+        self.sh.outbox.streams = crate::streams::Streams::decode_short::<E>(d)?;
         let n = d.len("cursors", 18)?;
         self.sh.cursors.clear();
         for _ in 0..n {
@@ -412,6 +444,7 @@ impl<E: ShellEngine> State<E> {
         self.sh.units.cold.decode_dead(d)?;
         self.sh.feed_history = crate::feed::FeedHistory::decode(d)?;
         self.sh.last_fed = crate::feed::get_feed_pos(d)?;
+        self.sh.restore.positions = Some(d.u64()?);
         Ok(())
     }
 
@@ -434,7 +467,8 @@ impl<E: ShellEngine> State<E> {
         let term = self.sh.feed_history.term_at(index).unwrap_or(0);
         put_record(&mut pending, &header_record(KIND_DELTA, Header { group: self.sh.group, since, index, term, from: None }));
         let global = self.encode_global();
-        self.sh.snap = Some(SnapRun { pending, global, global_at: 0, written: 0, failed: None, index: self.sh.applied, count: 0, ended: false });
+        self.sh.outbox.streams.pending.snapshot_begin();
+        self.sh.snap = Some(SnapRun { pending, global, global_at: 0, positions_done: false, written: 0, failed: None, index: self.sh.applied, count: 0, ended: false });
         self.eng.side_drop();
     }
 
@@ -448,6 +482,9 @@ impl<E: ShellEngine> State<E> {
         if run.global_at == run.global.len() {
             run.global = Vec::new();
             run.global_at = 0;
+            while chunk.len() < max_bytes.max(1) && !run.positions_done {
+                run.positions_done = put_positions_part(&mut chunk, &mut self.sh.outbox.streams.pending);
+            }
         }
         while chunk.len() < max_bytes.max(1) && !run.ended {
             let offset = run.written + chunk.len() as u64;
@@ -536,6 +573,8 @@ impl<E: ShellEngine> State<E> {
         }
         let nf = &mut r.newest_first;
         let (slot, skip) = (nf.slot, nf.started);
+        // Only the newest file's global part is read.
+        let newest = nf.newest == Some(r.index) && r.last_end.is_none();
         match tag {
             REC_HEADER => {
                 if r.in_file {
@@ -564,9 +603,9 @@ impl<E: ShellEngine> State<E> {
                 r.in_file = true;
                 r.index = h.index;
                 r.count = 0;
+                r.positions = None;
             }
             REC_GLOBAL => {
-                let newest = nf.newest == Some(r.index) && r.last_end.is_none();
                 return if newest { self.restore_global(payload) } else { Ok(()) };
             }
             REC_KEY | REC_TOMB => {
@@ -596,7 +635,8 @@ impl<E: ShellEngine> State<E> {
             REC_END => {
                 let index = get_index(&mut d)?;
                 let count = d.u64()?;
-                if index != r.index || count != r.count || !r.global.is_empty() {
+                let global_read = r.global.is_empty() && r.positions == Some(0);
+                if index != r.index || count != r.count || (newest && !global_read) {
                     return Err(DecodeError::Invalid("snapshot end does not match"));
                 }
                 r.in_file = false;
@@ -686,6 +726,7 @@ impl<E: ShellEngine> State<E> {
                     self.sh.restore.in_file = true;
                     self.sh.restore.index = h.index;
                     self.sh.restore.count = 0;
+                    self.sh.restore.positions = None;
                     self.sh.restore.side_from = h.from;
                 }
                 REC_GLOBAL => return self.restore_global(payload),
@@ -702,7 +743,8 @@ impl<E: ShellEngine> State<E> {
                 REC_END => {
                     let index = get_index(&mut d)?;
                     let count = d.u64()?;
-                    if index != self.sh.restore.index || count != self.sh.restore.count || !self.sh.restore.global.is_empty() {
+                    let global_read = self.sh.restore.global.is_empty() && self.sh.restore.positions == Some(0);
+                    if index != self.sh.restore.index || count != self.sh.restore.count || !global_read {
                         return Err(DecodeError::Invalid("snapshot end does not match"));
                     }
                     self.sh.restore.in_file = false;
@@ -766,9 +808,9 @@ fn read_header(r: &mut dyn Read) -> std::io::Result<Header> {
 fn read_global(r: &mut dyn Read, each: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> std::io::Result<()> {
     loop {
         let rec = read_record_io(r)?.ok_or_else(|| invalid("snapshot without a global record"))?;
-        let (last, _) = global_part(&rec).map_err(bad)?;
+        let (part, _) = global_part(&rec).map_err(bad)?;
         each(&rec)?;
-        if last {
+        if part == PART_LAST {
             return Ok(());
         }
     }

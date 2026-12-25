@@ -36,6 +36,7 @@ use plinth_core::{KeyAt, Key, DcId, FastMap, FastSet, GroupId, LogIndex, LogTime
 use plinth_core::VShardId;
 use plinth_wire::DecodeError;
 
+use crate::positions::Positions;
 use crate::store::UnitStatus;
 use crate::warm::WarmRef;
 use crate::codec::*;
@@ -395,7 +396,8 @@ const PRUNE_EVERY_MS: u64 = 60_000;
 
 #[cfg(any(test, feature = "testkit"))]
 thread_local! {
-    /// Positions the prunes of this thread walked, for tests of their cost.
+    /// Positions the prunes and snapshots of this thread walked, for tests of
+    /// their cost.
     pub static POSITIONS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -534,9 +536,10 @@ pub struct Streams<I> {
     /// entry, and that entry's sequence; or the DC it is held for
     /// (sequence 0). Until it is consumed the key's entries go
     /// nowhere else, so two streams never carry entries for one key at
-    /// once. Positions consumed and not held are dead: left out when
-    /// encoded, dropped by `prune`.
-    pub pending: FastMap<Key, (DcId, GroupId, StreamSeq)>,
+    /// once. Positions consumed and not held are dead, until `prune` drops
+    /// them. A snapshot has them too: one can matter again before that, and
+    /// must come out the same everywhere.
+    pub pending: Positions,
     /// Per frozen unit: the freeze it stands under.
     pub marks: BTreeMap<MoveUnit, Mark>,
     /// Entries destinations consumed since the last prune: each may have
@@ -561,7 +564,7 @@ impl<I> Default for Streams<I> {
             out: FastMap::default(),
             inbound: FastMap::default(),
             held: BTreeMap::new(),
-            pending: FastMap::default(),
+            pending: Positions::default(),
             marks: BTreeMap::new(),
             consumed: 0,
             pruned_at: LogTime(0),
@@ -639,7 +642,7 @@ impl<I> Streams<I> {
         let key = |k: &StreamKey| names_group(k, g);
         self.out.keys().any(key)
             || self.inbound.keys().any(key)
-            || self.pending.values().any(|(_, p, _)| *p == g)
+            || self.pending.names(g)
             || self.marks.values().flat_map(|m| &m.at).any(|(k, _)| key(k))
             || self.held.values().any(|h| h.from == Some(g) || h.wait.iter().any(|(k, _)| key(k)) || h.iter().any(|e| e.group == Some(g)))
     }
@@ -673,11 +676,7 @@ impl<I> Streams<I> {
                 self.inbound.insert(renamed(k, from, to), s);
             }
         }
-        for (_, g, _) in self.pending.values_mut() {
-            if *g == from {
-                *g = to;
-            }
-        }
+        self.pending.rename(from, to);
         for (k, _) in self.marks.values_mut().flat_map(|m| &mut m.at) {
             *k = renamed(*k, from, to);
         }
@@ -726,14 +725,14 @@ impl<I> Streams<I> {
     /// The group of `to`'s DC that has not consumed the key's latest entry
     /// yet (`None`: free to go to any). `me` is this group.
     pub(crate) fn pending_on(&self, me: Dst, to: KeyAt) -> Option<GroupId> {
-        let (dc, g, seq) = self.pending.get(&to.key)?;
+        let (dc, g, seq) = self.pending.get(to.key)?;
         (*dc == to.dc && self.live(&stream_key(me, *dc, *g), *seq)).then_some(*g)
     }
 
     /// Where the key's latest entry is, if that is on its way to another DC
     /// than `to.dc` (then with its group), or held for one.
     pub(crate) fn unfinished_elsewhere(&self, me: Dst, to: KeyAt) -> Option<(DcId, Option<GroupId>)> {
-        let (dc, g, seq) = self.pending.get(&to.key).filter(|(dc, ..)| *dc != to.dc)?;
+        let (dc, g, seq) = self.pending.get(to.key).filter(|(dc, ..)| *dc != to.dc)?;
         if self.live(&stream_key(me, *dc, *g), *seq) {
             return Some((*dc, Some(*g)));
         }
@@ -744,7 +743,7 @@ impl<I> Streams<I> {
     /// that DC. An unfinished position is kept (it is in the same DC: see
     /// `Outbox::place`).
     pub(crate) fn note_held(&mut self, me: Dst, to: KeyAt, group: Option<GroupId>) {
-        if !self.pending.get(&to.key).is_some_and(|at| self.unfinished(me, to.key, *at)) {
+        if !self.pending.get(to.key).is_some_and(|at| self.unfinished(me, to.key, *at)) {
             self.pending.insert(to.key, (to.dc, group.unwrap_or(GroupId(0)), StreamSeq(0)));
         }
     }
@@ -766,7 +765,6 @@ impl<I> Streams<I> {
     pub fn fixed_ram(&self) -> usize {
         let out = hash_entry_bytes(std::mem::size_of::<(StreamKey, OutStream<I>)>());
         let inb = hash_entry_bytes(std::mem::size_of::<(StreamKey, InStream<I>)>());
-        let pending = hash_entry_bytes(std::mem::size_of::<(Key, (DcId, GroupId, StreamSeq))>());
         let held = btree_entry_bytes(std::mem::size_of::<(HeldKey, Held<I>)>());
         let marks = btree_entry_bytes(std::mem::size_of::<(MoveUnit, Mark)>());
         let blocked = btree_entry_bytes(std::mem::size_of::<(Key, LogTime)>());
@@ -774,7 +772,7 @@ impl<I> Streams<I> {
         let wait = std::mem::size_of::<(StreamKey, StreamSeq)>();
         self.out.len() * out
             + self.inbound.len() * inb
-            + self.pending.len() * pending
+            + self.pending.ram()
             + self.held.len() * (held + wait)
             + self.blocked_keys * blocked
             + self.marks.len() * marks
@@ -797,7 +795,7 @@ impl<I> Streams<I> {
         #[cfg(any(test, feature = "testkit"))]
         POSITIONS_WALKED.set(POSITIONS_WALKED.get() + self.pending.len());
         let mut pending = std::mem::take(&mut self.pending);
-        pending.retain(|k, at| self.unfinished(me, *k, *at));
+        pending.retain(|k, at| self.unfinished(me, k, *at));
         self.pending = pending;
         true
     }
@@ -824,8 +822,9 @@ impl<I> Streams<I> {
         Some(units)
     }
 
-    /// Encoding (snapshots). Maps in key order.
-    pub fn encode<C: ItemCodec<Item = I>>(&self, out: &mut Vec<u8>) {
+    /// Encoding (snapshots) without `pending`, which is long and goes in
+    /// pieces (`Positions::put_some`). Maps in key order.
+    pub(crate) fn encode_short<C: ItemCodec<Item = I>>(&self, out: &mut Vec<u8>) {
         let mut keys: Vec<&StreamKey> = self.out.keys().collect();
         keys.sort_unstable();
         put_len(out, keys.len());
@@ -873,17 +872,6 @@ impl<I> Streams<I> {
                 put_u64(o, seq.0);
             });
         }
-        // Those that no longer matter too: one can matter again until the
-        // next `prune`, and that must come out the same everywhere.
-        let mut pending: Vec<_> = self.pending.iter().collect();
-        pending.sort_unstable_by_key(|(k, _)| **k);
-        put_len(out, pending.len());
-        for (k, (dc, g, seq)) in pending {
-            put_key(out, *k);
-            put_u16(out, dc.0);
-            put_u64(out, g.0);
-            put_u64(out, seq.0);
-        }
         put_len(out, self.marks.len());
         for (unit, m) in &self.marks {
             put_unit(out, *unit);
@@ -903,8 +891,8 @@ impl<I> Streams<I> {
         }
     }
 
-    /// Read the streams (`encode`), items through `C`.
-    pub fn decode<C: ItemCodec<Item = I>>(d: &mut Dec<'_>) -> Result<Self, DecodeError> {
+    /// Read the streams (`encode_short`), items through `C`.
+    pub(crate) fn decode_short<C: ItemCodec<Item = I>>(d: &mut Dec<'_>) -> Result<Self, DecodeError> {
         let mut s = Self::default();
         // Smallest encoded stream: key, last 8, applied 8, three counts 4.
         let n = d.len("out streams", STREAM_KEY_BYTES + 28)?;
@@ -934,11 +922,6 @@ impl<I> Streams<I> {
             let wait = d.vec("held wait", STREAM_KEY_BYTES + 8, |d| Ok((get_stream_key(d)?, StreamSeq(d.u64()?))))?;
             s.held.insert(k, Held { from, object, bounced, later, wait });
         }
-        let n = d.len("pending", 27)?;
-        for _ in 0..n {
-            let key = get_key(d)?;
-            s.pending.insert(key, (DcId(d.u16()?), GroupId(d.u64()?), StreamSeq(d.u64()?)));
-        }
         let n = d.len("marks", 15)?;
         for _ in 0..n {
             let unit = get_unit(d)?;
@@ -950,6 +933,23 @@ impl<I> Streams<I> {
         s.pruned_at = get_time(d)?;
         s.epoch = d.u128()?;
         s.replaced = d.vec("replaced groups", 16, |d| Ok((GroupId(d.u64()?), GroupId(d.u64()?))))?.into_iter().collect();
+        Ok(s)
+    }
+
+    /// `encode_short`, then the positions (a few: they are one piece).
+    #[cfg(test)]
+    pub(crate) fn encode<C: ItemCodec<Item = I>>(&self, out: &mut Vec<u8>) {
+        self.encode_short::<C>(out);
+        let mut pending = self.pending.clone();
+        pending.snapshot_begin();
+        pending.put_some(out);
+    }
+
+    /// Read back `encode`.
+    #[cfg(test)]
+    pub(crate) fn decode<C: ItemCodec<Item = I>>(d: &mut Dec<'_>) -> Result<Self, DecodeError> {
+        let mut s = Self::decode_short::<C>(d)?;
+        s.pending.read_some(d)?;
         Ok(s)
     }
 }
