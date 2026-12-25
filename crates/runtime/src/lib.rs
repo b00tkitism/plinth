@@ -209,4 +209,17 @@ mod tests {
         assert_eq!((load.op, load.keys, load.second_keys, load.value_bytes), (plinth_core::config::LoadOp::Paired, 5, 6, 7));
         assert!(parse_config(&format!("{base}op = \"send-private\"\n")).is_err(), "old names are gone");
     }
+
+    #[test]
+    fn a_failed_sync_is_noted_when_data_dir_cannot_be_written() {
+        let dir = std::env::temp_dir().join(format!("plinth-runtime-ro-failed-syncs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(FAILED_SYNCS)).expect("block data_dir marker");
+        assert_eq!(failed_syncs(&dir), 0);
+        count_failed_sync(&dir).expect("failed sync is recorded outside an unwritable data_dir");
+        assert_eq!(failed_syncs(&dir), 1);
+        count_failed_sync(&dir).expect("a second failed sync advances the counter");
+        assert_eq!(failed_syncs(&dir), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

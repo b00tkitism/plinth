@@ -4554,6 +4554,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A failed syncfs caused by ENOSPC/EROFS still notes the failure for
+    /// the next start even when `data_dir/FAILED-SYNCS` cannot be written.
+    #[test]
+    fn a_syncfs_enospc_is_noted_even_when_data_dir_cannot_write_marker() {
+        let (mut exec, dir) = idle_executor("syncfs-enospc", RecvRingSize { buffers: 0, buffer_bytes: 1 << 10 });
+        let _ = std::fs::remove_file(dir.join(crate::FAILED_SYNCS));
+        std::fs::create_dir_all(dir.join(crate::FAILED_SYNCS)).expect("block data_dir marker");
+        exec.replace_syncfs(Box::new(|_| Err(io::Error::from_raw_os_error(libc::ENOSPC))));
+        exec.exec(Output::SyncFs { token: syncfs_token(1) }).expect("exec");
+        assert_eq!(crate::failed_syncs(&dir), 0);
+        assert_eq!(next_synced(&mut exec), (syncfs_token(1), Err(IoError::NoSpace)));
+        assert_eq!(crate::failed_syncs(&dir), 1, "the next start knows despite unwritable data_dir");
+        drop(exec);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The kernel keeps what a failed sync could not write, and counts it
     /// as on disk: nothing may read it back.
     #[test]

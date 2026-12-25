@@ -375,6 +375,42 @@ fn a_power_loss_inside_the_bytes_behind_the_mark_is_survived() {
     assert_eq!(seen.len(), record::HEADER_LEN - 1, "{seen:?}");
 }
 
+/// A torn sector write during `RaftLog::cut`'s in-place `Mark` must not
+/// destroy the sole record carrying the newest term and vote behind the
+/// damage when the new `HardState` straddles a 512-byte sector boundary.
+#[test]
+fn a_torn_mark_never_destroys_the_only_vote_behind_damage() {
+    for align in [479usize, 490] {
+        let mut good = FakeDisk::default();
+        let mut log = RaftLog::new(GROUP, &tune(64 << 10), true);
+        log.set_boot(1);
+        let mut out = Vec::new();
+        log.start(Mono(1), &mut out);
+        assert!(recovered(&drive(&mut log, &mut good, out)));
+        let mut out = Vec::new();
+        log.bootstrap(0, ConfState { voters: vec![1, 2, 3], ..ConfState::default() }, &mut out);
+        drive(&mut log, &mut good, out);
+        whole(&mut log, &mut good);
+        persist(&mut log, &mut good, 1, vec![entry(1, 1, 10)], Some(hard(1, 1, 1)));
+        let name = good.segment_names().pop().unwrap();
+        let len0 = good.files[&name].len();
+        let min_after = len0 + record::entries_len(&[entry(2, 1, 0)]);
+        let rem = min_after % 512;
+        let target = if rem <= align { min_after + (align - rem) } else { min_after + (512 - rem) + align };
+        let pad = target - min_after;
+        persist(&mut log, &mut good, 2, vec![entry(2, 1, pad)], None);
+        assert_eq!(good.files[&name].len(), target);
+        assert_eq!(target % 512, align);
+        // `Applied(1)` (17 B) starts at `target`; the sole `HardState(TERM, VOTE)`
+        // immediately follows it and straddles the next 512-byte boundary.
+        log.set_applied(LogIndex(1));
+        persist(&mut log, &mut good, 3, Vec::new(), Some(hard(TERM, VOTE, 1)));
+        settle(&mut good);
+        let before = held(&reopen(&mut good.crashed_copy()));
+        crash_at_each_step(&good, &before, &name, target + 10);
+    }
+}
+
 /// Repair `good` with byte `i` of `name` damaged, cut short after each step.
 fn crash_at_each_step(good: &FakeDisk, before: &[(u64, u64)], name: &str, i: usize) {
     let mut damaged = good.crashed_copy();

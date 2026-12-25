@@ -462,6 +462,102 @@ fn a_candidate_that_hears_a_longer_log_ask_does_not_win() {
     }
 }
 
+/// A lost-tail member must record a longer-log (pre-)vote rejection even when
+/// it arrives at a lower term (after PreCandidate already became Candidate),
+/// as a stale equal-term pre-vote rejection in Candidate, or at a higher term
+/// (causing step-down to Follower, including when the refuser's term is >= 2
+/// ahead and uses the lower-term pre-vote rejection path).
+#[test]
+fn a_lost_tail_candidate_defers_to_longer_log_rejections_across_terms() {
+    // 1. PreCandidate at term 1 receives 2's pre-vote grant first (becoming
+    //    Candidate at term 2), then 3's delayed pre-vote rejection at term 1
+    //    (lower term) or term 2 (stale equal-term pre-vote response).
+    for peer3_term in [1u64, 2] {
+        let mut rs = members([4, 4, 5]);
+        rs[0].lost_tail = true;
+        rs[0].lost_tail_may_vote = true;
+        rs[2].become_follower(peer3_term, 0);
+        campaign(&mut rs, 0);
+        let pre = std::mem::take(&mut rs[0].msgs);
+        for m in pre {
+            rs[m.to as usize - 1].step(m).unwrap();
+        }
+        let pre_grant_2 = std::mem::take(&mut rs[1].msgs);
+        let pre_reject_3 = std::mem::take(&mut rs[2].msgs);
+        assert!(pre_reject_3.iter().any(|m| m.get_msg_type() == MessageType::MsgRequestPreVoteResponse && m.reject));
+        // 2's pre-vote grant arrives first -> 1 becomes Candidate at term 2.
+        for m in pre_grant_2 {
+            rs[0].step(m).unwrap();
+        }
+        assert_eq!(rs[0].state, StateRole::Candidate);
+        assert_eq!(rs[0].term, 2);
+        // Deliver 1's vote request to 2, hold 2's grant.
+        let vote_to_2: Vec<Message> = std::mem::take(&mut rs[0].msgs).into_iter().filter(|m| m.to == 2).collect();
+        for m in vote_to_2 {
+            rs[1].step(m).unwrap();
+        }
+        let vote_grant_2 = std::mem::take(&mut rs[1].msgs);
+        assert!(vote_grant_2.iter().any(|m| m.get_msg_type() == MessageType::MsgRequestVoteResponse && !m.reject));
+        // 3's pre-vote rejection arrives before 2's vote grant.
+        for m in pre_reject_3 {
+            rs[0].step(m).unwrap();
+        }
+        assert_eq!(rs[0].lost_tail_longer, (1, 5), "recorded longer-log pre-vote rejection (peer3 term {peer3_term})");
+        for m in vote_grant_2 {
+            rs[0].step(m).unwrap();
+        }
+        assert_ne!(rs[0].state, StateRole::Leader, "won over longer log (peer3 term {peer3_term})");
+    }
+
+    // 2. PreCandidate at term 1 is rejected by 3 at term 2 or term 3 (higher
+    //    term -> step-down to Follower; term 3 also hits the m.term < self.term
+    //    pre-vote rejection path on peer 3).
+    for peer3_term in [2u64, 3] {
+        let mut rs = members([4, 4, 5]);
+        rs[0].lost_tail = true;
+        rs[0].lost_tail_may_vote = true;
+        rs[2].become_follower(peer3_term, 0);
+        campaign(&mut rs, 0);
+        let pre_to_3: Vec<Message> = std::mem::take(&mut rs[0].msgs).into_iter().filter(|m| m.to == 3).collect();
+        for m in pre_to_3 {
+            rs[2].step(m).unwrap();
+        }
+        for m in std::mem::take(&mut rs[2].msgs) {
+            rs[0].step(m).unwrap();
+        }
+        assert_eq!(rs[0].state, StateRole::Follower);
+        assert_eq!(rs[0].term, peer3_term);
+        assert_eq!(rs[0].lost_tail_longer, (1, 5), "kept longer log across step-down (peer3 term {peer3_term})");
+        // Now 2 (equally short log) campaigns while 3 is down: 1 must vote weakly.
+        rs[1].become_follower(peer3_term, 0);
+        campaign(&mut rs, 1);
+        settle(&mut rs, Some(3));
+        assert_ne!(rs[1].state, StateRole::Leader, "1 cast a full vote below 3's log (peer3 term {peer3_term})");
+    }
+}
+
+/// A marked refusal from another lost-tail member at a higher term still sets
+/// `lost_tail_peer_seen` (including when that member is >= 2 terms ahead).
+#[test]
+fn a_lost_tail_member_sees_marked_rejection_across_terms() {
+    for peer2_term in [2u64, 3] {
+        let mut rs = members([3, 5, 4]);
+        rs[0].lost_tail = true;
+        rs[1].lost_tail = true;
+        rs[1].become_follower(peer2_term, 0);
+        campaign(&mut rs, 0);
+        let pre_to_2: Vec<Message> = std::mem::take(&mut rs[0].msgs).into_iter().filter(|m| m.to == 2).collect();
+        for m in pre_to_2 {
+            rs[1].step(m).unwrap();
+        }
+        for m in std::mem::take(&mut rs[1].msgs) {
+            rs[0].step(m).unwrap();
+        }
+        assert!(rs[0].lost_tail_peer_seen, "marked refusal seen (peer2 term {peer2_term})");
+        assert_eq!(rs[0].lost_tail_longer, (1, 5), "longer log seen (peer2 term {peer2_term})");
+    }
+}
+
 #[test]
 fn a_member_that_gave_up_votes_weakly_for_a_log_below_a_longer_one() {
     // As above, but 2 holds as much as 1: 1's full vote would elect 2
