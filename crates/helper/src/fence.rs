@@ -6,9 +6,33 @@
 //! planner waits for the recorded one, whatever its own is. The record is
 //! never shorter than what the engine keeps to: a longer time is recorded
 //! before the engine hears of it, a shorter one once the engine said that it
-//! keeps to it. Without a record the engine may serve for ever.
+//! keeps to it. Without a record the engine may serve for ever, as one does
+//! while it is alone in its DC ([`needed`]).
 
 use crate::coord::{Coord, CoordError};
+use plinth_core::NodeId;
+use plinth_directory::ClusterView;
+
+/// How far the engine is with fencing itself once this helper is silent. It
+/// only goes on: the record may be there from the last stage on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// It serves on, however long that is, and etcd has no record.
+    Off,
+    /// It hears of the time, and may keep to it.
+    Told,
+    /// It said that it keeps to it.
+    Kept,
+}
+
+/// Whether another engine may be given the groups of `node`: by `view` its DC
+/// has one that takes voters, or had one when the time was recorded. While none
+/// is there nobody can restore them, and an etcd or a helper that is away has
+/// to stop nothing. This need not be known in time: a planner restores by
+/// itself only with a record, which comes last.
+pub fn needed(view: &ClusterView, node: NodeId) -> bool {
+    view.fenced_after(node).is_some() || view.peers.keys().any(|n| *n != node && !view.read_only(*n))
+}
 
 /// The engine is about to hear of `after_ms` (0: never to fence itself): the
 /// record at `key` must not be shorter by then.
@@ -77,6 +101,23 @@ mod tests {
         etcd.put_leased("helper", "a:1", "lease", 10).await.unwrap();
         assert_eq!(record(&etcd, KEY, 30_000, &registration).await, Ok(false), "it was registered anew");
         assert_eq!(etcd.get(KEY).await, Ok(None));
+    }
+
+    #[test]
+    fn an_engine_alone_in_its_dc_needs_no_fence() {
+        let [me, other] = [4, 5].map(NodeId);
+        let mut view = ClusterView::default();
+        assert!(!needed(&view, me));
+        view.peers.insert(me, "p4:1".into());
+        assert!(!needed(&view, me));
+        view.peers.insert(other, "p5:1".into());
+        assert!(needed(&view, me));
+        view.readers.insert(other, String::new());
+        assert!(!needed(&view, me), "a read-only engine takes no voters");
+        view.fences.insert(me, "0".into());
+        assert!(!needed(&view, me));
+        view.fences.insert(me, "30000".into());
+        assert!(needed(&view, me), "a planner may go by the record");
     }
 
     #[tokio::test]

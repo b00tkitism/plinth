@@ -485,7 +485,10 @@ writes after the snapshot; 0 turns restores off). The value is that of the
 voter's helper, which records it (`fences/<node>`, "Self-fence"), not the
 planner's. Without a record the old engine may serve for ever: its groups are
 not restored by themselves, and the planner says so once a minute (`ALARM: the
-engines [N] have groups of one voter and lost their helpers`). A group that has
+engines [N] have groups of one voter and lost their helpers`). So it is with an
+engine that was alone in its DC until it was lost and a new one came. An
+operator who knows that it is gone for good says so with its record: he sets
+`fences/<N>` to `1` with etcdctl, and its groups are due. A group that has
 given all its vshards away is due too: it may still have to deliver what they
 sent, and until it says that it has (`Drained`), their new groups hold back what
 they send since. Only one with no vshard and nothing in S3 is left alone.
@@ -702,10 +705,37 @@ map only after a fresh renewal of its registration and then a new read of
 the group records, with a `KeepAlive` before it. While its helper cannot
 reach etcd, a fenced or restarted 1-voter engine therefore serves nothing.
 
+**An engine alone in its DC** needs no fence: nobody else could take its groups,
+and an etcd or a helper that is away for long would only stop it. So the helper
+tells it `KeepAlive { silence_ms: 0 }` (never fence), and gives it its map from
+the last view, while that names no other engine that takes voters
+(`fence::needed`). The view may be old, so what keeps this safe is the record
+(`fences/<node>`, below): without one no planner restores a group by itself, and
+it is written only once the engine said that it fences itself. Another engine
+comes:
+
+- *The helper sees it.* The engine hears of R/2 with the next keep-alive, the
+  helper records R once that is answered, and only then is there anything a
+  planner can go by.
+- *The helper is cut off from etcd, or gone, at that moment*, before or after it
+  told the engine: there is no record, so no restore, however long the engine
+  goes on or how often it starts.
+- *Etcd is put back from an older copy.* Only an operator takes a record away
+  (R = 0 in the helper's config, or by hand). So an engine without a fence never
+  had a record that a copy could bring back, unless he did. Then its helper
+  deletes it as it registers again.
+- *The other engine goes again.* The fence stays, also over restarts of the
+  helper, as the record does.
+
+A server with several engines is no such case: each may take the others' groups.
+There, as with several servers, groups of one voter stop at the latest R/2 after
+their helper's last keep-alive. Who would rather have them go on without etcd
+sets R = 0, and asks for the restores himself.
+
 The bound: a renewal counts only if etcd still has the helper's entry under its
 own lease after it. So the entry was there when the last one began (time c), and
-the detector sees it missing from c at the earliest and restores from c + R (a helper that
-registered since has another lease, and its own c). The last
+the detector sees it missing from c at the earliest and restores from c + R (a
+helper that registered since has another lease, and its own c). The last
 keep-alive left before c + R/4, so the engine is fenced by c + 3R/4 plus a
 tick. R/4 is left for clock drift between the machines, the keep-alive
 period and local delays. A keep-alive may also wait in the socket while
@@ -916,7 +946,8 @@ The operator must be sure that the gone servers stay off or come back with
 their helper: a helper drops G before its engine serves. An engine that lives
 without its helper goes on serving G, one of a group of one voter until it
 fences itself ("Self-fence"), if it ever does: what it acknowledges after the
-rescue is lost. So stop such an engine first.
+rescue is lost. So stop such an engine first, and its helper with it: one that
+was cut off from etcd may start it again without having heard of the rescue.
 
 G2 has one voter at first (the marker `log/<G2>.alone` lets it start so) and
 serves at once, syncing every write. The planner then makes its other copies,
@@ -1567,7 +1598,8 @@ A vshard move that somebody else began, and that got no further for
 A vshard is first assigned by creating its key as `(G, 1)` only if absent,
 then `Activate(v, 1)` on G with no import, which only works for a vshard its
 log has never seen. If etcd is unavailable, serving continues on the current
-map and moves wait.
+map and moves wait. Groups of one voter stop after a while, though, unless their
+engine is the only one ("Self-fence").
 
 ## The outbox
 

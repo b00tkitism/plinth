@@ -174,7 +174,7 @@ impl Detector {
         });
         let unfenced = (!self.unfenced.is_empty()).then(|| {
             format!(
-                "ALARM: the engines [{}] have groups of one voter and lost their helpers, but may still serve them (restore_after_ms was 0 there): none of these groups is restored by itself; bring the engines back, or stop them for good and ask for the rescue of each group",
+                "ALARM: the engines [{}] have groups of one voter and lost their helpers, but may still serve them (restore_after_ms was 0 there, or no other engine was): none of these groups is restored by itself; bring the engines back, or stop them for good and ask for the rescue of each group",
                 join_nodes(&self.unfenced.iter().copied().collect::<Vec<_>>())
             )
         });
