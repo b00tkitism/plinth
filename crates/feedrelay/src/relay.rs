@@ -22,7 +22,11 @@
 //!    to find: one that is not there when read, or that the header of the
 //!    segment after it tells of (`Stop::Gap`). Bytes a scan
 //!    found no feed record in (a stretch written with the feed off) are
-//!    noted (`QuietSpans`) and fetched once, not at every ask.
+//!    noted (`QuietSpans`) and fetched once, not at every ask, and past the
+//!    end of a segment without one the part is answered the start of the
+//!    next, so a long stretch is crossed a segment an ask. A position is
+//!    read once for every part at it; what a read finds after its asks were
+//!    answered is kept in the cache for the next.
 //! 5. **Leader.** Anything else is asked of the group's leader, at most
 //!    one position per group at a time (`Lane::Back`), and its answer is
 //!    kept for every part at that position.
@@ -89,6 +93,9 @@ const PART_OVERHEAD: usize = 64;
 /// Most S3 segments the relay keeps a span without feed records of
 /// (`QuietSpans`).
 const QUIET_SEGMENTS_MAX: usize = 4_096;
+/// The window in which a read goes on past bytes without a feed record
+/// (at least the consumer's share): there may be a whole segment of them.
+const QUIET_WINDOW: usize = 256 << 10;
 /// A list of waiting parts is checked for parts no ask holds any more, and
 /// a group's refused positions for forgotten ones, whenever its length reaches a power of two from this one on.
 const COMPACT_FROM: usize = 16;
@@ -278,7 +285,7 @@ pub enum Out {
 pub struct Stats {
     /// Parts answered from the cache.
     pub cache: u64,
-    /// Parts answered from S3.
+    /// S3 reads that answered a position with records, or past marks.
     pub s3: u64,
     /// Parts rewound by the relay's own history check.
     pub rewound: u64,
@@ -338,6 +345,8 @@ struct Group {
     tail_until: u64,
     /// Positions to ask the leader, oldest first, with the parts waiting.
     back: Vec<(FeedFrom, Vec<PartId>)>,
+    /// Positions being read from S3 (`Job::asked`), with the parts waiting.
+    reading: BTreeMap<Key, Vec<PartId>>,
     /// The node whose back queue this group is in (`Relay::back_q`).
     back_at: Option<NodeId>,
     /// Positions whose read failed: one that does again and again (a
@@ -388,7 +397,10 @@ impl Group {
         self.retry_at = 0;
     }
 
-    fn reset(&mut self, stats: &mut Stats) {
+    /// Drop what is known of the group. Returns every part waiting here, to
+    /// resolve again.
+    #[must_use]
+    fn reset(&mut self, stats: &mut Stats) -> Vec<PartId> {
         self.info = None;
         self.info_at = None;
         self.epoch += 1;
@@ -398,6 +410,7 @@ impl Group {
         self.tail = None;
         self.refused.clear();
         stats.resets += 1;
+        self.take_waiting()
     }
 
     /// The position asked of the leader and the parts waiting for its
@@ -414,6 +427,7 @@ impl Group {
         for (_, parts) in self.back.drain(..) {
             all.extend(parts);
         }
+        all.extend(std::mem::take(&mut self.reading).into_values().flatten());
         all
     }
 }
@@ -461,12 +475,13 @@ impl AskState {
     }
 }
 
-/// An S3 read in flight for a part.
+/// An S3 read in flight for the parts at a position (`Group::reading`).
 struct Job {
-    part: PartId,
     group: GroupId,
+    /// The group's epoch and the time when it began.
     epoch: u64,
-    /// The position the part asked at.
+    began: u64,
+    /// The position the parts asked at.
     asked: FeedPos,
     /// Where the read is.
     pos: FeedPos,
@@ -477,7 +492,10 @@ struct Job {
     src: FeedSource,
     /// Segments named below this were all stored in S3.
     below: LogIndex,
+    /// Record bytes to send at most.
     budget: usize,
+    /// Bytes asked for in the last window.
+    window: usize,
     step: Step,
 }
 
@@ -601,9 +619,9 @@ impl Relay {
     }
 
     /// Parts held in the groups' waiting lists (for the info, at the end,
-    /// for the leader), live or not yet dropped.
+    /// for the leader, for S3), live or not yet dropped.
     pub fn waiting(&self) -> usize {
-        self.groups.values().map(|g| g.want_info.len() + g.parked.len() + g.back.iter().map(|(_, p)| p.len()).sum::<usize>()).sum()
+        self.groups.values().map(|g| g.want_info.len() + g.parked.len() + g.back.iter().map(|(_, p)| p).chain(g.reading.values()).map(Vec::len).sum::<usize>()).sum()
     }
 
     /// Record bytes cached in every group.
@@ -786,7 +804,7 @@ impl Relay {
         let (history, applied) = (&info.history, info.applied);
         match history.check(sg, applied, &pos) {
             FeedCheck::Holds => {}
-            FeedCheck::Ahead => return self.back(sg, from, p),
+            FeedCheck::Ahead => return self.back(sg, from, p, now),
             FeedCheck::Lost | FeedCheck::Foreign => {
                 let to = history.rewind_to(sg, applied, &from);
                 self.stats.rewound += 1;
@@ -805,27 +823,32 @@ impl Relay {
         let stored = src.restore.map_or(info.stored, |(s, _)| s);
         let below = LogIndex(stored.0 + 1).min(src.below().unwrap_or(LogIndex(u64::MAX)));
         if pos.seg != LogIndex(0) && pos.seg >= below {
-            return self.back(sg, from, p);
+            return self.back(sg, from, p, now);
         }
+        if let Some(parts) = grp.reading.get_mut(&key(&pos)) {
+            wait_in(parts, p, &self.asks);
+            return self.settle(p, PartState::Pending);
+        }
+        grp.reading.insert(key(&pos), vec![p]);
         let (at, trailer) = self.quiet.read_from(src.owner, pos);
-        let job = Job { part: p, group: sg, epoch: grp.epoch, asked: pos, pos, at, src, below, budget, step: Step::Window };
+        let job = Job { group: sg, epoch: grp.epoch, began: now, asked: pos, pos, at, src, below, budget, window: 0, step: Step::Window };
         self.settle(p, PartState::Pending);
         // The start, or nothing more in the segment: the next one.
         if pos.seg == LogIndex(0) || trailer {
             self.list(Job { step: Step::Next, ..job }, out);
         } else {
-            self.fetch(job, budget.min(REPLY_MAX) as u32, out);
+            self.fetch(job, budget, out);
         }
     }
 
     /// Ask the leader for `from` (deduplicated by position), unless the
-    /// group's info is old: S3 may hold more by now, so the part waits for
-    /// the info first and is resolved again.
-    fn back(&mut self, sg: GroupId, from: FeedFrom, p: PartId) {
+    /// group's info was old already at `since`, when the part began to be
+    /// resolved: S3 may hold more by now, so the part waits for the info
+    /// first and is resolved again.
+    fn back(&mut self, sg: GroupId, from: FeedFrom, p: PartId, since: u64) {
         self.mark(sg);
-        let now = self.now;
         let grp = self.groups.get_mut(&sg).expect("serving");
-        if grp.info.as_ref().is_some_and(|i| now >= i.at + INFO_REFRESH_MS) {
+        if grp.info.as_ref().is_some_and(|i| since >= i.at + INFO_REFRESH_MS) {
             wait_in(&mut grp.want_info, p, &self.asks);
         } else if let Some((_, parts)) = grp.back.iter_mut().find(|(f, _)| f.pos == from.pos) {
             wait_in(parts, p, &self.asks);
@@ -862,70 +885,106 @@ impl Relay {
         self.jobs.insert(req, job);
     }
 
-    fn fetch(&mut self, job: Job, len: u32, out: &mut Vec<Out>) {
+    /// Read `window` bytes of the job's segment (or its records' holes).
+    fn fetch(&mut self, mut job: Job, window: usize, out: &mut Vec<Out>) {
         let req = self.req();
+        job.window = window.min(REPLY_MAX);
         let (offset, len) = match &job.step {
             Step::Holes(s) => (s.span.0, (s.span.1 - s.span.0) as u32),
-            _ => (job.at, len),
+            _ => (job.at, job.window as u32),
         };
         out.push(Out::Fetch { req, owner: job.src.owner, seg: job.pos.seg, offset, len });
         self.jobs.insert(req, job);
     }
 
     /// The job's group still holds the info it began with; if not, its
-    /// part starts again.
-    fn job_valid(&mut self, job: &Job, out: &mut Vec<Out>) -> bool {
-        let valid = self.groups.get(&job.group).is_some_and(|g| g.epoch == job.epoch && g.info.is_some());
-        if !valid {
-            self.resolve(job.part, out);
+    /// parts were resolved again when that went.
+    fn job_valid(&self, job: &Job) -> bool {
+        self.groups.get(&job.group).is_some_and(|g| g.epoch == job.epoch && g.info.is_some())
+    }
+
+    /// The parts waiting for the job, which is over.
+    fn take_readers(&mut self, job: &Job) -> Vec<PartId> {
+        self.groups.get_mut(&job.group).and_then(|g| g.reading.remove(&key(&job.asked))).unwrap_or_default()
+    }
+
+    /// S3 failed: the job's parts are to be retried.
+    fn job_failed(&mut self, job: &Job) {
+        let parts = self.take_readers(job);
+        self.refuse(job.group, &job.asked, parts);
+    }
+
+    /// The job is over: `chunk` answers its parts. With none left (their
+    /// asks were answered without them), it is kept for the asks that come
+    /// next.
+    fn job_done(&mut self, job: &Job, chunk: FeedChunk) {
+        let mut parts = self.take_readers(job);
+        parts.retain(|p| holds(&self.asks, *p));
+        let Some(grp) = self.groups.get_mut(&job.group) else { return };
+        grp.refused.remove(&key(&job.asked));
+        let Some(last) = parts.pop() else {
+            let span = Span { from: job.asked, records: chunk.records, next: chunk.next, at_end: chunk.at_end };
+            return grp.cache.get_or_insert_with(|| Cache::new(self.cfg.cache_bytes)).insert(span);
+        };
+        for p in parts {
+            self.done(p, PartOut::Chunk(chunk.clone()));
         }
-        valid
+        self.done(last, PartOut::Chunk(chunk));
+    }
+
+    /// The job passed bytes without a record: its parts go on at `next`.
+    fn job_moved(&mut self, job: &Job, next: FeedPos) {
+        self.job_done(job, FeedChunk { group: job.asked.group, records: FeedRecords::new(), next, at_end: false });
     }
 
     fn listed(&mut self, req: u64, result: Result<Option<LogIndex>, String>, out: &mut Vec<Out>) {
         let Some(mut job) = self.jobs.remove(&req) else { return };
-        if !self.job_valid(&job, out) {
+        if !self.job_valid(&job) {
             return;
         }
         match result {
-            Err(_) => self.refuse(job.group, &job.asked, vec![job.part]),
+            Err(_) => self.job_failed(&job),
             Ok(Some(seg)) => {
                 // As after a segment's end: its records (if any) were read.
+                let passed = job.pos.seg != LogIndex(0);
                 job.pos = FeedPos { seg, offset: 0, ..job.pos };
+                if passed {
+                    // Many segments may follow without a record.
+                    return self.job_moved(&job, job.pos);
+                }
                 job.at = 0;
                 job.step = Step::Window;
-                let len = job.budget.min(REPLY_MAX) as u32;
-                self.fetch(job, len, out);
+                let window = job.budget;
+                self.fetch(job, window, out);
             }
             // Nothing below the bound: the next may be on the leader only.
             Ok(None) => self.back_job(job),
         }
     }
 
-    /// The leader serves the part from `job.pos`. If S3 already moved the
-    /// reader on from the position it asked at, without a record (past
-    /// marks, or a trailer), the consumer is answered that
-    /// position first: the leader's answer is kept for the position it was
-    /// asked at, and only the consumer's next ask, from there, finds it.
+    /// The leader serves the parts from `job.pos`. If S3 already moved the
+    /// readers on from the position they asked at, without a record (past
+    /// marks), the consumers are answered that position first: the leader's
+    /// answer is kept for the position it was asked at, and only a
+    /// consumer's next ask, from there, finds it.
     fn back_job(&mut self, job: Job) {
-        let from = match self.part(job.part) {
-            Some((f, _)) if f.pos != job.pos => {
-                let moved = FeedChunk { group: f.pos.group, records: FeedRecords::new(), next: job.pos, at_end: false };
-                return self.done(job.part, PartOut::Chunk(moved));
+        if job.pos != job.asked {
+            return self.job_moved(&job, job.pos);
+        }
+        for p in self.take_readers(&job) {
+            if let Some((from, _)) = self.part(p) {
+                self.back(job.group, from, p, job.began);
             }
-            Some((f, _)) => FeedFrom { pos: job.pos, checkpoints: f.checkpoints },
-            None => return,
-        };
-        self.back(job.group, from, job.part);
+        }
     }
 
     fn fetched(&mut self, req: u64, result: Result<Option<Vec<u8>>, String>, out: &mut Vec<Out>) {
         let Some(mut job) = self.jobs.remove(&req) else { return };
-        if !self.job_valid(&job, out) {
+        if !self.job_valid(&job) {
             return;
         }
         let bytes = match result {
-            Err(_) => return self.refuse(job.group, &job.asked, vec![job.part]),
+            Err(_) => return self.job_failed(&job),
             // The leader has its own copy, or tells what is left of it.
             Ok(None) => return self.back_job(job),
             Ok(Some(bytes)) => bytes,
@@ -969,12 +1028,15 @@ impl Relay {
                 job.step = Step::Next;
                 self.list(job, out)
             }
+            // Read from its start as long as it says, or longer than any
+            // record: the file ends inside it.
+            Stop::Big { frame } if empty && (frame > REPLY_MAX as u64 || (s.passed == job.at && job.window as u64 >= frame)) => self.back_job(job),
             Stop::Big { frame } if empty => {
                 // Read the record whole, from where it starts.
                 job.pos = next;
                 job.at = s.passed;
                 job.step = Step::Window;
-                self.fetch(job, frame.min(u64::from(u32::MAX)) as u32, out)
+                self.fetch(job, frame as usize, out)
             }
             // A damaged frame, or a closed segment that ends without its
             // trailer: the leader's copy decides.
@@ -982,20 +1044,19 @@ impl Relay {
             Stop::Damaged | Stop::Gap { .. } if empty => self.back_job(job),
             // Only frames that are not the feed's: read on past them. The
             // consumer stays where it is until a feed record moves it.
-            Stop::WindowEnd if empty && next == job.pos && read >= job.budget.min(REPLY_MAX) && s.passed > job.at => {
+            Stop::WindowEnd if empty && next == job.pos && read >= job.window && s.passed > job.at => {
                 job.at = s.passed;
-                let len = job.budget.min(REPLY_MAX) as u32;
-                self.fetch(job, len, out)
+                let window = job.budget.max(QUIET_WINDOW);
+                self.fetch(job, window, out)
             }
-            Stop::WindowEnd if empty && (next == job.pos || read < job.budget.min(REPLY_MAX)) => {
+            Stop::WindowEnd if empty && (next == job.pos || read < job.window) => {
                 job.pos = next;
                 self.back_job(job)
             }
             stop => {
                 let next = if stop == Stop::Restore { job.src.hop(next).unwrap_or(next) } else { next };
                 self.stats.s3 += 1;
-                let chunk = FeedChunk { group: job.pos.group, records: s.into_records(), next, at_end: false };
-                self.done(job.part, PartOut::Chunk(chunk));
+                self.job_done(&job, FeedChunk { group: job.pos.group, records: s.into_records(), next, at_end: false });
             }
         }
     }
@@ -1039,17 +1100,14 @@ impl Relay {
     fn reset(&mut self, g: GroupId, leader: Option<Option<NodeId>>, failed: bool, out: &mut Vec<Out>) {
         self.mark(g);
         let Some(grp) = self.groups.get_mut(&g) else { return };
-        grp.reset(&mut self.stats);
+        let again = grp.reset(&mut self.stats);
         if failed {
             grp.failed(self.now, &mut self.stats);
         }
         if let Some(hint) = leader {
             grp.leader = hint.or_else(|| next_voter(&grp.voters, grp.leader));
         }
-        let again = grp.take_waiting();
-        for p in again {
-            self.resolve(p, out);
-        }
+        self.resolve_all(again, out);
     }
 
     fn node_lost(&mut self, node: NodeId, out: &mut Vec<Out>) {
@@ -1108,17 +1166,13 @@ impl Relay {
         self.mark(info.group);
         let Some(grp) = self.groups.get_mut(&info.group) else { return };
         let Ok(history) = FeedHistory::from_parts(info.terms, info.restored) else { return };
-        if grp.info.as_ref().is_some_and(|i| i.term != info.term || i.node != node) {
-            grp.reset(&mut self.stats);
-        }
+        let other = grp.info.as_ref().is_some_and(|i| i.term != info.term || i.node != node);
+        let again = if other { grp.reset(&mut self.stats) } else { std::mem::take(&mut grp.want_info) };
         grp.leader = Some(node);
         grp.info_at = None;
         grp.answered();
         grp.info = Some(Info { at: self.now, node, term: info.term, applied: info.applied, stored: info.stored, history });
-        let again = std::mem::take(&mut grp.want_info);
-        for p in again {
-            self.resolve(p, out);
-        }
+        self.resolve_all(again, out);
     }
 
     fn read_done(&mut self, ask: u64, result: Result<FeedAnswer, Upstream>, out: &mut Vec<Out>) {
@@ -1231,8 +1285,7 @@ impl Relay {
         // A record of a newer term than the info: a new leadership.
         let newer = c.records.iter().any(|r| FeedRecordRef::parse(r).is_ok_and(|r| grp.info.as_ref().is_some_and(|i| r.mark.term > i.term)));
         if newer {
-            grp.reset(&mut self.stats);
-            again.extend(grp.take_waiting());
+            again.extend(grp.reset(&mut self.stats));
         }
         if grp.tail.is_some_and(|t| t == asked.pos || later(&c.next, &t)) {
             grp.tail = Some(c.next);

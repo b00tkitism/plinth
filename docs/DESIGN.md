@@ -1009,7 +1009,10 @@ position of an ask is served, in this order:
   leader's disk, not uploaded yet, so the relay never lists past it. A
   segment is scanned by the leader's own scan (`plinth_node::scan`) with
   the history's terms, so a record a lost window wrote is never sent;
-  only closed segments are in S3, so only landed writes are;
+  only closed segments are in S3, so only landed writes are. A segment
+  without a feed record from the consumer's position on is answered with
+  the start of the next, as the leader does, so a long stretch written with
+  the feed off is crossed a segment an ask;
 - **from the leader**, as the last resort: one position per group at a
   time on its *back* connection, asked at once, and its answer kept for
   every consumer at that position.

@@ -9,7 +9,7 @@
 //! segments read past the restore point, a segment only the leader has
 //! skipped, unlanded bytes read.
 
-use crate::relay::{BACKOFF_MAX_MS, BACKOFF_MIN_MS, INFO_REFRESH_MS, STUCK_MS};
+use crate::relay::{BACKOFF_MAX_MS, BACKOFF_MIN_MS, INFO_REFRESH_MS, SETTLE_MS, STUCK_MS};
 use crate::{Answer, Config, GroupView, In, Lane, Out, Relay, Upstream};
 use plinth_core::cmd::{CoreCmd, MoveCmd, Slice};
 use plinth_core::config::Tune;
@@ -1251,6 +1251,57 @@ fn a_group_without_a_leader_holds_up_no_other() {
     assert_eq!(chunks(&got[0].1), [end(G1, p(G1, 20)), busy(g2)]);
 }
 
+/// A read that takes long (S3) holds the records of the other groups
+/// back for `SETTLE_MS` only; what it finds after the answer went is
+/// there for the consumer's next ask, without another read.
+#[test]
+fn a_slow_read_delays_the_others_a_moment_and_is_kept() {
+    let mut r = relay(&[(G1, None), (G2, None)]);
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    let start = FeedPos::start(G2);
+    let mut lists = Vec::new();
+    let mut s3_hangs = |o: &Out| match o {
+        Out::List { req, .. } => {
+            lists.push(*req);
+            None
+        }
+        o => l.answer(o),
+    };
+    let out = asks(&mut r, 0, 1, &[p(G1, 5), start], 5_000);
+    assert!(drive(&mut r, 0, out, &mut s3_hangs).is_empty(), "the read may end soon");
+    let out = tick(&mut r, SETTLE_MS - 1);
+    assert!(drive(&mut r, SETTLE_MS - 1, out, &mut s3_hangs).is_empty());
+    let out = tick(&mut r, SETTLE_MS);
+    let got = drive(&mut r, SETTLE_MS, out, &mut s3_hangs);
+    assert_eq!(chunks(&got[0].1), [records_to(G1, &[10], 10, true), busy(start)]);
+    // The next ask joins the read.
+    let out = asks(&mut r, SETTLE_MS, 1, &[p(G1, 5), start], 0);
+    assert!(drive(&mut r, SETTLE_MS, out, &mut s3_hangs).is_empty());
+    let out = tick(&mut r, 2 * SETTLE_MS);
+    assert_eq!(drive(&mut r, 2 * SETTLE_MS, out, &mut s3_hangs).len(), 1);
+    assert_eq!(lists.len(), 1, "one read for both asks");
+    // It ends with nobody waiting: S3 has the segment, one record in it.
+    let wr = three_closed();
+    let (seg, bytes) = wr.segs.iter().next().expect("a segment");
+    let mut fetches = 0;
+    let mut out = Vec::new();
+    r.handle(In::Listed { req: lists[0], result: Ok(Some(*seg)) }, 2 * SETTLE_MS, &mut out);
+    let mut s3 = |o: &Out| match o {
+        Out::Fetch { req, offset, len, .. } => {
+            fetches += 1;
+            let from = *offset as usize;
+            Some(In::Fetched { req: *req, result: Ok(Some(bytes[from..(from + *len as usize).min(bytes.len())].to_vec())) })
+        }
+        Out::List { .. } => panic!("listed again"),
+        _ => None,
+    };
+    assert!(drive(&mut r, 2 * SETTLE_MS, out, &mut s3).is_empty());
+    let out = asks(&mut r, 2 * SETTLE_MS, 1, &[start], 5_000);
+    let got = drive(&mut r, 2 * SETTLE_MS, out, &mut s3);
+    assert!(!chunks(&got[0].1)[0].records.is_empty(), "{got:?}");
+    assert_eq!(fetches, 1, "read once");
+}
+
 /// S3 fails for one group: the other's records are sent, and a consumer
 /// with nothing else to get hears "retry later". S3 is asked again only
 /// after a pause, however often the consumers ask.
@@ -1420,4 +1471,119 @@ fn a_tail_ask_refused_once_is_sent_again() {
         o => l.answer(o),
     });
     assert_eq!(got.into_iter().collect::<BTreeMap<_, _>>(), BTreeMap::from([(1, Answer::Retry), (2, Answer::Retry)]));
+}
+
+/// Five closed S3 segments without feed records in a row (the feed was
+/// off): each ask moves the consumer on by one of them, so the stretch is
+/// crossed however long it is, and no segment is read twice.
+#[test]
+fn a_long_stretch_of_s3_without_feed_records_is_crossed_a_segment_an_ask() {
+    let mut wr = wide_writer(200);
+    let last = *wr.segs.keys().last().unwrap();
+    for _ in 0..8 {
+        wr.apply(1, &[]);
+    }
+    wr.step(1, 1, true);
+    wr.step(1, 1, true);
+    let after = *wr.segs.keys().last().unwrap();
+    let mut bytes = Vec::new();
+    for _ in 0..40 {
+        plinth_state::codec::put_record(&mut bytes, &[1; 100]);
+    }
+    let closed = &wr.segs[wr.segs.keys().next().unwrap()];
+    bytes.extend_from_slice(&closed[closed.len() - plinth_state::warm::TRAILER_BYTES..]);
+    let quiet: Vec<LogIndex> = (1..=5).map(|i| LogIndex(last.0 + i)).collect();
+    assert!(quiet[4] < after, "names between them: {:?}", wr.segs.keys());
+    for q in &quiet {
+        wr.segs.insert(*q, bytes.clone());
+    }
+    // The stretch begins the group's feed.
+    wr.segs.retain(|s, _| *s >= quiet[0]);
+    let mut w = World::of(&wr, after.0);
+    let mut r = relay(&[(G1, None)]);
+    let mut pos = FeedPos::start(G1);
+    for next in &quiet[1..] {
+        let Answer::Feed((chunks, _, _)) = ask_max(&mut w, &mut r, at(pos), 1 << 10) else { panic!("retry") };
+        let to = FeedPos { seg: *next, ..pos };
+        assert_eq!(chunks, [FeedChunk { group: G1, records: FeedRecords::new(), next: to, at_end: false }], "on by one segment");
+        assert!(!w.fetches.iter().any(|(_, s)| s == next), "the next is read by the next ask");
+        pos = to;
+    }
+    let starts = w.fetches.len();
+    assert!(starts <= 3 * 4, "a small window, then wide ones: {starts} reads");
+}
+
+/// Listing S3 takes longer than an info is fresh: the leader is asked all
+/// the same once the listing found nothing.
+#[test]
+fn a_listing_slower_than_the_info_is_fresh_ends() {
+    let mut r = relay(&[(G1, None)]);
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    let mut now = 0;
+    let mut out = asks(&mut r, now, 1, &[FeedPos::start(G1)], 10_000);
+    for round in 0.. {
+        assert!(round < 5, "listed again and again");
+        let mut listing = None;
+        let got = drive(&mut r, now, std::mem::take(&mut out), &mut |o| match o {
+            Out::List { req, .. } => {
+                listing = Some(*req);
+                None
+            }
+            o => l.answer(o),
+        });
+        if let Some((_, a)) = got.first() {
+            assert_eq!(chunks(a)[0].records.len(), 1);
+            break;
+        }
+        now += INFO_REFRESH_MS + 200;
+        r.handle(In::Listed { req: listing.expect("a listing"), result: Ok(None) }, now, &mut out);
+    }
+}
+
+/// S3's copy of a segment ends inside a feed record: the leader's copy is
+/// read, not the same bytes again and again.
+#[test]
+fn a_record_past_the_end_of_an_s3_segment_is_read_from_the_leader() {
+    let wr = three_closed();
+    let seg = *wr.segs.keys().next().unwrap();
+    let mut w = World::of(&wr, seg.0);
+    let (_, closing_at) = closing_mark(&wr.segs[&seg]);
+    w.s3.get_mut(&(G1, seg)).unwrap().truncate(closing_at as usize + 20);
+    let leader = direct(&w, FeedPos::start(G1));
+    let mut r = relay(&[(G1, None)]);
+    assert_eq!(follow(|f| ask(&mut w, &mut r, 1, f), FeedPos::start(G1)), leader);
+}
+
+/// The group's info comes with a newer term: whoever waits, for S3 or at
+/// the end, starts again under it.
+#[test]
+fn parts_that_wait_start_again_when_the_info_is_of_a_newer_term() {
+    let mut r = relay(&[(G1, None)]);
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    let (mut term, mut lists) = (1, Vec::new());
+    let mut node = |term: u64, lists: &mut Vec<u64>, o: &Out| match o {
+        Out::List { req, .. } => {
+            lists.push(*req);
+            None
+        }
+        Out::Info { ask, .. } => Some(In::Info { ask: *ask, result: Ok((vec![FeedInfo { term, ..info_of(G1) }], vec![])) }),
+        o => l.answer(o),
+    };
+    let mut out = asks(&mut r, 0, 1, &[p(G1, 10)], 10_000);
+    out.extend(asks(&mut r, 0, 2, &[FeedPos::start(G1)], 10_000));
+    assert!(drive(&mut r, 0, out, &mut |o| node(term, &mut lists, o)).is_empty());
+    assert_eq!(lists.len(), 1);
+    // A third consumer's position needs the info again, a second later.
+    term = 2;
+    let now = INFO_REFRESH_MS;
+    let out = asks(&mut r, now, 3, &[p(G1, 5)], 10_000);
+    assert_eq!(drive(&mut r, now, out, &mut |o| node(term, &mut lists, o)).len(), 1);
+    assert_eq!(lists.len(), 2, "S3 is listed again");
+    let mut out = Vec::new();
+    r.handle(In::Listed { req: lists[0], result: Ok(None) }, now, &mut out);
+    assert!(out.is_empty(), "the old listing is nobody's");
+    r.handle(In::Listed { req: lists[1], result: Ok(None) }, now, &mut out);
+    let got = drive(&mut r, now, out, &mut |o| node(term, &mut lists, o));
+    assert_eq!(got.iter().map(|(c, _)| *c).collect::<Vec<_>>(), [2], "{got:?}");
+    assert_eq!(l.back.iter().filter(|o| **o == 10).count(), 2, "the end asked again: {:?}", l.back);
 }
