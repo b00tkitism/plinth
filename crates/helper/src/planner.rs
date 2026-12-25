@@ -401,6 +401,11 @@ pub fn take_lock(current: Option<&str>, me: NodeId, idle: bool, gone: impl Fn(No
     }
 }
 
+/// Whether `me` wrote this lock value.
+fn holds(value: &str, me: NodeId) -> bool {
+    value.split_once(' ').is_some_and(|(n, _)| n == me.0.to_string())
+}
+
 /// Count rounds in a row that `hot` held; reset when it does not.
 fn bump(streaks: &mut BTreeMap<GroupId, u32>, g: GroupId, hot: bool) {
     if hot {
@@ -894,6 +899,10 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         let view = self.view.borrow().clone();
         // The admin tool (node 0) has no registration that could end.
         let gone = |n: NodeId| n.0 != 0 && !view.helpers.is_empty() && !view.helpers.contains_key(&n);
+        // Let go, or another's since: taken now, it is taken over.
+        if !current.as_deref().is_some_and(|v| holds(v, self.me)) {
+            self.held = false;
+        }
         let won = match take_lock(current.as_deref(), self.me, idle, gone) {
             Some(v) => self.mover.map.cas(self.mover.keys.planner_lock(), current.as_deref(), &v).await.map_err(|e| e.to_string())?,
             None => false,
@@ -909,7 +918,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         self.held = false;
         let key = self.mover.keys.planner_lock();
         let current = self.mover.map.get(key).await.map_err(|e| e.to_string())?;
-        if let Some(v) = current.filter(|v| v.split_once(' ').is_some_and(|(n, _)| n == self.me.0.to_string())) {
+        if let Some(v) = current.filter(|v| holds(v, self.me)) {
             self.mover.map.cas(key, Some(&v), "").await.map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -985,12 +994,13 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
 
     /// Renew the lock before an action: a round of long moves never outlasts
     /// it, so no second planner takes over and resolves a move while this one
-    /// still runs it. If that fails the round is to stop.
+    /// still runs it. If that fails the round is to stop. After an error of
+    /// etcd the lock may still be this planner's (`hold_lock` tells): it
+    /// then goes on with what it counted.
     async fn renewed(&mut self, log: &mut Vec<String>) -> bool {
         match self.hold_lock((self.clock)()).await {
             Ok(true) => true,
             other => {
-                self.held = false;
                 log.push(format!("planner lock not renewed ({other:?}); round stopped"));
                 false
             }
@@ -2252,7 +2262,6 @@ pub(crate) mod tests {
         assert_eq!(log.len(), 2, "one action, then the stop: {log:?}");
         assert!(log[1].contains("round stopped"), "{log:?}");
         assert_eq!(d.mover.cluster.steps().len(), 1);
-        assert!(!d.held);
         assert_eq!(d.mover.map.get(d.mover.keys.planner_lock()).await.unwrap(), Some("7 2".into()));
     }
 
@@ -2384,11 +2393,32 @@ pub(crate) mod tests {
         let after = cfg().replace_after_ms;
         d.mover.cluster.statuses.remove(&e(3));
         d.round(1_000).await.unwrap();
-        d.held = false; // another planner had the lock meanwhile
+        // Another planner had the lock meanwhile.
+        let key = d.mover.keys.planner_lock().to_string();
+        d.mover.map.put(&key, "9 7").await.unwrap();
+        d.round(1_001).await.unwrap();
+        d.mover.map.put(&key, "").await.unwrap();
         d.round(1_000 + after).await.unwrap();
         assert_eq!(new_steps(&d), vec![]);
         d.round(1_000 + 2 * after).await.unwrap();
         assert_eq!(new_steps(&d).len(), 2);
+    }
+
+    /// A call to etcd that fails while the lock is renewed (one of its
+    /// servers is down) ends the round, not the count of the silence.
+    #[tokio::test]
+    async fn a_renewal_that_fails_does_not_count_the_silence_anew() {
+        let (mut d, _tx) = dc_of_four(cfg()).await;
+        d.clock = || 1_000 + cfg().replace_after_ms;
+        let after = cfg().replace_after_ms;
+        d.mover.cluster.statuses.remove(&e(3));
+        d.round(1_000).await.unwrap();
+        d.mover.map.fail_cas_after(1);
+        let log = d.round(1_000 + after).await.unwrap();
+        assert!(log.last().is_some_and(|l| l.contains("round stopped")), "{log:?}");
+        assert_eq!(new_steps(&d), vec![]);
+        d.round(1_001 + after).await.unwrap();
+        assert_eq!(new_steps(&d), vec![Admin::JoinGroup { group: dc1(1) }, change(&[1, 2, 3], &[4])]);
     }
 
     #[tokio::test]
