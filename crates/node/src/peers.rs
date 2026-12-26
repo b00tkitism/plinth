@@ -1549,4 +1549,93 @@ mod tests {
         assert_eq!(p.held_since(), None, "queued, not held");
         assert!(p.pending_bytes() > 0);
     }
+
+    /// Changing the address of an open link detaches and closes the old
+    /// connection immediately, drops stale held frames, routes subsequent
+    /// same-turn sends to the new address instead of the closing connection,
+    /// and ignores the later `Closed` event for the old connection.
+    #[test]
+    fn set_addr_on_up_link_detaches_old_conn_and_connects_to_new_addr() {
+        let mut p = Peers::new(NodeId(1), "me:1".into(), 8, PEER_PENDING_MAX, 60_000);
+        up(&mut p);
+        let mut s = IoSink::new(Mono(100), 0, 20);
+        assert!(p.hold_raft(NodeId(2), GroupId(1), &raft(MessageType::MsgAppend, 1), &mut s));
+        s.out.clear();
+
+        p.set_addr(NodeId(2), "b:2".into(), &mut s);
+        assert_eq!(s.out, vec![Output::Close { conn: ConnId(5) }]);
+        assert!(!p.is_up(NodeId(2)), "old conn must no longer be Up");
+        assert!(!p.owns_conn(ConnId(5)), "old conn must be detached from by_conn");
+
+        // Same-turn send before Input::Closed arrives must queue and dial the
+        // new address, never emit Output::Send on the closed old connection.
+        s.out.clear();
+        assert!(p.send(NodeId(2), &hello(), &mut s));
+        assert!(
+            !s.out.iter().any(|o| matches!(o, Output::Send { conn, .. } | Output::SendBulk { conn, .. } if *conn == ConnId(5))),
+            "must not send on closed old conn: {:?}",
+            s.out
+        );
+        let t2 = match s.out.as_slice() {
+            [Output::Connect { token, addr }] if addr == "b:2" => *token,
+            other => panic!("expected Connect to b:2, got {other:?}"),
+        };
+
+        // Late Closed for the old connection is not a link failure.
+        assert_eq!(p.on_closed(ConnId(5), Mono(100)), None);
+        assert!(!p.is_down(NodeId(2)), "intentional address change must not back off");
+
+        let mut s = IoSink::new(Mono(100), 0, 30);
+        assert_eq!(p.on_connected(t2.seq, ConnId(6), &beat(), &mut s), Some(NodeId(2)));
+        assert_eq!(sends(&s.out).len(), 2, "hello+beat and queued frame flushed on new conn");
+
+        // Stale held frame from the closed old link must not flush onto the new conn.
+        let mut s = IoSink::new(Mono(101), 0, 40);
+        p.flush_held(&mut s);
+        assert!(s.out.is_empty(), "old held frames must be dropped: {:?}", s.out);
+    }
+
+    /// Changing the address while a connect to the old address is in flight
+    /// cancels the stale connect token, immediately dials the new address if
+    /// frames wait, and rejects late completions or failures of the old token.
+    #[test]
+    fn set_addr_on_connecting_link_cancels_stale_connect_and_connects_to_new_addr() {
+        let mut p = Peers::new(NodeId(1), "me:1".into(), 8, PEER_PENDING_MAX, 60_000);
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        p.set_addr(NodeId(2), "old:1".into(), &mut s);
+        assert!(p.send(NodeId(2), &hello(), &mut s));
+        let t1 = connect_token(&s.out);
+        assert!(p.owns_token(t1.seq));
+
+        s.out.clear();
+        p.set_addr(NodeId(2), "new:2".into(), &mut s);
+        assert!(!p.owns_token(t1.seq), "stale connect token must be cancelled");
+        let t2 = match s.out.as_slice() {
+            [Output::Connect { token, addr }] if addr == "new:2" => *token,
+            other => panic!("expected immediate Connect to new:2, got {other:?}"),
+        };
+        assert!(p.owns_token(t2.seq));
+
+        // Stale connect completing late must be closed and ignored.
+        s.out.clear();
+        assert_eq!(p.on_connected(t1.seq, ConnId(8), &beat(), &mut s), None);
+        assert_eq!(s.out, vec![Output::Close { conn: ConnId(8) }]);
+        assert!(!p.is_up(NodeId(2)));
+
+        // Stale connect failing late on another peer must also be ignored.
+        let mut s = IoSink::new(Mono(10), 0, 20);
+        p.set_addr(NodeId(3), "old:3".into(), &mut s);
+        assert!(p.send(NodeId(3), &hello(), &mut s));
+        let old3 = connect_token(&s.out);
+        s.out.clear();
+        p.set_addr(NodeId(3), "new:3".into(), &mut s);
+        assert_eq!(p.on_connect_failed(old3.seq, Mono(10)), None);
+        assert!(!p.is_down(NodeId(3)));
+
+        // New connect succeeds and flushes the queued frame.
+        let mut s = IoSink::new(Mono(20), 0, 30);
+        assert_eq!(p.on_connected(t2.seq, ConnId(9), &beat(), &mut s), Some(NodeId(2)));
+        assert!(p.is_up(NodeId(2)));
+        assert_eq!(sends(&s.out).len(), 2, "hello+beat and queued frame");
+    }
 }

@@ -798,4 +798,46 @@ mod tests {
         let big = measure(6_000);
         assert!(big <= small * 15 + Duration::from_millis(5), "restores_into scaled with |restored|: small={small:?}, big={big:?}");
     }
+
+    /// When `trim_restores` evicts a remote restore `G_old -> G_new` while
+    /// `Learned::owners` still caches `G_new`, `dest_group` must not hand out
+    /// `G_new` until the restore is learned again (preventing a follower or
+    /// loading leader from opening a colliding stream to `G_new` before
+    /// retargeting `G_old`).
+    #[test]
+    fn trim_restores_blocks_cached_owner_until_restore_is_relearned() {
+        let g = |dc: u16, n: u64| GroupId::in_dc(DcId(dc), n).unwrap();
+        let (g_old, g_new) = (g(2, 1), g(2, 2));
+        let (other_old, other_new) = (g(2, 3), g(2, 4));
+        let v = VShardId(7);
+        // Mirror the default 4:1 ratio where `owners` keeps `g_new` while
+        // `remote_restores` (capped at `caps.leaders`) evicts `g_old -> g_new`.
+        let mut r = Routing::new(DcId(1), Caps { owners: 4, leaders: 1, dcs: 4, link_queue_bytes: 0 });
+        assert!(r.learn_restores(DcId(2), &[Restore { from: g_old, to: g_new }]));
+        assert!(r.learned.learn(DcId(2), &[Owner { vshard: v, group: g_new, epoch: MapEpoch(1) }]));
+        assert_eq!(r.dest_group(DcId(2), v), Some(g_new));
+
+        assert!(r.learn_restores(DcId(2), &[Restore { from: other_old, to: other_new }]));
+        r.trim_restores();
+        assert!(!r.is_restored(g_old), "oldest remote restore was evicted");
+        assert_eq!(r.learned.owner(DcId(2), v), Some(g_new), "Learned::owners still retains g_new");
+        assert_eq!(r.dest_group(DcId(2), v), None, "evicted restore target must not be handed out from cache");
+
+        // Re-learning the restore brings `g_old -> g_new` back and unblocks `g_new`.
+        assert!(r.learn_restores(DcId(2), &[Restore { from: g_old, to: g_new }]));
+        assert!(r.is_restored(g_old));
+        assert_eq!(r.dest_group(DcId(2), v), Some(g_new));
+
+        // Overflow mode (`caps.owners == 1`): evicting more targets than the cap
+        // still keeps previously evicted targets blocked until re-learned.
+        let mut small = Routing::new(DcId(1), Caps { owners: 1, leaders: 1, dcs: 1, link_queue_bytes: 0 });
+        let (g1, g2, g3, g4, g5, g6) = (g(2, 1), g(2, 2), g(2, 3), g(2, 4), g(2, 5), g(2, 6));
+        assert!(small.learn_restores(DcId(2), &[Restore { from: g1, to: g2 }]));
+        assert!(small.learned.learn(DcId(2), &[Owner { vshard: v, group: g2, epoch: MapEpoch(1) }]));
+        assert!(small.learn_restores(DcId(2), &[Restore { from: g3, to: g4 }, Restore { from: g5, to: g6 }]));
+        small.trim_restores();
+        assert_eq!(small.dest_group(DcId(2), v), None, "g2 must remain blocked after evicted-target cap overflow");
+        assert!(small.learn_restores(DcId(2), &[Restore { from: g1, to: g2 }]));
+        assert_eq!(small.dest_group(DcId(2), v), Some(g2));
+    }
 }

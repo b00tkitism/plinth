@@ -4582,4 +4582,144 @@ mod tests {
         assert!(!n.should_exit());
         assert_eq!(n.syncfs_seq, Some(token.seq));
     }
+
+    /// After `trim_restores` evicts `G_old -> G_new`, `dest_group` hides the
+    /// still-cached `Learned::owners` entry for `G_new` until a fresh `Located`
+    /// brings `G_old -> G_new` back — even when `Located` carries the same
+    /// owner epoch so `Learned::learn` itself returns false.
+    #[test]
+    fn located_relearns_evicted_restore_and_unblocks_cached_owner() {
+        use plinth_core::peer::Owner;
+        let g = |n: u64| GroupId::in_dc(DcId(2), n).unwrap();
+        let (g_old, g_new, other_old, other_new) = (g(1), g(2), g(3), g(4));
+        let asker = GroupId::in_dc(DcId(1), 1).unwrap();
+        let door = far(DcId(2), 1);
+        let v = VShardId(5);
+        let mut n = Node::new(EngineConfig { tune: Tune { learned_cap: 1, ..Tune::default() }, ..config(1) }, 1);
+        run(&mut n, Input::Start);
+        let mut s = sink();
+        n.control(ToEngine::Map { dc: DcId(1), epoch: MapEpoch(1), entries: vec![(VShardId(0), asker, MapEpoch(1))] }, &mut s);
+
+        let owner = Owner { vshard: v, group: g_new, epoch: MapEpoch(1) };
+        let r1 = Restore { from: g_old, to: g_new };
+        n.peer_msg(door, PeerMsg::Located { asker, dc: DcId(2), owners: vec![owner], restores: vec![r1] }, &mut s);
+        assert_eq!(n.routing.dest_group(DcId(2), v), Some(g_new));
+
+        n.learn_restores(DcId(2), &[Restore { from: other_old, to: other_new }]);
+        n.periodic(&mut s);
+        assert!(!n.routing.is_restored(g_old), "trimmed past cap 1");
+        assert_eq!(n.routing.learned.owner(DcId(2), v), Some(g_new));
+        assert_eq!(n.routing.dest_group(DcId(2), v), None, "cached owner must wait for restore re-learn");
+
+        n.peer_msg(door, PeerMsg::Located { asker, dc: DcId(2), owners: vec![owner], restores: vec![r1] }, &mut s);
+        assert!(n.routing.is_restored(g_old));
+        assert_eq!(n.routing.dest_group(DcId(2), v), Some(g_new));
+    }
+
+    /// `periodic` must not trim learned remote restores while any local leader
+    /// is still loading/replaying and therefore skipped `retarget_tick`.
+    #[test]
+    fn periodic_does_not_trim_restores_while_a_leader_is_loading() {
+        let g = |n: u64| GroupId::in_dc(DcId(9), n).unwrap();
+        let (mut w, _) = crate::testkit::created_cluster_with::<Kv>(Tune { learned_cap: 1, ..Tune::default() });
+        assert!(w.run_until(20_000, |w| w.leader().is_some()), "no leader elected: {}", w.describe());
+        let l = w.leader().expect("leader");
+        assert!(!w.serving(l), "freshly elected leader must start in Phase::Loading");
+        w.nodes[l].learn_restores(DcId(9), &[Restore { from: g(1), to: g(2) }, Restore { from: g(3), to: g(4) }]);
+        let mut s = sink();
+        s.now = w.now;
+        w.nodes[l].periodic(&mut s);
+        assert!(!w.serving(l), "leader still loading after periodic tick");
+        assert_eq!(w.nodes[l].routing.restores().len(), 2, "loading leader has not processed restores yet");
+        assert!(w.run_until(10_000, |w| w.serving(l)), "leader never served: {}", w.describe());
+        let mut s = sink();
+        s.now = w.now;
+        w.nodes[l].periodic(&mut s);
+        assert_eq!(w.nodes[l].routing.restores(), vec![(g(3), g(4))], "trimmed once every leader serves");
+    }
+
+    /// `Admin::DropGroup` arriving before `Input::Listed` for `log/` must wait
+    /// for the listing instead of replying `Ok(())` early; if the dropped group
+    /// is found on disk, `listed_groups` must write `log/<group>.dropped` and
+    /// sync `log/` instead of restarting the group live.
+    #[test]
+    fn drop_group_before_log_listing_marks_dropped_instead_of_restarting_live() {
+        let g = |n: u64| GroupId::in_dc(DcId(1), n).unwrap();
+        let (g1, g2, g_absent, g3, g_other) = (g(1), g(2), g(3), g(4), g(5));
+        let mut cfg = config(1);
+        cfg.voters = Voters::ONE;
+        let mut n = Node::new(cfg, 1);
+        let start_out = run(&mut n, Input::Start);
+        let list_token = start_out
+            .iter()
+            .find_map(|o| match o {
+                Output::List { token, path } if path == "log" => Some(*token),
+                _ => None,
+            })
+            .expect("Start must list log/");
+        assert_eq!(n.list_seq, Some(list_token.seq));
+
+        let helper = ConnId(10);
+        run(&mut n, Input::Accepted { conn: helper, listener: Listener::Control });
+
+        let send_ctrl = |n: &mut Node, msg: &ToEngine| {
+            let mut data = Vec::new();
+            frame_into(&to_bytes(msg), &mut data);
+            run(n, Input::Received { conn: helper, data })
+        };
+        let drop_g1 = Admin::DropGroup { group: g1, to: g2 };
+        let drop_absent = Admin::DropGroup { group: g_absent, to: g3 };
+
+        let out1 = send_ctrl(&mut n, &ToEngine::Admin(drop_g1.clone()));
+        let out2 = send_ctrl(&mut n, &ToEngine::Admin(drop_absent.clone()));
+        assert!(
+            frames(&out1, helper).is_empty() && frames(&out2, helper).is_empty(),
+            "DropGroup must not reply Ok(()) before log/ is listed: {:?} {:?}",
+            frames(&out1, helper),
+            frames(&out2, helper)
+        );
+
+        // Helper sends Map right after DropGroup, still before Input::Listed arrives.
+        send_ctrl(&mut n, &ToEngine::Map { dc: DcId(1), epoch: MapEpoch(1), entries: vec![(VShardId(0), g2, MapEpoch(1))] });
+
+        // Input::Listed reports g1 and g_other on disk (neither has .dropped yet).
+        let listed_out = run(
+            &mut n,
+            Input::Listed {
+                token: list_token,
+                result: Ok(vec![g1.0.to_string(), g_other.0.to_string()]),
+            },
+        );
+        assert!(!n.groups.contains_key(&g1), "dropped group must never restart live");
+        assert!(n.groups.contains_key(&g_other), "non-dropped group restarts normally");
+
+        // Absent group's DropGroup finishes immediately on listing; g1's waits for .dropped + SyncDir.
+        let listed_msgs = frames(&listed_out, helper);
+        assert_eq!(listed_msgs, vec![FromEngine::AdminDone { admin: drop_absent, result: Ok(()) }]);
+        let marker = format!("log/{}.dropped", g1.0);
+        let open_token = listed_out
+            .iter()
+            .find_map(|o| match o {
+                Output::Open { token, path, create: true } if *path == marker => Some(*token),
+                _ => None,
+            })
+            .expect("listed_groups must create log/<g1>.dropped");
+
+        let opened_out = run(&mut n, Input::Opened { token: open_token, result: Ok((FileId(1), 0)) });
+        assert!(opened_out.contains(&Output::CloseFile { file: FileId(1) }));
+        let sync_token = opened_out
+            .iter()
+            .find_map(|o| match o {
+                Output::SyncDir { token, path } if path == "log" => Some(*token),
+                _ => None,
+            })
+            .expect("must sync log/ after creating .dropped");
+        assert!(frames(&opened_out, helper).is_empty(), "DropGroup waits for SyncDir");
+
+        let synced_out = run(&mut n, Input::Done { token: sync_token, result: Ok(()) });
+        assert_eq!(frames(&synced_out, helper), vec![FromEngine::AdminDone { admin: drop_g1, result: Ok(()) }]);
+        assert!(n.set_aside.contains(&g1));
+        assert!(!n.groups.contains_key(&g1));
+        assert!(!n.is_dropping(g1));
+    }
 }
