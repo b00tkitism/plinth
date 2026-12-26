@@ -1671,7 +1671,7 @@ impl Relay {
             again.extend(earlier);
             pending.extend(later.iter().copied().filter(|p| holds(&self.asks, *p)));
             grp.parked = later;
-        } else if grp.tail.is_some_and(|t| t == asked.pos || later(&c.next, &t)) {
+        } else if grp.tail.is_some_and(|t| t == asked.pos || later(grp, asked.group, &c.next, &t)) {
             let newer_parked = !active || grp.parked.iter().any(|p| p.1 > asked.asks && holds(&self.asks, *p));
             let same_follow = grp.tail_gen == asked.tail_gen;
             grp.follow(c.next, c.at_end && tail && same_follow && !newer_parked);
@@ -1722,7 +1722,7 @@ impl Relay {
         }
         grp.tail_until = self.now + TAIL_KEEP_MS;
         let mut again = Vec::new();
-        if grp.tail.is_none_or(|t| later(&asked.pos, &t)) {
+        if grp.tail.is_none_or(|t| later(grp, asked.group, &asked.pos, &t)) {
             // Records may lie between the end followed so far and this one:
             // the parts waiting there ask once more.
             grp.follow(asked.pos, false);
@@ -1924,10 +1924,26 @@ impl Relay {
     }
 }
 
-/// True if `a` is further on in a group's feed than `b`. Entry indexes go
-/// on through a restore.
-fn later(a: &FeedPos, b: &FeedPos) -> bool {
-    (a.last.index, a.seg, a.offset) > (b.last.index, b.seg, b.offset)
+/// Position of `g` along `sg`'s restore chain: restored-from groups in
+/// chronological order (`1..=restored.len()`), and `sg` itself last.
+fn restore_rank(grp: &Group, sg: GroupId, g: GroupId) -> usize {
+    if g == sg {
+        usize::MAX
+    } else {
+        grp.info
+            .as_ref()
+            .and_then(|i| i.history.restored().iter().position(|r| r.group == g))
+            .map_or(0, |i| i + 1)
+    }
+}
+
+/// True if `a` is further on in `sg`'s feed than `b`. A group further along
+/// the restore chain is always later than an ancestor it was restored from,
+/// even at the same entry index (e.g. a hop `(S, 0, 0)` after the ancestor's
+/// `(S, seg, offset)`).
+fn later(grp: &Group, sg: GroupId, a: &FeedPos, b: &FeedPos) -> bool {
+    (restore_rank(grp, sg, a.group), a.last.index, a.seg, a.offset)
+        > (restore_rank(grp, sg, b.group), b.last.index, b.seg, b.offset)
 }
 
 /// True if part `p` is still waiting in its ask (not answered, replaced or

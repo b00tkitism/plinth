@@ -598,17 +598,34 @@ impl RaftLog {
         // + `HardState`) past the damaged tail whenever a torn sector write of
         // `Mark` could otherwise destroy a raised/closed vote or overwrite the
         // damage before `Boot(BOOT_CUT)` lands (for example `short_header`,
-        // where `Boot` must come last for `Scan::whole`).
+        // where `Boot` must come last for `Scan::whole`). When `data` straddles
+        // a sector boundary, also pre-poison the sectors past `offset`'s first
+        // sector (or from `offset` when `rec.unread` starts on a block
+        // boundary) with `STOP[0]` and sync before writing `mark`: then a torn
+        // sector write of `Mark` that lands `mark` (or a prefix of it) without
+        // a later sector can never expose an intact old record at a sector
+        // boundary (including `end` itself when `end % SECTOR == 0`).
         if let Some((rseg, _, to)) = rec.repair.as_mut() {
-            let straddles = offset.saturating_add(data.len() as u64).saturating_sub(1) / SECTOR != offset / SECTOR;
+            let stop_end = offset + data.len() as u64;
+            let straddles = stop_end.saturating_sub(1) / SECTOR != offset / SECTOR;
             if *rseg == seg && (raised || rec.short_header || straddles) {
-                let save = (offset + data.len() as u64).max(*to).next_multiple_of(BLOCK);
+                let save = stop_end.max(*to).next_multiple_of(BLOCK);
                 let mut backup = Vec::new();
                 record::write(&mut backup, &Record::Boot { boot: BOOT_CUT, synced: false });
                 record::write(&mut backup, &Record::HardState(self.state.hard.clone()));
                 *to = save + backup.len() as u64;
                 self.steps.push_back(Step::Mark { seg, offset: save, data: backup, written: None });
                 self.steps.push_back(Step::Sync { seg });
+                if straddles {
+                    let poison_from = if rec.unread && offset % BLOCK == 0 {
+                        offset
+                    } else {
+                        (offset / SECTOR + 1) * SECTOR
+                    };
+                    let poison = vec![STOP[0]; (stop_end - poison_from) as usize];
+                    self.steps.push_back(Step::Mark { seg, offset: poison_from, data: poison, written: None });
+                    self.steps.push_back(Step::Sync { seg });
+                }
             }
         }
         self.steps.push_back(Step::Mark { seg, offset, data, written: Some(end) });
