@@ -1812,4 +1812,50 @@ mod tests {
         assert!(p.send_raft(NodeId(2), GroupId(1), &a3, &mut s));
         assert_eq!(sends(&s.out), vec![(true, vec![as_frame(&a3)])], "only a3 must be sent, never stale a1");
     }
+
+    /// A same-DC peer removed by `PeerGone` or evicted by `close_idle` after
+    /// `NO_ADDR_TTL_NS` stays `is_down` until `set_addr` names it again; an
+    /// evicted other-DC learned link does not become `is_down`.
+    #[test]
+    fn gone_same_dc_peer_stays_down_until_set_addr() {
+        let mut p = Peers::new(own(1), "me:1".into(), 1, PEER_PENDING_MAX, 60_000);
+        let mut s = IoSink::new(Mono(0), 0, 0);
+
+        // 1. Same-DC peer fails connect -> is_down(true), then PeerGone -> remove()
+        // must keep is_down(true) instead of flipping back to false.
+        p.set_addr(own(2), "n2:1".into(), &mut s);
+        assert!(p.send(own(2), &hello(), &mut s));
+        let t = connect_token(&s.out);
+        assert_eq!(p.on_connect_failed(t.seq, Mono(0)), Some(own(2)));
+        assert!(p.is_down(own(2)), "failed connect marks peer down");
+        p.remove(own(2), &mut s);
+        assert!(p.is_down(own(2)), "PeerGone must keep peer down");
+
+        // 2. PeerGone for a same-DC peer with no prior link also marks it down.
+        p.remove(own(3), &mut s);
+        assert!(p.is_down(own(3)), "PeerGone without prior link must mark peer down");
+
+        // 3. Returning via set_addr clears the gone/down state.
+        p.set_addr(own(2), "n2:2".into(), &mut s);
+        assert!(!p.is_down(own(2)), "set_addr clears down state for returning peer");
+
+        // 4. Address-less same-DC link evicted by close_idle after NO_ADDR_TTL_NS
+        // also stays is_down until set_addr.
+        let mut s = IoSink::new(Mono(0), 0, 100);
+        assert!(p.send(own(4), &hello(), &mut s));
+        assert!(!p.is_down(own(4)));
+        let mut s = IoSink::new(Mono(NO_ADDR_TTL_NS), 0, 110);
+        p.close_idle(&mut s);
+        assert!(p.is_down(own(4)), "close_idle eviction of addr-less same-DC peer must mark it down");
+        p.set_addr(own(4), "n4:1".into(), &mut s);
+        assert!(!p.is_down(own(4)));
+
+        // 5. Evicting a learned other-DC link for cap does not mark it down.
+        let mut s = IoSink::new(Mono(NO_ADDR_TTL_NS), 0, 120);
+        p.learn_addr(far(8), "far:8", &mut s);
+        p.flushed();
+        p.learn_addr(far(9), "far:9", &mut s);
+        assert!(!p.has_addr(far(8)));
+        assert!(!p.is_down(far(8)), "evicted remote-DC learned link must not be marked gone/down");
+    }
 }

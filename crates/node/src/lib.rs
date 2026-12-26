@@ -5223,4 +5223,134 @@ mod tests {
         door2.peer_msg(nid(2), fwd(FORWARD_HOPS_MAX, deliveries()), &mut s2);
         assert_eq!(s2.peer, vec![(origin, PeerMsg::NotHere { stream })]);
     }
+
+    /// Cross-DC `Forward` skips same-DC peers marked gone via `PeerGone` or
+    /// `close_idle` expiry instead of blackholing frames into `Peers::send`,
+    /// resumes routing to them once `PeerAddr` returns, prefers a temporarily
+    /// down peer over a gone one on fallback, and immediately replies
+    /// `NotHere`/`Restored`/`Located` when no non-gone target exists.
+    #[test]
+    fn forwarded_skips_gone_peers_and_refuses_when_none_live() {
+        let g8 = GroupId::in_dc(DcId(1), 8).unwrap();
+        let g9 = GroupId::in_dc(DcId(1), 9).unwrap();
+        let g77 = GroupId::in_dc(DcId(7), 77).unwrap();
+        let origin = far(DcId(7), 70);
+        let stream = StreamKey { src_dc: DcId(7), src_group: g77, dst_dc: DcId(1), dst_group: g8 };
+        let deliveries = || PeerMsg::Deliveries {
+            stream,
+            acked: StreamSeq(0),
+            epoch: 0,
+            bases: Vec::new(),
+            entries: Vec::new(),
+            skipped: Vec::new(),
+            restores: Vec::new(),
+        };
+        let drain_q = || PeerMsg::DrainQuery { group: g8, unit: MoveUnit::VShard(VShardId(4)), asker: g77, ctx: 1 };
+        let standby = || PeerMsg::Standby { group: g8 };
+        let member_ask = || PeerMsg::MemberAsk { group: g8, ctx: 1 };
+        let fwd = |hops, frame| PeerMsg::Forward { origin, addr: "far:70".into(), hops, frame: Box::new(frame) };
+
+        // 1. 3-voter group [1, 2, 3] on front door 4: nid(1) fails connect, then
+        // leaves via PeerGone. Forwards must skip nid(1) and only hit [2, 3].
+        let mut door = Node::new(config(4), 1);
+        let mut s = sink();
+        door.control(ToEngine::Members { dc: DcId(1), group: g8, voters: vec![nid(1), nid(2), nid(3)] }, &mut s);
+        door.control(ToEngine::PeerAddr { node: nid(1), addr: "h:1".into() }, &mut s);
+        s.peer.push((nid(1), standby()));
+        door.flush(&mut s);
+        let tok = s
+            .out
+            .iter()
+            .find_map(|o| if let Output::Connect { token, .. } = o { Some(*token) } else { None })
+            .expect("connect to nid(1)");
+        run(&mut door, Input::ConnectFailed { token: tok });
+        assert!(door.peers.is_down(nid(1)));
+        door.control(ToEngine::PeerGone { node: nid(1) }, &mut s);
+        assert!(door.peers.is_down(nid(1)), "PeerGone must keep nid(1) down");
+
+        let mut got = Vec::new();
+        for frame in [deliveries(), drain_q(), standby(), member_ask()] {
+            s.peer.clear();
+            door.peer_msg(origin, fwd(0, frame), &mut s);
+            assert_eq!(s.peer.len(), 1, "expected single forwarded frame: {:?}", s.peer);
+            assert!(matches!(&s.peer[0].1, PeerMsg::Forward { hops: 1, .. }));
+            got.push(s.peer[0].0);
+        }
+        assert_eq!(got, vec![nid(2), nid(3), nid(2), nid(3)], "must skip gone nid(1)");
+
+        // Returning peer via PeerAddr re-enters forward rotation.
+        door.control(ToEngine::PeerAddr { node: nid(1), addr: "h:1b".into() }, &mut s);
+        assert!(!door.peers.is_down(nid(1)));
+        s.peer.clear();
+        door.peer_msg(origin, fwd(0, deliveries()), &mut s);
+        assert_eq!(s.peer, vec![(nid(1), fwd(1, deliveries()))], "returning peer must re-enter rotation");
+
+        // 2. 3-voter group [1, 2, 3] at hop 1 on member 3 from member 2, with nid(1)
+        // gone: no usable target remains, so Deliveries must get NotHere immediately
+        // instead of forwarding into gone nid(1) to be silently dropped.
+        let mut m3 = Node::new(config(3), 1);
+        let mut s3 = sink();
+        m3.control(ToEngine::Members { dc: DcId(1), group: g8, voters: vec![nid(1), nid(2), nid(3)] }, &mut s3);
+        m3.control(ToEngine::PeerGone { node: nid(1) }, &mut s3);
+        s3.peer.clear();
+        m3.peer_msg(nid(2), fwd(1, deliveries()), &mut s3);
+        assert_eq!(s3.peer, vec![(origin, PeerMsg::NotHere { stream })], "must refuse instead of blackholing to gone peer");
+
+        // 3. 1-voter group [1] on front door 4 after PeerGone(1): replies NotHere
+        // before restore, and Restored / Located immediately once restored.
+        let mut one = Node::new(config(4), 1);
+        let mut s1 = sink();
+        one.control(ToEngine::Members { dc: DcId(1), group: g8, voters: vec![nid(1)] }, &mut s1);
+        one.control(ToEngine::PeerGone { node: nid(1) }, &mut s1);
+        s1.peer.clear();
+        one.peer_msg(origin, fwd(0, deliveries()), &mut s1);
+        assert_eq!(s1.peer, vec![(origin, PeerMsg::NotHere { stream })], "dead 1-voter group must reply NotHere");
+
+        one.routing.set_restored(g8, g9);
+        let restores = vec![Restore { from: g8, to: g9 }];
+        s1.peer.clear();
+        one.peer_msg(origin, fwd(0, deliveries()), &mut s1);
+        assert_eq!(s1.peer, vec![(origin, PeerMsg::Restored { stream, restores: restores.clone() })]);
+        s1.peer.clear();
+        one.peer_msg(origin, fwd(0, drain_q()), &mut s1);
+        assert_eq!(s1.peer, vec![(origin, PeerMsg::Located { asker: g77, dc: DcId(1), owners: Vec::new(), restores })]);
+
+        // 4. Fallback prefers a temporarily down peer (nid(2)) over a gone peer
+        // (nid(1)) when nid(3) is `from`.
+        let mut fb = Node::new(config(4), 1);
+        let mut sf = sink();
+        fb.control(ToEngine::Members { dc: DcId(1), group: g8, voters: vec![nid(1), nid(2), nid(3)] }, &mut sf);
+        fb.control(ToEngine::PeerGone { node: nid(1) }, &mut sf);
+        fb.control(ToEngine::PeerAddr { node: nid(2), addr: "h:2".into() }, &mut sf);
+        sf.peer.push((nid(2), standby()));
+        fb.flush(&mut sf);
+        let tok2 = sf
+            .out
+            .iter()
+            .find_map(|o| if let Output::Connect { token, .. } = o { Some(*token) } else { None })
+            .expect("connect to nid(2)");
+        run(&mut fb, Input::ConnectFailed { token: tok2 });
+        assert!(fb.peers.is_down(nid(1)) && fb.peers.is_down(nid(2)));
+        sf.peer.clear();
+        fb.peer_msg(nid(3), fwd(1, deliveries()), &mut sf);
+        assert_eq!(sf.peer, vec![(nid(2), fwd(2, deliveries()))], "fallback must pick temporarily down peer, never gone peer");
+
+        // 5. Startup address-less dead voter evicted by close_idle is also skipped.
+        let mut idle = Node::new(config(4), 1);
+        let mut si = sink();
+        idle.control(ToEngine::Members { dc: DcId(1), group: g8, voters: vec![nid(1), nid(2), nid(3)] }, &mut si);
+        si.peer.push((nid(1), standby()));
+        idle.flush(&mut si);
+        let mut si_late = Sink::new(Mono(10_000 * 1_000_000), 0, 2_000_000);
+        idle.peers.close_idle(&mut si_late);
+        assert!(idle.peers.is_down(nid(1)));
+        let mut idle_got = Vec::new();
+        for frame in [deliveries(), drain_q(), standby()] {
+            si_late.peer.clear();
+            idle.peer_msg(origin, fwd(0, frame), &mut si_late);
+            assert_eq!(si_late.peer.len(), 1);
+            idle_got.push(si_late.peer[0].0);
+        }
+        assert_eq!(idle_got, vec![nid(2), nid(3), nid(2)], "close_idle-evicted peer must be skipped");
+    }
 }
