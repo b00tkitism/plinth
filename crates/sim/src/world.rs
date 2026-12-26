@@ -733,9 +733,9 @@ pub struct World<M, E: SimEngine> {
     pub(crate) maps: BTreeMap<DcId, BTreeMap<VShardId, (GroupId, MapEpoch)>>,
     /// group -> voter node indexes (all in the group's DC).
     pub(crate) groups: BTreeMap<GroupId, Vec<usize>>,
-    /// Voters removed from `World::groups` that have not since been seen
-    /// non-voting, mapped to the highest `(term, commit)` known at removal.
-    removed_voters: BTreeMap<(GroupId, usize), (u64, u64)>,
+    /// Voters removed from `World::groups` that have not since been re-added
+    /// to `World::groups`, mapped to the highest `commit` index known at removal.
+    removed_voters: BTreeMap<(GroupId, usize), u64>,
     /// The feed readers (`SimConfig::feed`): one, or `relay::READERS`
     /// through the relay.
     pub(crate) feeds: Vec<feed::FeedReader<E::Final>>,
@@ -2134,9 +2134,6 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         {
             let Some(m) = self.nodes[i].machine.as_ref() else { return };
             for (g, v) in m.debug_raft() {
-                if !v.voter {
-                    self.removed_voters.remove(&(g, i));
-                }
                 if v.unguarded > 0 {
                     self.unguarded.insert(g);
                 }
@@ -2201,23 +2198,24 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     }
 
     /// Record `g`'s voters in `World::groups`, remembering any dropped voters
-    /// with the highest `(term, commit)` known for `g` so a partitioned
-    /// removed voter still reporting `voter: true` is distinguished from a
-    /// newly promoted voter.
+    /// with the highest `commit` index known for `g` so a partitioned or
+    /// lagging member still reporting the old membership is distinguished from
+    /// a newly promoted voter.
     pub(crate) fn set_group_voters(&mut self, g: GroupId, voters: Vec<usize>) -> Vec<usize> {
-        let pos = voters
+        let old = self.groups.insert(g, voters.clone()).unwrap_or_default();
+        let commit = voters
             .iter()
+            .chain(old.iter())
             .filter_map(|&n| {
                 let m = self.nodes[n].machine.as_ref()?;
-                m.debug_raft().into_iter().find_map(|(h, v)| (h == g).then_some((v.term, v.commit)))
+                m.debug_raft().into_iter().find_map(|(h, v)| (h == g).then_some(v.commit))
             })
-            .chain(self.committed.get(&g).map(|c| (c.leader_term, c.index)))
+            .chain(self.committed.get(&g).map(|c| c.index))
             .max()
-            .unwrap_or((0, 0));
-        let old = self.groups.insert(g, voters.clone()).unwrap_or_default();
+            .unwrap_or(0);
         for &n in &old {
             if !voters.contains(&n) {
-                self.removed_voters.insert((g, n), pos);
+                self.removed_voters.insert((g, n), commit);
             }
         }
         for &n in &voters {
@@ -2228,7 +2226,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 
     /// The groups node `i` votes in: every group whose world membership lists
     /// `i`, plus any un-restored group whose Raft state on `i` already reports
-    /// `i` as a voter (promoted before `World::groups` recorded it), excluding
+    /// `i` as a voter (promoted before `World::groups` recorded it) or whose
+    /// most up-to-date live peer already lists `i` as a voter, excluding
     /// voters already removed from `g`.
     fn votes_in(&self, i: usize) -> BTreeSet<GroupId> {
         let mut groups: BTreeSet<GroupId> = self.groups.iter().filter(|(_, voters)| voters.contains(&i)).map(|(g, _)| *g).collect();
@@ -2239,27 +2238,33 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 }
             }
         }
-        let id = self.node_id(i);
         for (&g, voters) in &self.groups {
-            if groups.contains(&g) || self.restored.contains_key(&g) || voters.is_empty() {
-                continue;
-            }
-            let min_pos = self.removed_voters.get(&(g, i)).copied().unwrap_or((0, 0));
-            let counted_by_newest = voters
-                .iter()
-                .filter_map(|&n| {
-                    let m = self.nodes[n].machine.as_ref()?;
-                    let rv = m.debug_raft().into_iter().find_map(|(h, v)| (h == g).then_some(v))?;
-                    Some(((rv.term, rv.commit), m.debug_voters(g)))
-                })
-                .filter(|(pos, v)| *pos >= min_pos && !v.is_empty())
-                .max_by_key(|(pos, _)| *pos)
-                .is_some_and(|(_, v)| v.contains(&id));
-            if counted_by_newest {
+            if !groups.contains(&g) && !self.restored.contains_key(&g) && !voters.is_empty() && self.peer_counts_voter(g, i) {
                 groups.insert(g);
             }
         }
         groups
+    }
+
+    /// Whether the most up-to-date live peer in `World::groups[&g]` (strictly
+    /// past `rem_commit`, if `i` was previously removed from `g`) lists `i` in
+    /// its applied non-joint `debug_voters(g)`.
+    fn peer_counts_voter(&self, g: GroupId, i: usize) -> bool {
+        let Some(voters) = self.groups.get(&g).filter(|v| !v.is_empty()) else {
+            return false;
+        };
+        let id = self.node_id(i);
+        let removed_at = self.removed_voters.get(&(g, i)).copied();
+        voters
+            .iter()
+            .filter_map(|&n| {
+                let m = self.nodes[n].machine.as_ref()?;
+                let rv = m.debug_raft().into_iter().find_map(|(h, v)| (h == g).then_some(v))?;
+                let v = m.debug_voters(g);
+                (!v.is_empty() && removed_at.is_none_or(|c| rv.commit > c)).then_some((rv, v))
+            })
+            .max_by_key(|(rv, v)| (rv.commit, rv.leader, rv.leader.then_some(rv.term), removed_at.is_none() && v.contains(&id)))
+            .is_some_and(|(_, v)| v.contains(&id))
     }
 
     /// Whether node `i` (absent from `World::groups[&g]`, reporting
@@ -2270,14 +2275,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             return false;
         };
         let id = self.node_id(i);
-        if let Some(&(rem_term, rem_commit)) = self.removed_voters.get(&(g, i)) {
-            let confirmed_by_peer = voters.iter().any(|&n| {
-                self.nodes[n].machine.as_ref().is_some_and(|m| {
-                    m.debug_raft().into_iter().any(|(h, rv)| h == g && (rv.term, rv.commit) >= (rem_term, rem_commit))
-                        && m.debug_voters(g).contains(&id)
-                })
-            });
-            let past_removal = rem_commit > 0 && view.term >= rem_term && view.commit > rem_commit;
+        if let Some(&rem_commit) = self.removed_voters.get(&(g, i)) {
+            let confirmed_by_peer = self.peer_counts_voter(g, i);
+            let past_removal = rem_commit > 0 && view.commit > rem_commit;
             if !confirmed_by_peer && !past_removal {
                 return false;
             }
@@ -2289,10 +2289,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 let rv = m.debug_raft().into_iter().find_map(|(h, v)| (h == g && v.leader).then_some(v))?;
                 Some((rv, m.debug_voters(g)))
             })
-            .max_by_key(|(rv, _)| (rv.term, rv.commit))
-            .is_some_and(|(rv, v)| {
-                !v.is_empty() && !v.contains(&id) && rv.term >= view.term && rv.commit >= view.commit
-            });
+            .max_by_key(|(rv, _)| (rv.commit, rv.term))
+            .is_some_and(|(rv, v)| !v.is_empty() && !v.contains(&id) && rv.commit >= view.commit);
         !excluded_by_leader
     }
 
