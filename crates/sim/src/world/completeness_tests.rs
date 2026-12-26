@@ -765,3 +765,258 @@ fn damage_log_on_newly_promoted_voter_records_behind_and_blocks_second_damage() 
         );
     }
 }
+
+/// Committed membership freshness must follow `commit` rather than `(term, commit)`:
+/// a partitioned lagging follower that bumped its `term` without advancing
+/// `commit` must neither revive a removed voter (whether its term rose before
+/// or after `set_group_voters`) nor hide a newly promoted voter from `votes_in`.
+#[test]
+fn votes_in_ignores_higher_term_lagging_follower_for_removed_and_promoted_voters() {
+    let mk = |is_leader: bool, is_voter: bool, term: u64, commit: u64, voters: Vec<NodeId>| Shown {
+        view: RaftView { leader: is_leader, term, commit, last_index: commit, unguarded: 0, voter: is_voter, guarded: false, time: plinth_core::LogTime(0) },
+        log: BTreeMap::new(),
+        voters,
+    };
+    let four_node_world = || {
+        let cfg = SimConfig {
+            dcs: 1,
+            nodes: 4,
+            groups: 1,
+            sync_on_commit: Some(false),
+            ..SimConfig::default()
+        };
+        let w = World::<Shown, KvSim>::new(cfg, Box::new(|_, _| leader(0, 0, 0)));
+        assert_eq!(*w.groups.keys().next().expect("one group"), G);
+        let initial = w.groups[&G].clone();
+        assert_eq!(initial.len(), 3);
+        let spare = (0..w.nodes.len()).find(|n| !initial.contains(n)).expect("fourth node");
+        (w, initial[0], initial[1], initial[2], spare)
+    };
+
+    // Part A: lagging follower `n2` bumps term to 6 at commit 40 BEFORE
+    // `set_group_voters` records the replacement of `n0` with `n3` at (5, 50).
+    {
+        let (mut w, n0, n1, n2, n3) = four_node_world();
+        let old_ids = w.node_ids(&[n0, n1, n2]);
+        let new_ids = w.node_ids(&[n1, n2, n3]);
+        w.nodes[n1].machine = Some(mk(true, true, 5, 50, new_ids.clone()));
+        w.nodes[n3].machine = Some(mk(false, true, 5, 50, new_ids));
+        w.nodes[n2].machine = Some(mk(false, true, 6, 40, old_ids.clone()));
+        w.nodes[n0].machine = Some(mk(false, true, 5, 40, old_ids));
+        w.set_group_voters(G, vec![n1, n2, n3]);
+        assert!(
+            !w.votes_in(n0).contains(&G),
+            "higher-term lagging follower before set_group_voters must not revive removed voter"
+        );
+    }
+
+    // Part B: lagging follower `n2` bumps term to 6 at commit 40 AFTER
+    // `set_group_voters` recorded the replacement of `n0` with `n3` at (5, 50).
+    {
+        let (mut w, n0, n1, n2, n3) = four_node_world();
+        let old_ids = w.node_ids(&[n0, n1, n2]);
+        let new_ids = w.node_ids(&[n1, n2, n3]);
+        w.nodes[n1].machine = Some(mk(true, true, 5, 50, new_ids.clone()));
+        w.nodes[n3].machine = Some(mk(false, true, 5, 50, new_ids));
+        w.nodes[n2].machine = Some(mk(false, true, 5, 40, old_ids.clone()));
+        w.nodes[n0].machine = Some(mk(false, true, 5, 40, old_ids.clone()));
+        w.set_group_voters(G, vec![n1, n2, n3]);
+
+        // Follower `n2` campaigns to term 6 while still lagging at commit 40.
+        w.nodes[n2].machine = Some(mk(false, true, 6, 40, old_ids));
+        assert!(
+            !w.votes_in(n0).contains(&G),
+            "higher-term lagging follower after set_group_voters must not override live leader for removed voter"
+        );
+        w.unguarded.insert(G);
+        w.now = 10 * MS;
+        w.note_power_loss(n1);
+        w.now = 11 * MS;
+        w.crash(n0, true);
+        assert!(
+            !w.behind.contains_key(&(G, n0)),
+            "removed voter must not enter behind when lagging follower has higher term"
+        );
+        assert!(
+            w.double_losses.get(&G).is_none_or(Vec::is_empty),
+            "removed voter power loss must not record bogus double_losses: {:?}",
+            w.double_losses.get(&G)
+        );
+        assert!(
+            !w.double_loss_allowed(G, 11 * MS),
+            "single real voter power loss must not be excused via removed voter"
+        );
+    }
+
+    // Part C: Leader `n1` promotes a voter at (term=6, commit=60) while the
+    // promoted node has not applied entry 60 yet (`voter=false`) and lagging
+    // follower `n2` bumped its term to (term=7, commit=55).
+    {
+        let (mut w, n0, n1, n2, n3) = four_node_world();
+        let ab = w.node_ids(&[n1, n2]);
+        let ab0 = w.node_ids(&[n0, n1, n2]);
+        let ab3 = w.node_ids(&[n1, n2, n3]);
+
+        // Remove `n0` at (term=5, commit=50), then re-promote `n0` at (6, 60).
+        w.nodes[n1].machine = Some(mk(true, true, 5, 50, ab.clone()));
+        w.nodes[n2].machine = Some(mk(false, true, 5, 50, ab.clone()));
+        w.set_group_voters(G, vec![n1, n2]);
+
+        w.nodes[n1].machine = Some(mk(true, true, 6, 60, ab0));
+        w.nodes[n2].machine = Some(mk(false, true, 7, 55, ab.clone()));
+        w.nodes[n0].machine = Some(mk(false, false, 6, 55, Vec::new()));
+        assert!(
+            w.votes_in(n0).contains(&G),
+            "higher-term lagging follower must not hide newly promoted voter from votes_in"
+        );
+        w.unguarded.insert(G);
+        w.now = 20 * MS;
+        w.note_power_loss(n1);
+        w.now = 21 * MS;
+        w.crash(n0, true);
+        assert!(
+            w.behind.contains_key(&(G, n0)),
+            "power loss on newly promoted voter must enter behind despite higher-term lagging follower"
+        );
+        assert!(
+            w.double_loss_allowed(G, 21 * MS),
+            "double power loss involving newly promoted voter must be allowed"
+        );
+
+        // Brand-new promoted spare `n3` (never previously removed) under the same condition.
+        w.nodes[n1].machine = Some(mk(true, true, 6, 60, ab3));
+        w.nodes[n2].machine = Some(mk(false, true, 7, 55, ab));
+        w.nodes[n3].machine = Some(mk(false, false, 6, 55, Vec::new()));
+        assert!(
+            w.votes_in(n3).contains(&G),
+            "higher-term lagging follower must not hide brand-new promoted voter from votes_in"
+        );
+    }
+}
+
+/// A removed voter must stay excluded from `votes_in` even within a single Raft
+/// term after:
+///
+/// 1. the removed node applies its own removal (`!v.voter`) and
+///    `check_leader_completeness` runs while a lagging peer still lists it, and
+/// 2. a follower has received `commit == rem_commit` (or `rem_commit + 1` with
+///    a healthy leader) before applying the removal conf change.
+///
+/// A genuine re-promotion committed strictly past `rem_commit` must still be
+/// recognized.
+#[test]
+fn removed_voter_stays_excluded_after_non_voter_update_and_same_commit_lag() {
+    let mk = |is_leader: bool, is_voter: bool, term: u64, commit: u64, voters: Vec<NodeId>| Shown {
+        view: RaftView { leader: is_leader, term, commit, last_index: commit, unguarded: 0, voter: is_voter, guarded: false, time: plinth_core::LogTime(0) },
+        log: BTreeMap::new(),
+        voters,
+    };
+
+    // Part A: `check_leader_completeness` on `!v.voter` must keep the removal
+    // guard so a lagging peer cannot falsely count the removed node later.
+    {
+        let cfg = SimConfig {
+            dcs: 1,
+            nodes: 4,
+            groups: 1,
+            sync_on_commit: Some(false),
+            ..SimConfig::default()
+        };
+        let mut w = World::<Shown, KvSim>::new(cfg, Box::new(|_, _| leader(0, 0, 0)));
+        assert_eq!(*w.groups.keys().next().expect("one group"), G);
+        let initial = w.groups[&G].clone();
+        assert_eq!(initial.len(), 3);
+        let (n0, n1, n2) = (initial[0], initial[1], initial[2]);
+        let n3 = (0..w.nodes.len()).find(|n| !initial.contains(n)).expect("fourth node");
+        let old_ids = w.node_ids(&[n0, n1, n2]);
+        let new_ids = w.node_ids(&[n1, n2, n3]);
+
+        w.nodes[n1].machine = Some(mk(true, true, 5, 50, new_ids.clone()));
+        w.nodes[n3].machine = Some(mk(false, true, 5, 50, new_ids.clone()));
+        w.nodes[n2].machine = Some(mk(false, true, 5, 40, old_ids));
+        w.nodes[n0].machine = Some(mk(false, false, 5, 50, new_ids));
+        w.set_group_voters(G, vec![n1, n2, n3]);
+
+        // `n0` applied its own removal (`!v.voter`) and reports it to the checker.
+        w.check_leader_completeness(n0);
+
+        // `n1` loses power and `n3` crashes, leaving lagging `n2` as the only
+        // live peer in `World::groups[&G]`.
+        w.unguarded.insert(G);
+        w.now = 10 * MS;
+        w.crash(n1, true);
+        w.crash(n3, false);
+
+        assert!(
+            !w.votes_in(n0).contains(&G),
+            "removed voter that applied !v.voter must stay excluded from lagging peer"
+        );
+        w.now = 11 * MS;
+        w.crash(n0, true);
+        assert!(
+            !w.behind.contains_key(&(G, n0)),
+            "power loss on removed voter must not re-enter behind via lagging peer"
+        );
+        assert!(
+            w.double_losses.get(&G).is_none_or(Vec::is_empty),
+            "removed voter power loss must not pair with real voter: {:?}",
+            w.double_losses.get(&G)
+        );
+        assert!(
+            !w.double_loss_allowed(G, 11 * MS),
+            "single real voter power loss must not be excused via lagging peer"
+        );
+    }
+
+    // Part B: follower at `commit == rem_commit` (and `rem_commit + 1` with
+    // live leader) whose applied `debug_voters` still includes the removed node.
+    {
+        let cfg = SimConfig {
+            dcs: 1,
+            nodes: 3,
+            groups: 1,
+            sync_on_commit: Some(false),
+            ..SimConfig::default()
+        };
+        let mut w = World::<Shown, KvSim>::new(cfg, Box::new(|_, _| leader(0, 0, 0)));
+        assert_eq!(*w.groups.keys().next().expect("one group"), G);
+        let initial = w.groups[&G].clone();
+        assert_eq!(initial.len(), 3);
+        let (n0, n1, n2) = (initial[0], initial[1], initial[2]);
+        let old_ids = w.node_ids(&[n0, n1, n2]);
+        let new_ids = w.node_ids(&[n1, n2]);
+
+        w.nodes[n1].machine = Some(mk(true, true, 5, 50, new_ids.clone()));
+        w.nodes[n2].machine = Some(mk(false, true, 5, 50, old_ids.clone()));
+        w.nodes[n0].machine = Some(mk(false, true, 5, 40, old_ids.clone()));
+        w.set_group_voters(G, vec![n1, n2]);
+
+        assert!(
+            !w.votes_in(n0).contains(&G),
+            "follower at rem_commit with unapplied removal must not count removed voter"
+        );
+        w.nodes[n0].machine = Some(mk(false, false, 5, 50, new_ids.clone()));
+        assert!(
+            !w.votes_in(n0).contains(&G),
+            "follower at rem_commit with unapplied removal must not count non-voting removed node"
+        );
+
+        // One normal entry commits past `rem_commit` while `n2` still has not
+        // applied the removal; the live leader at the same commit must win.
+        w.nodes[n1].machine = Some(mk(true, true, 5, 51, new_ids.clone()));
+        w.nodes[n2].machine = Some(mk(false, true, 5, 51, old_ids.clone()));
+        assert!(
+            !w.votes_in(n0).contains(&G),
+            "live leader at same commit must beat follower with unapplied removal"
+        );
+
+        // Positive sanity: genuine re-promotion strictly past `rem_commit` on
+        // the live leader must be recognized even while follower `n2` lags.
+        w.nodes[n1].machine = Some(mk(true, true, 5, 60, old_ids));
+        w.nodes[n2].machine = Some(mk(false, true, 5, 60, new_ids));
+        assert!(
+            w.votes_in(n0).contains(&G),
+            "genuine re-promotion strictly past rem_commit must still be recognized"
+        );
+    }
+}
