@@ -758,6 +758,41 @@ mod tests {
         assert!(heal::<Files, _>(&stores(), &d.0, &rel).await.is_err());
     }
 
+    /// A damaged local side part is replaced from whichever store holds an
+    /// intact copy (e.g. `home_s3` already verified it before `backup_s3`'s
+    /// upload failed on local disk corruption), and a copy damaged in the
+    /// store reports `FetchFailed::Damaged` naming its S3 key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_damaged_side_part_is_replaced_by_the_stores_copy() {
+        let d = Dir::new("side-heal").await;
+        let (index, part) = side_part();
+        let rel = local_path(G, Kind::Sec, index);
+        let key = crate::files::side_key(G, index, LogTime(9));
+
+        // Intact in store 0 (`home_s3`), absent in store 1 (`backup_s3`):
+        // local corruption (bitflip and truncation) heals from store 0.
+        let stores = stores();
+        stores[0].insert(&key, part.clone());
+        for bad in [flipped(&part), part[..part.len() / 2].to_vec()] {
+            d.put(&rel, &bad);
+            assert_eq!(heal::<Files, _>(&stores, &d.0, &rel).await, Ok(true));
+            assert_eq!(d.get(&rel), part);
+        }
+
+        // Damaged in store 0, intact in store 1: heals from store 1.
+        stores[0].damage(&key);
+        stores[1].insert(&key, part.clone());
+        d.put(&rel, &flipped(&part));
+        assert_eq!(heal::<Files, _>(&stores, &d.0, &rel).await, Ok(true));
+        assert_eq!(d.get(&rel), part);
+
+        // Damaged in store 0, absent in store 1: returns `Damaged` naming `key`.
+        stores[1].remove(&key);
+        d.put(&rel, &flipped(&part));
+        let failed = heal::<Files, _>(&stores, &d.0, &rel).await.unwrap_err();
+        assert_eq!(Gap::of(G, &failed), Some(Gap { group: G, damaged: Some(key) }), "{failed}");
+    }
+
     /// A store lost everything of a group: it gets back what is whole here,
     /// and nothing else.
     #[tokio::test(flavor = "multi_thread")]

@@ -2994,4 +2994,39 @@ mod tests {
             }
         }
     }
+
+    /// A key left frozen in the restored snapshot for a move that was undone
+    /// (neither `moves/<key>` nor `left/<key>` is in etcd) is unfrozen before
+    /// the restore record is marked `done`, while keys with an open move or
+    /// `left/<key>` note stay frozen.
+    #[tokio::test]
+    async fn a_restore_unfreezes_undone_keys_before_marking_done() {
+        let (mut m, v) = cluster().await;
+        let undone = plinth_core::Key::new(0, 11);
+        let open = plinth_core::Key::new(0, 12);
+        let left = plinth_core::Key::new(0, 13);
+        let intent = MoveIntent {
+            unit: MoveUnit::Key(open),
+            from: G1,
+            to: GroupId(9),
+            epoch: 3,
+            dcs: Some((DcId(1), DcId(2))),
+            dir: "app".into(),
+            object: None,
+        };
+        m.map.put(&m.keys.move_key(MoveUnit::Key(open)), &intent_value(&intent)).await.unwrap();
+        let left_note = LeftKey { key: left, dc: DcId(2), epoch: plinth_core::DirEpoch(4) };
+        m.map.put(&m.keys.left_key(left), &plinth_directory::keys::left_value(&left_note)).await.unwrap();
+        let leader = GroupStatus {
+            frozen: vec![(MoveUnit::Key(undone), 4), (MoveUnit::Key(open), 4), (MoveUnit::Key(left), 4)],
+            ..crate::planner::tests::status(3, Role::Leader, 1, 50)
+        };
+        m.cluster.statuses.insert(NodeId(3), vec![leader]);
+        restore(&m, &v, G1, &gone(1), 99).await.unwrap();
+        let steps = m.cluster.steps();
+        assert!(steps.contains(&Admin::Unfreeze { group: G3, unit: MoveUnit::Key(undone), epoch: 4 }), "{steps:?}");
+        assert!(!steps.contains(&Admin::Unfreeze { group: G3, unit: MoveUnit::Key(open), epoch: 4 }), "{steps:?}");
+        assert!(!steps.contains(&Admin::Unfreeze { group: G3, unit: MoveUnit::Key(left), epoch: 4 }), "{steps:?}");
+        assert!(record(&m, G1).await.is_some_and(|r| r.done));
+    }
 }

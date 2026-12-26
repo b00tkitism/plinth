@@ -2059,6 +2059,36 @@ mod tests {
         assert_eq!(looked(&mut c), vec![]);
     }
 
+    /// A key that became frozen only after `Core` already saw the group leading
+    /// and loaded (or after `Core` forwarded `Admin::Freeze`) did not come from
+    /// a restored snapshot: even if `MoveFound` reports `FrozenFor::Undone`,
+    /// `Core` must refuse to send `Admin::Unfreeze` and treat it as an unknown
+    /// move ("An older etcd").
+    #[test]
+    fn a_key_frozen_after_a_group_was_live_is_not_unfrozen_as_undone() {
+        let mut c = core();
+        let (group, unit) = (GroupId(1), MoveUnit::Key(Key::new(0, 7)));
+        let live = |frozen| CoreEvent::Engine(FromEngine::Status(vec![GroupStatus { role: Role::Leader, frozen, ..keeper_status() }]));
+        // Group 1 is already leading and serving with nothing frozen.
+        c.handle(live(vec![]));
+        // Later, a home move freezes `unit` at epoch 5.
+        c.handle(live(vec![(unit, 5)]));
+        let first = c.handle(CoreEvent::MoveFound { group, unit, epoch: 5, found: FrozenFor::Undone });
+        assert!(!first.iter().any(|a| matches!(a, Action::ToEngine(ToEngine::Admin(Admin::Unfreeze { .. })))), "{first:?}");
+        let second = c.handle(CoreEvent::MoveFound { group, unit, epoch: 5, found: FrozenFor::Undone });
+        assert!(matches!(&second[..], [Action::Log(l)] if l.starts_with("ALARM") && l.contains("An older etcd")), "{second:?}");
+
+        // Even before the first status, a freeze forwarded by this helper is
+        // never treated as a restored snapshot's undone move.
+        let mut c2 = core();
+        let (tx, _rx) = oneshot::channel();
+        let freeze = Admin::Freeze { group, unit, epoch: 6 };
+        c2.handle(CoreEvent::Admin((AdminRequest::Engine(freeze), tx)));
+        c2.handle(live(vec![(unit, 6)]));
+        let out = c2.handle(CoreEvent::MoveFound { group, unit, epoch: 6, found: FrozenFor::Undone });
+        assert!(!out.iter().any(|a| matches!(a, Action::ToEngine(ToEngine::Admin(Admin::Unfreeze { .. })))), "{out:?}");
+    }
+
     #[test]
     fn newer_entries_of_the_engine_are_raised_in_etcd() {
         let newer = vec![(VShardId(1), GroupId(2), MapEpoch(4))];

@@ -1433,4 +1433,31 @@ mod tests {
             Ok(vec![LeftKey { key: KEY, dc: DcId(1), epoch: DirEpoch(4) }]),
         );
     }
+
+    /// Group 7 was restored as group `C` in the past (`groups/7` keeps
+    /// `;restored=11` permanently, and `restores/7` is `done = true`). Later
+    /// `C` starts a home move of `KEY`, and etcd rolls back to a backup taken
+    /// after the restore and before the move (no `moves/<key>`, no `left/<key>`).
+    /// `frozen_for` must return `FrozenFor::Unknown`, not `FrozenFor::Undone`,
+    /// or `C` would unfreeze `KEY` and split-brain with the target DC.
+    #[tokio::test]
+    async fn a_completed_restore_does_not_defeat_the_older_etcd_guard() {
+        use plinth_directory::keys::{restore_value, RestoreRecord};
+        let m = mover("older-after-restore");
+        let old = GroupId(7);
+        let mut view = ClusterView::default();
+        view.apply(&m.keys, &m.keys.group_key(old), Some(&format!("voters=;learners=;restored={}", C.0)));
+        // Historical `groups/<old>` with no active restore record: fail closed.
+        assert_eq!(frozen_for(&m.intents, &m.keys, &view, C, U).await, Ok(FrozenFor::Unknown));
+        // An in-progress restore (`done = false`) still classifies a missing
+        // move record as `Undone`.
+        let mut rec = RestoreRecord { to: C, node: NodeId(5), gone: vec![NodeId(1)], at_ms: 1, end: Some((LogIndex(40), 4)), done: false, replaces: None };
+        let rkey = m.keys.restore_key(old);
+        m.intents.put(&rkey, &restore_value(&rec)).await.unwrap();
+        assert_eq!(frozen_for(&m.intents, &m.keys, &view, C, U).await, Ok(FrozenFor::Undone));
+        // Once the restore is done, a missing move record means an older etcd.
+        rec.done = true;
+        m.intents.put(&rkey, &restore_value(&rec)).await.unwrap();
+        assert_eq!(frozen_for(&m.intents, &m.keys, &view, C, U).await, Ok(FrozenFor::Unknown));
+    }
 }
