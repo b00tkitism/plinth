@@ -1778,4 +1778,76 @@ mod tests {
             assert!(got_k.into_iter().eq(0..FIRST + TAIL), "exact FIFO order across Dc(old_dc) drain and rehome");
         }
     }
+
+    /// Replaying a `Requeue` command whose `RecordAt` names the original group
+    /// `G1` on a rescued group `G2` (before `StreamEpoch::Adopt`) must
+    /// decrement `tally.segs` using the popped `HeldSpill`'s `WarmRef` (`G2`),
+    /// not the command's `G1` ref.
+    #[test]
+    fn requeue_during_rescue_replay_decrements_new_groups_segment_tally() {
+        use std::collections::BTreeMap;
+        use plinth_core::cmd::{CoreCmd, Slice};
+        use plinth_core::config::Tune;
+        use plinth_core::LogIndex;
+        use crate::tiny::{TinyCmd, TinyEngine};
+        use crate::{Effects, HeldTurns, State};
+
+        let apply_one = |s: &mut State<TinyEngine<0>>, files: &mut BTreeMap<String, Vec<u8>>, index: u64, cmd: TinyCmd| {
+            let mut fx = Effects::default();
+            s.apply(LogIndex(index), 1, LogTime(index * 1_000), &[cmd], &mut fx);
+            for f in fx.files.drain(..) {
+                let file = files.entry(f.path).or_default();
+                assert_eq!(file.len() as u64, f.offset);
+                file.extend_from_slice(&f.bytes);
+            }
+        };
+
+        let (g1, g2) = (GroupId(1), GroupId(2));
+        let tune_cmd = || TinyCmd::from(CoreCmd::SetGroupTune(GroupTune { outbox_ram_cap: 1, ..GroupTune::default() }));
+        let slice_cmd = || TinyCmd::from(CoreCmd::Slice(Slice { close: true }));
+        let enqueue_held = |s: &mut State<TinyEngine<0>>| {
+            let mut new = Vec::new();
+            let src = Key::new(0, 1);
+            let to = KeyAt { key: Key::new(0, 7), dc: DcId(1) };
+            for n in 0..10u32 {
+                s.sh.outbox.enqueue(src, to, None, Note(n), &mut new);
+            }
+        };
+
+        // Original group G1 spills held entries at index 2 and builds a Requeue
+        // command whose HeldRecords carry `RecordAt { group: G1, seg: 2, .. }`.
+        let mut s1 = State::<TinyEngine<0>>::new(g1, DcId(1), &Tune::default());
+        let mut files1 = BTreeMap::new();
+        apply_one(&mut s1, &mut files1, 1, tune_cmd());
+        enqueue_held(&mut s1);
+        apply_one(&mut s1, &mut files1, 2, slice_cmd());
+        assert_eq!(s1.keep_warm(), vec![LogIndex(2)]);
+
+        let mut turns = HeldTurns::default();
+        let group_of = |_: DcId, _| Some(GroupId(9));
+        let read = s1.requeue_read(&mut turns, group_of).expect("spilled held records");
+        let bytes: Vec<Vec<u8>> = read
+            .reads()
+            .iter()
+            .map(|f| files1[&f.path][f.offset as usize..f.offset as usize + f.len as usize].to_vec())
+            .collect();
+        let requeue_cmd = s1.requeue_records(&mut turns, read, Some(bytes), group_of).expect("requeue command");
+
+        // Rescued group G2 replays G1's log up through the Requeue before Adopt:
+        // its Slice at index 2 wrote the held records under G2, so replaying the
+        // G1-tagged Requeue must release G2's segment 2 from `tally.segs`.
+        let mut s2 = State::<TinyEngine<0>>::new(g2, DcId(1), &Tune::default());
+        let mut files2 = BTreeMap::new();
+        apply_one(&mut s2, &mut files2, 1, tune_cmd());
+        enqueue_held(&mut s2);
+        apply_one(&mut s2, &mut files2, 2, slice_cmd());
+        assert_eq!(s2.keep_warm(), vec![LogIndex(2)]);
+
+        apply_one(&mut s2, &mut files2, 3, requeue_cmd);
+        assert!(!s2.has_held(), "all held entries should be requeued");
+        assert!(s2.keep_warm().is_empty(), "G2 segment 2 must be released from tally.segs, still had {:?}", s2.keep_warm());
+        let tally_after = s2.sh.outbox.tally.clone();
+        s2.sh.outbox.recount(1);
+        assert_eq!(tally_after, s2.sh.outbox.tally, "tally must match recount after rescue replay");
+    }
 }

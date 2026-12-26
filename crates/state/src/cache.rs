@@ -861,4 +861,74 @@ mod tests {
         bad[9] ^= 1;
         assert!(span_records(&bad).any(|r| r.is_err()));
     }
+
+    #[test]
+    fn index_file_rejects_truncation_missing_end_and_oversized_length() {
+        use crate::codec::{put_record, READ_AHEAD, RECORD_MAX};
+        use crate::snapshot::{key_record, test_file};
+        use crate::tiny::Tiny;
+        use plinth_core::GroupId;
+
+        let mut keys: Vec<BKey> = (1..=40).map(bk).collect();
+        keys.sort_unstable();
+        let recs: Vec<Vec<u8>> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| key_record(k, Some(&Tiny { n: i as u32 + 1, ..Tiny::default() })))
+            .collect();
+        let rec_refs: Vec<&[u8]> = recs.iter().map(Vec::as_slice).collect();
+        let file = test_file(GroupId(1), LogIndex(0), LogIndex(10), &rec_refs);
+
+        // Sanity: the complete file indexes cleanly and finds every key.
+        let (pages, filter) = index_file(&mut file.as_slice()).unwrap();
+        for &k in &keys {
+            assert!(pages.span(k).is_some());
+            assert!(filter.maybe(k.1));
+        }
+
+        // 1. Truncated at a record boundary (missing REC_END): must fail rather
+        // than returning a partial index/filter.
+        let end_frame_len = FRAME_HEADER + 1 + 8 + 8;
+        let truncated = &file[..file.len() - end_frame_len];
+        let mut without_end = truncated;
+        assert!(index_file(&mut without_end).is_err(), "truncated base without REC_END must fail");
+
+        // 2. Truncated mid-header (1..FRAME_HEADER bytes left at EOF): must fail.
+        let mut mid_header = truncated.to_vec();
+        mid_header.extend_from_slice(&[1, 2, 3]);
+        assert!(index_file(&mut mid_header.as_slice()).is_err(), "truncated record header must fail");
+
+        // 3. Empty input: must fail (no header or end record).
+        assert!(index_file(&mut &b""[..]).is_err(), "empty file must fail");
+
+        // 4. Corrupt length claiming 16 MiB on a short stream: must not request
+        // a buffer larger than READ_AHEAD.
+        struct Widest<'a> {
+            data: &'a [u8],
+            widest: usize,
+        }
+        impl std::io::Read for Widest<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.widest = self.widest.max(buf.len());
+                self.data.read(buf)
+            }
+        }
+        let mut claimed = (16u32 << 20).to_le_bytes().to_vec();
+        claimed.extend_from_slice(&[0; 4]);
+        claimed.extend_from_slice(&[7; 64]);
+        let mut w = Widest { data: &claimed, widest: 0 };
+        assert!(index_file(&mut w).is_err(), "truncated large record must fail");
+        assert!(w.widest <= READ_AHEAD, "asked to fill {} bytes (> READ_AHEAD)", w.widest);
+
+        // 5. Corrupt length > RECORD_MAX (u32::MAX): must fail before allocating.
+        let mut huge = Vec::new();
+        huge.extend_from_slice(&(RECORD_MAX as u32 + 1).to_le_bytes());
+        huge.extend_from_slice(&0u32.to_le_bytes());
+        assert!(index_file(&mut huge.as_slice()).is_err(), "record length > RECORD_MAX must fail");
+
+        // 6. Trailing record after REC_END: must fail.
+        let mut trailing = file.clone();
+        put_record(&mut trailing, b"extra");
+        assert!(index_file(&mut trailing.as_slice()).is_err(), "trailing data after REC_END must fail");
+    }
 }

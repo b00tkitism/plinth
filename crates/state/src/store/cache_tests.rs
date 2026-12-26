@@ -1026,3 +1026,126 @@ fn base_vshard_span_chunks_large_and_over_4gib_spans() {
     assert_eq!(s.keys_of_vshard(v).len(), keys.len() + 1);
     assert_eq!(s.cache_violations(), 0);
 }
+
+/// `Evict::IndexOnly` newest-first base restore must not dirty-mark every base
+/// key in `snap.dirty`, must not insert base keys into `cache.out` (nor leak
+/// `cache.out` capacity), and must still record evicted base keys in
+/// `left_in_base` when strict mode is enabled.
+#[test]
+fn index_only_newest_first_base_restore_bounds_dirty_and_out_capacity() {
+    use plinth_core::config::Tune;
+    use plinth_core::DcId;
+    use crate::tiny::{TinyCmd, TinyEngine};
+    use crate::{Effects, State};
+
+    const N: u64 = 500;
+    let mut src = State::<TinyEngine<2>>::new(HOME, DcId(1), &Tune::default());
+    let mut fx = Effects::default();
+    src.apply(LogIndex(10), 1, LogTime(100), &[TinyCmd::Other], &mut fx);
+    for id in 1..=N {
+        src.sh.units.edit(bk(id), |u| u.n = id as u32);
+    }
+    src.snapshot_begin().unwrap();
+    let mut base = Vec::new();
+    while let Some(chunk) = src.snapshot_next(1 << 20) {
+        base.extend_from_slice(&chunk);
+    }
+    src.snapshot_done(LogIndex(10));
+
+    // A small delta (1 updated, 1 new, 1 removed) on top of the base.
+    src.apply(LogIndex(20), 1, LogTime(200), &[TinyCmd::Other], &mut fx);
+    src.sh.units.edit(bk(1), |u| u.n = 9_999);
+    src.sh.units.edit(bk(N + 1), |u| u.n = 7_777);
+    src.sh.units.remove(bk(2));
+    src.snapshot_begin().unwrap();
+    let mut delta = Vec::new();
+    while let Some(chunk) = src.snapshot_next(1 << 20) {
+        delta.extend_from_slice(&chunk);
+    }
+    src.snapshot_done(LogIndex(20));
+
+    // Part A: base-only restore under a tight budget + strict mode.
+    let base_id = SnapFileId { index: LogIndex(10), base: true };
+    let mut r = State::<TinyEngine<2>>::new(HOME, DcId(1), &Tune::default());
+    r.sh.units.set_cache_budget(1);
+    r.sh.units.set_strict(true);
+    r.restore_open(base_id);
+    let mut peak_dirty = 0usize;
+    let mut peak_out_len = 0usize;
+    for chunk in base.chunks(256) {
+        r.restore_chunk(chunk).unwrap();
+        peak_dirty = peak_dirty.max(r.sh.units.snap.dirty.len());
+        peak_out_len = peak_out_len.max(r.sh.units.cache.out.len());
+    }
+    assert_eq!(peak_dirty, 0, "base restore must not dirty-mark keys in snap.dirty");
+    assert_eq!(peak_out_len, 0, "IndexOnly base restore must not insert base keys into cache.out");
+    assert_eq!(r.sh.units.cache.out.capacity(), 0, "IndexOnly base restore must not allocate cache.out");
+    r.restore_finish(LogIndex(10)).unwrap();
+    assert_eq!(r.sh.units.cache.out.capacity(), 0, "cache.out capacity must stay 0 after base restore");
+
+    // Strict mode must catch a direct touch of a base-evicted key without loading it.
+    assert!(!r.sh.units.map.contains_key(&bk(50).1));
+    let _ = r.sh.units.get(&bk(50));
+    assert_eq!(r.sh.units.cache_violations(), 1, "strict mode must track keys evicted during base restore");
+
+    let mut disk = Disk::default();
+    disk.0.insert(base_id, base.clone());
+    for id in [1, 50, N] {
+        ready(&mut r.sh.units, &disk, bk(id));
+        assert_eq!(r.sh.units.get(&bk(id)).map(|u| u.n), Some(id as u32));
+    }
+
+    // Part B: delta + base newest-first restore keeps only delta keys in `out`
+    // and never inserts the N base keys into `snap.dirty` or `cache.out`.
+    let delta_id = SnapFileId { index: LogIndex(20), base: false };
+    let mut r2 = State::<TinyEngine<2>>::new(HOME, DcId(1), &Tune::default());
+    r2.sh.units.set_cache_budget(1);
+    r2.restore_open(delta_id);
+    r2.restore_chunk(&delta).unwrap();
+    r2.restore_open(base_id);
+    let mut peak_dirty2 = 0usize;
+    let mut peak_out2 = 0usize;
+    for chunk in base.chunks(256) {
+        r2.restore_chunk(chunk).unwrap();
+        peak_dirty2 = peak_dirty2.max(r2.sh.units.snap.dirty.len());
+        peak_out2 = peak_out2.max(r2.sh.units.cache.out.len());
+    }
+    r2.restore_finish(LogIndex(20)).unwrap();
+    assert_eq!(peak_dirty2, 0, "newest-first restore must not dirty-mark snap.dirty");
+    assert!(peak_out2 <= 3, "cache.out must hold only delta keys, saw {peak_out2}");
+    disk.0.insert(delta_id, delta);
+    ready(&mut r2.sh.units, &disk, bk(1));
+    assert_eq!(r2.sh.units.get(&bk(1)).map(|u| u.n), Some(9_999));
+    assert_eq!(r2.sh.units.locate(bk(2)), Locate::Absent);
+    ready(&mut r2.sh.units, &disk, bk(N + 1));
+    assert_eq!(r2.sh.units.get(&bk(N + 1)).map(|u| u.n), Some(7_777));
+    ready(&mut r2.sh.units, &disk, bk(N));
+    assert_eq!(r2.sh.units.get(&bk(N)).map(|u| u.n), Some(N as u32));
+    assert_eq!(r2.sh.units.cache_violations(), 0);
+}
+
+/// Adopting a merged base in `Evict::IndexOnly` mode drops covered `cache.out`
+/// entries and must release the hash table's unused capacity.
+#[test]
+fn index_only_adopt_base_shrinks_out_capacity() {
+    let mut s = units::<2>();
+    let mut disk = Disk::default();
+    s.edit(bk(1), |u| u.n = 1);
+    snapshot(&mut s, &mut disk, 10, true);
+    for id in 2..=501 {
+        s.edit(bk(id), |u| u.n = id as u32);
+    }
+    snapshot(&mut s, &mut disk, 20, false);
+    s.evict_all_clean();
+    assert_eq!(s.cache.out.len(), 500);
+    let cap_before = s.cache.out.capacity();
+    assert!(cap_before >= 500);
+
+    let base = merged(&disk, 20);
+    let file = SnapFileId { index: LogIndex(20), base: true };
+    let (pages, filter) = crate::cache::index_file(&mut base.as_slice()).unwrap();
+    disk.0.insert(file, base);
+    assert!(s.adopt_base(file, pages, filter));
+    assert_eq!(s.cache.out.len(), 0);
+    assert_eq!(s.cache.out.capacity(), 0, "Cache::adopt must shrink empty cache.out (was {cap_before})");
+}
