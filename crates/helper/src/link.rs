@@ -371,7 +371,8 @@ async fn session<K: Coord>(
     fence.look(&current, node);
     let mut sent = Sent::default();
     let mut first = Vec::new();
-    if fence.allowed_ms() > 0 && lone_voter(&current, node) {
+    let may_restore = voters == Voters::ONE || lone_voter(&current, node) || current.values().any(|v| v.fenced_after(node).is_some());
+    if fence.allowed_ms() > 0 && may_restore {
         if voters != Voters::ONE {
             fence.recorded().await;
         }
@@ -670,7 +671,7 @@ mod tests {
             tokio::spawn(run(addr, N1, view_rx, out_rx, ev_tx, fence, space));
             let (mut s, _) = listener.accept().await.unwrap();
             let mut frames = FrameReader::new(CLIENT_FRAME_MAX);
-            engine_write(&mut s, &FromEngine::Hello { node: N1, voters: Voters::ONE }).await;
+            engine_write(&mut s, &FromEngine::Hello { node: N1, voters: if lone { Voters::ONE } else { Voters::THREE } }).await;
             let mut early = async || tokio::time::timeout(Duration::from_millis(1_500), engine_read(&mut s, &mut frames)).await.ok();
             if !lone {
                 assert!(matches!(early().await, Some(ToEngine::Map { .. })), "no map while etcd is out of reach");
@@ -888,7 +889,7 @@ mod tests {
 
         let (mut s, _) = listener.accept().await.unwrap();
         let mut frames = FrameReader::new(CLIENT_FRAME_MAX);
-        engine_write(&mut s, &FromEngine::Hello { node: NodeId(7), voters: Voters::ONE }).await;
+        engine_write(&mut s, &FromEngine::Hello { node: NodeId(7), voters: Voters::THREE }).await;
         let early = tokio::time::timeout(Duration::from_millis(200), engine_read(&mut s, &mut frames)).await;
         assert!(early.is_err(), "sent before the view was loaded: {early:?}");
         assert!(ev_rx.try_recv().is_err(), "the core is told only once the engine gets its map");

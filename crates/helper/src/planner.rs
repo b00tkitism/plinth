@@ -1849,11 +1849,23 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     /// not. False if the key is home again since.
     async fn let_go(&self, note: &LeftKey, group: GroupId, log: &mut Vec<String>) -> Result<bool, String> {
         let (c, unit, epoch) = (&self.mover.cluster, MoveUnit::Key(note.key), note.epoch.0);
+        if self.mover.map.get(&self.mover.keys.move_key(unit)).await.map_err(|e| e.to_string())?.is_some() {
+            return Err("a move of the key is recorded now".into());
+        }
         let freeze = Admin::Freeze { group, unit, epoch };
         match cluster::ask(c, &c.voters(group), &freeze, &[LET_GO, SERVED_AGAIN, "cannot be frozen"], Instant::now()).await? {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
             Some(_) => {
+                // Re-check before dropping an `Inactive` import: a concurrent
+                // home move may have started and imported the key after
+                // `settle_left` read `intents()` or while `Freeze` was in
+                // flight, with a unit epoch still below `note.epoch`.
+                if self.mover.map.get(&self.mover.keys.move_key(unit)).await.map_err(|e| e.to_string())?.is_some()
+                    || self.mover.map.get(&self.mover.keys.left_key(note.key)).await.map_err(|e| e.to_string())?.as_deref() != Some(left_value(note).as_str())
+                {
+                    return Err("a move of the key is recorded or its left note changed".into());
+                }
                 cluster::step(c, group, &Admin::DropImport { group, unit, epoch }, Instant::now()).await?;
                 log.push(format!("{} left for DC {}, and group {} dropped its unused import", unit_name(unit), note.dc.0, group.0));
                 Ok(true)

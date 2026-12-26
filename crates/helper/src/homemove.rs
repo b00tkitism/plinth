@@ -216,7 +216,7 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
             }
             Err(why) => {
                 eprintln!("admin: home move failed before commit ({why}); aborting");
-                self.resolve(&intent).await
+                self.resolve_inner(&intent, intent.object.is_some()).await
             }
         }
     }
@@ -343,6 +343,10 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
 
     /// Finish or abort a recorded home move according to the directory.
     pub async fn resolve(&self, intent: &MoveIntent) -> Result<Outcome, String> {
+        self.resolve_inner(intent, true).await
+    }
+
+    async fn resolve_inner(&self, intent: &MoveIntent, may_have_imported: bool) -> Result<Outcome, String> {
         let MoveUnit::Key(key) = intent.unit else { return Err("not a key move".into()) };
         if intent.dir != self.dir.name() {
             return Err(format!("the move was made with the directory {:?}, which tells how it ends, not with {:?}", intent.dir, self.dir.name()));
@@ -357,7 +361,7 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
         let outcome = if (home.dc, home.epoch) == (self.dst_dc, next) {
             self.committed(intent, key).await?
         } else if (home.dc, home.epoch) == (self.src_dc, next) || swapped_back {
-            self.undone(intent, key, home.epoch).await?
+            self.undone(intent, key, home.epoch, may_have_imported).await?
         } else {
             let _ = self.forget(unit, e).await;
             return Err(format!("intent (epoch {}) is stale, directory is DC {} epoch {}; removed", e.0, home.dc.0, home.epoch.0));
@@ -380,7 +384,7 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
                 if !self.dir.cas_home(key, (self.dst_dc, next), (self.src_dc, back)).await.map_err(|err| format!("swap back: {err}"))? {
                     return Err("the directory changed while the move was resolved".into());
                 }
-                return self.undone(intent, key, back).await;
+                return self.undone(intent, key, back, true).await;
             }
             // An older import is all there is, if any.
             if !self.serve(heir, to, unit, next).await? {
@@ -398,7 +402,7 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
     /// The directory names the source again, at `epoch`. It serves the key
     /// before anything of the target DC is asked, which may be cut off or gone.
     /// Then the target drops what it has.
-    async fn undone(&self, intent: &MoveIntent, key: Key, epoch: DirEpoch) -> Result<Outcome, String> {
+    async fn undone(&self, intent: &MoveIntent, key: Key, epoch: DirEpoch, may_have_imported: bool) -> Result<Outcome, String> {
         let (unit, source) = (intent.unit, self.src.restored_as(intent.from));
         let unfreeze = Admin::Unfreeze { group: source, unit, epoch: epoch.0 };
         let lost = cluster::ask(&self.src, &self.src.voters(source), &unfreeze, &[NOT_HELD], self.deadline()).await?.is_some();
@@ -414,13 +418,14 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
             cluster::Dropped::Older => {
                 cluster::let_go(&self.dst, heir, unit, self.src_dc, epoch.0, self.deadline()).await?;
             }
-            cluster::Dropped::Skipped => {
+            cluster::Dropped::Skipped if may_have_imported => {
                 // Target had no helper registered (e.g. rebooting): record
                 // `left/<key>` in the target DC's etcd so `Driver::settle_left`
                 // drops any orphaned `Inactive` import once the target returns
                 // (or `Adopt` drops it if the group is restored).
                 self.note_abandoned_import(key, DirEpoch(intent.epoch), epoch).await?;
             }
+            cluster::Dropped::Skipped => {}
         }
         Ok(Outcome::Aborted(epoch))
     }
