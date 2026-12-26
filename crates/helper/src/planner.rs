@@ -349,7 +349,9 @@ fn unrecorded(view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)]) -> BT
             copies::last_known(told, node, &Members { voters: m.voters.clone(), learners: m.learners.clone() })
         })?
     };
-    shared_groups(view)
+    view.groups
+        .iter()
+        .filter(|(_, m)| !m.voters.is_empty() && m.restored.is_none())
         .filter_map(|(id, m)| Some((*id, m, copies::leader(told.get(id)?).map(|l| l.2).or_else(|| last_known(id, m))?)))
         .map(|(id, m, has)| (id, m, GroupMembers { voters: has.voters.clone(), learners: has.learners.clone(), restored: None }))
         .filter(|(_, m, has)| !same_members(m, has))
@@ -1114,7 +1116,7 @@ fn running(statuses: &[(NodeId, Vec<GroupStatus>)]) -> BTreeMap<GroupId, NodeId>
 /// from an older copy. `view` may lag behind it, so etcd itself is asked.
 async fn unknown_groups<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, mut running: BTreeMap<GroupId, NodeId>) -> Result<BTreeMap<GroupId, NodeId>, String> {
     let started = |m: &GroupMembers| !m.voters.is_empty() || m.restored.is_some();
-    running.retain(|g, _| g.is_in(mover.dc) && !view.groups.get(g).is_some_and(started));
+    running.retain(|g, _| g.is_in(mover.dc) && (!view.groups.get(g).is_some_and(started) || view.unreadable.contains_key(&mover.keys.group_key(*g))));
     let mut unknown = BTreeMap::new();
     for (g, node) in running {
         let key = mover.keys.group_key(g);
@@ -4635,7 +4637,7 @@ pub(crate) mod tests {
             (to(8), Some(whole.clone()), &["restores", "groups", "restored="]),
             ("voters=".into(), Some(whole.clone()), &["groups", "\"voters=;learners=\""]),
             (to(5), Some(whole.clone()), &["groups", "cannot be read"]),
-            ("".into(), None, &["groups", "is \"voters=;learners=\""]),
+            ("".into(), None, &["groups", "cannot be read"]),
         ];
         for voters in [Voters::ONE, Voters::THREE] {
             for (group, restore, says) in &cases {

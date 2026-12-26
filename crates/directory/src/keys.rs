@@ -372,20 +372,24 @@ pub fn join_nodes(nodes: &[NodeId]) -> String {
     nodes.iter().map(|n| n.0.to_string()).collect::<Vec<_>>().join(",")
 }
 
-/// Parse a membership value. Unknown fields are refused so a typo is not
-/// silently read as "no learners".
+/// Parse a membership value. Unknown fields and values without `voters=` are
+/// refused so a typo or empty string is not silently read as no voters/learners.
 pub fn parse_group_value(value: &str) -> Option<GroupMembers> {
     let mut m = GroupMembers::default();
+    let mut has_voters = false;
     for part in value.split(';').filter(|p| !p.is_empty()) {
         let (name, list) = part.split_once('=')?;
         match name {
-            "voters" => m.voters = parse_nodes(list)?,
+            "voters" => {
+                m.voters = parse_nodes(list)?;
+                has_voters = true;
+            }
             "learners" => m.learners = parse_nodes(list)?,
             "restored" => m.restored = Some(GroupId(list.parse().ok()?)),
             _ => return None,
         }
     }
-    Some(m)
+    has_voters.then_some(m)
 }
 
 /// Parse `1,2,3` (empty = none).

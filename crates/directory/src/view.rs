@@ -148,7 +148,7 @@ impl ClusterView {
     /// Apply one etcd key change (`None` = deleted). Returns true if the
     /// view changed. A map key changes only its own vshard's entry (one
     /// tree insert or remove), without decoding the rest of the map. Keys and values
-    /// that do not parse are only noted (a bad map value keeps the old entry):
+    /// that do not parse are only noted (a bad value keeps the old entry):
     /// a bad entry written by hand must not take routing down.
     pub fn apply(&mut self, keys: &EtcdKeys, key: &str, value: Option<&str>) -> bool {
         let bad = value.filter(|v| keys.expected(key, v).is_some());
@@ -162,25 +162,19 @@ impl ClusterView {
     /// `apply` for the tables.
     fn apply_read(&mut self, keys: &EtcdKeys, key: &str, value: Option<&str>) -> bool {
         if let Some(v) = keys.parse_map_key(key) {
-            return match value {
-                None => self.map.remove(&v).is_some(),
-                Some(text) => match keys::parse_map_value(text) {
-                    Some(entry) => self.map.insert(v, entry) != Some(entry),
-                    None => false,
-                },
-            };
+            return set_parsed(&mut self.map, v, value, keys::parse_map_value);
         }
         if let Some(g) = keys.parse_group_key(key) {
-            return set(&mut self.groups, g, value.and_then(|v| Some(keys.parse_group(key, v)?.1)));
+            return set_parsed(&mut self.groups, g, value, |v| Some(keys.parse_group(key, v)?.1));
         }
         if let Some(g) = keys.parse_restore_key(key) {
-            return set(&mut self.restores, g, value.and_then(|v| Some(keys.parse_restore(key, v)?.1)));
+            return set_parsed(&mut self.restores, g, value, |v| Some(keys.parse_restore(key, v)?.1));
         }
         if let Some(g) = keys.parse_rescue_key(key) {
-            return set(&mut self.rescues, g, value.and_then(keys::parse_rescue_value));
+            return set_parsed(&mut self.rescues, g, value, keys::parse_rescue_value);
         }
         if let Some(n) = keys::parse_node_key(keys.voters_prefix(), key) {
-            return set(&mut self.runs_with, n, value.and_then(keys::parse_voters));
+            return set_parsed(&mut self.runs_with, n, value, keys::parse_voters);
         }
         for (prefix, table) in [
             (keys.peers_prefix(), &mut self.peers),
@@ -197,6 +191,16 @@ impl ClusterView {
             }
         }
         false
+    }
+}
+
+fn set_parsed<K: Ord, V: PartialEq>(table: &mut BTreeMap<K, V>, key: K, value: Option<&str>, parse: impl FnOnce(&str) -> Option<V>) -> bool {
+    match value {
+        None => table.remove(&key).is_some(),
+        Some(text) => match parse(text) {
+            Some(v) => set(table, key, Some(v)),
+            None => false,
+        },
     }
 }
 

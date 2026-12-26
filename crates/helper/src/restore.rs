@@ -651,7 +651,10 @@ async fn unfreeze_undone_keys<C: Cluster, K: Coord>(mover: &Mover<C, K>, heir: &
             continue;
         }
         let unfreeze = Admin::Unfreeze { group: heir.group, unit, epoch };
-        cluster::ask(&mover.cluster, &heir.voters, &unfreeze, &[NOT_HELD, "stale unfreeze"], deadline).await?;
+        // A key whose vshard is no longer `Active` here (stray `Frozen` or
+        // `Inactive` import) returns `Moved {`; `take_vshards` already activated
+        // every owned vshard that is served.
+        cluster::ask(&mover.cluster, &heir.voters, &unfreeze, &[NOT_HELD, "stale unfreeze", "Moved {"], deadline).await?;
     }
     Ok(())
 }
@@ -864,7 +867,9 @@ pub async fn store_base<S: ObjectStore, K: Coord>(
     if let Some(old) = replaces {
         drop_objects(home.as_ref(), old, LogIndex(u64::MAX)).await?;
     }
-    let index = newest(home.as_ref(), from, &[Kind::Base, Kind::Snap]).await?.ok_or_else(|| format!("group {} {NO_SNAPSHOT}", from.0))?;
+    let index = newest_in_any(stores, from, &[Kind::Base, Kind::Snap])
+        .await?
+        .ok_or_else(|| format!("group {} {NO_SNAPSHOT}", from.0))?;
     let (merged, base, side) = (tmp_path(data_dir, "restore-chain"), tmp_path(data_dir, "restore-base"), tmp_path(data_dir, "restore-side"));
     let result = async {
         merge_from_any(stores, data_dir, (from, index), &merged).await?;
@@ -1008,6 +1013,31 @@ async fn newest<S: ObjectStore>(store: &S, group: GroupId, kinds: &[Kind]) -> Re
         best = best.max(keys.iter().filter_map(|k| parse_object_key(&prefix, k)).max());
     }
     Ok(best)
+}
+
+/// The newest index of `group`'s objects of these kinds across `stores`: the
+/// home store must answer; the other stores count if they answer within
+/// `OTHER_STORES_MAX`.
+async fn newest_in_any<S: ObjectStore>(stores: &[Arc<S>], group: GroupId, kinds: &[Kind]) -> Result<Option<LogIndex>, String> {
+    let home = stores.first().ok_or("no store")?;
+    let mut best = newest(home.as_ref(), group, kinds).await?;
+    let mut failed = None;
+    for answer in cluster::each_within(OTHER_STORES_MAX, stores.iter().skip(1).map(|s| newest(s.as_ref(), group, kinds))).await {
+        match answer {
+            Some(Ok(idx)) => best = best.max(idx),
+            Some(Err(e)) => {
+                failed.get_or_insert(e);
+            }
+            None => {
+                failed.get_or_insert_with(|| "other store did not answer in time".to_string());
+            }
+        }
+    }
+    match (best, failed) {
+        (Some(idx), _) => Ok(Some(idx)),
+        (None, Some(e)) => Err(e),
+        (None, None) => Ok(None),
+    }
 }
 
 /// `merged` (a whole state) as group `to`'s base at `out`, synced; returns
