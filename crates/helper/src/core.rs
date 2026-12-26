@@ -453,6 +453,9 @@ struct ExportStep {
     epoch: u64,
     /// The unit is frozen since: all but a live move's base.
     frozen: bool,
+    /// The engine finished the step and its home upload has not completed or
+    /// failed yet (cleared on disconnect so a retry after restart re-forwards).
+    awaiting_upload: bool,
 }
 
 /// The helper core.
@@ -747,6 +750,9 @@ impl Core {
         for (_, r) in self.export_waiters.drain(..) {
             let _ = r.send(AdminReply::Exported(Err("engine disconnected".into())));
         }
+        for step in self.export_steps.values_mut() {
+            step.awaiting_upload = false;
+        }
     }
 
     fn on_engine(&mut self, msg: FromEngine) -> Vec<Action> {
@@ -985,6 +991,9 @@ impl Core {
                 UploadWhat::Engine(Uploaded::Warm { index }) => self.home_warm_done(job.group, *index),
                 UploadWhat::Engine(Uploaded::Export { unit }) if result.is_err() => {
                     self.export_waits.remove(&(job.group, *unit));
+                    if let Some(step) = self.export_steps.get_mut(&(job.group, *unit)).filter(|s| is_of_step(&job.key, &s.name)) {
+                        step.awaiting_upload = false;
+                    }
                 }
                 _ => {}
             }
@@ -1019,6 +1028,9 @@ impl Core {
                     // The export of an earlier move that ends late answers
                     // nobody: its unit has taken writes since.
                     Uploaded::Export { unit } if home && self.export_steps.get(&(job.group, unit)).is_some_and(|step| is_of_step(&job.key, &step.name)) => {
+                        if let Some(step) = self.export_steps.get_mut(&(job.group, unit)) {
+                            step.awaiting_upload = false;
+                        }
                         self.held_exports.insert((job.group, unit), ObjectRef { key: job.key, len, crc });
                         self.release_exports(job.group);
                     }
@@ -1161,6 +1173,15 @@ impl Core {
             let _ = reply.send(AdminReply::Exported(Ok(o.clone())));
             return vec![];
         }
+        let held = self.held_exports.get(&(group, unit)).is_some_and(|o| is_of_step(&o.key, &key));
+        let in_flight = self.export_steps.get(&(group, unit)).is_some_and(|s| {
+            s.name == key && (s.awaiting_upload || self.uploading.iter().any(|(store, k)| *store == 0 && is_of_step(k, &key)))
+        });
+        if held || in_flight {
+            self.export_waiters.retain(|(_, r)| !r.is_closed());
+            self.export_waiters.push(((group, unit), reply));
+            return vec![];
+        }
         if let Err(e) = self.can_forward() {
             let _ = reply.send(AdminReply::Exported(Err(e)));
             return vec![];
@@ -1243,9 +1264,10 @@ impl Core {
                     // An earlier step's export still held answers nobody: its
                     // unit has taken writes since.
                     self.held_exports.retain(|u, o| *u != unit || is_of_step(&o.key, &key));
+                    let awaiting_upload = !self.held_exports.get(&unit).is_some_and(|o| is_of_step(&o.key, &key));
                     if let Admin::Export { epoch, .. } | Admin::ExportLive { epoch, .. } = admin {
                         let frozen = !matches!(admin, Admin::ExportLive { base: None, .. });
-                        self.export_steps.insert(unit, ExportStep { name: key, epoch: *epoch, frozen });
+                        self.export_steps.insert(unit, ExportStep { name: key, epoch: *epoch, frozen, awaiting_upload });
                     }
                     self.export_waiters.push((unit, r));
                 }

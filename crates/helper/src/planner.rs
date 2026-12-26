@@ -1887,7 +1887,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         for (key, epoch) in notes {
             let Some((group, _)) = view.map.get(&key.vshard()).copied() else { continue };
             let unit = MoveUnit::Key(key);
-            if moving.contains(&unit) {
+            if moving.contains(&unit) || moving.contains(&MoveUnit::VShard(key.vshard())) {
                 continue;
             }
             let left_key = self.mover.keys.left_key(key);
@@ -1906,7 +1906,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
             let (by, over) = match known.remove(&key).filter(|a| (a.epoch, a.group) == (epoch, group)) {
                 None => {
                     let activate = Admin::Activate { group, unit, epoch: epoch.0 };
-                    if let Err(e) = cluster::ask(&self.mover.cluster, &self.mover.cluster.voters(group), &activate, &[NOT_IMPORTED, "Moved {"], Instant::now()).await {
+                    if let Err(e) = cluster::ask(&self.mover.cluster, &self.mover.cluster.voters(group), &activate, &[NOT_IMPORTED], Instant::now()).await {
                         log.push(format!("{} arrived in this DC, and group {} did not activate it yet: {e}", unit_name(unit), group.0));
                         continue;
                     }

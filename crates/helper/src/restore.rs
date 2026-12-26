@@ -914,6 +914,14 @@ pub async fn store_base<S: ObjectStore, K: Coord>(
             let from_home = match merge_from_any(stores, data_dir, (from, index), &merged).await {
                 Ok(from_home) => from_home,
                 Err(FetchFailed::Missing(e)) => {
+                    // The leader never writes a delta before its predecessor is
+                    // verified in the home store: an incomplete chain for an
+                    // index present in the home store is a real loss, not an
+                    // out-of-order backup upload, so refuse rather than rolling
+                    // back and discarding committed writes.
+                    if home_indices.contains(&index) {
+                        return Err(format!("ALARM: no store has a complete snapshot chain for group {} at {}: {e} (docs/DESIGN.md, \"Damaged files\")", from.0, index.0));
+                    }
                     first_err.get_or_insert(e);
                     continue;
                 }
