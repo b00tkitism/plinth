@@ -2676,6 +2676,33 @@ impl<T: Storage> Raft<T> {
         Err(Error::RequestSnapshotDropped)
     }
 
+    /// Whether `(index, term)` at or below `committed` disagrees with this
+    /// member's log, including the compacted boundary `first_index - 1` and
+    /// any compacted index carrying a term above `term(first_index - 1)`
+    /// (patch: vendor/raft-compacted-conflict.md).
+    fn conflicts_with_committed(&self, index: u64, term: u64) -> bool {
+        if index > self.raft_log.committed {
+            return false;
+        }
+        let base = self.raft_log.first_index().saturating_sub(1);
+        if index >= base {
+            !self.raft_log.match_term(index, term)
+        } else {
+            self.raft_log
+                .term(base)
+                .is_ok_and(|base_term| term > base_term)
+        }
+    }
+
+    /// First index at or below `committed` where `m` (`MsgAppend`) conflicts
+    /// with this member's log (patch: vendor/raft-compacted-conflict.md).
+    fn first_committed_conflict(&self, m: &Message) -> Option<u64> {
+        [(m.index, m.log_term)]
+            .into_iter()
+            .chain(m.entries.iter().map(|e| (e.index, e.term)))
+            .find_map(|(i, t)| self.conflicts_with_committed(i, t).then_some(i))
+    }
+
     // TODO: revoke pub when there is a better way to test.
     /// For a given message, append the entries to the log.
     pub fn handle_append_entries(&mut self, m: &Message) {
@@ -2691,6 +2718,47 @@ impl<T: Storage> Raft<T> {
             let mut to_send = Message::default();
             to_send.set_msg_type(MessageType::MsgAppendResponse);
             to_send.to = m.from;
+            if let Some(conflict) = self.first_committed_conflict(m) {
+                let base = self.raft_log.first_index().saturating_sub(1);
+                if conflict <= base {
+                    // Conflict at or below the compacted boundary: this member
+                    // cannot take the leader's entries by append and needs a
+                    // snapshot at or above `base` (patch:
+                    // vendor/raft-compacted-conflict.md).
+                    to_send.index = m.index;
+                    to_send.reject = true;
+                    to_send.request_snapshot = cmp::max(base, 1);
+                } else if conflict == m.index {
+                    // Uncompacted conflict at `m.index`: reject so the leader
+                    // backs up without lowering our commit on a probe (patch:
+                    // vendor/raft-compacted-conflict.md).
+                    let hint_index = cmp::min(m.index, self.raft_log.last_index());
+                    let (hint_index, hint_term) =
+                        self.raft_log.find_conflict_by_term(hint_index, m.log_term);
+                    if hint_term.is_none() {
+                        fatal!(
+                            self.logger,
+                            "term({index}) must be valid",
+                            index = hint_index
+                        )
+                    }
+                    to_send.index = m.index;
+                    to_send.reject = true;
+                    to_send.reject_hint = hint_index;
+                    to_send.log_term = hint_term.unwrap();
+                    if self.lost_tail {
+                        to_send.context = LOST_TAIL_CONTEXT.to_vec().into();
+                    }
+                } else {
+                    // Matched up to `conflict - 1`, conflicted at `conflict`:
+                    // acknowledge only the matching prefix so the leader next
+                    // appends starting at `conflict`.
+                    to_send.index = conflict.saturating_sub(1);
+                }
+                to_send.commit = self.raft_log.committed;
+                self.r.send(to_send, &mut self.msgs);
+                return;
+            }
             // Only what this append shows (patch: vendor/raft-lost-commit.md).
             to_send.index = cmp::min(self.raft_log.committed, m.index + m.entries.len() as u64);
             to_send.commit = self.raft_log.committed;
@@ -2918,8 +2986,20 @@ impl<T: Storage> Raft<T> {
             let mut to_send = Message::default();
             to_send.set_msg_type(MessageType::MsgAppendResponse);
             to_send.to = m.from;
-            // Only what this snapshot shows (patch: vendor/raft-lost-commit.md).
-            to_send.index = cmp::min(self.raft_log.committed, sindex);
+            if sindex < self.raft_log.committed && self.conflicts_with_committed(sindex, sterm) {
+                let base = self.raft_log.first_index().saturating_sub(1);
+                to_send.index = sindex;
+                to_send.reject = true;
+                to_send.request_snapshot = if sindex <= base {
+                    cmp::max(base, 1)
+                } else {
+                    self.raft_log.committed
+                };
+                to_send.commit = self.raft_log.committed;
+            } else {
+                // Only what this snapshot shows (patch: vendor/raft-lost-commit.md).
+                to_send.index = cmp::min(self.raft_log.committed, sindex);
+            }
             self.r.send(to_send, &mut self.msgs);
         }
     }

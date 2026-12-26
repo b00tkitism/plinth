@@ -71,6 +71,22 @@ impl RamTail {
         self.entries.push_back(e);
     }
 
+    /// Prepend consecutive entries immediately preceding `first_index()` (or
+    /// filling an empty tail). Used during recovery to restore entries above a
+    /// lowered applied floor.
+    pub fn prepend(&mut self, entries: Vec<Entry>) {
+        let Some(end) = entries.last().map(|e| e.index) else { return };
+        if let Some(first) = self.first_index() {
+            if end.saturating_add(1) != first {
+                return;
+            }
+        }
+        for e in entries.into_iter().rev() {
+            self.bytes += entry_bytes(&e);
+            self.entries.push_front(e);
+        }
+    }
+
     /// Drop entries `>= from`. If `from` is below the oldest entry the tail
     /// is emptied, so the tail always stays consecutive with the log end.
     pub fn truncate_from(&mut self, from: u64) {

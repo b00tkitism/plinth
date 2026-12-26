@@ -35,6 +35,8 @@ pub(crate) enum Purpose {
     Fetch { contexts: Vec<GetEntriesContext> },
     /// The node: `ReadDone`.
     Committed { request: u64 },
+    /// Recovery: reload entries into `RamTail` before `LogEvent::Recovered`.
+    Reload,
 }
 
 /// The region being read.
@@ -75,6 +77,11 @@ impl ReadJob {
     /// A `read_committed` job.
     pub fn committed(request: u64, from: u64, to: u64, max_bytes: usize) -> Self {
         Self::new(Purpose::Committed { request }, from, to, u64::try_from(max_bytes).unwrap_or(u64::MAX))
+    }
+
+    /// A recovery reload job into `RamTail` for `[from, to)`.
+    pub fn reload(from: u64, to: u64) -> Self {
+        Self::new(Purpose::Reload, from, to, u64::MAX)
     }
 
     fn fetch(s: Stash) -> Self {
@@ -305,7 +312,7 @@ impl RaftLog {
     /// overwrite, snapshot, or `lower_floors` since it started.
     fn replaced_since(&self, job: &ReadJob) -> bool {
         match job.purpose {
-            Purpose::Fetch { .. } => job.truncations != self.truncations,
+            Purpose::Fetch { .. } | Purpose::Reload => job.truncations != self.truncations,
             Purpose::Committed { .. } => job.stale,
         }
     }
@@ -333,6 +340,11 @@ impl RaftLog {
             Purpose::Committed { request } => {
                 let entries = if compacted || stale { Vec::new() } else { job.got };
                 self.events.push(LogEvent::ReadDone { request, entries });
+            }
+            Purpose::Reload => {
+                if !compacted && !stale {
+                    self.ram.prepend(job.got);
+                }
             }
         }
     }

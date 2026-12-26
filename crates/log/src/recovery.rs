@@ -30,6 +30,7 @@
 //! A record with a valid CRC that cannot be decoded is fatal, too: it was
 //! written whole, by something else.
 
+use crate::reads::ReadJob;
 use crate::record::{self, Record, HEADER_LEN, RECORD_MAX, SYNCED};
 use crate::ram::RamTail;
 use crate::state::{one_voter, Location, LogState};
@@ -197,7 +198,7 @@ impl Scan {
                     }
                     *only_copy = tells_only_copy(&rec).or(*only_copy);
                     for (term, vote) in terms_of(&rec).filter(|(term, _)| *term <= term_max) {
-                        if term > behind.0 || (term == behind.0 && vote != VOTE_LOST) {
+                        if term > behind.0 || (term == behind.0 && vote != 0 && vote != VOTE_LOST) {
                             *behind = (term, vote);
                         }
                     }
@@ -560,6 +561,11 @@ impl RaftLog {
         if term > hard.term || (term == hard.term && vote != 0) {
             (hard.term, hard.vote) = (term, vote);
         }
+        // The damaged record(s) themselves may have held a vote in `hard.term`
+        // with nothing valid behind them: never leave an open vote (`0`).
+        if hard.term > 0 && hard.vote == 0 {
+            hard.vote = VOTE_LOST;
+        }
         (self.state.boot, self.state.synced) = (BOOT_CUT, false);
         self.state.only_copy = false;
         let Some((seg, offset)) = self.segments.last().map(|s| (s.name, s.end)) else {
@@ -689,6 +695,15 @@ impl RaftLog {
         }
         self.steps.push_back(Step::Recovered);
         self.evict();
+        // If `Record::Lower` lowered the floor after earlier entries were
+        // evicted from RAM, reload `[need, ram_first())` before `Recovered`
+        // so synchronous `Storage::entries` reads over `(applied, committed]`
+        // never fail with `LogTemporarilyUnavailable`.
+        let floor = self.state.applied.min(self.state.hard.commit);
+        let need = self.state.first.max(floor.saturating_add(1));
+        if need <= self.state.last && need < self.ram_first() {
+            self.waiting_reads.push_back(ReadJob::reload(need, self.ram_first()));
+        }
         self.phase = Phase::Ready;
     }
 }

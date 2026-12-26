@@ -346,6 +346,8 @@ struct Waiting {
     msgs: Vec<RaftMessage>,
     /// True if something was handed to `RaftLog::persist` for it.
     real: bool,
+    /// True if this Ready handed entries to `RaftLog::persist`.
+    entries: bool,
     /// Snapshot index it carried, if any.
     snapshot: Option<u64>,
     /// It changed term or vote or carried a snapshot (`meta_change`).
@@ -357,6 +359,17 @@ struct Waiting {
 /// are gone.
 fn snapshot_waits(waiting: &VecDeque<(u64, Waiting)>) -> bool {
     waiting.iter().any(|(_, w)| w.snapshot.is_some())
+}
+
+/// Entries or a snapshot are still unstable or waiting for `RaftLog::persist`
+/// to complete. Campaigning now would panic in `Raft::become_leader` /
+/// `RawNode::ready` for a singleton voter (`last_index != persisted` or
+/// `record.last_entry` still pending).
+fn persist_waits(raw: &Raw, waiting: &VecDeque<(u64, Waiting)>) -> bool {
+    let log = &raw.raft.raft_log;
+    log.persisted < log.last_index()
+        || log.unstable_snapshot().is_some()
+        || waiting.iter().any(|(_, w)| w.entries || w.snapshot.is_some())
 }
 
 /// One member of one group.
@@ -1068,10 +1081,11 @@ impl<E: NodeEngine> Group<E> {
             send_heartbeat_responses(self.id, &mut msgs, sink);
         }
         let must_sync = rd.must_sync();
-        let real = snapshot.is_some() || !entries.is_empty() || must_sync;
+        let has_entries = !entries.is_empty();
+        let real = snapshot.is_some() || has_entries || must_sync;
         self.stats.readies += 1;
         self.stats.committed += committed.len() as u64;
-        if !entries.is_empty() {
+        if has_entries {
             self.stats.appends += 1;
             self.stats.entries += entries.len() as u64;
         }
@@ -1085,7 +1099,7 @@ impl<E: NodeEngine> Group<E> {
         if meta {
             self.meta_waiting += 1;
         }
-        self.waiting.push_back((number, Waiting { msgs, real, snapshot: snap_index, meta }));
+        self.waiting.push_back((number, Waiting { msgs, real, entries: has_entries, snapshot: snap_index, meta }));
         let mut last = None;
         for e in &committed {
             self.raft_path_entry(e, sink);
@@ -1453,10 +1467,11 @@ impl<E: NodeEngine> Group<E> {
             return;
         }
         let behind = |raw: &Raw| raw.raft.lost_tail || lacks(raw, self.past);
-        if msg.get_msg_type() == MessageType::MsgTimeoutNow && matches!(&self.store, Store::Running(raw) if behind(raw)) {
+        if msg.get_msg_type() == MessageType::MsgTimeoutNow && matches!(&self.store, Store::Running(raw) if behind(raw) || persist_waits(raw, &self.waiting)) {
             // The leader does not know yet that this member lost a part of
             // its log, which may even say that it is the only voter
-            // (`may_lack_voters`). The leader gives the hand-over up.
+            // (`may_lack_voters`), or an entry/snapshot persist is still in
+            // flight. The leader gives the hand-over up.
             return;
         }
         if msg.get_msg_type() == MessageType::MsgAppend && msg.index == 0 && self.members().is_empty() && !self.learn_first_members(&msg, sink) {
@@ -1470,7 +1485,7 @@ impl<E: NodeEngine> Group<E> {
             self.lower_lost_commit(at, sink);
         }
         if let Store::Running(raw) = &mut self.store {
-            let hand_on = removed_and_ahead(&raw.raft, &msg) && !lacks(raw, self.past) && !snapshot_waits(&self.waiting);
+            let hand_on = removed_and_ahead(&raw.raft, &msg) && !lacks(raw, self.past) && !persist_waits(raw, &self.waiting);
             let heartbeat = (msg.get_msg_type() == MessageType::MsgHeartbeat).then_some((msg.from, msg.term));
             if msg.get_msg_type() == MessageType::MsgHeartbeatResponse {
                 self.probes.step_answer(raw, msg, sink.now, self.tune.election_ms);
@@ -1613,7 +1628,12 @@ impl<E: NodeEngine> Group<E> {
             raw.raft.lost_tail_removed = asked_besides_voters(&raw.raft);
         }
         if !snapshot_waits(&self.waiting) {
-            if campaigns && (lacks(raw, self.past) || may_lack_voters(raw, self.id, env.routing.members(self.id)) || waits_for_clock) {
+            if campaigns
+                && (lacks(raw, self.past)
+                    || may_lack_voters(raw, self.id, env.routing.members(self.id))
+                    || waits_for_clock
+                    || persist_waits(raw, &self.waiting))
+            {
                 // It does not campaign, but time goes on: past raft's lease
                 // it votes for another, and no longer counts as led.
                 raw.raft.election_elapsed += 1;
@@ -1751,7 +1771,7 @@ impl<E: NodeEngine> Group<E> {
         } else if sink.now >= self.leave_ask_at {
             let ctx = sink.next_id();
             if let (Some(_), Store::Running(raw)) = (self.leave_ask, &mut self.store) {
-                if alone_ahead(&raw.raft) && !lacks(raw, self.past) && !snapshot_waits(&self.waiting) {
+                if alone_ahead(&raw.raft) && !lacks(raw, self.past) && !persist_waits(raw, &self.waiting) {
                     let _ = raw.campaign();
                 }
             }
@@ -3055,32 +3075,51 @@ fn knows_voters<S: Storage>(raft: &raft::Raft<S>) -> bool {
 
 /// Sim seed 723: after an allowed loss (two members lost a committed entry
 /// in one power loss, the guard gave up) the leader holds another entry at an
-/// index this member committed. raft takes an append below the commit as
-/// matched, so the leader never sends its own entries there and the group
-/// never commits again. The first such index of `m` (an append or a snapshot
-/// of this term or a newer one) at or below this member's commit, if any: the
-/// member lowers its commit below it (`RawNode::lower_commit`,
-/// vendor/raft-lost-commit.md) and raft replaces the stale entries like an
-/// uncommitted tail. Indexes below the first entry are compacted (raft
-/// reports term 0 there) and skipped.
+/// index this member committed. Only lower commit when `m` will immediately
+/// replace the conflicting entry (`MsgAppend` whose `m.index` matches this log
+/// and whose first entry conflicts at or below `committed`, or `MsgSnapshot`
+/// that `restore` will accept); a mismatching probe is rejected by raft
+/// (`vendor/raft-compacted-conflict.md`) without lowering `applied` below
+/// `RamTail::first_index()`.
 pub(crate) fn lost_commit_at<S: Storage>(raft: &raft::Raft<S>, m: &RaftMessage) -> Option<u64> {
     if m.term < raft.term {
         return None;
     }
-    let (index, term) = match m.get_msg_type() {
-        MessageType::MsgAppend => (m.index, m.log_term),
-        MessageType::MsgSnapshot => {
-            let snapshot = m.get_snapshot().get_metadata();
-            (snapshot.index, snapshot.term)
-        }
-        _ => return None,
-    };
     let log = &raft.raft_log;
     let committed = log.committed;
-    let differs = |index: u64, term: u64| index >= log.first_index() && index <= committed && log.term(index).is_ok_and(|mine| mine != term);
-    let entry = m.entries.iter().find(|e| differs(e.index, e.term)).map(|e| e.index);
-    let before = differs(index, term).then_some(index);
-    entry.into_iter().chain(before).min()
+    let first = log.first_index();
+    match m.get_msg_type() {
+        MessageType::MsgAppend => {
+            if !log.match_term(m.index, m.log_term) {
+                return None;
+            }
+            let e = m.entries.first()?;
+            let differs = e.index == m.index + 1
+                && e.index >= first
+                && e.index <= committed
+                && log.term(e.index).is_ok_and(|mine| mine != e.term);
+            differs.then_some(e.index)
+        }
+        MessageType::MsgSnapshot => {
+            let meta = m.get_snapshot().get_metadata();
+            let cs = meta.get_conf_state();
+            let listed = cs.voters.contains(&raft.id)
+                || cs.learners.contains(&raft.id)
+                || cs.voters_outgoing.contains(&raft.id);
+            if !listed || meta.index > committed {
+                return None;
+            }
+            let base = first.saturating_sub(1);
+            if meta.index >= first {
+                log.term(meta.index).is_ok_and(|mine| mine != meta.term).then_some(meta.index)
+            } else if meta.index == base && committed >= first {
+                log.term(base).is_ok_and(|mine| mine != meta.term).then_some(first)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Sim seed 1460: raft counts a member by the

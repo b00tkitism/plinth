@@ -488,6 +488,12 @@ impl RaftLog {
             if self.behind.is_some() && !matches!(self.steps.front(), Some(Step::Persisted(_))) {
                 break;
             }
+            // Wait for any recovery reload into `RamTail` before reporting `Recovered`.
+            if matches!(self.steps.front(), Some(Step::Recovered))
+                && (!self.reads.is_empty() || !self.waiting_reads.is_empty())
+            {
+                break;
+            }
             match self.steps.pop_front() {
                 Some(step) => self.start_step(step, out),
                 None => {
