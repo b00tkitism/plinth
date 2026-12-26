@@ -2689,4 +2689,68 @@ mod tests {
         c.handle(CoreEvent::StoredAgain { gap: gap(), store: 1 });
         assert_eq!(ask(&mut c), vec![again(1)]);
     }
+
+    /// Retrying the same export step while its verified object is waiting in
+    /// `held_exports` for a `home_warm` upload, or while its home upload is
+    /// still in flight, must attach to the existing export without dropping
+    /// `held_exports` or re-forwarding the admin step to the engine.
+    #[test]
+    fn duplicate_export_waits_for_held_or_in_flight_upload_without_reforwarding() {
+        // Case 1: live-move delta verified in `held_exports`, waiting on `home_warm`.
+        let mut c = core();
+        let (home7, _) = warm_jobs(&mut c, 7);
+        let delta = Admin::ExportLive {
+            group: GroupId(1),
+            unit: V,
+            epoch: 4,
+            base: Some(ObjectRef { key: "move/v4/4b-10-11".into(), len: 10, crc: 11 }),
+        };
+        let (a, rx1) = call(&mut c, AdminRequest::Export { step: delta.clone(), key: "move/v4/4d".into() });
+        assert_eq!(a, vec![Action::ToEngine(ToEngine::Admin(delta.clone()))]);
+        c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: delta.clone(), result: Ok(()) }));
+        c.handle(CoreEvent::Engine(FromEngine::Upload { group: GroupId(1), object: Uploaded::Export { unit: V }, path: "move/v4.exp".into(), sum: Some((10, 11)) }));
+        export_upload_done(&mut c, "move/v4/4d");
+        drop(rx1);
+        let (a, mut rx2) = call(&mut c, AdminRequest::Export { step: delta, key: "move/v4/4d".into() });
+        assert!(a.is_empty(), "must not re-forward while waiting in held_exports: {a:?}");
+        assert!(rx2.try_recv().is_err(), "still waiting on warm segment 7");
+        c.handle(CoreEvent::UploadDone { job: home7, result: Ok((1, 1)) });
+        assert_eq!(rx2.try_recv(), Ok(AdminReply::Exported(Ok(ObjectRef { key: "move/v4/4d-10-11".into(), len: 10, crc: 11 }))));
+
+        // Case 2: export retry while its home S3 upload is still in flight.
+        let mut c = core();
+        let rx1 = export_announced(&mut c, "move/v4/3");
+        drop(rx1);
+        let (a, mut rx2) = call(&mut c, AdminRequest::Export { step: EXPORT, key: "move/v4/3".into() });
+        assert!(a.is_empty(), "must not re-forward while home upload is in flight: {a:?}");
+        export_upload_done(&mut c, "move/v4/3");
+        assert_eq!(rx2.try_recv(), Ok(AdminReply::Exported(Ok(ObjectRef { key: "move/v4/3-10-11".into(), len: 10, crc: 11 }))));
+
+        // Case 3: if the home upload fails, a retry re-forwards to the engine.
+        let mut c = core();
+        let rx1 = export_announced(&mut c, "move/v4/6");
+        drop(rx1);
+        let failed = UploadJob {
+            group: GroupId(1),
+            what: UploadWhat::Engine(Uploaded::Export { unit: V }),
+            path: "move/v4.exp".into(),
+            expect: Some((10, 11)),
+            key: "move/v4/6-10-11".into(),
+            store: 0,
+            of_move: true,
+        };
+        c.handle(CoreEvent::UploadDone { job: failed, result: Err("replaced".into()) });
+        let (a, _rx2) = call(&mut c, AdminRequest::Export { step: EXPORT, key: "move/v4/6".into() });
+        assert_eq!(a, vec![Action::ToEngine(ToEngine::Admin(EXPORT))]);
+
+        // Case 4: if the engine disconnects before upload starts and reconnects,
+        // a retry re-forwards to the restarted engine.
+        let mut c = core();
+        let (_, _rx1) = call(&mut c, AdminRequest::Export { step: EXPORT, key: "move/v4/7".into() });
+        c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: EXPORT, result: Ok(()) }));
+        c.handle(CoreEvent::EngineDown);
+        c.handle(CoreEvent::EngineUp);
+        let (a, _rx2) = call(&mut c, AdminRequest::Export { step: EXPORT, key: "move/v4/7".into() });
+        assert_eq!(a, vec![Action::ToEngine(ToEngine::Admin(EXPORT))]);
+    }
 }

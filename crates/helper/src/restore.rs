@@ -3519,4 +3519,50 @@ mod tests {
             "restore must not activate key whose move was aborted: {steps:?}"
         );
     }
+
+    /// When the home store itself holds the newest snapshot index and its
+    /// chain has a missing predecessor (and no backup store has a complete
+    /// chain for that index), `store_base` must refuse with `ALARM` rather
+    /// than silently rolling back to an older snapshot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn store_base_refuses_with_alarm_when_home_store_chain_has_gap() {
+        let d = std::env::temp_dir().join(format!("plinth-restore-home-gap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let data = d.to_string_lossy().to_string();
+        crate::files::reset_tmp(&data).await.unwrap();
+        let (home, backup) = (Arc::new(MemStore::new(DcId(1))), Arc::new(MemStore::new(DcId(2))));
+        let stores = vec![home.clone(), backup.clone()];
+        let (etcd, keys) = (MemCoord::new(), EtcdKeys::default());
+        let claim = || Claim { etcd: &etcd, keys: &keys, node: NodeId(3) };
+        let now = unix_ms().unwrap();
+        let mut st = plinth_state::State::<plinth_kvtest::Kv>::new(G1, DcId(1), &plinth_core::config::Tune::default());
+        let mut snap = |at: u64| {
+            st.apply(LogIndex(at), at / 2, LogTime(now), &[], &mut plinth_state::Effects::default());
+            st.snapshot_begin().unwrap();
+            std::iter::from_fn(|| st.snapshot_next(1 << 20)).flatten().collect::<Vec<u8>>()
+        };
+        let (base4, snap5, snap6) = (snap(4), snap(5), snap(6));
+        let key = |g, kind, i| object_key(g, kind, LogIndex(i));
+
+        // Home has base/4 and delta snap/6 (with side parts), but lost snap/5;
+        // backup lags at base/4.
+        for s in [&home, &backup] {
+            s.insert(&key(G1, Kind::Base, 4), base4.clone());
+            s.insert(&side_key(G1, LogIndex(4), LogTime(now)), b"side4".to_vec());
+        }
+        home.insert(&key(G1, Kind::Snap, 6), snap6.clone());
+        home.insert(&side_key(G1, LogIndex(6), LogTime(now)), b"side6".to_vec());
+
+        let err = store_base(&stores, &data, (G1, G3), None, &[], claim()).await.unwrap_err();
+        assert!(err.contains("ALARM") && err.contains("6"), "{err}");
+        assert!(home.get(&key(G3, Kind::Base, 4)).is_none(), "must not silently roll back to 4");
+
+        // Once backup holds the complete chain through 6, restore recovers at 6.
+        backup.insert(&key(G1, Kind::Snap, 5), snap5);
+        backup.insert(&key(G1, Kind::Snap, 6), snap6);
+        assert_eq!(store_base(&stores, &data, (G1, G3), None, &[], claim()).await, Ok((LogIndex(6), 3)));
+        assert!(home.get(&key(G3, Kind::Base, 6)).is_some());
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

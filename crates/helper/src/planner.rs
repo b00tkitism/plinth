@@ -5617,4 +5617,75 @@ pub(crate) mod tests {
         d.round(2_000).await.unwrap();
         assert_eq!(recorded(&d, &tx).await, (vec![1], vec![4]));
     }
+
+    /// `Driver::settle_arrived` must not treat `CoreError::Moved` (returned
+    /// while the key's vshard is `Frozen` or `Inactive`) as a completed
+    /// activation, and must skip keys whose vshard has an open move intent,
+    /// so `arrived/<key>` stays until `Admin::Activate` actually succeeds.
+    #[tokio::test]
+    async fn settle_arrived_retries_moved_and_skips_moving_vshard() {
+        let key = Key::new(0, 42);
+        let unit = MoveUnit::Key(key);
+        let epoch = plinth_core::DirEpoch(4);
+        let activate = Admin::Activate { group: dc1(1), unit, epoch: epoch.0 };
+
+        // Part A: `CoreError::Moved` retries instead of caching `self.arrived`
+        // and deleting `arrived/<key>` after the next snapshot.
+        let mut c = fake();
+        c.says.push((activate.clone(), "Moved { epoch: MapEpoch(1) }".into()));
+        let mut view = view_for(&c);
+        view.map.insert(key.vshard(), (dc1(1), MapEpoch(1)));
+        let (_tx, rx) = plinth_directory::static_view(view);
+        let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        m.map.put(&arrived_key(&m.keys, key), &arrived_value(epoch)).await.unwrap();
+        let mut d = Driver { clock: || 1_000, ..Driver::new(m, rx, NodeId(7), cfg()) };
+
+        for (first, end) in [(1, 100), (1, 120), (121, 130)] {
+            let log = round_at(&mut d, 1, first, end).await;
+            assert!(log.iter().any(|l| l.contains("did not activate it yet")), "{log:?}");
+            assert!(d.arrived.is_empty(), "Moved must not mark key activated");
+            assert_eq!(arrived_keys(&d.mover.map, &d.mover.keys).await.unwrap(), vec![(key, epoch)]);
+        }
+        // Once the vshard is Active again, `Activate` succeeds and the note
+        // clears only after the log trims past that activation.
+        d.mover.cluster.says.clear();
+        round_at(&mut d, 1, 121, 140).await;
+        assert_eq!(d.mover.cluster.steps(), vec![activate.clone()]);
+        assert_eq!(arrived_keys(&d.mover.map, &d.mover.keys).await.unwrap(), vec![(key, epoch)]);
+        round_at(&mut d, 1, 121, 150).await;
+        assert_eq!(arrived_keys(&d.mover.map, &d.mover.keys).await.unwrap(), vec![(key, epoch)]);
+        round_at(&mut d, 1, 151, 160).await;
+        assert!(arrived_keys(&d.mover.map, &d.mover.keys).await.unwrap().is_empty());
+
+        // Part B: an open vshard move skips `Admin::Activate` for keys in that vshard.
+        let c = fake();
+        let mut view = view_for(&c);
+        view.map.insert(key.vshard(), (dc1(1), MapEpoch(1)));
+        let (_tx, rx) = plinth_directory::static_view(view.clone());
+        let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+        m.map.put(&arrived_key(&m.keys, key), &arrived_value(epoch)).await.unwrap();
+        let vshard_move = MoveIntent {
+            unit: MoveUnit::VShard(key.vshard()),
+            from: dc1(1),
+            to: dc1(2),
+            epoch: 2,
+            dcs: None,
+            dir: String::new(),
+            object: None,
+        };
+        let move_k = m.keys.move_key(vshard_move.unit);
+        m.map.put(&move_k, &intent_value(&vshard_move)).await.unwrap();
+        let mut d = Driver { clock: || 1_000, ..Driver::new(m, rx, NodeId(7), cfg()) };
+        let statuses = vec![(NodeId(1), vec![GroupStatus { first_index: LogIndex(1), ..status(1, Role::Leader, 1, 100) }])];
+        let mut log = Vec::new();
+        d.settle_arrived(&view, &statuses, &mut log).await.unwrap();
+        assert!(d.mover.cluster.steps().is_empty(), "must skip while vshard is moving: {:?}", d.mover.cluster.steps());
+        assert!(d.arrived.is_empty());
+        assert_eq!(arrived_keys(&d.mover.map, &d.mover.keys).await.unwrap(), vec![(key, epoch)]);
+
+        // Once the vshard move intent is cleared, `settle_arrived` activates the key.
+        d.mover.map.delete(&move_k).await.unwrap();
+        d.settle_arrived(&view, &statuses, &mut log).await.unwrap();
+        assert_eq!(d.mover.cluster.steps(), vec![activate]);
+    }
 }
