@@ -3762,6 +3762,47 @@ mod tests {
         assert_eq!(n.routing.restores_into(&[b7]), Vec::new(), "another DC's restores are not passed on");
     }
 
+    /// A `Locate` covering more restored groups than the wire frame's
+    /// restores cap returns a wire-valid `Located` subset whose restores
+    /// cover every returned owner, so subsequent `Locate`s for the
+    /// remaining unlearned vshards converge without a `TooLong` disconnect.
+    #[test]
+    fn located_caps_restores_within_wire_limit_and_converges() {
+        const COUNT: usize = 4_200;
+        let asker = GroupId::in_dc(DcId(7), 1).unwrap();
+        let door = far(DcId(7), 70);
+        let mut n = Node::new(config(1), 1);
+        let mut s = sink();
+        let mut entries = Vec::with_capacity(COUNT);
+        for i in 0..COUNT {
+            let from = GroupId::in_dc(DcId(1), i as u64 + 1).unwrap();
+            let to = GroupId::in_dc(DcId(1), (COUNT + i) as u64 + 1).unwrap();
+            entries.push((VShardId(i as u16), from, MapEpoch(1)));
+            n.routing.set_restored(from, to);
+        }
+        n.control(ToEngine::Map { dc: DcId(1), epoch: MapEpoch(1), entries }, &mut s);
+        let mut remaining: Vec<VShardId> = (0..COUNT).map(|i| VShardId(i as u16)).collect();
+        let mut rounds = 0;
+        while !remaining.is_empty() {
+            rounds += 1;
+            assert!(rounds <= 4, "did not converge in {rounds} rounds, {} left", remaining.len());
+            s.peer.clear();
+            n.peer_msg(door, PeerMsg::Locate { asker, vshards: remaining.clone() }, &mut s);
+            assert_eq!(s.peer.len(), 1);
+            let bytes = to_bytes(&s.peer[0].1);
+            let decoded: PeerMsg = from_bytes(&bytes).expect("Located must fit wire RESTORES_MAX");
+            let PeerMsg::Located { owners, restores, .. } = decoded else { panic!("expected Located, got {decoded:?}") };
+            assert!(!owners.is_empty(), "must make forward progress");
+            let restored_tos: BTreeSet<GroupId> = restores.iter().map(|r| r.to).collect();
+            for o in &owners {
+                assert!(restored_tos.contains(&o.group), "owner {:?} missing its restore", o.group);
+            }
+            let learned: BTreeSet<VShardId> = owners.iter().map(|o| o.vshard).collect();
+            remaining.retain(|v| !learned.contains(v));
+        }
+        assert!(rounds >= 2, "expected multiple rounds for {COUNT} restores");
+    }
+
     /// A peer's `Hello` and deliveries to two streams this node does not
     /// serve, as one byte stream, with the answers they get.
     fn unserved_deliveries() -> (Vec<u8>, Vec<(NodeId, PeerMsg)>) {

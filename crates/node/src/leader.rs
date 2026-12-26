@@ -5690,4 +5690,293 @@ mod tests {
         fill_groups(&state, &mut elsewhere, &routing, &[]);
         assert!(matches!(elsewhere, KvCmd::Debit { group: None, .. }), "{elsewhere:?}");
     }
+
+    /// Minimal `Env` backing fields for `Leader<Kv>` unit tests.
+    struct TestEnv {
+        cfg: plinth_core::config::EngineConfig,
+        routing: crate::routing::Routing,
+        disks: crate::space::Disks,
+        gate: crate::admission::WriteGate,
+        cache: (),
+        disk: crate::fds::DiskReads,
+        subs: crate::subs::Subs<()>,
+        sync_wanted: bool,
+        syncfs: crate::env::SyncFsMarks,
+        periodic: crate::durable::PeriodicNodes,
+        merge_room: usize,
+        leaves: crate::leave::Leaves,
+    }
+
+    impl TestEnv {
+        fn new(tune: Tune) -> Self {
+            let mut cfg = crate::tests::config(1);
+            cfg.tune = tune;
+            Self {
+                cfg,
+                routing: crate::routing::Routing::new(DcId(1), crate::learned::Caps::of(1024)),
+                disks: crate::space::Disks::default(),
+                gate: crate::admission::WriteGate::new(0, 0),
+                cache: (),
+                disk: crate::fds::DiskReads::new(),
+                subs: crate::subs::Subs::default(),
+                sync_wanted: false,
+                syncfs: crate::env::SyncFsMarks::default(),
+                periodic: crate::durable::PeriodicNodes::default(),
+                merge_room: 0,
+                leaves: crate::leave::Leaves::default(),
+            }
+        }
+
+        fn env(&mut self) -> Env<'_, Kv> {
+            Env {
+                cfg: &self.cfg,
+                routing: &mut self.routing,
+                memory: crate::admission::MemoryLevel::Normal,
+                disks: &self.disks,
+                gate: &mut self.gate,
+                cache: &mut self.cache,
+                disk: &mut self.disk,
+                subs: &mut self.subs,
+                sync_wanted: &mut self.sync_wanted,
+                syncfs: &mut self.syncfs,
+                periodic: &self.periodic,
+                fenced: false,
+                clock_checked: true,
+                busy: false,
+                merge_room: &mut self.merge_room,
+                my_addr: "",
+                leaves: &self.leaves,
+            }
+        }
+    }
+
+    fn discard_log() -> Logger {
+        Logger::root(slog::Discard, slog::o!())
+    }
+
+    fn test_raw(group: GroupId) -> Raw {
+        let mut log = plinth_log::RaftLog::new(group, &Tune::default(), true);
+        let mut out = Vec::new();
+        log.start(Mono(0), &mut out);
+        let token = match out.pop() {
+            Some(Output::List { token, .. }) => token,
+            other => panic!("expected List, got {other:?}"),
+        };
+        log.on_input(Mono(0), Input::Listed { token, result: Ok(Vec::new()) }, &mut out);
+        let me = to_raft(group, crate::tests::nid(1));
+        log.set_conf_state(LogIndex(0), raft::eraftpb::ConfState { voters: vec![me], ..Default::default() }, &mut out);
+        let cfg = raft::Config { id: me, ..raft::Config::default() };
+        let mut raw = raft::RawNode::new(&cfg, log, &discard_log()).expect("raw");
+        raw.raft.become_candidate();
+        raw.raft.become_leader();
+        raw
+    }
+
+    #[test]
+    fn ack_msg_caps_restores_within_wire_limit() {
+        const COUNT: usize = 4_200;
+        let g_here = GroupId::in_dc(DcId(1), 10_000).unwrap();
+        let g_src = GroupId::in_dc(DcId(7), 1).unwrap();
+        let stream = StreamKey { src_dc: DcId(7), src_group: g_src, dst_dc: DcId(1), dst_group: g_here };
+        let mut te = TestEnv::new(Tune::default());
+        let mut sink = Sink::new(Mono(0), 0, 1);
+        let mut leader = Leader::<Kv>::new(g_here, 1, 1, &te.env(), discard_log(), &mut sink);
+        let mut seen = BTreeSet::new();
+        let mut entries = Vec::with_capacity(COUNT);
+        let mut bounced = Vec::with_capacity(COUNT);
+        for id in 1u64.. {
+            let k = key(id);
+            let v = k.vshard();
+            if !seen.insert(v) {
+                continue;
+            }
+            let i = entries.len() as u64;
+            let from = GroupId::in_dc(DcId(1), i + 1).unwrap();
+            let to = GroupId::in_dc(DcId(1), COUNT as u64 + i + 1).unwrap();
+            entries.push((v, from, MapEpoch(1)));
+            te.routing.set_restored(from, to);
+            bounced.push(StreamEntry { seq: StreamSeq(i + 1), key: k, item: plinth_kvtest::KvItem::Refund { amount: 1 }, unblocks: false });
+            if entries.len() == COUNT {
+                break;
+            }
+        }
+        te.routing.set_map(DcId(1), MapEpoch(1), &entries).unwrap();
+        leader.state.sh.outbox.streams.inbound.insert(
+            stream,
+            plinth_state::streams::InStream { applied: StreamSeq(COUNT as u64), bounced, drop_at: None, blocked: BTreeMap::new(), epoch: 1 },
+        );
+        let msg = leader.ack_msg(stream, None, &te.routing);
+        let bytes = to_bytes(&msg);
+        let decoded: PeerMsg<plinth_kvtest::KvItem> = from_bytes(&bytes).expect("Ack must fit wire RESTORES_MAX");
+        let PeerMsg::Ack { owners, restores, .. } = decoded else { panic!("expected Ack, got {decoded:?}") };
+        assert!(!owners.is_empty(), "Ack should still include owners within the restores cap");
+        let restored_tos: BTreeSet<GroupId> = restores.iter().map(|r| r.to).collect();
+        for o in &owners {
+            assert!(restored_tos.contains(&o.group), "owner {:?} missing its restore", o.group);
+        }
+    }
+
+    #[test]
+    fn spill_done_defers_requeue_owner_resolution_until_check_restores() {
+        let g1 = GroupId::in_dc(DcId(1), 1).unwrap();
+        let dst_dc = DcId(2);
+        let g2 = GroupId::in_dc(dst_dc, 2).unwrap();
+        let g3 = GroupId::in_dc(dst_dc, 3).unwrap();
+        let g_other = GroupId::in_dc(dst_dc, 99).unwrap();
+        let mut te = TestEnv::new(Tune { outbox_ram_cap: 4, ..Tune::default() });
+        let mut sink = Sink::new(Mono(0), 0, 1);
+        let mut raw = test_raw(g1);
+        let mut leader = Leader::<Kv>::new(g1, 1, 1, &te.env(), discard_log(), &mut sink);
+        leader.phase = Phase::Serving;
+        leader.state.sh.group_tune.outbox_ram_cap = 4;
+        leader.state.sh.outbox.tally.set_cap(4);
+
+        let k_stream = key(1);
+        let k_hold = key(2);
+        let k_dc = (3u64..).map(key).find(|k| k.vshard() != k_hold.vshard()).unwrap();
+        leader.state.sh.outbox.enqueue(key(100), KeyAt { key: k_stream, dc: dst_dc }, Some(g2), plinth_kvtest::KvItem::Refund { amount: 1 }, &mut Vec::new());
+        leader.state.sh.outbox.enqueue(key(101), KeyAt { key: k_hold, dc: dst_dc }, None, plinth_kvtest::KvItem::Refund { amount: 2 }, &mut Vec::new());
+        for n in 0..4u64 {
+            leader.state.sh.outbox.enqueue(key(102 + n), KeyAt { key: k_dc, dc: dst_dc }, None, plinth_kvtest::KvItem::Refund { amount: 3 + n }, &mut Vec::new());
+        }
+        let mut fx = Effects::default();
+        leader.state.apply(LogIndex(1), 1, LogTime(1_000), &[KvCmd::Core(CoreCmd::Slice(Slice { close: true }))], &mut fx);
+        let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for f in fx.files.drain(..) {
+            files.entry(f.path).or_default().extend_from_slice(&f.bytes);
+        }
+
+        te.routing.learned.learn(dst_dc, &[plinth_core::peer::Owner { vshard: k_hold.vshard(), group: g_other, epoch: MapEpoch(1) }]);
+        let read = leader.state.requeue_read(&mut leader.held_turns, |dc, v| te.routing.dest_group(dc, v)).expect("held record on disk");
+        let records: Vec<Vec<u8>> = read.reads().iter().map(|r| files[&r.path][r.offset as usize..][..r.len as usize].to_vec()).collect();
+        leader.held_back = HeldBack::Out;
+
+        // While the spill read is in flight, G2 -> G3 is learned before `check_restores` runs.
+        te.routing.learn_restores(dst_dc, &[plinth_core::peer::Restore { from: g2, to: g3 }]);
+        te.routing.learned.learn(dst_dc, &[plinth_core::peer::Owner { vshard: k_dc.vshard(), group: g2, epoch: MapEpoch(1) }]);
+        let done = ReadDone { purpose: SpillFor::Held(read), cont: (), reads: Vec::new(), result: Ok(records) };
+        {
+            let mut env = te.env();
+            leader.spill_done(done, &mut env, &mut sink);
+            leader.requeue(false, None, &mut raw, &mut env, &mut sink);
+            leader.close_batch(Close::Window, &mut raw, &mut env, &mut sink);
+        }
+
+        let mut record_requeue = None;
+        for p in leader.pending.drain() {
+            for cmd in p.batch.into_iter().flat_map(|b| b.cmds) {
+                match cmd {
+                    KvCmd::Core(CoreCmd::Requeue(ref req)) if !req.records.is_empty() => {
+                        assert!(
+                            req.owners.iter().all(|(_, _, g)| *g != g3),
+                            "Requeue must not name {g3:?} while retargeting ({g2:?} -> {g3:?}): {:?}",
+                            req.owners
+                        );
+                        record_requeue = Some(cmd);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let requeue_cmd = record_requeue.expect("requeue for spilled records proposed");
+        let retarget_cmd = KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Retarget { from: g2, to: g3 }));
+        let mut fx = Effects::default();
+        // Even if Retarget was dropped and Requeue applies first, Retarget must still succeed afterwards.
+        leader.state.apply(LogIndex(2), 1, LogTime(2_000), &[requeue_cmd, retarget_cmd], &mut fx);
+        assert!(leader.state.has_replaced(g2), "Retarget must succeed instead of colliding with an early stream to {g3:?}");
+    }
+
+    #[test]
+    fn prepared_retry_reply_uses_answer_from_state() {
+        let g = GroupId::in_dc(DcId(1), 1).unwrap();
+        let mut te = TestEnv::new(Tune::default());
+        let mut sink = Sink::new(Mono(1_000_000_000), 1_000, 1);
+        let mut raw = test_raw(g);
+        let mut leader = Leader::<Kv>::new(g, 1, 1, &te.env(), discard_log(), &mut sink);
+        leader.phase = Phase::Serving;
+        let c1 = ClientRef { conn: plinth_core::io::ConnId(1), id: 1 };
+        let c2 = ClientRef { conn: plinth_core::io::ConnId(1), id: 2 };
+        let reply = KvReply::Done { version: 1 };
+
+        // Case 1: leader is behind what followers already served (`next_apply <= shown`).
+        leader.next_apply = 5;
+        leader.shown = 10;
+        {
+            let mut env = te.env();
+            leader.prepared(Prepared::Reply(reply.clone()), Waiter::Retry(c1, Mono(0)), Round::First, &mut raw, &mut env, &mut sink);
+        }
+        assert_eq!(sink.replies.len(), 1);
+        assert_eq!(sink.replies[0].0, c1);
+        assert!(
+            matches!(sink.replies[0].1, KvReply::Err(CoreError::RetryLater { .. })),
+            "stale retry reply must be refused as Behind, got {:?}",
+            sink.replies[0].1
+        );
+
+        // Case 2: caught up with `shown`, but read lease is expired (must wait for a ReadIndex round).
+        sink.replies.clear();
+        leader.next_apply = 11;
+        leader.shown = 10;
+        leader.lease_until = Mono(0);
+        {
+            let mut env = te.env();
+            leader.prepared(Prepared::Reply(reply), Waiter::Retry(c2, Mono(0)), Round::First, &mut raw, &mut env, &mut sink);
+        }
+        assert!(sink.replies.is_empty(), "without a lease, retry reply must not be sent before ReadIndex: {:?}", sink.replies);
+        assert_eq!(leader.reads.queued.len(), 1, "retry reply must queue a ReadIndex round");
+    }
+
+    #[test]
+    fn spare_follower_keeps_deferred_held_entry_without_giving_up() {
+        let g = GroupId::in_dc(DcId(1), 1).unwrap();
+        let mut te = TestEnv::new(Tune::default());
+        let mut sink = Sink::new(Mono(1_000_000_000), 1_000, 1);
+        let mut raw = test_raw(g);
+        let mut follower = Leader::<Kv>::follower(g, 1, FollowerApply::Spare, &te.env(), discard_log(), &mut sink);
+        follower.phase = Phase::Serving;
+        follower.next_apply = 2;
+        follower.caught_up(1);
+
+        let slice_entry = |index| {
+            let batch = EntryData::Batch(Batch { time: LogTime(index * 1_000), cmds: vec![KvCmd::Core(CoreCmd::Slice(Slice { close: false }))] });
+            Entry { index, term: 1, data: to_bytes(&batch).into(), ..Default::default() }
+        };
+
+        // Case 1: two Slice entries in `handed` — the second defers on `sink.slice_applied`
+        // and must stay in `handed` instead of tripping `spare_gives_up_on_log`.
+        follower.hand_committed(vec![slice_entry(2), slice_entry(3)], sink.now);
+        {
+            let mut env = te.env();
+            follower.apply(&mut raw, 3, usize::MAX, &mut env, &mut sink);
+        }
+        assert_eq!(follower.next_apply, 3, "first slice applied, second deferred");
+        assert!(!follower.gives_up(sink.now, u64::MAX), "deferred slice must not give up");
+
+        sink.slice_applied = false;
+        {
+            let mut env = te.env();
+            follower.apply(&mut raw, 3, usize::MAX, &mut env, &mut sink);
+        }
+        assert!(!follower.gives_up(sink.now, u64::MAX), "second turn must apply held slice instead of giving up");
+        assert_eq!(follower.next_apply, 4, "deferred slice applied on next spare turn");
+
+        // Case 2: two Slice entries in `Follow::read_back` — second defers and must stay in `read_back`.
+        follower.set_handed_max(0);
+        let (e4, e5) = (slice_entry(4), slice_entry(5));
+        follower.hand_committed(vec![e4.clone(), e5.clone()], sink.now);
+        follower.hold_read_back(vec![e4, e5]);
+        sink.slice_applied = false;
+        {
+            let mut env = te.env();
+            follower.apply(&mut raw, 5, usize::MAX, &mut env, &mut sink);
+        }
+        assert_eq!(follower.next_apply, 5, "first read_back slice applied, second deferred");
+        sink.slice_applied = false;
+        {
+            let mut env = te.env();
+            follower.apply(&mut raw, 5, usize::MAX, &mut env, &mut sink);
+        }
+        assert!(!follower.gives_up(sink.now, u64::MAX), "deferred read_back slice must not give up");
+        assert_eq!(follower.next_apply, 6, "deferred read_back slice applied on next spare turn");
+    }
 }

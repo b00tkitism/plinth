@@ -627,4 +627,30 @@ mod tests {
         assert!(!s.wants(GroupId(1)) && s.by_group.is_empty() && s.conns.is_empty());
         assert_eq!(s.ram_bytes(), 0);
     }
+
+    #[test]
+    fn ended_frames_are_chunked_to_subscribe_groups_max() {
+        let mut s = Subs::default();
+        let total = SUBSCRIBE_GROUPS_MAX + 5;
+        let all: Vec<GroupId> = (1..=total as u64).map(GroupId).collect();
+        s.subscribe_led(C1, all.iter().copied());
+        let started = frames(&mut s);
+        assert_eq!(started.len(), 2, "Started frames are chunked");
+        for g in &all {
+            s.ended(*g, Some(NodeId(4)));
+        }
+        let got = frames(&mut s);
+        assert_eq!(got.len(), 2, "Ended frames must be chunked to SUBSCRIBE_GROUPS_MAX");
+        let mut ended_groups = Vec::with_capacity(total);
+        for (conn, frame, bulk) in &got {
+            assert_eq!((*conn, *bulk), (C1, false));
+            let bytes = plinth_wire::to_bytes(frame);
+            let decoded: ClientFrame = plinth_wire::from_bytes(&bytes).expect("Ended frame must decode within SUBSCRIBE_GROUPS_MAX");
+            let ClientFrame::Ended { groups } = decoded else { panic!("expected Ended, got {decoded:?}") };
+            assert!(groups.len() <= SUBSCRIBE_GROUPS_MAX);
+            ended_groups.extend(groups);
+        }
+        assert_eq!(ended_groups.len(), total);
+        assert_eq!(ended_groups, all.into_iter().map(|g| (g, Some(NodeId(4)))).collect::<Vec<_>>());
+    }
 }
