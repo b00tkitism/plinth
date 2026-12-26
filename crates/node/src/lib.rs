@@ -903,6 +903,7 @@ impl<E: NodeEngine> Node<E> {
     /// Handle the complete frames at the start of `bytes`; how many bytes
     /// they took. `None` if the connection was closed (bad framing or a bad
     /// frame) or is gone: the rest is not read.
+    #[inline(never)]
     fn frames(&mut self, conn: ConnId, kind: Kind, bytes: &[u8], max: usize, sink: &mut Sink<E>) -> Option<usize> {
         let mut ok = true;
         let split = framing::split_frames(bytes, max, |frame| {
@@ -2567,6 +2568,7 @@ impl<E: NodeEngine> Node<E> {
 
     /// Step every touched group and route what they produced, until quiet
     /// (or `SETTLE_ROUNDS_MAX` rounds; what is left gets the next wake).
+    #[inline(never)]
     fn settle(&mut self, sink: &mut Sink<E>) {
         self.stats.settles += 1;
         sink.catch_up_left = self.catch_up_bytes;

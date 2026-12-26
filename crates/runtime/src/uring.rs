@@ -1410,6 +1410,7 @@ impl<M: Machine + StatsSource> Executor<M> {
 
     /// Handle the queued inputs, at most `INPUTS_PER_DRAIN` and for about
     /// `DRAIN_NS`. True if the machine wants to exit.
+    #[inline(never)]
     fn drain_inputs(&mut self) -> io::Result<bool> {
         let mut began = None;
         for _ in 0..INPUTS_PER_DRAIN {
