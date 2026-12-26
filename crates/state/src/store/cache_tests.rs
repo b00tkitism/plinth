@@ -1361,3 +1361,267 @@ fn snapshot_feed_error_clears_pending_read_and_fails_snapshot() {
     run::<1>();
     run::<2>();
 }
+
+/// Retrying a whole snapshot (`snap_since == 0`) via `State::snapshot_begin`
+/// after `State::snapshot_abort` without calling `State::snapshot_whole` again
+/// must preserve every clean unit loaded into RAM via `put_loaded` (whether
+/// loaded from the base, from a newer delta, during the aborted attempt, or
+/// between abort and retry) under both `Evict::PerKey` and `Evict::IndexOnly`.
+#[test]
+fn whole_snapshot_retry_after_abort_preserves_loaded_clean_units() {
+    use plinth_core::config::Tune;
+    use plinth_core::DcId;
+    use crate::snapshot::decode_key_record;
+    use crate::tiny::{TinyCmd, TinyEngine};
+    use crate::{Effects, State};
+
+    fn drain_snapshot<const M: u8>(s: &mut State<TinyEngine<M>>, disk: &Disk) -> Vec<u8> {
+        let mut out = Vec::new();
+        for _ in 0..1_000 {
+            match s.snapshot_next(1 << 20) {
+                Some(chunk) if chunk.is_empty() => {
+                    assert!(s.snapshot_failed().is_none(), "mode {M}: unexpected snapshot failure: {:?}", s.snapshot_failed());
+                    let r = s.snapshot_read().expect("empty chunk must wait on a read");
+                    s.snapshot_feed(&r, disk.read(&r)).unwrap();
+                }
+                Some(chunk) => out.extend_from_slice(&chunk),
+                None => return out,
+            }
+        }
+        panic!("mode {M}: snapshot never finished");
+    }
+
+    fn decoded_values<const M: u8>(file: &[u8]) -> BTreeMap<BKey, u32> {
+        records(file)
+            .into_iter()
+            .filter(|(_, p)| p.first() == Some(&REC_KEY))
+            .map(|(k, p)| {
+                let (dk, u) = decode_key_record::<TinyOf<M>>(&mut Dec::new(&p[1..])).unwrap();
+                assert_eq!(dk, k);
+                (k, u.n)
+            })
+            .collect()
+    }
+
+    fn run<const M: u8>() {
+        let mut s = State::<TinyEngine<M>>::new(HOME, DcId(1), &Tune::default());
+        s.sh.units.set_cache_budget(1);
+        s.sh.units.set_strict(true);
+        let mut fx = Effects::default();
+        let mut disk = Disk::default();
+
+        let (k_base_only, k_updated, k_removed, k_untouched, k_delta_only, k_after_abort) =
+            (bk(1), bk(2), bk(3), bk(4), bk(5), bk(6));
+
+        // Base snapshot at index 10.
+        s.apply(LogIndex(10), 1, LogTime(100), &[TinyCmd::Other], &mut fx);
+        s.sh.units.edit(k_base_only, |u| u.n = 11);
+        s.sh.units.edit(k_updated, |u| u.n = 21);
+        s.sh.units.edit(k_removed, |u| u.n = 31);
+        s.sh.units.edit(k_untouched, |u| u.n = 41);
+        s.snapshot_begin().unwrap();
+        let base = drain_snapshot(&mut s, &disk);
+        disk.0.insert(SnapFileId { index: LogIndex(10), base: false }, base);
+        s.snapshot_done(LogIndex(10));
+
+        // Delta snapshot at index 20: updates k_updated and creates delta-only keys.
+        s.apply(LogIndex(20), 1, LogTime(200), &[TinyCmd::Other], &mut fx);
+        s.sh.units.edit(k_updated, |u| u.n = 22);
+        s.sh.units.edit(k_delta_only, |u| u.n = 51);
+        s.sh.units.edit(k_after_abort, |u| u.n = 61);
+        s.snapshot_begin().unwrap();
+        let delta = drain_snapshot(&mut s, &disk);
+        disk.0.insert(SnapFileId { index: LogIndex(20), base: false }, delta);
+        s.snapshot_done(LogIndex(20));
+
+        // Evict every clean unit, then remove k_removed (dirty removal since base).
+        s.sh.units.evict_all_clean();
+        assert!(s.sh.units.map.is_empty(), "mode {M}");
+        ready(&mut s.sh.units, &disk, k_removed);
+        s.sh.units.remove(k_removed);
+
+        // Attempt 1: whole snapshot at index 30. Load clean units while streaming,
+        // then abort (e.g. disk write error).
+        s.apply(LogIndex(30), 1, LogTime(300), &[TinyCmd::Other], &mut fx);
+        s.snapshot_whole();
+        s.snapshot_begin().unwrap();
+        let first_chunk = s.snapshot_next(1 << 20);
+        assert!(first_chunk.is_some(), "mode {M}");
+        for k in [k_base_only, k_updated, k_delta_only] {
+            ready(&mut s.sh.units, &disk, k);
+            assert!(s.sh.units.map.contains_key(&k.1), "mode {M}: {k:?} loaded into RAM");
+        }
+        s.snapshot_abort();
+        // Also load a clean delta unit between abort and retry.
+        ready(&mut s.sh.units, &disk, k_after_abort);
+        assert!(s.sh.units.map.contains_key(&k_after_abort.1), "mode {M}");
+
+        // Attempt 2: retry snapshot_begin WITHOUT calling snapshot_whole again
+        // (e.g. delta 20 verified before retry, or direct State::snapshot_abort contract).
+        s.snapshot_begin().unwrap();
+        let snap30 = drain_snapshot(&mut s, &disk);
+        let snap30_id = SnapFileId { index: LogIndex(30), base: false };
+        s.snapshot_done(LogIndex(30));
+
+        let want = BTreeMap::from([
+            (k_base_only, 11),
+            (k_updated, 22),
+            (k_untouched, 41),
+            (k_delta_only, 51),
+            (k_after_abort, 61),
+        ]);
+
+        // 1. Written whole snapshot 30 contains every live key with its newest value
+        // and does not resurrect k_removed.
+        assert_eq!(decoded_values::<M>(&snap30), want, "mode {M}: whole snapshot 30 records");
+
+        // 2. Restoring from whole snapshot 30 alone yields exact state.
+        let mut restored = State::<TinyEngine<M>>::new(HOME, DcId(1), &Tune::default());
+        restored.restore_open(snap30_id);
+        restored.restore_chunk(&snap30).unwrap();
+        restored.restore_finish(LogIndex(30)).unwrap();
+        for (&k, &v) in &want {
+            assert_eq!(restored.sh.units.get(&k).map(|u| u.n), Some(v), "mode {M}: restored {k:?}");
+        }
+        assert!(restored.sh.units.get(&k_removed).is_none(), "mode {M}: restored removed key");
+        assert_eq!(restored.sh.units.cache_violations(), 0, "mode {M}: restored violations");
+
+        // 3. Live leader drops older files and evicts all clean units: aliased
+        // cache reloads every key accurately from snapshot 30.
+        disk.0.insert(snap30_id, snap30);
+        disk.0.retain(|f, _| f.index >= LogIndex(30));
+        s.sh.units.evict_all_clean();
+        assert!(s.sh.units.map.is_empty(), "mode {M}: all clean units evicted after whole snapshot 30");
+        for (&k, &v) in &want {
+            ready(&mut s.sh.units, &disk, k);
+            assert_eq!(s.sh.units.get(&k).map(|u| u.n), Some(v), "mode {M}: reloaded {k:?}");
+        }
+        assert_eq!(s.sh.units.locate(k_removed), Locate::Absent, "mode {M}: removed key stays absent");
+        assert_eq!(s.sh.units.cache_violations(), 0, "mode {M}: live violations");
+    }
+
+    run::<1>();
+    run::<2>();
+}
+
+/// Whole snapshots must also preserve clean units loaded via `put_loaded`
+/// between `snapshot_whole` and `snapshot_begin`, on late `snapshot_abort`
+/// (after `snapshot_next` returned `None`), or on implicit abort when
+/// `snapshot_begin` is called again while a whole snapshot is still open.
+#[test]
+fn whole_snapshot_preserves_clean_units_across_load_and_restart_paths() {
+    use plinth_core::config::Tune;
+    use plinth_core::DcId;
+    use crate::snapshot::decode_key_record;
+    use crate::tiny::{TinyCmd, TinyEngine};
+    use crate::{Effects, State};
+
+    fn drain_snapshot<const M: u8>(s: &mut State<TinyEngine<M>>, disk: &Disk) -> Vec<u8> {
+        let mut out = Vec::new();
+        for _ in 0..1_000 {
+            match s.snapshot_next(1 << 20) {
+                Some(chunk) if chunk.is_empty() => {
+                    assert!(s.snapshot_failed().is_none(), "mode {M}: unexpected snapshot failure: {:?}", s.snapshot_failed());
+                    let r = s.snapshot_read().expect("empty chunk must wait on a read");
+                    s.snapshot_feed(&r, disk.read(&r)).unwrap();
+                }
+                Some(chunk) => out.extend_from_slice(&chunk),
+                None => return out,
+            }
+        }
+        panic!("mode {M}: snapshot never finished");
+    }
+
+    fn setup<const M: u8>() -> (State<TinyEngine<M>>, Disk) {
+        let mut s = State::<TinyEngine<M>>::new(HOME, DcId(1), &Tune::default());
+        s.sh.units.set_cache_budget(1);
+        s.sh.units.set_strict(true);
+        let mut fx = Effects::default();
+        let mut disk = Disk::default();
+
+        s.apply(LogIndex(10), 1, LogTime(100), &[TinyCmd::Other], &mut fx);
+        s.sh.units.edit(bk(1), |u| u.n = 11);
+        s.sh.units.edit(bk(2), |u| u.n = 21);
+        s.snapshot_begin().unwrap();
+        let base = drain_snapshot(&mut s, &disk);
+        disk.0.insert(SnapFileId { index: LogIndex(10), base: false }, base);
+        s.snapshot_done(LogIndex(10));
+
+        s.apply(LogIndex(20), 1, LogTime(200), &[TinyCmd::Other], &mut fx);
+        s.sh.units.edit(bk(2), |u| u.n = 22);
+        s.sh.units.edit(bk(5), |u| u.n = 51);
+        s.snapshot_begin().unwrap();
+        let delta = drain_snapshot(&mut s, &disk);
+        disk.0.insert(SnapFileId { index: LogIndex(20), base: false }, delta);
+        s.snapshot_done(LogIndex(20));
+
+        s.sh.units.evict_all_clean();
+        assert!(s.sh.units.map.is_empty(), "mode {M}");
+        s.apply(LogIndex(30), 1, LogTime(300), &[TinyCmd::Other], &mut fx);
+        (s, disk)
+    }
+
+    fn finish_and_check<const M: u8>(s: &mut State<TinyEngine<M>>, disk: &mut Disk, case: &str) {
+        let snap30 = drain_snapshot(s, disk);
+        let snap30_id = SnapFileId { index: LogIndex(30), base: false };
+        s.snapshot_done(LogIndex(30));
+
+        let got: BTreeMap<BKey, u32> = records(&snap30)
+            .into_iter()
+            .filter(|(_, p)| p.first() == Some(&REC_KEY))
+            .map(|(k, p)| {
+                let (_, u) = decode_key_record::<TinyOf<M>>(&mut Dec::new(&p[1..])).unwrap();
+                (k, u.n)
+            })
+            .collect();
+        let want = BTreeMap::from([(bk(1), 11), (bk(2), 22), (bk(5), 51)]);
+        assert_eq!(got, want, "mode {M} ({case}): whole snapshot 30 records");
+
+        disk.0.insert(snap30_id, snap30);
+        disk.0.retain(|f, _| f.index >= LogIndex(30));
+        s.sh.units.evict_all_clean();
+        for (&k, &v) in &want {
+            ready(&mut s.sh.units, disk, k);
+            assert_eq!(s.sh.units.get(&k).map(|u| u.n), Some(v), "mode {M} ({case}): reloaded {k:?}");
+        }
+        assert_eq!(s.sh.units.cache_violations(), 0, "mode {M} ({case})");
+    }
+
+    fn run<const M: u8>() {
+        // Case A: clean units loaded between snapshot_whole and snapshot_begin.
+        let (mut s, mut disk) = setup::<M>();
+        s.snapshot_whole();
+        for k in [bk(1), bk(2), bk(5)] {
+            ready(&mut s.sh.units, &disk, k);
+        }
+        s.snapshot_begin().unwrap();
+        finish_and_check(&mut s, &mut disk, "load before begin");
+
+        // Case B: late snapshot_abort after snapshot_next returned None (fsync failure).
+        let (mut s, mut disk) = setup::<M>();
+        s.snapshot_whole();
+        s.snapshot_begin().unwrap();
+        assert!(s.snapshot_next(1 << 20).is_some());
+        for k in [bk(1), bk(2), bk(5)] {
+            ready(&mut s.sh.units, &disk, k);
+        }
+        let _ = drain_snapshot(&mut s, &disk);
+        s.snapshot_abort();
+        s.snapshot_begin().unwrap();
+        finish_and_check(&mut s, &mut disk, "late abort");
+
+        // Case C: implicit abort via snapshot_begin while previous whole snapshot is open.
+        let (mut s, mut disk) = setup::<M>();
+        s.snapshot_whole();
+        s.snapshot_begin().unwrap();
+        assert!(s.snapshot_next(1 << 20).is_some());
+        for k in [bk(1), bk(2), bk(5)] {
+            ready(&mut s.sh.units, &disk, k);
+        }
+        s.snapshot_begin().unwrap();
+        finish_and_check(&mut s, &mut disk, "implicit abort");
+    }
+
+    run::<1>();
+    run::<2>();
+}
