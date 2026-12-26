@@ -796,6 +796,124 @@ fn members_cut_back_to_the_old_voters_do_not_lead_beside_the_new_ones() {
     }
 }
 
+/// Sim seed 828500349: group [0, 1, 2] isolates and removes 2, adds 3,
+/// removes 1, and adds 4 (now [0, 3, 4]). Node 2 stays uncut at [0, 1, 2].
+/// Nodes 0 (current voter) and 1 (removed) suffer log damage before 2's
+/// removal and learn `ToEngine::Members { [0, 3, 4] }`. While [3, 4] are out
+/// of reach, uncut node 2 campaigns: cut-log nodes 0 and 1 must drop node 2's
+/// vote requests (and removed node 1 stays blocked even after
+/// `lost_tail_may_vote` flips true), and once [3, 4] return [0, 3, 4] leads
+/// past `acked`.
+#[test]
+fn uncut_removed_member_does_not_lead_with_votes_from_cut_log_members() {
+    for sync_on_commit in MODES {
+        let cfg = |i: usize| EngineConfig { sync_on_commit, ..config(i as u64 + 1) };
+        let (mut w, mut helpers) = created_cluster_on(World::with_config(5, |c| EngineConfig { sync_on_commit, ..c }));
+        helpers.extend([3, 4].map(|i| connect_helper(&mut w, i)));
+        let key = key(7);
+        let (l, client) = first_write(&mut w, &helpers, key);
+        let mid = (l + 1) % 3;
+        let old = (l + 2) % 3;
+        for i in 2..=60 {
+            assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+        }
+        for i in [mid, old] {
+            catch_up(&mut w, i, l);
+        }
+        // Where `l` and `mid`'s logs end while all three still hold [0, 1, 2].
+        let ends = [l, mid].map(|i| (i, log_end(&w, i)));
+        for i in [3, 4] {
+            done(&mut w, helpers[i], &Admin::JoinGroup { group: GROUP });
+        }
+        // Isolate `old` so its log stays uncut at [0, 1, 2], then move to [l, mid, 3] and [l, 3, 4].
+        w.cut = Some(old);
+        let change = |w: &mut World, voters: &[usize]| {
+            done(w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters: ids(voters), learners: vec![] });
+        };
+        change(&mut w, &[l.min(mid), l.max(mid), 3]);
+        for i in 61..=65 {
+            assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+        }
+        catch_up(&mut w, mid, l);
+        let now = [l, 3, 4];
+        change(&mut w, &now);
+        for i in 66..=80 {
+            assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+        }
+        for i in [3, 4] {
+            catch_up(&mut w, i, l);
+        }
+        let acked = committed(&w, l);
+
+        // Take [3, 4] out of reach and reconnect uncut `old`; corrupt `l` and `mid`
+        // back before `old`'s removal and give them current etcd members `[l, 3, 4]`.
+        (w.cut, w.frozen) = (Some(3), Some(4));
+        for (i, (path, end)) in ends {
+            w.disks[i].files.get_mut(&path).expect("the log")[end + 9] ^= 0x10;
+            w.restart(i, cfg(i));
+            helpers[i] = connect_helper(&mut w, i);
+            w.control(helpers[i], &ToEngine::Members { dc: DcId(1), group: GROUP, voters: ids(&now) });
+        }
+        let leads = |w: &World, i: usize| role(w, i) == Some(Role::Leader);
+        assert!(
+            !w.run_until(15_000, |w| leads(w, old) || leads(w, l) || leads(w, mid)),
+            "sync {sync_on_commit}: a second leader among old voters: {}",
+            w.describe()
+        );
+        // Even if `lost_tail_alone_ms` expires on removed cut-log `mid`, `mid`
+        // is excluded from `named` and must still refuse to vote or campaign.
+        if let Some(r) = w.nodes[mid].groups.get_mut(&GROUP).and_then(|g| g.raft_mut()) {
+            r.lost_tail_may_vote = true;
+        }
+        assert!(
+            !w.run_until(10_000, |w| leads(w, old) || leads(w, l) || leads(w, mid)),
+            "sync {sync_on_commit}: split-brain after lost_tail_may_vote on removed cut-log node: {}",
+            w.describe()
+        );
+        w.thaw();
+        (w.cut, w.frozen) = (None, None);
+        let leads_on = |w: &mut World| [3, 4].into_iter().any(|i| leads(w, i) && committed(w, i) > acked);
+        assert!(run_storing(&mut w, &helpers, 60_000, leads_on), "sync {sync_on_commit}: {}", w.describe());
+    }
+}
+
+/// Sim seeds 828103095 / 828200760: a current voter in `named` whose cut log
+/// rolled back to when it was still a learner (`voters: [l, other], learners: [v]`)
+/// must still grant votes to another voter in `named` (`l`), so `[l, v]` elects
+/// and heals without stalling.
+#[test]
+fn cut_log_voter_rolled_back_to_learner_still_votes_for_named_voter() {
+    let (mut w, mut helpers, l, client, key) = with_writes(true, 10);
+    let other = (l + 1) % 3;
+    let learner = (l + 2) % 3;
+    let change = |w: &mut World, voters: &[usize], learners: &[usize]| {
+        done(w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters: ids(voters), learners: ids(learners) });
+    };
+    change(&mut w, &[l.min(other), l.max(other)], &[learner]);
+    catch_up(&mut w, learner, l);
+    let end = log_end(&w, learner);
+
+    let now = [l.min(learner), l.max(learner)];
+    change(&mut w, &now, &[]);
+    for i in 11..=30 {
+        assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+    }
+    catch_up(&mut w, learner, l);
+
+    // Roll `learner` back to when it was a learner (`[l, other]` voters, `[learner]` learner),
+    // give it etcd `named = [l, learner]`, and restart `l` cleanly so `l` needs `learner`'s vote.
+    w.disks[learner].files.get_mut(&end.0).expect("the log")[end.1 + 9] ^= 0x10;
+    w.restart(learner, config(learner as u64 + 1));
+    helpers[learner] = connect_helper(&mut w, learner);
+    w.control(helpers[learner], &ToEngine::Members { dc: DcId(1), group: GROUP, voters: ids(&now) });
+    w.restart(l, config(l as u64 + 1));
+    helpers[l] = connect_helper(&mut w, l);
+    w.control(helpers[l], &ToEngine::Members { dc: DcId(1), group: GROUP, voters: ids(&now) });
+
+    let healed = |w: &mut World| role(w, l) == Some(Role::Leader) && committed(w, learner) >= committed(w, l);
+    assert!(w.run_until(10_000, healed), "cut-log voter rolled back to learner blocked named voter's election: {}", w.describe());
+}
+
 /// Nodes 1-3 with `n` writes on every one of them: the leader, a client of
 /// it and the key.
 fn with_writes(sync_on_commit: bool, n: u64) -> (World, Vec<u64>, usize, u64, Key) {
