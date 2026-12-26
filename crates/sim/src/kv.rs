@@ -634,6 +634,44 @@ mod tests {
         assert_eq!((failed.len(), allowed.len()), (0, 2), "{failed:?} {allowed:?}");
     }
 
+    /// An intra-DC vshard move from `g1` to `g2` stops later losses in `g1`
+    /// from excusing violations on keys of that vshard (now served by `g2`),
+    /// while a loss in `g1` before the move, a loss in `g2` while `g2` is
+    /// leaderless after the move, or a loss in `g1` after the vshard moves
+    /// back still excuses them.
+    #[test]
+    fn an_allowed_loss_in_old_group_after_vshard_move_does_not_excuse_a_key() {
+        use crate::history::{ActiveSample, AllowedLoss};
+        use plinth_core::{DcId, GroupId, NodeId};
+        let mut h = history(vec![put(1, 10, 2, (0, 1))], &[(1, fin(1, 10, INITIAL_BALANCE))]);
+        let g1 = GroupId::in_dc(DcId(1), 1).expect("group 1 in DC 1");
+        let g2 = GroupId::in_dc(DcId(1), 2).expect("group 2 in DC 1");
+        let n1 = NodeId::in_dc(DcId(1), 1).expect("node 1 in DC 1");
+        let n2 = NodeId::in_dc(DcId(1), 2).expect("node 2 in DC 1");
+        let v = key(1).vshard();
+        h.key_homes.insert(key(1), vec![(0, DcId(1))]);
+        h.active.push(ActiveSample { at_ns: 0, active: vec![(n1, DcId(1), g1, v)] });
+        h.active.push(ActiveSample { at_ns: 10, active: vec![(n2, DcId(1), g2, v)] });
+        // Loss in old group g1 at t = 50 (after v moved to g2 at t = 10): must not excuse.
+        h.allowed_losses.push(AllowedLoss { group: g1, at_ns: 50, what: "late g1 lost".into() });
+        let (failed, allowed) = KvSim::split_allowed(&h, check_kv(&h));
+        assert_eq!((failed.len(), allowed.len()), (2, 0), "{failed:?} {allowed:?}");
+        // Loss in old group g1 at t = 5 (before v moved at t = 10): does excuse.
+        h.allowed_losses[0].at_ns = 5;
+        let (failed, allowed) = KvSim::split_allowed(&h, check_kv(&h));
+        assert_eq!((failed.len(), allowed.len()), (0, 2), "{failed:?} {allowed:?}");
+        // Loss in new owner g2 at t = 50 even if a later sample at t = 20 saw no DC1 owner for v: does excuse.
+        h.active.push(ActiveSample { at_ns: 20, active: vec![] });
+        h.allowed_losses[0] = AllowedLoss { group: g2, at_ns: 50, what: "g2 lost while down".into() };
+        let (failed, allowed) = KvSim::split_allowed(&h, check_kv(&h));
+        assert_eq!((failed.len(), allowed.len()), (0, 2), "{failed:?} {allowed:?}");
+        // v moves back to g1 at t = 30; loss in g1 at t = 50 excuses again.
+        h.active.push(ActiveSample { at_ns: 30, active: vec![(n1, DcId(1), g1, v)] });
+        h.allowed_losses[0] = AllowedLoss { group: g1, at_ns: 50, what: "g1 lost after return".into() };
+        let (failed, allowed) = KvSim::split_allowed(&h, check_kv(&h));
+        assert_eq!((failed.len(), allowed.len()), (0, 2), "{failed:?} {allowed:?}");
+    }
+
     #[test]
     fn a_lost_or_changed_acked_put_is_caught() {
         let lost = history(vec![put(1, 10, 2, (0, 1))], &[(1, fin(1, 10, 100))]);

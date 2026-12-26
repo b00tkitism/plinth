@@ -613,4 +613,108 @@ mod tests {
         w.feed_check(0);
         assert!(w.feeds[0].violations.is_empty(), "{:?}", w.feeds[0].violations);
     }
+
+    /// A rewind's lost range `(after, through]` applies only to records read
+    /// before that rewind, not to post-rewind records at reused log indexes:
+    /// 1. A stale older record from another group must not overwrite a valid
+    ///    post-rewind document at a reused index (no false `feed exact`).
+    /// 2. A corrupt post-rewind document at a reused index must be flagged by
+    ///    `feed_check`, not silently skipped as `reloaded`.
+    /// 3. A post-rewind record at a reused index later lost without another
+    ///    rewind must be flagged by `feed_check`.
+    /// 4. A genuinely pre-rewind record in `(after, through]` — including one
+    ///    read before an earlier rewind and covered by a deeper later rewind —
+    ///    remains excused/reloaded.
+    #[test]
+    fn feed_lost_range_does_not_apply_to_post_rewind_reused_indexes() {
+        use crate::kv::KvFinal;
+        use plinth_core::feed::{FeedItem, FeedRecord};
+        use plinth_kvtest::KvState;
+        use plinth_state::codec::put_record;
+        use plinth_state::warm::SegRecord;
+
+        const G2: GroupId = GroupId((1 << GroupId::DC_SHIFT) | 2);
+        let kv_item = |key: Key, version: u64, value: u64, changes: u64| -> FeedItem {
+            let s = KvState { key, version, value, balance: 0, changes };
+            let mut payload = Vec::new();
+            s.encode(&mut payload);
+            let mut rec = Vec::new();
+            put_record(&mut rec, &payload);
+            FeedItem { bytes: s.entry_bytes().to_vec(), attached: vec![rec] }
+        };
+        let chunk = |group: GroupId, index: u64, term: u64, items: Vec<FeedItem>| -> FeedChunk {
+            let mark = FeedMark { index: LogIndex(index), term };
+            let after = FeedPos { group, seg: LogIndex(1), offset: index, last: mark };
+            let rec = FeedRecord { mark, closing: false, after, items };
+            FeedChunk { group, records: plinth_wire::feed_records(&[rec]), next: after, at_end: true }
+        };
+
+        let mut w = World::<Shown, KvSim>::new(
+            SimConfig { sync_on_commit: Some(false), ..SimConfig::default() },
+            Box::new(|_, _| leader(1, 0, 1)),
+        );
+        let voters = w.groups[&G].clone();
+        let mut log: BTreeMap<u64, u64> = (1..=30).map(|i| (i, 1)).chain((31..=50).map(|i| (i, 3))).collect();
+        // Post-rewind index 37 (term 3) was later overwritten in term 4 with no second rewind.
+        log.insert(37, 4);
+        w.nodes[voters[0]].machine = Some(Shown { view: leader(4, 50, 1).view, log });
+        w.feeds.push(FeedReader::new(1, 0, [G, G2].into_iter()));
+
+        let k0 = plinth_kvtest::key(10);
+        let k1 = plinth_kvtest::key(11);
+        let k2 = plinth_kvtest::key(12);
+        let k3 = plinth_kvtest::key(13);
+
+        // Pre-rewind reads in term 2 up to index 50.
+        w.feed_chunk(0, G, chunk(G, 40, 2, vec![kv_item(k0, 1, 10, 1)]));
+        w.feed_chunk(0, G, chunk(G, 50, 2, vec![]));
+        // Rewind to checkpoint 30: (30, 50] from before this rewind is lost.
+        let to = FeedPos { group: G, seg: LogIndex(1), offset: 30, last: FeedMark { index: LogIndex(30), term: 1 } };
+        w.feed_rewound(0, G, FeedRewound { group: G, to });
+
+        // Post-rewind writes at reused indexes 35..=37 in term 3.
+        w.feed_chunk(0, G, chunk(G, 35, 3, vec![kv_item(k1, 2, 200, 2)]));
+        // Delayed stale pre-move record for k1 from G2 must NOT overwrite k1's post-rewind doc.
+        w.feed_chunk(0, G2, chunk(G2, 10, 1, vec![kv_item(k1, 1, 100, 1)]));
+        // Corrupt post-rewind doc for k2 at reused index 36.
+        w.feed_chunk(0, G, chunk(G, 36, 3, vec![kv_item(k2, 2, 999, 2)]));
+        // Post-rewind record for k3 at reused index 37 (later lost to term 4 without rewind).
+        w.feed_chunk(0, G, chunk(G, 37, 3, vec![kv_item(k3, 1, 300, 1)]));
+
+        w.history.finals.insert(k0, KvFinal { version: 0, value: 0, balance: 0 });
+        w.history.finals.insert(k1, KvFinal { version: 2, value: 200, balance: 0 });
+        w.history.finals.insert(k2, KvFinal { version: 2, value: 222, balance: 0 });
+        w.history.finals.insert(k3, KvFinal { version: 1, value: 300, balance: 0 });
+        w.feed_check(0);
+
+        let r = &w.feeds[0];
+        assert_eq!(r.reloaded, 1, "only pre-rewind k0 should be reloaded: {:?}", r.violations);
+        assert_eq!(r.violations.len(), 2, "expected k2 feed exact + index 37 unrewound: {:?}", r.violations);
+        assert!(!r.violations.iter().any(|v| v.0.contains(&format!("{k1:?}"))), "stale record must not break k1: {:?}", r.violations);
+        assert!(r.violations.iter().any(|v| v.0.contains("feed exact") && v.0.contains(&format!("{k2:?}"))), "must catch corrupt post-rewind k2: {:?}", r.violations);
+        assert!(r.violations.iter().any(|v| v.0.contains("37") && v.0.contains("no rewind said so")), "must catch unrewound post-rewind index 37: {:?}", r.violations);
+
+        // Two consecutive rewinds: a record read before rewind #1 at index 20
+        // is still covered when rewind #2 rewinds from 35 back to 10.
+        let mut w2 = World::<Shown, KvSim>::new(
+            SimConfig { sync_on_commit: Some(false), ..SimConfig::default() },
+            Box::new(|_, _| leader(1, 0, 1)),
+        );
+        let voters2 = w2.groups[&G].clone();
+        let log2: BTreeMap<u64, u64> = (1..=10).map(|i| (i, 1)).chain((11..=50).map(|i| (i, 4))).collect();
+        w2.nodes[voters2[0]].machine = Some(Shown { view: leader(4, 50, 1).view, log: log2 });
+        w2.feeds.push(FeedReader::new(1, 0, std::iter::once(G)));
+        let k4 = plinth_kvtest::key(14);
+        w2.feed_chunk(0, G, chunk(G, 20, 2, vec![kv_item(k4, 1, 40, 1)]));
+        w2.feed_chunk(0, G, chunk(G, 50, 2, vec![]));
+        let to30 = FeedPos { group: G, seg: LogIndex(1), offset: 30, last: FeedMark { index: LogIndex(30), term: 2 } };
+        w2.feed_rewound(0, G, FeedRewound { group: G, to: to30 });
+        w2.feed_chunk(0, G, chunk(G, 35, 3, vec![]));
+        let to10 = FeedPos { group: G, seg: LogIndex(1), offset: 10, last: FeedMark { index: LogIndex(10), term: 1 } };
+        w2.feed_rewound(0, G, FeedRewound { group: G, to: to10 });
+        w2.history.finals.insert(k4, KvFinal { version: 0, value: 0, balance: 0 });
+        w2.feed_check(0);
+        assert_eq!(w2.feeds[0].reloaded, 1, "{:?}", w2.feeds[0].violations);
+        assert!(w2.feeds[0].violations.is_empty(), "{:?}", w2.feeds[0].violations);
+    }
 }

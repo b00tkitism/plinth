@@ -584,4 +584,91 @@ mod tests {
         let after = w.copy_plan(dc);
         assert_eq!(after.steps, vec![CopyStep::Add { group: g, node: w.node_id(spare) }], "stuck absent voter must be replaced on spare");
     }
+
+    /// `World::others_whole` on a healthy 3-voter grown/rescued group must
+    /// return true even though healthy followers report `GroupStatus::members == None`
+    /// while hearing a leader, and must still return false when surviving
+    /// voters have only applied a 2-voter configuration (e.g. a 3rd node is
+    /// still a learner).
+    #[test]
+    fn others_whole_checks_applied_voters_not_follower_status_members() {
+        use crate::world::Event;
+        use std::cmp::Reverse;
+        let cfg = crate::SimConfig {
+            dcs: 1,
+            nodes: 4,
+            groups: 1,
+            clients: 0,
+            faults: false,
+            moves: false,
+            members: false,
+            ..crate::SimConfig::default()
+        };
+        let mut w = crate::kv::world(cfg);
+        let g = *w.groups.keys().next().expect("one group");
+        let voters = w.groups[&g].clone();
+        assert_eq!(voters.len(), 3);
+        for i in 0..w.nodes.len() {
+            w.start_node(i);
+        }
+        w.schedule(MS, Event::AdminTick);
+        let run_until = |w: &mut crate::kv::KvWorld, max_ms: u64, pred: &dyn Fn(&crate::kv::KvWorld) -> bool| -> bool {
+            let end = w.now + max_ms * MS;
+            while w.now < end {
+                if pred(w) {
+                    return true;
+                }
+                let Some(Reverse(s)) = w.queue.pop() else { break };
+                w.now = s.at;
+                w.handle(s.event);
+            }
+            pred(w)
+        };
+        assert!(run_until(&mut w, 30_000, &|w| w.bootstrapped()), "cluster did not bootstrap");
+        // Let status ticks run so healthy followers report `members: None`.
+        let status_end = w.now + 3_000 * MS;
+        run_until(&mut w, 3_000, &|w| w.now >= status_end);
+        let followers: Vec<usize> = voters
+            .iter()
+            .copied()
+            .filter(|&i| w.helpers[i].status.get(&g).is_some_and(|s| s.role != Role::Leader))
+            .collect();
+        assert_eq!(followers.len(), 2, "expected 2 healthy followers: {followers:?}");
+        for &f in &followers {
+            assert!(
+                w.helpers[f].status.get(&g).and_then(|s| s.members.as_ref()).is_none(),
+                "healthy follower {} should report GroupStatus::members == None while hearing leader",
+                f + 1
+            );
+        }
+        // Enable `grows` (as in `grow`/`growx`): every voter has applied the
+        // 3-voter configuration, so `others_whole` must be true for each voter.
+        w.cfg.extra.grows = true;
+        for &i in &voters {
+            assert!(w.others_whole(g, i), "others_whole must be true for healthy 3-voter group (victim node {})", i + 1);
+        }
+        // Demote a follower to learner (2 voters + 1 learner), wait for all
+        // nodes to apply the 2-voter configuration, then record all 3 nodes in
+        // `w.groups[&g]` (simulating the window after promotion commits on the
+        // leader before followers apply it): `others_whole` must return false.
+        let demoted = followers[0];
+        let kept: Vec<usize> = voters.iter().copied().filter(|&i| i != demoted).collect();
+        let demote = w.add_task(
+            Admin::ChangeMembers { group: g, voters: w.node_ids(&kept), learners: vec![w.node_id(demoted)] },
+            voters.clone(),
+            false,
+            false,
+        );
+        assert!(run_until(&mut w, 15_000, &|w| w.task_done(demote)), "demote ChangeMembers did not finish");
+        let settled = run_until(&mut w, 5_000, &|w| {
+            w.nodes[demoted].machine.as_ref().is_some_and(|m| m.debug_raft().into_iter().any(|(h, r)| h == g && !r.voter))
+        });
+        assert!(settled, "demoted node did not apply learner conf");
+        let after_demote = w.now + 1_000 * MS;
+        run_until(&mut w, 1_000, &|w| w.now >= after_demote);
+        w.groups.insert(g, voters.clone());
+        for &i in &voters {
+            assert!(!w.others_whole(g, i), "others_whole must be false when surviving voters have not applied 3-voter conf (victim node {})", i + 1);
+        }
+    }
 }

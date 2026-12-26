@@ -2899,6 +2899,68 @@ mod tests {
         assert!(w.moving.is_none());
     }
 
+    /// `Stage::Release` on a restored source group sends `Admin::FreezeStray`
+    /// (not plain `Admin::Freeze`), finishes the move cleanly on `WrongDc` or
+    /// `Moved {`, and advances to `Admin::Release` when `FreezeStray` succeeds.
+    #[test]
+    fn release_of_restored_source_sends_freeze_stray_and_finishes_on_not_here() {
+        for refusal in ["WrongDc", "Moved { epoch: MapEpoch(1) }"] {
+            let mut w = crate::kv::two_dc_world();
+            let b = home_move(&mut w, Stage::Release);
+            let m = w.moving.as_ref().unwrap();
+            let (src_dc, from, epoch) = (m.src_dc, m.from, m.epoch);
+            let heir = GroupId::in_dc(src_dc, 99).expect("restored source group id");
+            let voters = w.groups[&from].clone();
+            w.groups.insert(heir, voters.clone());
+            w.restored.insert(from, heir);
+            w.drive_move();
+            let task = w.moving.as_ref().and_then(|m| m.task).expect("freeze task created");
+            let expected = Admin::FreezeStray { group: heir, unit: MoveUnit::Key(b), epoch: epoch + 1 };
+            assert_eq!(w.tasks[task].admin, expected, "Stage::Release must send FreezeStray to restored source");
+            w.admin_refused(voters[0], &expected, refusal.into());
+            assert!(w.moving.is_none(), "Stage::Release must finish move on {refusal}");
+        }
+        // When `FreezeStray` succeeds (e.g. vshard Frozen/Inactive in snapshot),
+        // `Stage::Release` advances to `Admin::Release` on `heir`.
+        let mut w = crate::kv::two_dc_world();
+        let b = home_move(&mut w, Stage::Release);
+        let m = w.moving.as_ref().unwrap();
+        let (src_dc, dst_dc, from, epoch) = (m.src_dc, m.dst_dc, m.from, m.epoch);
+        let heir = GroupId::in_dc(src_dc, 99).expect("restored source group id");
+        let voters = w.groups[&from].clone();
+        w.groups.insert(heir, voters.clone());
+        w.restored.insert(from, heir);
+        w.drive_move();
+        let expected = Admin::FreezeStray { group: heir, unit: MoveUnit::Key(b), epoch: epoch + 1 };
+        w.admin_done(voters[0], &expected);
+        w.drive_move();
+        assert!(w.moving.as_ref().is_some_and(|m| m.refrozen && m.stage == Stage::Release));
+        w.drive_move();
+        let rel_task = w.moving.as_ref().and_then(|m| m.task).expect("release task created");
+        assert_eq!(w.tasks[rel_task].admin, Admin::Release { group: heir, unit: MoveUnit::Key(b), home: dst_dc, epoch: epoch + 1 });
+    }
+
+    /// `Stage::Came` sends `Admin::FreezeStray` (not plain `Admin::Freeze`) and
+    /// does not treat `"still wait for an earlier move"` as `NOT_FROZEN`.
+    #[test]
+    fn stage_came_sends_freeze_stray_and_ignores_wait_refusal() {
+        let mut w = crate::kv::two_dc_world();
+        let b = home_move(&mut w, Stage::Came);
+        let m = w.moving.as_ref().unwrap();
+        let (to, began) = (m.to, m.began);
+        let voter = w.groups[&to][0];
+        w.drive_move();
+        let task = w.moving.as_ref().and_then(|m| m.task).expect("came freeze task created");
+        let expected = Admin::FreezeStray { group: to, unit: MoveUnit::Key(b), epoch: began };
+        assert_eq!(w.tasks[task].admin, expected, "Stage::Came must send FreezeStray");
+        // A wait-for-earlier-move refusal must NOT trigger `never_came` / rollback.
+        w.admin_refused(voter, &expected, "Invalid(\"entries of the unit still wait for an earlier move\")".into());
+        assert_eq!(w.moving.as_ref().map(|m| m.stage), Some(Stage::Came), "wait refusal must keep Stage::Came");
+        // A `NOT_FROZEN` refusal (`WrongDc`) DOES trigger `never_came` -> `give_back` (`Stage::Unfreeze`).
+        w.admin_refused(voter, &expected, "WrongDc".into());
+        assert_eq!(w.moving.as_ref().map(|m| m.stage), Some(Stage::Unfreeze), "WrongDc must roll back via never_came");
+    }
+
     #[test]
     fn a_member_change_removes_a_voter_then_adds_it_back() {
         let mut w = crate::kv::two_dc_world();
