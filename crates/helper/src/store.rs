@@ -782,7 +782,7 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let captured: Arc<Mutex<Vec<(String, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::new(Mutex::new(Vec::new()));
         let seen = captured.clone();
         let server = tokio::spawn(async move {
             for _ in 0..3 {
