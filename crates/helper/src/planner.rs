@@ -4073,6 +4073,33 @@ pub(crate) mod tests {
         assert!(noted(&d).await, "note stays until log trims past DropImport");
     }
 
+    /// A concurrent home move can record its intent and import the key as
+    /// `Inactive` after `settle_left` read `intents()` (or while `Freeze` is
+    /// in flight). `let_go` must re-check etcd and skip `DropImport` whenever
+    /// a move of the key is open or the `left/<key>` note has changed.
+    #[tokio::test]
+    async fn let_go_skips_drop_import_when_move_is_open_or_note_changed() {
+        let freeze = let_go(1).remove(0);
+        // Case 1: a live home move intent is recorded in etcd.
+        let mut c = fake();
+        c.says.push((freeze.clone(), "Invalid(\"an imported key cannot be frozen\")".into()));
+        let (_tx, d) = with_a_key_gone(c).await;
+        let open = MoveIntent { unit: MoveUnit::Key(GONE.key), from: GroupId(9), to: dc1(1), epoch: 4, dcs: Some((DcId(2), DcId(1))), dir: "app".into(), object: None };
+        d.mover.map.put(&d.mover.keys.move_key(open.unit), &intent_value(&open)).await.unwrap();
+        let mut log = Vec::new();
+        assert!(d.let_go(&GONE, dc1(1), &mut log).await.is_err(), "open move must block DropImport");
+        assert!(d.mover.cluster.steps().is_empty(), "must not drop a live move's import: {:?}", d.mover.cluster.steps());
+
+        // Case 2: the `left/<key>` note was already deleted or superseded.
+        let mut c = fake();
+        c.says.push((freeze, "Invalid(\"an imported key cannot be frozen\")".into()));
+        let (_tx, d) = with_a_key_gone(c).await;
+        d.mover.map.delete(&d.mover.keys.left_key(GONE.key)).await.unwrap();
+        let mut log = Vec::new();
+        assert!(d.let_go(&GONE, dc1(1), &mut log).await.is_err(), "stale note must block DropImport");
+        assert!(d.mover.cluster.steps().is_empty(), "must not drop import for a superseded note: {:?}", d.mover.cluster.steps());
+    }
+
     /// A group restored from an older copy has a vshard that went to another
     /// group since. That copy is the last one if the other group loses its
     /// engine: it stays until that group has the vshard for good.

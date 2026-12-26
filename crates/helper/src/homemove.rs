@@ -1403,4 +1403,29 @@ mod tests {
             assert_eq!(etcd.get(&m.keys.move_key(U)).await.unwrap(), None);
         }
     }
+
+    /// If `move_key` aborts during `prepare` before `Admin::Import` is ever
+    /// sent (e.g. source vshard moved before `Freeze`), no import exists on
+    /// the target; skipping `DropImport` on a gone target must not write a
+    /// spurious `left/<key>` note in `arrivals`. If `prepare` did reach
+    /// `Admin::Import` and failed on the gone target, `left/<key>` is noted.
+    #[tokio::test]
+    async fn an_aborted_move_before_import_does_not_note_abandoned_import() {
+        let mut m = mover("abort-before-import");
+        m.dst.gone = m.dst.nodes();
+        m.src.says.push((FREEZE, format!("{:?}", CoreError::Moved { epoch: MapEpoch(1) })));
+        assert_eq!(m.move_key(KEY, A, B).await, Ok(Outcome::Aborted(DirEpoch(4))));
+        assert_eq!(left_keys(&m.arrivals, &m.keys).await, Ok(vec![]), "no Import was ever sent");
+
+        // Reaching `Admin::Import` against a gone target still records `left/<key>`.
+        let mut m2 = mover("abort-at-import");
+        let o = export_object(&export_key(B, U, 4));
+        m2.dst_store.insert(&o.key, EXPORT_BYTES.to_vec());
+        m2.dst.gone = m2.dst.nodes();
+        assert_eq!(m2.move_key(KEY, A, B).await, Ok(Outcome::Aborted(DirEpoch(4))));
+        assert_eq!(
+            left_keys(&m2.arrivals, &m2.keys).await,
+            Ok(vec![LeftKey { key: KEY, dc: DcId(1), epoch: DirEpoch(4) }]),
+        );
+    }
 }

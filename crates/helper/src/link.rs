@@ -799,6 +799,76 @@ mod tests {
         assert!(matches!(engine_read(&mut s, &mut frames).await, ToEngine::Map { .. }));
     }
 
+    /// A `Voters::ONE` engine whose helper's stale `ClusterView` does not yet
+    /// list any 1-voter group on `node` (e.g. watch lag after group placement)
+    /// must still wait for a fresh registration renewal and `restored_now()`
+    /// before receiving `ToEngine::Map`, so a cut-off helper cannot end the
+    /// engine's self-fence.
+    #[tokio::test]
+    async fn a_one_voter_engine_without_cached_group_still_waits_for_restored_now() {
+        let old_renewal = tokio::time::Instant::now().checked_sub(Duration::from_secs(60));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let mut old = view(1, dc1(2).0, 2);
+        old.helpers.insert(N1, "h1:1".into());
+        let (_view_tx, view_rx) = watch::channel(Arc::new(Views::from([(DcId(1), Arc::new(old))])));
+        let (_out_tx, out_rx) = mpsc::channel(16);
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let (_space_tx, space) = watch::channel(DiskSpace::Ok);
+        let (renewed_tx, renewed) = watch::channel(old_renewal);
+        let (etcd, keys) = (Arc::new(MemCoord::new()), EtcdKeys::default());
+        let gone = plinth_directory::keys::GroupMembers { voters: vec![], learners: vec![], restored: Some(dc1(6)) };
+        etcd.put(&keys.group_key(dc1(5)), &plinth_directory::keys::group_value(&gone)).await.unwrap();
+        etcd.set_down(true);
+        let fence = Fence::for_restores(30_000, renewed, etcd.clone(), keys);
+        tokio::spawn(run(addr, N1, view_rx, out_rx, ev_tx, fence, space));
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut frames = FrameReader::new(CLIENT_FRAME_MAX);
+        engine_write(&mut s, &FromEngine::Hello { node: N1, voters: Voters::ONE }).await;
+        let mut early = async || tokio::time::timeout(Duration::from_millis(1_500), engine_read(&mut s, &mut frames)).await.ok();
+        assert_eq!(early().await, None, "must not send Map to a 1-voter engine while registration is stale");
+        renewed_tx.send_replace(Some(tokio::time::Instant::now()));
+        assert_eq!(early().await, None, "must not send Map before group records are read");
+        etcd.set_down(false);
+        assert_eq!(early().await, Some(ToEngine::Admin(Admin::DropGroup { group: dc1(5), to: dc1(6) })));
+        assert_eq!(early().await, Some(ToEngine::KeepAlive { silence_ms: 15_000 }));
+        assert!(matches!(early().await, Some(ToEngine::Map { .. })));
+    }
+
+    /// An engine restarted with `Voters::THREE` while `fences/<node>` is still
+    /// recorded in etcd must wait for `fence.recorded()` and `restored_now()`
+    /// even when its helper's stale view does not yet show a 1-voter group on
+    /// `node`.
+    #[tokio::test]
+    async fn a_fenced_three_voter_engine_without_cached_lone_group_waits_for_record() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let mut old = view(1, dc1(2).0, 2);
+        old.helpers.insert(N1, "h1:1".into());
+        old.fences.insert(N1, "30000".into());
+        let (_view_tx, view_rx) = watch::channel(Arc::new(Views::from([(DcId(1), Arc::new(old))])));
+        let (_out_tx, out_rx) = mpsc::channel(16);
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let (_space_tx, space) = watch::channel(DiskSpace::Ok);
+        let (_renewed_tx, renewed) = watch::channel(Some(tokio::time::Instant::now()));
+        let (etcd, keys) = (Arc::new(MemCoord::new()), EtcdKeys::default());
+        let gone = plinth_directory::keys::GroupMembers { voters: vec![], learners: vec![], restored: Some(dc1(6)) };
+        etcd.put(&keys.group_key(dc1(5)), &plinth_directory::keys::group_value(&gone)).await.unwrap();
+        let fence = Fence::for_restores(30_000, renewed, etcd.clone(), keys);
+        let engine = fence.engine.clone();
+        tokio::spawn(run(addr, N1, view_rx, out_rx, ev_tx, fence, space));
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut frames = FrameReader::new(CLIENT_FRAME_MAX);
+        engine_write(&mut s, &FromEngine::Hello { node: N1, voters: Voters::THREE }).await;
+        let early = tokio::time::timeout(Duration::from_millis(500), engine_read(&mut s, &mut frames)).await;
+        assert!(early.is_err(), "fenced 3-voter engine must wait for recorded() before Map: {early:?}");
+        fence::learn(&engine, |e| e.recorded = true);
+        let mut next = async || tokio::time::timeout(Duration::from_secs(5), engine_read(&mut s, &mut frames)).await.unwrap();
+        assert_eq!(next().await, ToEngine::Admin(Admin::DropGroup { group: dc1(5), to: dc1(6) }));
+        assert!(matches!(next().await, ToEngine::KeepAlive { .. }));
+        assert!(matches!(next().await, ToEngine::Map { .. }));
+    }
+
     #[tokio::test]
     async fn link_sends_state_forwards_and_reconnects() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
