@@ -2681,3 +2681,78 @@ fn recovery_reloads_entries_above_lowered_applied_floor() {
     let got = reopened.entries(11, 51, None, GetEntriesContext::empty(false)).expect("reloaded into RamTail");
     assert_eq!(got, entries(11, 50, 2, 100));
 }
+
+/// Periodic sync: when `lower_floors` rolls back committed metadata below an
+/// already-installed snapshot marker (e.g. from an earlier `trim_owed` whose
+/// `below <= marker.index`), the marker above the lowered floor must be
+/// cleared in RAM and across recovery so a later leader never serves a
+/// snapshot from the discarded branch. A marker at or below the lowered floor
+/// stays intact.
+#[test]
+fn lowering_the_floors_clears_a_snapshot_marker_above() {
+    let mut disk = FakeDisk::default();
+    let (mut log, _) = open(&mut disk, 1 << 20, true);
+    let mut out = Vec::new();
+    log.bootstrap(1, voters(&[1, 2, 3]), &mut out);
+    drive(&mut log, &mut disk, out);
+    persist(&mut log, &mut disk, 2, entries(1, 10, 2, 50), Some(hard(2, 1, 10)));
+    let mut out = Vec::new();
+    log.set_conf_state(LogIndex(9), voters(&[1, 2, 3, 4]), &mut out);
+    drive(&mut log, &mut disk, out);
+    log.set_applied(LogIndex(10));
+
+    // Lagging learner/cursor holds `below` (5) behind snapshot index (9).
+    log.owe_trim(LogIndex(5), SnapshotMarker { index: LogIndex(9), term: 2 });
+    let mut out = Vec::new();
+    log.trim_owed(&mut out);
+    drive(&mut log, &mut disk, out);
+    assert_eq!(log.first_index().unwrap(), 5);
+    assert_eq!(log.snapshot(0, 2).unwrap().metadata.unwrap().index, 9);
+
+    // Lowering to the marker's own index keeps it.
+    let mut out = Vec::new();
+    log.lower_floors(LogIndex(9), &mut out);
+    drive(&mut log, &mut disk, out);
+    assert_eq!(log.snapshot(0, 2).unwrap().metadata.unwrap().index, 9);
+
+    // Lowering below the marker's index must clear it immediately (even before
+    // divergent entries overwrite index 9), and after overwrite + recovery.
+    let unavailable: raft::Result<Snapshot> = Err(Error::Store(StorageError::SnapshotTemporarilyUnavailable));
+    let mut out = Vec::new();
+    log.lower_floors(LogIndex(7), &mut out);
+    drive(&mut log, &mut disk, out);
+    assert_eq!(log.snapshot(0, 2), unavailable, "lower_floors must clear marker above lowered index");
+
+    persist(&mut log, &mut disk, 3, entries(8, 10, 3, 50), Some(hard(3, 2, 7)));
+    assert_eq!(log.snapshot(0, 2), unavailable, "stale term-2 marker must stay cleared after term-3 overwrite");
+    let reopened = reopen(&mut disk, 1 << 20);
+    assert_eq!(reopened.snapshot(0, 2), unavailable, "Record::Lower must clear marker on recovery");
+}
+
+/// `Storage::snapshot` must refuse a marker whose `(index, term)` does not
+/// match the log's own term at `index` (e.g. a stale marker from a discarded
+/// branch or beyond `last_index`).
+#[test]
+fn snapshot_refuses_marker_whose_term_or_index_mismatches_log() {
+    let mut disk = FakeDisk::default();
+    let (mut log, _) = open(&mut disk, 1 << 20, true);
+    let mut out = Vec::new();
+    log.bootstrap(1, voters(&[1, 2, 3]), &mut out);
+    drive(&mut log, &mut disk, out);
+    persist(&mut log, &mut disk, 2, entries(1, 10, 3, 50), Some(hard(3, 1, 10)));
+    let unavailable: raft::Result<Snapshot> = Err(Error::Store(StorageError::SnapshotTemporarilyUnavailable));
+
+    // Term mismatch at an existing index (discarded branch).
+    log.set_marker(SnapshotMarker { index: LogIndex(9), term: 2 });
+    assert_eq!(log.snapshot(0, 2), unavailable);
+
+    // Marker beyond `last_index`.
+    log.set_marker(SnapshotMarker { index: LogIndex(11), term: 3 });
+    assert_eq!(log.snapshot(0, 2), unavailable);
+
+    // Matching `(index, term)` is still served.
+    log.set_marker(SnapshotMarker { index: LogIndex(9), term: 3 });
+    let snap = log.snapshot(0, 2).unwrap();
+    let meta = snap.metadata.unwrap();
+    assert_eq!((meta.index, meta.term), (9, 3));
+}

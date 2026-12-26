@@ -3,16 +3,18 @@
 //! views the test gives them.
 
 use super::*;
-use plinth_core::control::Role;
+use plinth_core::control::{Admin, Role};
 use crate::kv::KvSim;
 
 const G: GroupId = GroupId((1 << GroupId::DC_SHIFT) | 1);
 const V: VShardId = VShardId(3);
 
-/// A member of `G`: its Raft view, and the terms of its log by index.
+/// A member of `G`: its Raft view, the terms of its log by index, and its
+/// applied non-joint voters (empty while in a joint configuration).
 struct Shown {
     view: RaftView,
     log: BTreeMap<u64, u64>,
+    voters: Vec<NodeId>,
 }
 
 impl Machine for Shown {
@@ -29,6 +31,9 @@ impl SimMachine for Shown {
     fn debug_raft(&self) -> Vec<(GroupId, RaftView)> {
         vec![(G, self.view)]
     }
+    fn debug_voters(&self, group: GroupId) -> Vec<NodeId> {
+        if group == G { self.voters.clone() } else { Vec::new() }
+    }
     fn debug_term(&self, _: GroupId, index: u64) -> Option<u64> {
         self.log.get(&index).copied()
     }
@@ -38,13 +43,13 @@ impl SimMachine for Shown {
 /// ends at `last_index`.
 fn leader(term: u64, commit: u64, last_index: u64) -> Shown {
     let view = RaftView { leader: true, term, commit, last_index, unguarded: 0, voter: true, guarded: false, time: plinth_core::LogTime(0) };
-    Shown { view, log: (1..=last_index).map(|i| (i, 1)).collect() }
+    Shown { view, log: (1..=last_index).map(|i| (i, 1)).collect(), voters: Vec::new() }
 }
 
 fn world(sync_on_commit: bool) -> World<Shown, KvSim> {
     let cfg = SimConfig { sync_on_commit: Some(sync_on_commit), ..SimConfig::default() };
     let mut w = World::<Shown, KvSim>::new(cfg, Box::new(|_, _| leader(0, 0, 0)));
-    let follower = || Shown { view: RaftView { leader: false, ..leader(0, 0, 0).view }, log: BTreeMap::new() };
+    let follower = || Shown { view: RaftView { leader: false, ..leader(0, 0, 0).view }, log: BTreeMap::new(), voters: Vec::new() };
     for i in w.groups[&G].clone() {
         w.nodes[i].machine = Some(follower());
     }
@@ -447,4 +452,248 @@ fn power_loss_on_removed_partitioned_voter_does_not_reinsert_behind() {
     sw.restored.insert(G, GroupId(G.0 + 1));
     sw.crash(old, true);
     assert!(!sw.behind.contains_key(&(G, old)), "power loss on voter of fenced/restored group must not enter behind");
+}
+
+/// `votes_in` must recognize a newly promoted voter `i` (before `World::groups`
+/// records it) during:
+///
+/// 1. a joint configuration (`CopyStep::Swap`, where `debug_voters` is empty),
+/// 2. when `i` itself leads `G` (even if an older leader in `World::groups` has
+///    not stepped down yet, or all recorded voters are followers), and
+/// 3. during a leaderless election window after the old leader crashed.
+///
+/// Stale partitioned removed voters must still stay excluded.
+#[test]
+fn votes_in_includes_newly_promoted_voter_during_joint_conf_leadership_and_leaderless() {
+    let cfg = SimConfig {
+        dcs: 1,
+        nodes: 4,
+        groups: 1,
+        sync_on_commit: Some(false),
+        ..SimConfig::default()
+    };
+    let mut w = World::<Shown, KvSim>::new(cfg, Box::new(|_, _| leader(0, 0, 0)));
+    assert_eq!(*w.groups.keys().next().expect("one group"), G);
+    let initial = w.groups[&G].clone();
+    assert_eq!(initial.len(), 3);
+    let promoted = (0..w.nodes.len()).find(|n| !initial.contains(n)).expect("fourth node");
+    let (a, b, old) = (initial[0], initial[1], initial[2]);
+    let mk = |is_leader: bool, term: u64, commit: u64, voters: Vec<NodeId>| Shown {
+        view: RaftView { leader: is_leader, ..leader(term, commit, commit).view },
+        log: (1..=commit).map(|i| (i, term)).collect(),
+        voters,
+    };
+
+    // 1. Joint configuration (`CopyStep::Swap`): `debug_voters` returns `[]`
+    // while `w.groups[&G]` still holds `[a, b, old]`.
+    w.nodes[a].machine = Some(mk(true, 2, 10, Vec::new()));
+    w.nodes[b].machine = Some(mk(false, 2, 10, Vec::new()));
+    w.nodes[old].machine = Some(mk(false, 2, 10, Vec::new()));
+    w.nodes[promoted].machine = Some(mk(false, 2, 10, Vec::new()));
+    assert!(
+        w.votes_in(promoted).contains(&G),
+        "votes_in must include group during joint configuration (empty debug_voters)"
+    );
+    w.unguarded.insert(G);
+    w.now = 10 * MS;
+    w.note_power_loss(a);
+    w.now = 11 * MS;
+    w.note_power_loss(promoted);
+    assert!(w.behind.contains_key(&(G, promoted)), "joint-conf voter must enter behind on power loss");
+    assert!(w.double_loss_allowed(G, 11 * MS), "joint-conf double power loss must be allowed");
+
+    // 2. Newly promoted voter `promoted` is itself the live leader (recorded
+    // voters are `[a, b]`): first with a stale lower-term leader on `a`, then
+    // with all recorded voters as followers.
+    w.behind.clear();
+    w.double_losses.clear();
+    w.groups.insert(G, vec![a, b]);
+    let ab = w.node_ids(&[a, b]);
+    let abp = w.node_ids(&[a, b, promoted]);
+    w.nodes[a].machine = Some(mk(true, 2, 10, ab.clone()));
+    w.nodes[b].machine = Some(mk(false, 3, 12, abp.clone()));
+    w.nodes[old].machine = None;
+    w.nodes[promoted].machine = Some(mk(true, 3, 12, abp.clone()));
+    assert!(
+        w.votes_in(promoted).contains(&G),
+        "votes_in must include group when newly promoted voter leads over stale lower-term leader"
+    );
+    w.nodes[a].machine = Some(mk(false, 3, 12, abp.clone()));
+    assert!(
+        w.votes_in(promoted).contains(&G),
+        "votes_in must include group when newly promoted voter is sole live leader"
+    );
+    w.now = 20 * MS;
+    w.note_power_loss(a);
+    w.now = 21 * MS;
+    w.note_power_loss(promoted);
+    assert!(w.behind.contains_key(&(G, promoted)));
+    assert!(w.double_loss_allowed(G, 21 * MS));
+
+    // 3. Leaderless election window after old leader `a` crashes with power loss.
+    w.behind.clear();
+    w.double_losses.clear();
+    w.nodes[a].machine = None;
+    w.behind.insert((G, a), vec![30 * MS]);
+    w.nodes[b].machine = Some(mk(false, 3, 11, ab.clone()));
+    w.nodes[promoted].machine = Some(mk(false, 3, 12, abp));
+    assert!(
+        w.votes_in(promoted).contains(&G),
+        "votes_in must include newly promoted voter during leaderless election window"
+    );
+    w.now = 31 * MS;
+    w.note_power_loss(promoted);
+    assert!(w.behind.contains_key(&(G, promoted)));
+    assert!(w.double_loss_allowed(G, 31 * MS));
+
+    // Sanity: a stale partitioned removed voter (`old`) excluded by an up-to-date
+    // non-joint leader must still be omitted from `votes_in`.
+    let abo = w.node_ids(&[a, b, old]);
+    w.nodes[a].machine = Some(mk(true, 4, 20, ab.clone()));
+    w.nodes[b].machine = Some(mk(false, 4, 20, ab));
+    w.nodes[old].machine = Some(mk(false, 3, 15, abo));
+    assert!(
+        !w.votes_in(old).contains(&G),
+        "stale partitioned removed voter must stay excluded from votes_in"
+    );
+}
+
+/// Real-cluster regression for `votes_in`: when a voter is promoted in Raft
+/// before `World::groups[&g]` records it, `votes_in(promoted)` must still
+/// include `g` both when `promoted` itself leads `g` and during a leaderless
+/// window after the old leader crashes with power loss.
+#[test]
+fn votes_in_tracks_promoted_voter_before_world_groups_records_it() {
+    let cfg = SimConfig {
+        dcs: 1,
+        nodes: 4,
+        groups: 1,
+        clients: 0,
+        faults: false,
+        moves: false,
+        members: false,
+        sync_on_commit: Some(false),
+        ..SimConfig::default()
+    };
+    let mut w = crate::kv::world(cfg);
+    let g = *w.groups.keys().next().expect("one group");
+    let initial = w.groups[&g].clone();
+    assert_eq!(initial.len(), 3);
+    let spare = (0..w.nodes.len()).find(|n| !initial.contains(n)).expect("spare node");
+    for i in 0..w.nodes.len() {
+        w.start_node(i);
+    }
+    w.schedule(MS, Event::AdminTick);
+    let run_until = |w: &mut crate::kv::KvWorld, max_ms: u64, pred: &dyn Fn(&crate::kv::KvWorld) -> bool| -> bool {
+        let end = w.now + max_ms * MS;
+        while w.now < end {
+            if pred(w) {
+                return true;
+            }
+            let Some(Reverse(s)) = w.queue.pop() else { break };
+            w.now = s.at;
+            w.handle(s.event);
+        }
+        pred(w)
+    };
+    assert!(run_until(&mut w, 30_000, &|w| w.bootstrapped()), "cluster did not bootstrap");
+
+    let leader_now = |w: &crate::kv::KvWorld| {
+        (0..w.nodes.len()).find(|&n| {
+            w.nodes[n]
+                .machine
+                .as_ref()
+                .is_some_and(|m| m.debug_raft().into_iter().any(|(h, v)| h == g && v.leader))
+        })
+    };
+    let old_leader = leader_now(&w).expect("bootstrapped group has a leader");
+    let kept = initial.iter().copied().find(|&n| n != old_leader).expect("follower to keep");
+
+    // Join `spare`, add it as a learner, then swap it in WITHOUT updating `w.groups[&g]`.
+    let join = w.add_task(Admin::JoinGroup { group: g }, vec![spare], false, false);
+    assert!(run_until(&mut w, 15_000, &|w| w.task_done(join)), "JoinGroup did not finish");
+    let add_learner = w.add_task(
+        Admin::ChangeMembers { group: g, voters: w.node_ids(&initial), learners: vec![w.node_id(spare)] },
+        initial.clone(),
+        false,
+        false,
+    );
+    assert!(run_until(&mut w, 15_000, &|w| w.task_done(add_learner)), "add learner did not finish");
+    assert!(
+        run_until(&mut w, 15_000, &|w| {
+            w.nodes[spare].machine.as_ref().is_some_and(|m| m.debug_raft().into_iter().any(|(h, _)| h == g))
+        }),
+        "spare did not start group"
+    );
+
+    let new_voters = vec![old_leader, kept, spare];
+    let swap = w.add_task(
+        Admin::ChangeMembers { group: g, voters: w.node_ids(&new_voters), learners: Vec::new() },
+        initial.clone(),
+        false,
+        false,
+    );
+    assert!(run_until(&mut w, 15_000, &|w| w.task_done(swap)), "swap ChangeMembers did not finish");
+    assert!(
+        run_until(&mut w, 15_000, &|w| {
+            w.nodes[spare]
+                .machine
+                .as_ref()
+                .is_some_and(|m| m.debug_raft().into_iter().any(|(h, v)| h == g && v.voter))
+        }),
+        "spare did not apply voter conf"
+    );
+    assert!(!w.groups[&g].contains(&spare), "w.groups must still omit spare");
+
+    // Case A: transfer leadership to `spare` while `w.groups[&g]` still omits it.
+    let xfer = w.add_task(
+        Admin::TransferLeader { group: g, to: w.node_id(spare) },
+        new_voters.clone(),
+        false,
+        false,
+    );
+    assert!(run_until(&mut w, 15_000, &|w| w.task_done(xfer)), "TransferLeader did not finish");
+    assert!(
+        run_until(&mut w, 15_000, &|w| leader_now(w) == Some(spare)),
+        "spare did not become leader"
+    );
+    assert!(
+        w.votes_in(spare).contains(&g),
+        "votes_in must include group when newly promoted voter itself leads"
+    );
+
+    // Case B: transfer leadership back to `old_leader`, then crash `old_leader`
+    // with power loss so `g` is leaderless when `spare` loses power.
+    let xfer_back = w.add_task(
+        Admin::TransferLeader { group: g, to: w.node_id(old_leader) },
+        new_voters,
+        false,
+        false,
+    );
+    assert!(run_until(&mut w, 15_000, &|w| w.task_done(xfer_back)), "TransferLeader back did not finish");
+    assert!(
+        run_until(&mut w, 15_000, &|w| leader_now(w) == Some(old_leader)),
+        "old_leader did not regain leadership"
+    );
+    w.behind.clear();
+    w.double_losses.clear();
+    w.unguarded.insert(g);
+    w.crash(old_leader, true);
+    assert_eq!(leader_now(&w), None, "group must be leaderless immediately after old leader crashes");
+    assert!(w.behind.contains_key(&(g, old_leader)));
+    assert!(
+        w.votes_in(spare).contains(&g),
+        "votes_in must include newly promoted voter during leaderless window"
+    );
+    let at = w.now;
+    w.crash(spare, true);
+    assert!(
+        w.behind.contains_key(&(g, spare)),
+        "power loss on newly promoted voter during leaderless window must enter behind"
+    );
+    assert!(
+        w.double_losses.get(&g).is_some_and(|d| !d.is_empty()),
+        "second power loss on newly promoted voter must record double_losses"
+    );
+    assert!(w.double_loss_allowed(g, at), "double power loss involving newly promoted voter must be allowed");
 }
