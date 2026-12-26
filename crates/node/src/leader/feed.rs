@@ -784,3 +784,285 @@ impl<E: NodeEngine> Leader<E> {
         self.feed.reads.ram_bytes() + tails + self.feed.quiet.ram_bytes()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster_tests::{activate, ask, send, ClientFrame, World};
+    use crate::testkit::{client_replies, serving_cluster_with};
+    use plinth_core::control::ToEngine;
+    use plinth_core::io::Listener;
+    use plinth_core::request::CoreRequest;
+    use plinth_kvtest::{key, Kv, KvReply, KvRequest};
+    use plinth_state::codec::{put_record, FRAME_HEADER};
+    use plinth_state::feed::{next_frame, REC_FEED};
+    use plinth_state::segment::{closed, trailer_record, SegmentEnd};
+    use plinth_wire::decode_records;
+
+    fn read_feed(pos: FeedPos, wait_ms: u32, max_bytes: u32) -> KvRequest {
+        KvRequest::Core(CoreRequest::ReadFeed {
+            from: vec![FeedFrom { pos, checkpoints: Vec::new() }],
+            wait_ms,
+            max_bytes,
+        })
+    }
+
+    fn feed_payload(mark: FeedMark, closing: bool, body: &[u8]) -> Vec<u8> {
+        let mut p = vec![REC_FEED, u8::from(closing)];
+        p.extend_from_slice(&mark.index.0.to_le_bytes());
+        p.extend_from_slice(&mark.term.to_le_bytes());
+        p.extend_from_slice(&0u64.to_le_bytes());
+        p.extend_from_slice(&0u32.to_le_bytes());
+        p.extend_from_slice(&1u32.to_le_bytes());
+        p.extend_from_slice(&0u32.to_le_bytes());
+        p.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        p.extend_from_slice(body);
+        p
+    }
+
+    fn frame_starts(bytes: &[u8]) -> Vec<usize> {
+        let (mut at, mut out) = (0, Vec::new());
+        while let Some(Ok(f)) = next_frame(bytes, at) {
+            out.push(at);
+            at += f.frame.len();
+        }
+        out
+    }
+
+    fn damaged_paths(w: &mut World, helper: u64) -> Vec<String> {
+        w.take_frames(helper)
+            .into_iter()
+            .filter_map(|f| match from_bytes::<FromEngine>(&f) {
+                Ok(FromEngine::Damaged { path }) => Some(path),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn closed_segment_cluster() -> (World, Vec<u64>, usize, u64, LogIndex, String, FeedMark) {
+        let tune = Tune { slice_ms: 200, snapshot_interval_ms: 600_000, ..Tune::default() };
+        let (mut w, helpers, l) = serving_cluster_with::<Kv>(tune);
+        let g = w.group;
+        let k = key(42);
+        activate(&mut w, helpers[l], k);
+        let client = w.connect_test(l, Listener::Client);
+        assert!(matches!(ask(&mut w, client, 1, send(k, 1)), KvReply::Done { .. }));
+        assert!(
+            w.run_until(5_000, |w| w.nodes[l].leader_state(g).and_then(|st| st.open_segment()).is_some()),
+            "no open warm segment: {}",
+            w.describe()
+        );
+        assert!(w.nodes[l].snapshot_soon(g, 0), "leader should schedule snapshot");
+        let closed_seg = |w: &World| {
+            if w.nodes[l].leader_state(g).and_then(|st| st.open_segment()).is_some() {
+                return None;
+            }
+            w.disks[l]
+                .files
+                .iter()
+                .find(|(p, b)| p.starts_with("warm/1/") && closed(b).is_some())
+                .map(|(p, _)| p.clone())
+        };
+        let mut path = None;
+        assert!(
+            w.run_until(10_000, |w| {
+                path = closed_seg(w);
+                path.is_some()
+            }),
+            "no closed warm segment: {}",
+            w.describe()
+        );
+        let path = path.expect("closed segment");
+        let (_, seg) = files::warm_location(&path).expect("warm segment path");
+        let end_mark = w.nodes[l].leader_state(g).expect("leader").last_fed().last;
+        assert!(end_mark.index.0 > 0, "expected feed mark before close");
+        w.run_until(50, |_| false);
+        (w, helpers, l, client, seg, path, end_mark)
+    }
+
+    fn open_segment_cluster(writes: u64) -> (World, Vec<u64>, usize, u64, LogIndex, String) {
+        let tune = Tune { slice_ms: 200, snapshot_interval_ms: 600_000, ..Tune::default() };
+        let (mut w, helpers, l) = serving_cluster_with::<Kv>(tune);
+        let g = w.group;
+        let k = key(42);
+        activate(&mut w, helpers[l], k);
+        let client = w.connect_test(l, Listener::Client);
+        let mut prev_len = 0u64;
+        for n in 1..=writes {
+            assert!(matches!(ask(&mut w, client, n, send(k, n)), KvReply::Done { .. }));
+            assert!(
+                w.run_until(5_000, |w| {
+                    let Some(open) = w.nodes[l].leader_state(g).and_then(|st| st.open_segment()) else {
+                        return false;
+                    };
+                    let path = segment_path(g, open.index);
+                    open.len > prev_len && w.disks[l].files.get(&path).is_some_and(|b| b.len() as u64 == open.len)
+                }),
+                "write {n} did not land in open segment: {}",
+                w.describe()
+            );
+            prev_len = w.nodes[l].leader_state(g).and_then(|st| st.open_segment()).expect("open segment").len;
+        }
+        let open = w.nodes[l].leader_state(g).and_then(|st| st.open_segment()).expect("open segment");
+        let path = segment_path(g, open.index);
+        w.run_until(50, |_| false);
+        (w, helpers, l, client, open.index, path)
+    }
+
+    /// A valid non-feed warm frame larger than `FEED_REPLY_MAX` must be
+    /// stream-CRC-verified and skipped so feed records after it are delivered;
+    /// a bit flip in its tail past `FEED_REPLY_MAX` must still be caught and
+    /// reported as damaged.
+    #[test]
+    fn oversized_non_feed_frame_is_crc_verified_and_skipped() {
+        let (mut w, helpers, l, client, seg, path, end_mark) = closed_segment_cluster();
+        let g = w.group;
+        let orig = w.disks[l].files[&path].clone();
+        let header = next_frame(&orig, 0).expect("header").expect("valid header").frame.to_vec();
+        let big_at = header.len();
+        let mut good = header;
+        let mut big_payload = vec![0x5au8; FEED_REPLY_MAX + (256 << 10)];
+        big_payload[0] = 1;
+        put_record(&mut good, &big_payload);
+        put_record(&mut good, &feed_payload(end_mark, true, b"after-big"));
+        let body_len = good.len() as u64;
+        let body_crc = crc32c::crc32c(&good);
+        good.extend_from_slice(&trailer_record(&SegmentEnd { len: body_len, records: 3, crc: body_crc }));
+
+        // Flip 1 bit past FEED_REPLY_MAX inside the oversized non-feed frame:
+        // streaming CRC must catch it and report damage.
+        let mut bad = good.clone();
+        bad[big_at + FEED_REPLY_MAX + 100] ^= 1;
+        w.disks[l].files.insert(path.clone(), bad);
+        w.control(helpers[l], &ToEngine::FileChanged { path: path.clone() });
+        w.run_until(50, |_| false);
+        let _ = damaged_paths(&mut w, helpers[l]);
+
+        let start = FeedPos { group: g, seg, offset: 0, last: FeedMark::default() };
+        let reply = ask(&mut w, client, 10, read_feed(start, 0, 1 << 20));
+        assert!(matches!(reply, KvReply::Err(CoreError::RetryLater { .. })), "corrupted tail must fail CRC: {reply:?}");
+        assert_eq!(damaged_paths(&mut w, helpers[l]), vec![path.clone()], "corrupted oversized frame must report damaged");
+
+        // Heal with the valid oversized non-feed frame: must stream-verify,
+        // skip it, and deliver the feed record after it without reporting damage.
+        w.disks[l].files.insert(path.clone(), good);
+        w.control(helpers[l], &ToEngine::FileChanged { path: path.clone() });
+        w.run_until(50, |_| false);
+        let _ = damaged_paths(&mut w, helpers[l]);
+
+        let reply = ask(&mut w, client, 11, read_feed(start, 0, 1 << 20));
+        let KvReply::Feed { chunks, not_leader, rewound } = reply else {
+            panic!("expected Feed reply past valid oversized non-feed frame, got {reply:?}");
+        };
+        assert!(not_leader.is_empty() && rewound.is_empty());
+        assert_eq!(chunks.len(), 1);
+        let recs = decode_records(&chunks[0].records).expect("records decode");
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].items.len(), 1);
+        assert_eq!(recs[0].items[0].bytes, b"after-big");
+        assert!(damaged_paths(&mut w, helpers[l]).is_empty(), "healthy oversized non-feed frame must not report damage");
+
+        // A second read from offset 0 reuses the verified quiet span and also succeeds.
+        let again = ask(&mut w, client, 12, read_feed(start, 0, 1 << 20));
+        let KvReply::Feed { chunks, .. } = again else {
+            panic!("expected cached-span Feed reply, got {again:?}");
+        };
+        let recs = decode_records(&chunks[0].records).expect("records decode");
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].items[0].bytes, b"after-big");
+    }
+
+    /// A corrupted offset-0 segment header whose length exceeds the read window
+    /// and whose tag byte is corrupted (`!= REC_SEG_HEADER`) must report damage
+    /// and answer `RetryLater` instead of livelocking with empty `at_end: false`
+    /// chunks.
+    #[test]
+    fn corrupted_offset_zero_header_reports_damage_instead_of_livelocking() {
+        let (mut w, helpers, l, client, seg, path, _end_mark) = closed_segment_cluster();
+        let g = w.group;
+        let mut bad = w.disks[l].files[&path].clone();
+        if bad.len() < (64 << 10) {
+            bad.resize(64 << 10, 0);
+        }
+        bad[0..4].copy_from_slice(&100_000u32.to_le_bytes());
+        bad[FRAME_HEADER] = 0;
+        w.disks[l].files.insert(path.clone(), bad);
+        w.control(helpers[l], &ToEngine::FileChanged { path: path.clone() });
+        w.run_until(50, |_| false);
+        let _ = damaged_paths(&mut w, helpers[l]);
+
+        let start = FeedPos { group: g, seg, offset: 0, last: FeedMark::default() };
+        let reply = ask(&mut w, client, 20, read_feed(start, 0, 64 << 10));
+        assert!(matches!(reply, KvReply::Err(CoreError::RetryLater { .. })), "corrupted offset-0 header must return RetryLater, got {reply:?}");
+        assert_eq!(damaged_paths(&mut w, helpers[l]), vec![path], "corrupted offset-0 header must report damaged");
+    }
+
+    /// On an open segment (`job.whole == true`), a valid non-feed prefix frame
+    /// followed by a trailing frame whose length extends past `open.len` must
+    /// report damage and return `RetryLater` immediately instead of falsely
+    /// parking the reader with `at_end: true`.
+    #[test]
+    fn open_segment_trailing_corrupted_cut_frame_reports_damage_instead_of_parking() {
+        let (mut w, helpers, l, client, seg, path) = open_segment_cluster(1);
+        let g = w.group;
+        let orig = w.disks[l].files[&path].clone();
+        let feed_at = frame_starts(&orig)
+            .into_iter()
+            .rfind(|&at| orig.get(at + FRAME_HEADER) == Some(&REC_FEED))
+            .expect("trailing feed frame");
+        assert!(feed_at > 0, "expected valid prefix frames before trailing feed frame");
+        let mut bad = orig.clone();
+        bad[feed_at..feed_at + 4].copy_from_slice(&((orig.len() as u32) + 5_000).to_le_bytes());
+        w.disks[l].files.insert(path.clone(), bad);
+        w.control(helpers[l], &ToEngine::FileChanged { path: path.clone() });
+        w.run_until(50, |_| false);
+        let _ = damaged_paths(&mut w, helpers[l]);
+
+        let start = FeedPos { group: g, seg, offset: 0, last: FeedMark::default() };
+        w.send_test(client, &to_bytes(&ClientFrame::Request { id: 30, request: read_feed(start, 5_000, 1 << 20) }));
+        let mut got = None;
+        assert!(
+            w.run_until(1_000, |w| {
+                got = client_replies(w, client).into_iter().find(|(id, _)| *id == 30).map(|(_, r)| r).or(got.take());
+                got.is_some()
+            }),
+            "open-segment trailing corruption must not park reader for wait_ms: feed_asks={}",
+            w.nodes[l].feed_asks()
+        );
+        let reply = got.expect("reply");
+        assert!(matches!(reply, KvReply::Err(CoreError::RetryLater { .. })), "expected RetryLater on trailing open-segment corruption, got {reply:?}");
+        assert_eq!(damaged_paths(&mut w, helpers[l]), vec![path], "trailing open-segment corruption must report damaged");
+    }
+
+    /// On an open segment (`job.whole == true`), a valid prefix feed record
+    /// followed by a trailing length-corrupted cut frame must report damage
+    /// immediately and return `at_end: false`.
+    #[test]
+    fn open_segment_trailing_corrupted_cut_frame_after_feed_record_reports_damage_and_not_at_end() {
+        let (mut w, helpers, l, client, seg, path) = open_segment_cluster(2);
+        let g = w.group;
+        let orig = w.disks[l].files[&path].clone();
+        let feed_frames: Vec<usize> = frame_starts(&orig)
+            .into_iter()
+            .filter(|&at| orig.get(at + FRAME_HEADER) == Some(&REC_FEED))
+            .collect();
+        assert!(feed_frames.len() >= 2, "expected at least 2 feed frames in open segment, got {}", feed_frames.len());
+        let last_feed = *feed_frames.last().expect("second feed frame");
+        let mut bad = orig.clone();
+        bad[last_feed..last_feed + 4].copy_from_slice(&((orig.len() as u32) + 5_000).to_le_bytes());
+        w.disks[l].files.insert(path.clone(), bad);
+        w.control(helpers[l], &ToEngine::FileChanged { path: path.clone() });
+        w.run_until(50, |_| false);
+        let _ = damaged_paths(&mut w, helpers[l]);
+
+        let start = FeedPos { group: g, seg, offset: 0, last: FeedMark::default() };
+        let reply = ask(&mut w, client, 40, read_feed(start, 5_000, 1 << 20));
+        let KvReply::Feed { chunks, .. } = reply else {
+            panic!("expected prefix Feed reply, got {reply:?}");
+        };
+        assert_eq!(chunks.len(), 1);
+        assert!(!chunks[0].records.is_empty(), "prefix feed record should be delivered");
+        assert!(!chunks[0].at_end, "trailing cut frame on open segment must not claim at_end");
+        assert_eq!(damaged_paths(&mut w, helpers[l]), vec![path], "trailing cut frame after prefix feed record must report damaged immediately");
+    }
+}

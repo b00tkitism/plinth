@@ -1260,6 +1260,36 @@ mod tests {
     }
 
     #[test]
+    fn corrupted_offset_zero_header_with_oversized_length_and_bad_tag_is_damaged() {
+        for tag in [0u8, 1u8, REC_FEED, 0xffu8] {
+            let mut bad = vec![0u8; FEED_READ_MIN * 2];
+            bad[0..4].copy_from_slice(&100_000u32.to_le_bytes());
+            bad[FRAME_HEADER] = tag;
+            let out = scan(&bad, 0, pos(0), None, usize::MAX, &|_| true);
+            assert_eq!(out.stop, Stop::Damaged, "offset-0 oversized frame with tag {tag:#x} must be damaged");
+        }
+    }
+
+    #[test]
+    fn cut_frame_exceeding_record_max_is_damaged() {
+        use plinth_state::codec::RECORD_MAX;
+        let huge = (RECORD_MAX as u32) + 1;
+        // At window start (offset > 0):
+        let mut head = vec![0u8; 64];
+        head[0..4].copy_from_slice(&huge.to_le_bytes());
+        head[FRAME_HEADER] = 1;
+        let out = scan(&head, 100, pos(100), None, usize::MAX, &|_| true);
+        assert_eq!(out.stop, Stop::Damaged, "cut frame past RECORD_MAX at window start must be damaged");
+        // After a valid prefix frame:
+        let mut s = Seg::new(0);
+        s.unit(b"prefix");
+        let prefix_end = s.at() as usize;
+        s.bytes.extend_from_slice(&head);
+        let out2 = scan(&s.bytes, 0, pos(0), None, usize::MAX, &|_| true);
+        assert_eq!((out2.passed, out2.stop), (prefix_end as u64, Stop::Damaged), "cut frame past RECORD_MAX after prefix must be damaged");
+    }
+
+    #[test]
     fn attachments_before_the_scanned_bytes_are_listed_to_read() {
         let mut s = Seg::new(0);
         let a = s.unit(b"earlier step");
