@@ -229,6 +229,8 @@ impl<E: NodeEngine> Leader<E> {
         if mark != u64::MAX {
             f.quorum_mark = f.quorum_mark.max(mark);
         }
+        let effective = f.quorum_mark(term);
+        self.writer.lower_durable(plinth_core::LogIndex(effective));
     }
 
     /// Follower: it applies only with spare time.
@@ -505,7 +507,10 @@ impl<E: NodeEngine> Leader<E> {
         let settled = !raw.raft.has_pending_conf() && raw.raft.lost_tail_removed.is_empty();
         for Ask { from, what } in asks {
             let answer = match what {
-                Question::ReadIndex(ctx) => PeerMsg::ReadAnswer { group, ctx, term, index, time },
+                Question::ReadIndex(ctx) => {
+                    self.shown = self.shown.max(index);
+                    PeerMsg::ReadAnswer { group, ctx, term, index, time }
+                }
                 Question::Member(ctx) if raw.raft.prs().get(to_raft(group, from)).is_some() => PeerMsg::Member { group, ctx, term },
                 Question::Member(ctx) if settled => PeerMsg::NotMember { group, ctx },
                 Question::Member(_) => continue,
@@ -549,7 +554,7 @@ impl<E: NodeEngine> Leader<E> {
             // The last copy may have served up to this commit before it
             // ended.
             let Some((told, durable, _)) = self.follow_sent.take() else { return };
-            self.shown = raw.raft.raft_log.committed;
+            self.shown = self.shown.max(raw.raft.raft_log.committed);
             // Copies apply the switch to Off themselves. One that applied it
             // before this leader did may have been told the old setting
             // since, and built its copy again.
@@ -558,7 +563,7 @@ impl<E: NodeEngine> Leader<E> {
             }
             return;
         }
-        self.shown = raw.raft.raft_log.committed;
+        self.shown = self.shown.max(raw.raft.raft_log.committed);
         let durable = if self.is_gated() { self.quorum_durable(raw, own, env) } else { u64::MAX };
         let due = match self.follow_sent {
             Some((m, d, at)) => m != mode || d != durable || sink.now.since(at) >= FOLLOW_EVERY_MS * 1_000_000,

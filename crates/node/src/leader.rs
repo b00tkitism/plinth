@@ -185,8 +185,8 @@ thread_local! {
 /// Why a disk read was started; `T`: what a query's answer still does
 /// (the engine's `LeaderEngine::Then`).
 pub(crate) enum ReadFor<T> {
-    /// A write whose `prepare` needed reads.
-    Prepare(Waiter),
+    /// A write whose `prepare` needed reads, and `next_apply` when `prepare` began.
+    Prepare(Waiter, u64),
     /// A query, the disk reads it used so far, and what its answer does
     /// besides the reply.
     Query(ClientRef, Cost, T),
@@ -2368,6 +2368,12 @@ impl<E: NodeEngine> Leader<E> {
 
     /// `round`: whether `p` continues a prepare that read before.
     fn prepared(&mut self, p: Prepared<E>, waiter: Waiter, round: Round, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        self.prepared_at(p, waiter, self.next_apply, round, raw, env, sink);
+    }
+
+    /// `prepared_next`: `self.next_apply` when `state.prepare` first ran.
+    #[allow(clippy::too_many_arguments)]
+    fn prepared_at(&mut self, p: Prepared<E>, waiter: Waiter, prepared_next: u64, round: Round, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         match p {
             Prepared::Command(mut cmd) => {
                 // The destinations' groups go into the log, so
@@ -2381,11 +2387,11 @@ impl<E: NodeEngine> Leader<E> {
                 self.propose(cmd, waiter, raw, env, sink)
             }
             Prepared::Reply(r) => match waiter {
-                Waiter::Client(c, _) | Waiter::Retry(c, _) => self.answer_from_state(c, r, raw, env, sink),
+                Waiter::Client(c, _) | Waiter::Retry(c, _) => self.answer_from_state(c, r, prepared_next, raw, env, sink),
                 waiter => self.finish(waiter, r, env.routing, sink),
             },
             Prepared::NeedRead { reads, cont } => {
-                if let Some(done) = self.writes.start(reads, cont, ReadFor::Prepare(waiter), round, &self.writer, env.disk, sink) {
+                if let Some(done) = self.writes.start(reads, cont, ReadFor::Prepare(waiter, prepared_next), round, &self.writer, env.disk, sink) {
                     self.read_done(done, raw, env, sink);
                 }
             }
@@ -2395,13 +2401,16 @@ impl<E: NodeEngine> Leader<E> {
     /// Answer a client's write from the state alone, without the log. Like a
     /// read, the answer must not be older than what a client may have seen:
     /// what a follower serves (`shown`), or what another leader acknowledged
-    /// since, which the lease or the next round rules out.
-    fn answer_from_state(&mut self, c: ClientRef, r: E::Reply, raw: &Raw, env: &Env<'_, E>, sink: &mut Sink<E>) {
+    /// since, which the lease or the next round rules out. `prepared_next` is
+    /// `self.next_apply` when `state.prepare` first ran (before any `NeedRead`
+    /// disk reads), so an apply completing during those reads cannot mask a
+    /// stale reply.
+    fn answer_from_state(&mut self, c: ClientRef, r: E::Reply, prepared_next: u64, raw: &Raw, env: &Env<'_, E>, sink: &mut Sink<E>) {
         if env.fenced {
             sink.replies.push((c, error_reply::<E>(CoreError::NotReady)));
             return;
         }
-        if self.next_apply <= self.shown {
+        if prepared_next <= self.shown {
             self.stats.refused.add(Refusal::Behind);
             sink.replies.push((c, error_reply::<E>(admission::retry(0))));
             return;
@@ -2852,7 +2861,7 @@ impl<E: NodeEngine> Leader<E> {
                 };
                 let retry = admission::retry(retry_ms);
                 match purpose {
-                    ReadFor::Prepare(w) => {
+                    ReadFor::Prepare(w, _) => {
                         self.stats.refused.add(refusal);
                         self.finish(w, error_reply::<E>(retry), env.routing, sink);
                     }
@@ -2887,7 +2896,7 @@ impl<E: NodeEngine> Leader<E> {
     /// A step's reads are back: continue it, once the units it reads are
     /// in RAM (`Unit::EVICT`; else it waits for them and runs here again).
     pub(super) fn read_continue(&mut self, purpose: ReadFor<E::Then>, cont: Continuation<E>, got: Got, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        if env.fenced && !matches!(purpose, ReadFor::Prepare(_)) {
+        if env.fenced && !matches!(purpose, ReadFor::Prepare(..)) {
             for b in got.1 {
                 plinth_core::buf::recycle(b);
             }
@@ -2905,7 +2914,7 @@ impl<E: NodeEngine> Leader<E> {
                     let applied = self.state.inbound_applied(stream);
                     let _ = self.inbound.read_failed(stream, applied);
                 }
-                ReadFor::Prepare(_) => unreachable!(),
+                ReadFor::Prepare(..) => unreachable!(),
             }
             return;
         }
@@ -2923,9 +2932,9 @@ impl<E: NodeEngine> Leader<E> {
 
     fn read_step(&mut self, purpose: ReadFor<E::Then>, cont: Continuation<E>, data: Vec<Vec<u8>>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         match purpose {
-            ReadFor::Prepare(w) => {
+            ReadFor::Prepare(w, prepared_next) => {
                 let p = self.state.prepare_continue(cont, data);
-                self.prepared(p, w, Round::Later, raw, env, sink);
+                self.prepared_at(p, w, prepared_next, Round::Later, raw, env, sink);
             }
             ReadFor::Query(c, cost, then) => {
                 let q = self.state.query_continue(cont, data);
@@ -4624,6 +4633,9 @@ impl<E: NodeEngine> Leader<E> {
     /// Start the writer's next job; an append that fails at once is
     /// handled like any failed write.
     fn kick_writer(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if let Some(mark) = self.follow.as_ref().map(|f| f.quorum_mark(raw.raft.term)) {
+            self.writer.lower_durable(LogIndex(mark));
+        }
         // Each failed start drops its job, so this ends.
         while let Some(res) = self.writer.kick(&mut self.state, sink) {
             self.write_result(res, raw, env, sink);
@@ -5153,7 +5165,7 @@ impl<E: NodeEngine> Leader<E> {
         cancelled.extend(parked);
         for purpose in cancelled {
             match purpose {
-                ReadFor::Prepare(w) => waiters.push(w),
+                ReadFor::Prepare(w, _) => waiters.push(w),
                 ReadFor::Query(c, ..) => sink.replies.push((c, error_reply::<E>(err.clone()))),
                 // The group's cache entries and fills are dropped with it.
                 ReadFor::Fill(..) => {}

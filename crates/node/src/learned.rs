@@ -365,22 +365,39 @@ impl Learned {
     /// empty list (no entry, or discovery down) keeps what is held: a DC
     /// already known keeps working. If a `Locate` was waiting on a door
     /// that changed or left, or if new doors arrived, clear it so the new
-    /// doors are tried at once with fresh backoff.
+    /// doors are tried at once with fresh backoff. Otherwise preserve the
+    /// active door cursor (and failure count on an unchanged door set) so
+    /// periodic rediscovery does not snap traffic back to a dead `doors[0]`
+    /// or desynchronize an in-flight `Locate`.
     pub fn set_doors(&mut self, dc: DcId, mut doors: Vec<(NodeId, String)>) {
         if doors.is_empty() {
             return;
         }
         doors.truncate(DOORS_KEPT);
+        let old = self.dcs.get(&dc);
+        let still_same = |entry: &(NodeId, String)| old.is_some_and(|o| o.doors.contains(entry));
+        let has_new = doors.iter().any(|e| !still_same(e));
+        let mut locating_cleared = false;
         if let Some(asking) = self.locating.get(&dc).copied().flatten() {
-            let old = self.dcs.get(&dc).map(|d| d.doors.as_slice());
-            let still_same = |entry: &(NodeId, String)| old.is_some_and(|o| o.contains(entry));
             let asking_kept = doors.iter().find(|(n, _)| *n == asking.door).is_some_and(still_same);
-            let has_new = doors.iter().any(|e| !still_same(e));
             if !asking_kept || has_new {
                 self.locating.insert(dc, None);
+                locating_cleared = true;
             }
         }
-        self.dcs.insert(dc, Doors { doors, at: 0, failed: 0 });
+        let (at, failed) = if locating_cleared && has_new {
+            let first_new = doors.iter().position(|e| !still_same(e)).unwrap_or(0);
+            (first_new, 0)
+        } else {
+            old.and_then(|o| {
+                let cur = o.doors.get(o.at)?;
+                let idx = doors.iter().position(|e| e == cur)?;
+                let failed = if has_new || doors.len() != o.doors.len() { 0 } else { o.failed };
+                Some((idx, failed))
+            })
+            .unwrap_or_default()
+        };
+        self.dcs.insert(dc, Doors { doors, at, failed });
     }
 
     /// The front door of `dc` to use now, or `None` if `dc` has none known
