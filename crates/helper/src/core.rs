@@ -471,9 +471,21 @@ pub struct Core {
     /// (`move_ended`), or the engine leads the group no longer (`exports_led`).
     export_steps: BTreeMap<(GroupId, MoveUnit), ExportStep>,
     exports: BTreeMap<(GroupId, MoveUnit), ObjectRef>,
-    export_waiters: Vec<((GroupId, MoveUnit), oneshot::Sender<AdminReply>)>,
+    export_waiters: Vec<((GroupId, MoveUnit), String, oneshot::Sender<AdminReply>)>,
     /// Warm segments (group, index) whose home-store upload runs.
     home_warm: BTreeSet<(GroupId, LogIndex)>,
+    /// Non-home (`store > 0`) warm segments not yet verified in that store:
+    /// snapshots and merged bases at or above their index wait for them so a
+    /// backup store never holds a snapshot or base before the segments it reads.
+    backup_warm_pending: BTreeSet<(usize, GroupId, LogIndex)>,
+    /// Non-home (`store > 0`) side parts not yet verified in that store:
+    /// the snapshot and merged base at the same index wait for them so a backup
+    /// store never holds a snapshot or base without its side part.
+    backup_side_pending: BTreeSet<(usize, GroupId, LogIndex)>,
+    /// Non-home (`store > 0`) snapshot (`is_base = false`) and merged base
+    /// (`is_base = true`) uploads waiting for `backup_warm_pending` /
+    /// `backup_side_pending` (or a free queue slot once unblocked).
+    backup_held: BTreeMap<(usize, GroupId, LogIndex, bool), UploadJob>,
     /// Per export announced, the home warm uploads of its group that ran
     /// then: the export is handed out only after them (a mover then
     /// finds every segment the export's keys read in the home store).
@@ -553,6 +565,9 @@ impl Core {
             exports: BTreeMap::new(),
             export_waiters: Vec::new(),
             home_warm: BTreeSet::new(),
+            backup_warm_pending: BTreeSet::new(),
+            backup_side_pending: BTreeSet::new(),
+            backup_held: BTreeMap::new(),
             export_waits: BTreeMap::new(),
             held_exports: BTreeMap::new(),
             statuses: Vec::new(),
@@ -633,6 +648,11 @@ impl Core {
             }
             CoreEvent::HistoryStored { request, group, stored } => {
                 self.leaving.remove(&group);
+                if stored {
+                    self.backup_warm_pending.retain(|&(_, g, _)| g != group);
+                    self.backup_side_pending.retain(|&(_, g, _)| g != group);
+                    self.backup_held.retain(|&(_, g, _, _), _| g != group);
+                }
                 stored.then_some(Action::ToEngine(ToEngine::Stored { request })).into_iter().collect()
             }
             CoreEvent::MergeDone { group, result } => self.on_merge_done(group, result),
@@ -708,7 +728,7 @@ impl Core {
                         self.reindexing.remove(&group);
                     }
                 }
-                self.export_waiters.retain(|(_, r)| !r.is_closed());
+                self.export_waiters.retain(|(_, _, r)| !r.is_closed());
                 self.asked.retain(|_, ticks| {
                     *ticks -= 1;
                     *ticks > 0
@@ -747,7 +767,7 @@ impl Core {
             }
             p.fail("engine disconnected");
         }
-        for (_, r) in self.export_waiters.drain(..) {
+        for (_, _, r) in self.export_waiters.drain(..) {
             let _ = r.send(AdminReply::Exported(Err("engine disconnected".into())));
         }
         for step in self.export_steps.values_mut() {
@@ -940,15 +960,37 @@ impl Core {
         };
         let share = self.store_queue_max();
         let (mut out, mut refused) = (Vec::new(), Vec::new());
-        for (store, queued) in self.uploads_in_flight.iter_mut().enumerate() {
+        for store in 0..self.store_dcs.len() {
+            if store > 0 {
+                match &object {
+                    Uploaded::Warm { index } => {
+                        self.backup_warm_pending.insert((store, group, *index));
+                    }
+                    Uploaded::Side { index, .. } => {
+                        self.backup_side_pending.insert((store, group, *index));
+                    }
+                    Uploaded::Snapshot { index } if self.backup_snap_waits(store, group, *index) => {
+                        if !self.uploading.contains(&(store, key.clone())) {
+                            let what = UploadWhat::Engine(object.clone());
+                            let job = UploadJob { group, what, path: path.clone(), expect: sum, key: key.clone(), store, of_move };
+                            self.backup_held.insert((store, group, *index, false), job);
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             if self.uploading.contains(&(store, key.clone())) {
                 continue;
             }
-            if *queued >= share {
+            if self.uploads_in_flight[store] >= share {
                 refused.push(store);
                 continue;
             }
-            *queued += 1;
+            if let (true, Uploaded::Snapshot { index }) = (store > 0, &object) {
+                self.backup_held.remove(&(store, group, *index, false));
+            }
+            self.uploads_in_flight[store] += 1;
             self.uploading.insert((store, key.clone()));
             let what = UploadWhat::Engine(object.clone());
             out.push(Action::Upload(UploadJob { group, what, path: path.clone(), expect: sum, key: key.clone(), store, of_move }));
@@ -979,12 +1021,51 @@ impl Core {
         (self.queue_max / self.store_dcs.len().max(1)).max(1)
     }
 
+    /// Whether a snapshot or merged base at `index` of `group` must wait
+    /// before uploading to non-home `store` (`store > 0`): an earlier warm
+    /// segment (`<= index`) or its side part (`== index`) has not yet been
+    /// verified in that store.
+    fn backup_snap_waits(&self, store: usize, group: GroupId, index: LogIndex) -> bool {
+        self.backup_warm_pending.range((store, group, LogIndex(0))..=(store, group, index)).next().is_some()
+            || self.backup_side_pending.contains(&(store, group, index))
+    }
+
+    /// Dispatch held non-home snapshot and base uploads for `store` whose
+    /// warm/side prerequisites have now succeeded on `store`.
+    fn release_backup_uploads(&mut self, store: usize, out: &mut Vec<Action>) {
+        if store == 0 || store >= self.store_dcs.len() {
+            return;
+        }
+        let share = self.store_queue_max();
+        let keys: Vec<(usize, GroupId, LogIndex, bool)> = self
+            .backup_held
+            .range((store, GroupId(0), LogIndex(0), false)..=(store, GroupId(u64::MAX), LogIndex(u64::MAX), true))
+            .map(|(k, _)| *k)
+            .collect();
+        for k in keys {
+            let (_, group, index, is_base) = k;
+            if self.backup_snap_waits(store, group, index) {
+                continue;
+            }
+            if !is_base && self.uploads_in_flight[store] >= share {
+                continue;
+            }
+            let Some(job) = self.backup_held.remove(&k) else { continue };
+            if !is_base && !self.uploading.insert((store, job.key.clone())) {
+                continue;
+            }
+            self.uploads_in_flight[store] += 1;
+            out.push(Action::Upload(job));
+        }
+    }
+
     fn on_upload_done(&mut self, job: UploadJob, result: Result<(u64, u32), String>) -> Vec<Action> {
-        if let Some(queued) = self.uploads_in_flight.get_mut(job.store) {
+        let store = job.store;
+        if let Some(queued) = self.uploads_in_flight.get_mut(store) {
             *queued = queued.saturating_sub(1);
         }
-        self.uploading.remove(&(job.store, job.key.clone()));
-        if job.store == 0 {
+        self.uploading.remove(&(store, job.key.clone()));
+        if store == 0 {
             // Ended either way: a failed segment never comes, and a mover
             // that needs it fails on its copy and aborts (safe).
             match &job.what {
@@ -1001,7 +1082,7 @@ impl Core {
         let (len, crc) = match result {
             Ok(v) => v,
             Err(e) => {
-                let mut out = vec![Action::Log(format!("upload of {} to store {} failed: {e}", job.path, job.store))];
+                let mut out = vec![Action::Log(format!("upload of {} to store {} failed: {e}", job.path, store))];
                 // Damaged here before the store had it, or lost there since:
                 // the engine sends it again for ever, and trims no log until
                 // the store has it.
@@ -1012,12 +1093,15 @@ impl Core {
                     // The home store has it whole; the comparison sends it.
                     out.extend(self.check_file(job.path));
                 }
+                if store > 0 {
+                    self.release_backup_uploads(store, &mut out);
+                }
                 return out;
             }
         };
-        let Some(dc) = self.store_dcs.get(job.store).copied() else { return vec![] };
-        let home = job.store == 0;
-        match job.what {
+        let Some(dc) = self.store_dcs.get(store).copied() else { return vec![] };
+        let home = store == 0;
+        let mut out = match job.what {
             UploadWhat::Engine(object) => {
                 let mut out = vec![Action::ToEngine(ToEngine::Verified { group: job.group, object: object.clone(), dc })];
                 // Found damaged here, and S3 has it: healed from there.
@@ -1025,6 +1109,9 @@ impl Core {
                     out.extend(self.check_file(job.path));
                 }
                 match object {
+                    Uploaded::Warm { index } if !home => {
+                        self.backup_warm_pending.remove(&(store, job.group, index));
+                    }
                     // The export of an earlier move that ends late answers
                     // nobody: its unit has taken writes since.
                     Uploaded::Export { unit } if home && self.export_steps.get(&(job.group, unit)).is_some_and(|step| is_of_step(&job.key, &step.name)) => {
@@ -1039,10 +1126,13 @@ impl Core {
                         out.push(Action::Merge(job.group, index));
                     }
                     Uploaded::Side { index, time } => {
-                        let last = self.pruned.entry((job.group, job.store)).or_default();
+                        if !home {
+                            self.backup_side_pending.remove(&(store, job.group, index));
+                        }
+                        let last = self.pruned.entry((job.group, store)).or_default();
                         if last.0 == 0 || time.0.saturating_sub(last.0) >= PRUNE_EVERY_MS {
                             *last = time;
-                            out.push(Action::PruneStored { group: job.group, store: job.store, index, time });
+                            out.push(Action::PruneStored { group: job.group, store, index, time });
                         }
                     }
                     _ => {}
@@ -1050,6 +1140,16 @@ impl Core {
                 out
             }
             UploadWhat::Base(index) => {
+                if !home {
+                    self.backup_side_pending.retain(|&(s, g, i)| s != store || g != job.group || i >= index);
+                    let dropped: Vec<_> = self.backup_held.keys().copied().filter(|&(s, g, i, _)| s == store && g == job.group && i < index).collect();
+                    for k in dropped {
+                        self.backup_held.remove(&k);
+                        if k.3 {
+                            self.base_verified.remove(&(job.group, k.2));
+                        }
+                    }
+                }
                 let n = self.base_verified.entry((job.group, index)).or_default();
                 *n += 1;
                 if *n == self.store_dcs.len() {
@@ -1060,7 +1160,11 @@ impl Core {
                 }
             }
             UploadWhat::Block => vec![],
+        };
+        if !home {
+            self.release_backup_uploads(store, &mut out);
         }
+        out
     }
 
     fn on_merge_done(&mut self, group: GroupId, result: Result<Option<LogIndex>, String>) -> Vec<Action> {
@@ -1070,15 +1174,17 @@ impl Core {
             Ok(Some(index)) => {
                 let path = local_path(group, Kind::Base, index);
                 let key = object_key(group, Kind::Base, index);
-                let jobs = self.store_dcs.len();
-                for queued in &mut self.uploads_in_flight {
-                    *queued += 1;
-                }
                 // The merge wrote a new base file.
                 let mut out = vec![file_changed(path.clone())];
-                out.extend((0..jobs).map(|store| {
-                    Action::Upload(UploadJob { group, what: UploadWhat::Base(index), path: path.clone(), expect: None, key: key.clone(), store, of_move: false })
-                }));
+                for store in 0..self.store_dcs.len() {
+                    let job = UploadJob { group, what: UploadWhat::Base(index), path: path.clone(), expect: None, key: key.clone(), store, of_move: false };
+                    if store > 0 && self.backup_snap_waits(store, group, index) {
+                        self.backup_held.insert((store, group, index, true), job);
+                    } else {
+                        self.uploads_in_flight[store] += 1;
+                        out.push(Action::Upload(job));
+                    }
+                }
                 out
             }
             Err(e) => vec![Action::Log(format!("merge of group {} failed: {e}", group.0))],
@@ -1178,8 +1284,8 @@ impl Core {
             s.name == key && (s.awaiting_upload || self.uploading.iter().any(|(store, k)| *store == 0 && is_of_step(k, &key)))
         });
         if held || in_flight {
-            self.export_waiters.retain(|(_, r)| !r.is_closed());
-            self.export_waiters.push(((group, unit), reply));
+            self.export_waiters.retain(|(_, _, r)| !r.is_closed());
+            self.export_waiters.push(((group, unit), key, reply));
             return vec![];
         }
         if let Err(e) = self.can_forward() {
@@ -1262,14 +1368,20 @@ impl Core {
                 }
                 None => {
                     // An earlier step's export still held answers nobody: its
-                    // unit has taken writes since.
+                    // unit has taken writes since. Fail any waiter still parked
+                    // on an earlier step so it is never woken by this one.
                     self.held_exports.retain(|u, o| *u != unit || is_of_step(&o.key, &key));
+                    let (stale, keep): (Vec<_>, Vec<_>) = self.export_waiters.drain(..).partition(|(u, k, _)| *u == unit && *k != key);
+                    self.export_waiters = keep;
+                    for (_, _, stale_r) in stale {
+                        let _ = stale_r.send(AdminReply::Exported(Err("export superseded".into())));
+                    }
                     let awaiting_upload = !self.held_exports.get(&unit).is_some_and(|o| is_of_step(&o.key, &key));
                     if let Admin::Export { epoch, .. } | Admin::ExportLive { epoch, .. } = admin {
                         let frozen = !matches!(admin, Admin::ExportLive { base: None, .. });
-                        self.export_steps.insert(unit, ExportStep { name: key, epoch: *epoch, frozen, awaiting_upload });
+                        self.export_steps.insert(unit, ExportStep { name: key.clone(), epoch: *epoch, frozen, awaiting_upload });
                     }
-                    self.export_waiters.push((unit, r));
+                    self.export_waiters.push((unit, key, r));
                 }
             },
         }
@@ -1293,7 +1405,7 @@ impl Core {
             return;
         }
         let led: BTreeSet<GroupId> = list.iter().filter(|s| s.role == Role::Leader).map(|s| s.group).collect();
-        let waited: BTreeSet<(GroupId, MoveUnit)> = self.export_waiters.iter().map(|(u, _)| *u).collect();
+        let waited: BTreeSet<(GroupId, MoveUnit)> = self.export_waiters.iter().map(|(u, _, _)| *u).collect();
         self.forget_exports(|u| !led.contains(&u.0) && !waited.contains(u));
     }
 
@@ -1302,6 +1414,11 @@ impl Core {
         self.exports.retain(|u, _| !over(u));
         self.held_exports.retain(|u, _| !over(u));
         self.export_waits.retain(|u, _| !over(u));
+        let (gone, keep): (Vec<_>, Vec<_>) = self.export_waiters.drain(..).partition(|(u, _, _)| over(u));
+        self.export_waiters = keep;
+        for (_, _, r) in gone {
+            let _ = r.send(AdminReply::Exported(Err("move ended".into())));
+        }
     }
 
     /// A home warm upload of `group` ended: exports waiting only for it go out.
@@ -1331,9 +1448,9 @@ impl Core {
     }
 
     fn wake_export_waiters(&mut self, unit: (GroupId, MoveUnit), o: &ObjectRef) {
-        let (ready, rest): (Vec<_>, Vec<_>) = self.export_waiters.drain(..).partition(|(u, _)| *u == unit);
+        let (ready, rest): (Vec<_>, Vec<_>) = self.export_waiters.drain(..).partition(|(u, k, _)| *u == unit && is_of_step(&o.key, k));
         self.export_waiters = rest;
-        for (_, r) in ready {
+        for (_, _, r) in ready {
             let _ = r.send(AdminReply::Exported(Ok(o.clone())));
         }
     }

@@ -1919,11 +1919,12 @@ const NEXT_SEGMENT_WAIT: Duration = Duration::from_secs(5);
 /// `read` (`FromEngine::NextSegment`): the local folder's first, if its
 /// header says that no record between lies in another one, so what is on
 /// this disk is read whatever S3 does. Else the lower of it and the S3
-/// listing's first under `prefix`: the local folder lacks segments another
-/// leader closed while this node did not lead, and S3 lacks segments not
-/// uploaded yet.
+/// listings' first under `prefix` across all answering stores (home and
+/// backup): the local folder lacks segments another leader closed while
+/// this node did not lead, S3 lacks segments not uploaded yet, and one
+/// store may be down or have lost an archived segment another still holds.
 pub async fn next_segment<S: ObjectStore>(
-    store: &S,
+    stores: &[Arc<S>],
     data_dir: &str,
     group: GroupId,
     prefix: &str,
@@ -1934,10 +1935,38 @@ pub async fn next_segment<S: ObjectStore>(
     if local.is_some_and(|seg| segment_follows(data_dir, group, seg, read)) {
         return Ok(local);
     }
+    if stores.is_empty() {
+        return Err("no store".into());
+    }
     let start = format!("{prefix}{:020}", after.0);
-    let listed = tokio::time::timeout(NEXT_SEGMENT_WAIT, store.list(prefix, Some(&start), 1)).await;
-    let listed = listed.map_err(|_| format!("listing {prefix}: no answer in {NEXT_SEGMENT_WAIT:?}"))?.map_err(|e| format!("listing {prefix}: {e}"))?;
-    let stored = listed.first().and_then(|k| parse_object_key(prefix, k)).filter(counts);
+    let mut lists = tokio::task::JoinSet::new();
+    for store in stores {
+        let (store, prefix, start) = (store.clone(), prefix.to_string(), start.clone());
+        lists.spawn(async move {
+            let listed = tokio::time::timeout(NEXT_SEGMENT_WAIT, store.list(&prefix, Some(&start), 1)).await;
+            listed
+                .map_err(|_| format!("listing {prefix}: no answer in {NEXT_SEGMENT_WAIT:?}"))?
+                .map_err(|e| format!("listing {prefix}: {e}"))
+        });
+    }
+    let mut stored: Option<LogIndex> = None;
+    let mut any_ok = false;
+    let mut last_err = None;
+    while let Some(done) = lists.join_next().await {
+        match done {
+            Ok(Ok(listed)) => {
+                any_ok = true;
+                if let Some(i) = listed.first().and_then(|k| parse_object_key(prefix, k)).filter(counts) {
+                    stored = Some(stored.map_or(i, |s| s.min(i)));
+                }
+            }
+            Ok(Err(e)) => last_err = Some(e),
+            Err(e) => last_err = Some(format!("listing {prefix}: {e}")),
+        }
+    }
+    if !any_ok {
+        return Err(last_err.unwrap_or_else(|| format!("listing {prefix}: no store answered")));
+    }
     Ok(match (local, stored) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -4716,7 +4745,8 @@ mod tests {
     #[tokio::test]
     async fn next_segment_is_the_lower_of_the_local_folder_and_s3() {
         let (_d, data) = data("next-seg").await;
-        let s = MemStore::new(DcId(1));
+        let s = Arc::new(MemStore::new(DcId(1)));
+        let stores = [s.clone()];
         let g = GroupId(1);
         let prefix = object_prefix(g, Kind::Warm);
         std::fs::create_dir_all(Path::new(&data).join("warm/1")).unwrap();
@@ -4729,7 +4759,7 @@ mod tests {
         }
         s.insert(&object_key(GroupId(2), Kind::Warm, LogIndex(7)), b"other group".to_vec());
         // (Files without a header: nothing tells what lies before them.)
-        let next = |after: u64, below: Option<u64>| next_segment(&s, &data, g, &prefix, (LogIndex(after), LogIndex(after), below.map(LogIndex)));
+        let next = |after: u64, below: Option<u64>| next_segment(&stores, &data, g, &prefix, (LogIndex(after), LogIndex(after), below.map(LogIndex)));
         assert_eq!(next(0, None).await, Ok(Some(LogIndex(5))), "the first, local");
         assert_eq!(next(5, None).await, Ok(Some(LogIndex(10))), "a segment only S3 has: another leader closed it");
         assert_eq!(next(10, None).await, Ok(Some(LogIndex(20))), "a segment only the disk has: not uploaded yet");
@@ -4738,7 +4768,7 @@ mod tests {
         assert_eq!(next(10, Some(20)).await, Ok(None), "below is exclusive");
         assert_eq!(next(10, Some(21)).await, Ok(Some(LogIndex(20))));
         assert_eq!(next(0, Some(5)).await, Ok(None));
-        let none = next_segment(&s, &data, GroupId(3), &object_prefix(GroupId(3), Kind::Warm), (LogIndex(0), LogIndex(0), None)).await;
+        let none = next_segment(&stores, &data, GroupId(3), &object_prefix(GroupId(3), Kind::Warm), (LogIndex(0), LogIndex(0), None)).await;
         assert_eq!(none, Ok(None), "no folder, no objects");
         *lock(&s.fail_lists) = 1;
         assert!(next(0, None).await.unwrap_err().contains("injected"), "the local folder alone may skip segments");
@@ -4752,7 +4782,8 @@ mod tests {
     async fn next_segment_names_a_local_one_that_follows_the_readers_record_without_s3() {
         use plinth_core::feed::{FeedMark, FeedPos};
         let (_d, data) = data("next-seg-local").await;
-        let s = MemStore::new(DcId(1));
+        let s = Arc::new(MemStore::new(DcId(1)));
+        let stores = [s.clone()];
         let g = GroupId(1);
         let prefix = object_prefix(g, Kind::Warm);
         std::fs::create_dir_all(Path::new(&data).join("warm/1")).unwrap();
@@ -4769,7 +4800,7 @@ mod tests {
         write(40, 35);
         s.insert(&object_key(g, Kind::Warm, LogIndex(30)), b"x".to_vec());
         *lock(&s.fail_lists) = u32::MAX;
-        let next = |after: u64, read: u64| next_segment(&s, &data, g, &prefix, (LogIndex(after), LogIndex(read), None));
+        let next = |after: u64, read: u64| next_segment(&stores, &data, g, &prefix, (LogIndex(after), LogIndex(read), None));
         assert_eq!(next(10, 15).await, Ok(Some(LogIndex(20))));
         assert_eq!(next(10, 17).await, Ok(Some(LogIndex(20))));
         assert!(next(10, 14).await.is_err(), "a record at 15 lies before it");
@@ -4806,7 +4837,8 @@ mod tests {
             }
         }
         let (_d, data) = data("next-seg-hangs").await;
-        let ask = next_segment(&Hangs, &data, GroupId(1), "warm/", (LogIndex(0), LogIndex(0), None));
+        let stores = [Arc::new(Hangs)];
+        let ask = next_segment(&stores, &data, GroupId(1), "warm/", (LogIndex(0), LogIndex(0), None));
         let got = tokio::time::timeout(Duration::from_secs(60), ask).await.expect("no answer in a minute");
         assert!(got.unwrap_err().contains("no answer"));
     }
@@ -4816,7 +4848,7 @@ mod tests {
     #[tokio::test]
     async fn next_segment_fails_if_the_local_folder_cannot_be_listed() {
         let (_d, data) = data("next-seg-unlisted").await;
-        let s = MemStore::new(DcId(1));
+        let s = Arc::new(MemStore::new(DcId(1)));
         let g = GroupId(4);
         let prefix = object_prefix(g, Kind::Warm);
         s.insert(&object_key(g, Kind::Warm, LogIndex(30)), b"x".to_vec());
@@ -4824,7 +4856,7 @@ mod tests {
         // whoever runs the test (root reads any folder).
         std::fs::create_dir_all(Path::new(&data).join("warm")).unwrap();
         std::fs::write(Path::new(&data).join("warm/4"), b"not a folder").unwrap();
-        let got = next_segment(&s, &data, g, &prefix, (LogIndex(0), LogIndex(0), None)).await;
+        let got = next_segment(&[s], &data, g, &prefix, (LogIndex(0), LogIndex(0), None)).await;
         assert!(got.as_ref().is_err_and(|e| e.contains("warm/4")), "{got:?}");
     }
 

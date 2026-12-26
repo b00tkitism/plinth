@@ -773,10 +773,7 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
             Action::NextSegment { request, group, prefix, after, read, below } => {
                 let (cfg, out, stores) = (self.cfg.clone(), self.out.clone(), self.stores.clone());
                 tokio::spawn(async move {
-                    let result = match stores.first() {
-                        Some(store) => jobs::next_segment(store.as_ref(), &cfg.data_dir, group, &prefix, (after, read, below)).await,
-                        None => Err("no store".into()),
-                    };
+                    let result = jobs::next_segment(&stores, &cfg.data_dir, group, &prefix, (after, read, below)).await;
                     // Closed link: the engine asks again once it is back.
                     let _ = out.send(ToEngine::NextSegment { request, result }).await;
                 });
