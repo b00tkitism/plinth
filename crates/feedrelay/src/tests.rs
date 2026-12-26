@@ -3158,6 +3158,90 @@ fn set_groups_removing_leader_resets_stale_info_cache_and_epoch() {
     assert!(out.iter().any(|o| matches!(o, Out::Read { node: N2, lane: Lane::Back, .. })), "asked of N2: {out:?}");
 }
 
+/// When G1 is restored as G2 they share G2's cache: a cached G1 span ending
+/// at a restore hop to G2 must not chain into a cached G2 span and return
+/// G2's records inside a `FeedChunk` tagged with G1.
+#[test]
+fn relay_cache_does_not_cross_restore_boundary() {
+    let pos_g1 = FeedPos { group: G1, seg: LogIndex(5), offset: 0, last: FeedMark::default() };
+    let rec_g1_after = FeedPos { group: G1, seg: LogIndex(5), offset: 10, last: FeedMark { index: LogIndex(10), term: 1 } };
+    let hop_g2 = FeedPos::start(G2);
+    let pos2_g2 = FeedPos { group: G2, seg: LogIndex(11), offset: 20, last: FeedMark { index: LogIndex(20), term: 2 } };
+
+    let mk_rec = |byte: u8, after: FeedPos| {
+        let buf = plinth_core::feed::FeedBytes::new(vec![byte]);
+        let mut records = FeedRecords::new();
+        records.push(&buf, 0..1, after);
+        records
+    };
+    let chunk_g1 = FeedChunk { group: G1, records: mk_rec(1, rec_g1_after), next: hop_g2, at_end: false };
+    let chunk_g2 = FeedChunk { group: G2, records: mk_rec(2, pos2_g2), next: pos2_g2, at_end: true };
+    let info_g2 = FeedInfo {
+        group: G2,
+        term: 2,
+        applied: LogIndex(20),
+        stored: LogIndex(0),
+        terms: vec![(LogIndex(1), 1), (LogIndex(11), 2)],
+        restored: vec![RestoredFrom { group: G1, at: LogIndex(10), end: rec_g1_after }],
+    };
+
+    let mut r = Relay::new(Config::default());
+    r.handle(
+        In::Groups(vec![
+            GroupView { group: G1, voters: vec![], restored_as: Some(G2) },
+            GroupView { group: G2, voters: vec![N1, N2], restored_as: None },
+        ]),
+        0,
+        &mut Vec::new(),
+    );
+
+    // Consumer 1 reads pos_g1 from leader (S3 unavailable), populating G2.cache with G1 -> hop_g2.
+    let out = asks(&mut r, 0, 1, &[pos_g1], 0);
+    let got = drive(&mut r, 0, out, &mut |o| match o {
+        Out::Info { ask, node: N1, .. } => Some(In::Info { ask: *ask, result: Ok((vec![info_g2.clone()], vec![])) }),
+        Out::Fetch { req, .. } => Some(In::Fetched { req: *req, asked: true, result: Err("s3 down".into()) }),
+        Out::List { req, .. } => Some(In::Listed { req: *req, result: Err("s3 down".into()) }),
+        Out::Read { ask, node: N1, lane: Lane::Back, .. } => Some(In::Read { ask: *ask, result: Ok((vec![chunk_g1.clone()], vec![], vec![])) }),
+        other => panic!("unexpected output: {other:?}"),
+    });
+    assert_eq!(chunks(&got[0].1), std::slice::from_ref(&chunk_g1));
+
+    // Consumer 1 follows the hop to hop_g2, populating G2.cache with hop_g2 -> pos2_g2.
+    let out = asks(&mut r, 1, 1, &[hop_g2], 0);
+    let got = drive(&mut r, 1, out, &mut |o| match o {
+        Out::Fetch { req, .. } => Some(In::Fetched { req: *req, asked: true, result: Err("s3 down".into()) }),
+        Out::List { req, .. } => Some(In::Listed { req: *req, result: Err("s3 down".into()) }),
+        Out::Read { ask, node: N1, lane: Lane::Back, .. } => Some(In::Read { ask: *ask, result: Ok((vec![chunk_g2.clone()], vec![], vec![])) }),
+        Out::Read { node: N1, lane: Lane::Tail(0), .. } => None,
+        other => panic!("unexpected output: {other:?}"),
+    });
+    assert_eq!(chunks(&got[0].1), std::slice::from_ref(&chunk_g2));
+
+    // Consumer 2 asks for pos_g1 from cache: must receive only G1's chunk ending at hop_g2.
+    let out = asks(&mut r, 2, 2, &[pos_g1], 0);
+    let ans = out
+        .into_iter()
+        .find_map(|o| match o {
+            Out::Answer { conn: 2, answer, .. } => Some(answer),
+            _ => None,
+        })
+        .expect("conn 2 answered from cache");
+    assert_eq!(chunks(&ans), std::slice::from_ref(&chunk_g1), "cached G1 chunk must not absorb G2 records");
+
+    // Following up at hop_g2 serves G2's records under group G2.
+    let out = asks(&mut r, 3, 2, &[hop_g2], 0);
+    let ans2 = out
+        .into_iter()
+        .find_map(|o| match o {
+            Out::Answer { conn: 2, answer, .. } => Some(answer),
+            _ => None,
+        })
+        .expect("conn 2 hop_g2 answered from cache");
+    let c2 = chunks(&ans2);
+    assert_eq!(c2.len(), 1);
+    assert_eq!((c2[0].group, &c2[0].records, c2[0].next), (G2, &chunk_g2.records, pos2_g2));
+}
+
 /// After a drained leader is removed from `voters` in `In::Groups`, shutting
 /// down that removed node (`In::NodeLost`) must not reset the healthy group
 /// now led by another voter, enter backoff, or rotate `leader` away.

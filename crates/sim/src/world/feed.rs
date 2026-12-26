@@ -810,4 +810,49 @@ mod tests {
         assert!(w.feeds[1].violations.is_empty(), "{:?}", w.feeds[1].violations);
         assert_eq!(w.feeds[1].reloaded, 0);
     }
+
+    /// Direct feed reader (`World::feed_net`) must accept `ClientFrame::ReplyBatch`
+    /// frames from the engine (e.g. when a timed-out ask is replaced by a retry
+    /// on the same connection in one turn) instead of flagging a bad-frame violation.
+    #[test]
+    fn feed_net_accepts_reply_batch_frames() {
+        use plinth_core::feed::FeedRecord;
+        use plinth_kvtest::KvReply;
+
+        let mut w = World::<Shown, KvSim>::new(
+            SimConfig { feed: true, ..SimConfig::default() },
+            Box::new(|_, _| leader(1, 50, 1)),
+        );
+        let voter = w.groups[&G][0];
+        w.groups.insert(G, vec![voter]);
+        w.nodes[voter].machine = Some(leader(1, 50, 1));
+        w.feeds.push(FeedReader::new(1, 0, std::iter::once(G)));
+
+        // Ask 1 goes out on `conn`, times out, and ask 2 reuses the same `conn`.
+        w.feed_ask(0, G, 0);
+        let (conn, ask1) = w.feeds[0].groups_asking(G).expect("ask 1 in flight");
+        w.feed_timeout(0, G, ask1);
+        let (conn2, ask2) = w.feeds[0].groups_asking(G).expect("ask 2 in flight");
+        assert_eq!(conn2, conn, "retry reuses open connection");
+        assert_eq!(ask2, ask1 + 1);
+
+        // Engine batches the replaced ask 1 reply and the synchronous ask 2 reply.
+        let mark = FeedMark { index: LogIndex(10), term: 1 };
+        let after = FeedPos { group: G, seg: LogIndex(1), offset: 10, last: mark };
+        let rec = FeedRecord { mark, closing: false, after, items: vec![] };
+        let chunk = FeedChunk { group: G, records: plinth_wire::feed_records(&[rec]), next: after, at_end: true };
+        let batch: Frame<KvSim> = ClientFrame::ReplyBatch {
+            items: vec![
+                (ask1, KvReply::Feed { chunks: vec![], not_leader: vec![], rewound: vec![] }),
+                (ask2, KvReply::Feed { chunks: vec![chunk], not_leader: vec![], rewound: vec![] }),
+            ],
+        };
+        let mut bytes = Vec::new();
+        frame_into(&plinth_wire::to_bytes(&batch), &mut bytes);
+        w.feed_net(0, G, conn, Some(bytes));
+
+        assert!(w.feeds[0].violations.is_empty(), "ReplyBatch must not be a violation: {:?}", w.feeds[0].violations);
+        assert_eq!(w.feeds[0].records_read(), 1);
+        assert_eq!(w.feeds[0].last(G), Some(mark));
+    }
 }

@@ -2385,6 +2385,42 @@ pub(crate) mod tests {
         assert!(w.nodes.iter().all(|n| !n.config.sync_on_commit && n.config.memory_mib == 2048));
     }
 
+    /// `--copies --grows --sync off` must still give initial 1-voter engines
+    /// `sync_on_commit = true` (since `Node::new` refuses 1-voter periodic
+    /// sync) while 3-voter engines honor `sync_on_commit = false`.
+    #[test]
+    fn grows_with_sync_off_keeps_sync_on_commit_for_one_voter_engines() {
+        let mut saw_one = false;
+        let mut saw_three = false;
+        for seed in 1..=10 {
+            let mut w = crate::kv::world(SimConfig {
+                seed,
+                dcs: 1,
+                nodes: 4,
+                sync_on_commit: Some(false),
+                extra: Extra { copies: true, grows: true, ..Extra::default() },
+                ..SimConfig::default()
+            });
+            for i in 0..w.nodes.len() {
+                if w.nodes[i].config.voters == Voters::ONE {
+                    assert!(w.nodes[i].config.sync_on_commit, "seed {seed} node {i}: 1-voter engine must sync on commit");
+                    if !saw_one {
+                        w.start_node(i);
+                        assert!(w.node_up(i), "seed {seed} node {i}: 1-voter engine must start without fatal exit");
+                    }
+                    saw_one = true;
+                } else {
+                    saw_three = true;
+                    assert!(!w.nodes[i].config.sync_on_commit, "seed {seed} node {i}: 3-voter engine must honor sync_on_commit=false");
+                }
+            }
+            if saw_one && saw_three {
+                break;
+            }
+        }
+        assert!(saw_one && saw_three, "expected both 1-voter and 3-voter initial engines");
+    }
+
     /// (Seed 91404567: the first voter was back for 5 s, but cut off from
     /// every leader, when the second lost power.)
     #[test]

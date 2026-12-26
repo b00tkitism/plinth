@@ -330,4 +330,34 @@ mod tests {
         many.clear();
         assert!(many.is_empty() && many.bytes() == 0);
     }
+
+    #[test]
+    fn cache_after_stops_at_restore_group_boundary() {
+        let pos_in = |group: u64, offset: u64| FeedPos {
+            group: GroupId(group),
+            seg: LogIndex(5),
+            offset,
+            last: FeedMark { index: LogIndex(offset), term: 1 },
+        };
+        let mut c = Cache::new(1 << 20);
+        let buf1 = FeedBytes::new(vec![1; 4]);
+        let mut r1 = FeedRecords::new();
+        r1.push(&buf1, 0..4, pos_in(1, 10));
+        let hop = pos_in(2, 0);
+        // G1 span ending in a restore hop to G2.
+        c.insert(Span { from: pos_in(1, 0), records: r1.clone(), next: hop, at_end: 0 });
+        // Empty G1 span hopping straight to G2.
+        c.insert(Span { from: pos_in(1, 20), records: FeedRecords::new(), next: hop, at_end: 0 });
+        // G2 span starting at the restore hop inside the same shared cache.
+        let buf2 = FeedBytes::new(vec![2; 5]);
+        let mut r2 = FeedRecords::new();
+        r2.push(&buf2, 0..5, pos_in(2, 10));
+        c.insert(Span { from: hop, records: r2.clone(), next: pos_in(2, 10), at_end: ASKS });
+
+        // Asking for G1 must stop at the restore hop and never fold G2 records into G1.
+        assert_eq!(c.after(&pos_in(1, 0), 100), Some(Hit::Records(r1, hop, 0)));
+        assert_eq!(c.after(&pos_in(1, 20), 100), Some(Hit::Records(FeedRecords::new(), hop, 0)));
+        // Asking for G2 at the hop then serves G2's records.
+        assert_eq!(c.after(&hop, 100), Some(Hit::Records(r2, pos_in(2, 10), ASKS)));
+    }
 }

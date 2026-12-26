@@ -453,3 +453,57 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         self.ops.values().any(|o| !E::is_final(&o.purpose))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SimConfig;
+    use plinth_kvtest::{KvReply, KvRequest};
+
+    /// `World::attempt` must clamp out-of-range / NaN `cfg.stray` instead of
+    /// panicking inside `gen_bool`.
+    #[test]
+    fn attempt_clamps_out_of_range_stray() {
+        for stray in [1.5, f64::INFINITY, f64::NAN, -0.5] {
+            let mut w = crate::kv::world(SimConfig { stray, ..SimConfig::default() });
+            let key = w.keys()[0];
+            w.start_op(0, KvRequest::Get { key }, false, OP_DEADLINE);
+            assert_eq!(w.ops.len(), 1, "stray={stray} must not panic");
+        }
+    }
+
+    /// `drive_probes` must run the full `probe_ops` per client even when
+    /// `probe_ops > ops_per_client` (including `ops_per_client == 0`).
+    #[test]
+    fn drive_probes_runs_full_probe_ops_even_above_ops_per_client() {
+        for (ops_per_client, probe_ops, clients) in [(0, 5, 2), (2, 5, 1)] {
+            let mut w = crate::kv::world(SimConfig { ops_per_client, probe_ops, clients, ..SimConfig::default() });
+            for client in &mut w.clients[..clients] {
+                client.ops_done = ops_per_client;
+            }
+            w.closed = true;
+            w.drive_probes();
+            assert!(w.probing && !w.closed && !w.probed);
+
+            let mut executed = vec![0usize; clients];
+            for step in 0..probe_ops + 2 {
+                for (c, done) in executed.iter_mut().enumerate() {
+                    let before = w.ops.len();
+                    w.client_next(c);
+                    if w.ops.len() > before {
+                        *done += 1;
+                        let id = *w.ops.keys().last().unwrap();
+                        w.complete(id, Some(KvReply::Value { version: 0, value: 0, balance: 0 }));
+                    }
+                }
+                if step + 1 < probe_ops {
+                    w.drive_probes();
+                    assert!(!w.probed, "must not finish probing early at step {step} (ops={ops_per_client}, probe_ops={probe_ops})");
+                }
+            }
+            assert_eq!(executed, vec![probe_ops; clients], "ops={ops_per_client}, probe_ops={probe_ops}");
+            w.drive_probes();
+            assert!(w.probed && !w.probing && w.closed);
+        }
+    }
+}

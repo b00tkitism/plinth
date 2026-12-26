@@ -559,6 +559,31 @@ mod tests {
     }
 
     #[test]
+    fn out_of_range_shares_exit_2() {
+        for argv in [
+            &["plinth-sim", "--stray", "1.5"][..],
+            &["plinth-sim", "--stray", "inf"][..],
+            &["plinth-sim", "--stray", "NaN"][..],
+            &["plinth-sim", "--stray=-0.1"][..],
+            &["plinth-sim", "--upload-refusals", "1.5"][..],
+            &["plinth-sim", "--upload-refusals", "inf"][..],
+            &["plinth-sim", "--upload-refusals", "NaN"][..],
+            &["plinth-sim", "--upload-refusals=-0.1"][..],
+        ] {
+            assert!(Args::try_parse_from(argv).is_err(), "{argv:?} must fail parsing");
+            assert_eq!(cli(argv, &mut Vec::new()), 2, "{argv:?} must exit 2");
+        }
+        for argv in [
+            &["plinth-sim", "--stray", "0"][..],
+            &["plinth-sim", "--stray", "1"][..],
+            &["plinth-sim", "--upload-refusals", "0"][..],
+            &["plinth-sim", "--upload-refusals", "1"][..],
+        ] {
+            assert!(Args::try_parse_from(argv).is_ok(), "{argv:?} must parse");
+        }
+    }
+
+    #[test]
     fn rescues_requires_copies() {
         assert!(Args::try_parse_from(["plinth-sim", "--rescues"]).is_err(), "--rescues needs --copies");
         assert_eq!(cli(["plinth-sim", "--rescues"], &mut Vec::new()), 2);

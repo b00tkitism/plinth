@@ -129,3 +129,46 @@ fn a_key_that_came_after_what_a_rescue_restores_is_lost() {
         assert_eq!((w.history.lost(kept), w.history.lost(gone)), (false, true), "snapshot {snapshot}, last copy {last_copy}");
     }
 }
+
+/// Aborted or rolled-back home moves keep the key at its source DC:
+/// `finish_move` must not record `note_came(key, to)`, so a later lossy
+/// rescue of the target group never falsely marks the key lost/unserved.
+#[test]
+fn aborted_or_rolled_back_home_move_does_not_record_came() {
+    let mut w = world(true);
+    let from = GroupId((2 << GroupId::DC_SHIFT) | 1);
+    let aborted = Key::new(0, 10);
+    let rolled_back = Key::new(0, 11);
+    let committed = Key::new(0, 12);
+    w.committed.insert(G, Committed { index: 13, term: 1, leader_term: 1, at: w.now });
+
+    // 1. Aborted home move (`crash_mover` on `Commit::Before` -> `abort_swap`).
+    w.homes.insert(aborted, (DcId(2), DirEpoch(1)));
+    w.begin_move(MoveUnit::Key(aborted), (DcId(2), DcId(1)), (from, G), 1, false);
+    w.crash_mover();
+    assert_eq!(w.home_of(aborted), DcId(2));
+    w.finish_move();
+    assert!(!w.came.contains_key(&aborted), "aborted move must not record came");
+
+    // 2. Rolled-back home move (directory returned to source DC before `finish_move`).
+    w.homes.insert(rolled_back, (DcId(2), DirEpoch(2)));
+    w.begin_move(MoveUnit::Key(rolled_back), (DcId(2), DcId(1)), (from, G), 1, false);
+    w.finish_move();
+    assert!(!w.came.contains_key(&rolled_back), "rolled-back move must not record came");
+
+    // 3. Committed home move (directory swapped to dst DC) still records `came`.
+    w.homes.insert(committed, (DcId(1), DirEpoch(2)));
+    w.begin_move(MoveUnit::Key(committed), (DcId(2), DcId(1)), (from, G), 1, false);
+    w.finish_move();
+    assert_eq!(w.came.get(&committed), Some(&(G, LogIndex(13))));
+
+    // Lossy rescue of `G` marks only `committed` lost, never `aborted` or `rolled_back`.
+    let i = w.groups[&G][0];
+    w.nodes[i].machine = Some(Shown { view: RaftView { leader: false, ..leader(1, 5, 5).view }, ..leader(1, 5, 5) });
+    w.helpers[i].roles.insert(G, Role::NoLeader);
+    w.note_rescue(G, GroupId(G.0 + 1), i, LogIndex(5));
+    assert!(w.history.lossy_rescue);
+    assert!(!w.history.lost(aborted), "aborted home move must not be falsely excused on target rescue");
+    assert!(!w.history.lost(rolled_back), "rolled-back home move must not be falsely excused on target rescue");
+    assert!(w.history.lost(committed));
+}

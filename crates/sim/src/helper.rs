@@ -3168,4 +3168,58 @@ mod tests {
         // The same vshard id in two DCs never shares an export key.
         assert_ne!(export_key::<KvSim>(DcId(1), MoveUnit::VShard(VShardId(3)), 1), export_key::<KvSim>(DcId(2), MoveUnit::VShard(VShardId(3)), 1));
     }
+
+    /// `drive_replicas` / `give_up_replicas` must drop fenced (rescued) groups
+    /// instead of creating empty-voter tasks, and must not push timed-out
+    /// entries back onto the LIFO top of `replica_plan` ahead of other due work.
+    #[test]
+    fn drive_replicas_skips_fenced_groups_and_does_not_starve_on_give_up() {
+        let extra = crate::Extra { copies: true, rescues: true, ..crate::Extra::default() };
+        let cfg = SimConfig { dcs: 1, nodes: 5, groups: 2, readers: 1, extra, ..SimConfig::default() };
+        let mut w = crate::kv::world(cfg);
+        w.activation_added = true;
+        w.now = 10_000 * MS;
+
+        let groups: Vec<GroupId> = w.groups.keys().copied().collect();
+        let (ga, gb) = (groups[0], groups[1]);
+        let rescued = GroupId::in_dc(DcId(1), 99).unwrap();
+
+        // Fence `ga` as `rescued` (`voters = []`, `restored[ga] = rescued`).
+        w.groups.insert(ga, Vec::new());
+        w.restored.insert(ga, rescued);
+
+        // 1. Popping a fenced group from `replica_plan` must skip it and start `gb`.
+        w.replica_plan = Some(vec![(w.now, gb, 1), (w.now, ga, 1)]);
+        let tasks_before = w.tasks.len();
+        w.drive_replicas();
+        assert_eq!(w.replica_change.as_ref().map(|rc| rc.group), Some(gb), "fenced ga must be skipped so gb runs");
+        assert!(!w.tasks[tasks_before..].iter().any(|t| t.admin.group() == ga), "no task may be created for fenced ga");
+
+        // 2. An in-flight `replica_change` whose group gets fenced must be dropped,
+        // not advanced to `ChangeMembers` with empty voters.
+        let done_task = w.add_task(Admin::SetReplicas { group: ga, count: 1 }, vec![], false, false);
+        w.tasks[done_task].done = true;
+        w.replica_change = Some(ReplicaChange { group: ga, learners: vec![5], changing: false, tasks: vec![done_task], started: w.now });
+        let tasks_before = w.tasks.len();
+        w.drive_replicas();
+        assert!(w.replica_change.is_none(), "in-flight replica change for fenced group must be cleared");
+        assert_eq!(w.tasks.len(), tasks_before, "must not add ChangeMembers for fenced group");
+
+        // 3. `give_up_replicas` on a live group must not push it onto the LIFO
+        // top ahead of another due entry (and must defer it past `self.now`).
+        let stuck_task = w.add_task(Admin::SetReplicas { group: gb, count: 1 }, w.groups[&gb].clone(), false, false);
+        let started = w.now;
+        w.replica_change = Some(ReplicaChange { group: gb, learners: vec![5], changing: false, tasks: vec![stuck_task], started });
+        let other = GroupId::in_dc(DcId(1), 3).unwrap();
+        w.groups.insert(other, w.groups[&gb].clone());
+        w.group_dc.insert(other, DcId(1));
+        w.replica_plan = Some(vec![(started, other, 1)]);
+        w.now = started + REPLICA_CHANGE_MAX + MS;
+        w.drive_replicas();
+        assert!(w.replica_change.is_none(), "timed-out replica change must be given up");
+        let plan = w.replica_plan.as_ref().expect("replica_plan present");
+        assert_eq!(plan.last().map(|&(_, g, _)| g), Some(other), "other due group must not be starved behind timed-out gb: {plan:?}");
+        let gb_at = plan.iter().find(|&&(_, g, _)| g == gb).map(|&(at, _, _)| at).expect("live gb rescheduled");
+        assert!(gb_at > w.now, "timed-out gb must be deferred past now ({}) so drive_copies is unblocked, got {gb_at}", w.now);
+    }
 }
