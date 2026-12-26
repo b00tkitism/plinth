@@ -7200,4 +7200,64 @@ mod tests {
         assert!(sink.fatal.is_none(), "unexpected fatal: {:?}", sink.fatal);
         assert!(follower.take_broken().is_none(), "follower must stay healthy");
     }
+
+    #[test]
+    fn fenced_leader_does_not_propose_on_batch_timer_prepare_read_or_announce_serve() {
+        let g = GroupId::in_dc(DcId(1), 1).unwrap();
+        let mut te = TestEnv::new(Tune::default());
+        let now = Mono(1_000_000_000);
+        let mut sink = Sink::new(now, 1_000, 1);
+        let mut raw = test_raw(g);
+        let mut leader = Leader::<Kv>::new(g, raw.raft.term, 1, &te.env(), discard_log(), &mut sink);
+        leader.phase = Phase::Serving;
+
+        // 1. `on_batch_timer` while fenced must refuse the open batch with
+        // `NotReady` and must not call `raw.propose`.
+        let c1 = ClientRef { conn: plinth_core::io::ConnId(1), id: 1 };
+        let cmd = KvCmd::Put { key: key(1), value: 7, if_version: None };
+        let _ = leader.batcher.push(cmd, Waiter::Client(c1, now));
+        leader.batcher.set_timer(42);
+        let before = raw.raft.raft_log.last_index();
+        sink.replies.clear();
+        {
+            let mut env = te.env();
+            env.fenced = true;
+            assert!(leader.on_batch_timer(42, &mut raw, &mut env, &mut sink));
+        }
+        assert_eq!(raw.raft.raft_log.last_index(), before, "on_batch_timer proposed while fenced");
+        assert_eq!(sink.replies, vec![(c1, KvReply::Err(CoreError::NotReady))]);
+
+        // 2. `read_continue` for `ReadFor::Prepare` while fenced must refuse
+        // client writes with `NotReady` without calling `raw.propose`.
+        let c2 = ClientRef { conn: plinth_core::io::ConnId(1), id: 2 };
+        let put_cont = Continuation { inner: plinth_kvtest::KvCont::Prepare(KvRequest::Put { key: key(1), value: 8, if_version: None }) };
+        sink.replies.clear();
+        {
+            let mut env = te.env();
+            env.fenced = true;
+            leader.read_continue(ReadFor::Prepare(Waiter::Client(c2, now), 1), put_cont, (Vec::new(), Vec::new()), &mut raw, &mut env, &mut sink);
+        }
+        assert_eq!(raw.raft.raft_log.last_index(), before, "ReadFor::Prepare proposed while fenced");
+        assert_eq!(sink.replies, vec![(c2, KvReply::Err(CoreError::NotReady))]);
+
+        // 3. `Leader::serve` while fenced or before the first map must not
+        // announce `Started` to `SubscribeLed` connections.
+        let sub_conn = plinth_core::io::ConnId(9);
+        te.subs.subscribe_led(sub_conn, []);
+        for (known, fenced) in [(true, true), (false, false)] {
+            if known {
+                te.routing.set_map(DcId(1), MapEpoch(1), &[]).unwrap();
+            } else {
+                te.routing = crate::routing::Routing::new(DcId(1), crate::learned::Caps::of(1024));
+            }
+            {
+                let mut env = te.env();
+                env.fenced = fenced;
+                leader.serve(&mut env, &mut sink);
+            }
+            let mut frames = Vec::new();
+            te.subs.take_frames(|_, f, _| frames.push(f.clone()));
+            assert!(frames.is_empty(), "serve announced Started with known={known}, fenced={fenced}: {frames:?}");
+        }
+    }
 }

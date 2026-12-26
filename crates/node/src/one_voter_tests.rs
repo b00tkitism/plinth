@@ -3824,3 +3824,241 @@ fn an_orphaned_inactive_vshard_import_on_a_non_restored_group_is_reported_as_a_s
     c.run_until(1_500, |_, _| false);
     assert!(strays(&mut c).is_empty(), "dropped import must leave strays empty");
 }
+
+/// A self-fenced or pre-map 1-voter engine must refuse `Subscribe` and
+/// `SubscribeLed` with `NotReady` (never emitting `Started`), end active
+/// explicit and `SubscribeLed` subscriptions with `Ended` on fence, and
+/// re-announce `Started` on `end_fence` only for surviving groups (never
+/// for groups dropped before `Map`).
+#[test]
+fn a_fenced_or_pre_map_lone_voter_refuses_subscriptions_and_ends_active_ones_on_fence() {
+    use plinth_core::request::CoreRequest;
+
+    let take_frames = |w: &mut TestWorld<Kv>, client: u64| -> Vec<ClientFrame> {
+        w.take_frames(client).iter().filter_map(|f| plinth_wire::from_bytes::<ClientFrame>(f).ok()).collect()
+    };
+    let replies_in = |frames: &[ClientFrame]| -> Vec<(u64, KvReply)> {
+        frames
+            .iter()
+            .flat_map(|f| match f {
+                ClientFrame::Reply { id, reply } => vec![(*id, reply.clone())],
+                ClientFrame::ReplyBatch { items } => items.clone(),
+                _ => Vec::new(),
+            })
+            .collect()
+    };
+    let started_in = |frames: &[ClientFrame]| -> Vec<GroupId> {
+        frames.iter().flat_map(|f| if let ClientFrame::Started { groups } = f { groups.clone() } else { Vec::new() }).collect()
+    };
+    let ended_in = |frames: &[ClientFrame]| -> Vec<(GroupId, Option<NodeId>)> {
+        frames.iter().flat_map(|f| if let ClientFrame::Ended { groups } = f { groups.clone() } else { Vec::new() }).collect()
+    };
+
+    let k = key(42);
+    let mut c = Lone::new(1, restore_tune);
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    c.w.control(c.helpers[0], &ToEngine::KeepAlive { silence_ms: 2_000 });
+    c.run_until(500, |_, _| false);
+
+    // Active explicit Subscribe and SubscribeLed clients before fence.
+    let c_sub = c.w.connect_test(0, Listener::Client);
+    let c_led = c.w.connect_test(0, Listener::Client);
+    c.w.send_test(c_sub, &to_bytes(&ClientFrame::Request { id: 1, request: Request::Core(CoreRequest::Subscribe { groups: vec![G1], replace: false }) }));
+    c.w.send_test(c_led, &to_bytes(&ClientFrame::Request { id: 1, request: Request::Core(CoreRequest::SubscribeLed) }));
+    let (mut sub_frames, mut led_frames) = (Vec::new(), Vec::new());
+    assert!(c.run_until(1_000, |w, _| {
+        sub_frames.extend(take_frames(w, c_sub));
+        led_frames.extend(take_frames(w, c_led));
+        !replies_in(&sub_frames).is_empty() && !replies_in(&led_frames).is_empty() && !started_in(&led_frames).is_empty()
+    }), "initial subscriptions not answered: {}", c.w.describe());
+    assert_eq!(replies_in(&sub_frames), vec![(1, KvReply::Subscribed { not_leader: vec![] })]);
+    assert_eq!(replies_in(&led_frames), vec![(1, KvReply::Subscribed { not_leader: vec![] })]);
+    assert_eq!(started_in(&led_frames), vec![G1]);
+
+    // Fence past silence_ms via normal ticks (no clock jump so Map ends the fence).
+    assert!(c.w.run_until(3_000, |w| w.nodes[0].fenced), "engine must fence");
+    let sub_ended = ended_in(&take_frames(&mut c.w, c_sub));
+    let led_ended = ended_in(&take_frames(&mut c.w, c_led));
+    assert_eq!(sub_ended, vec![(G1, None)], "fence must end active Subscribe subscription");
+    assert_eq!(led_ended, vec![(G1, None)], "fence must end active SubscribeLed subscription");
+
+    // New Subscribe and SubscribeLed while fenced must return NotReady and emit no Started.
+    let c_fenced = c.w.connect_test(0, Listener::Client);
+    let req_sub = to_bytes(&ClientFrame::Request { id: 1, request: Request::Core(CoreRequest::Subscribe { groups: vec![G1], replace: false }) });
+    let req_led = to_bytes(&ClientFrame::Request { id: 2, request: Request::Core(CoreRequest::SubscribeLed) });
+    c.w.send_test_frames(c_fenced, &[&req_sub, &req_led]);
+    let mut fenced_frames = Vec::new();
+    assert!(c.w.run_until(1_000, |w| {
+        fenced_frames.extend(take_frames(w, c_fenced));
+        replies_in(&fenced_frames).len() == 2
+    }), "fenced subscribe requests not answered: {}", c.w.describe());
+    assert_eq!(
+        replies_in(&fenced_frames),
+        vec![(1, KvReply::Err(CoreError::NotReady)), (2, KvReply::Err(CoreError::NotReady))],
+        "fenced engine must refuse Subscribe and SubscribeLed with NotReady"
+    );
+    assert!(started_in(&fenced_frames).is_empty(), "fenced engine must not emit Started: {fenced_frames:?}");
+
+    // Transient fence ending without DropGroup re-announces Started(G1) to c_led.
+    c.helpers[0] = c.connect_helper(0);
+    let mut after_unfence = Vec::new();
+    assert!(c.run_until(3_000, |w, _| {
+        after_unfence.extend(take_frames(w, c_led));
+        !w.nodes[0].fenced && !started_in(&after_unfence).is_empty()
+    }), "surviving group must re-announce Started on end_fence: {}", c.w.describe());
+    assert_eq!(started_in(&after_unfence), vec![G1]);
+
+    // Fence again, then DropGroup(G1, G3) + Map: c_led must NOT get Started(G1).
+    assert!(c.w.run_until(3_000, |w| w.nodes[0].fenced), "engine must fence a second time");
+    assert_eq!(ended_in(&take_frames(&mut c.w, c_led)), vec![(G1, None)]);
+    let h = c.w.connect_test(0, Listener::Control);
+    c.helpers[0] = h;
+    c.w.control(h, &ToEngine::Admin(Admin::DropGroup { group: G1, to: G3 }));
+    c.w.control(h, &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    let mut after_drop = Vec::new();
+    assert!(c.run_until(3_000, |w, _| {
+        after_drop.extend(take_frames(w, c_led));
+        !w.nodes[0].fenced
+    }), "Map must end fence: {}", c.w.describe());
+    c.run_until(500, |w, _| {
+        after_drop.extend(take_frames(w, c_led));
+        false
+    });
+    assert!(started_in(&after_drop).is_empty(), "dropped group must not emit Started on end_fence: {after_drop:?}");
+
+    // Restarted 1-voter engine before its first Map: G1 recovers and serves locally,
+    // yet Subscribe and SubscribeLed must still return NotReady with no Started.
+    let mut r = Lone::new(1, restore_tune);
+    assert_eq!(r.step(0, create(G1, &[1], &[])), Ok(()));
+    r.wait_serving(0, G1, 5_000);
+    assert_eq!(r.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    assert!(matches!(r.ask(0, 1, send(k, 1)), KvReply::Done { .. }));
+    r.w.restart(0, restore_tune(config(1)));
+    r.wait_serving(0, G1, 5_000);
+    assert!(!r.w.nodes[0].routing.known() && !r.w.nodes[0].fenced);
+    let c_pre = r.w.connect_test(0, Listener::Client);
+    r.w.send_test_frames(c_pre, &[&req_sub, &req_led]);
+    let mut pre_frames = Vec::new();
+    assert!(r.w.run_until(1_000, |w| {
+        pre_frames.extend(take_frames(w, c_pre));
+        replies_in(&pre_frames).len() == 2
+    }), "pre-map subscribe requests not answered: {}", r.w.describe());
+    assert_eq!(
+        replies_in(&pre_frames),
+        vec![(1, KvReply::Err(CoreError::NotReady)), (2, KvReply::Err(CoreError::NotReady))],
+        "pre-map engine must refuse Subscribe and SubscribeLed with NotReady"
+    );
+    assert!(started_in(&pre_frames).is_empty(), "pre-map engine must not emit Started: {pre_frames:?}");
+}
+
+/// A self-fenced 1-voter engine must not propose, commit, or fsync Raft
+/// entries when an open batcher's close timer fires or when an in-flight
+/// `ReadFor::Prepare` disk read finishes while fenced; buffered/in-flight
+/// writes must receive `NotReady` instead of being proposed or stranded
+/// across a transient fence.
+#[test]
+fn a_fenced_lone_voter_does_not_propose_from_batch_timer_or_in_flight_prepare_read() {
+    let k = key(42);
+
+    // Part A: Write 2 sits in `leader.batcher` with a 2.5 s close timer while
+    // `silence_ms` is 2 s. Fencing must abandon the open batch with `NotReady`
+    // rather than letting the batch close timer propose/commit/fsync it while
+    // fenced, and a subsequent transient unfence must stay healthy.
+    let mut c = Lone::new(1, |cfg| EngineConfig {
+        voters: Voters::ONE,
+        tune: Tune { batch_close_us: 2_500_000, admission_budget_ms: 10_000, slice_ms: HOUR, snapshot_interval_ms: HOUR, ..cfg.tune },
+        ..cfg
+    });
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    c.w.control(c.helpers[0], &ToEngine::KeepAlive { silence_ms: 2_000 });
+    c.run_until(200, |_, _| false);
+
+    let client = c.w.connect_test(0, Listener::Client);
+    let f1 = to_bytes(&ClientFrame::Request { id: 1, request: send(k, 1) });
+    let f2 = to_bytes(&ClientFrame::Request { id: 2, request: send(k, 2) });
+    c.w.send_test_frames(client, &[&f1, &f2]);
+    let mut w1_done = false;
+    let mut w2_reply = None;
+    assert!(c.run_until(500, |w, _| {
+        for (id, r) in client_replies(w, client) {
+            if id == 1 {
+                w1_done = matches!(r, KvReply::Done { .. });
+            } else if id == 2 {
+                w2_reply = Some(r);
+            }
+        }
+        w1_done
+    }), "write 1 never completed: {}", c.w.describe());
+    assert!(w2_reply.is_none(), "write 2 must still wait in open batcher: {w2_reply:?}");
+    assert!(!c.w.nodes[0].fenced, "engine must not be fenced before silence bound");
+
+    let commit_before = c.status(0, G1).commit;
+    let syncs_before = c.w.log_syncs.len();
+    c.w.run_until(3_000, |w| {
+        for (id, r) in client_replies(w, client) {
+            if id == 2 {
+                w2_reply = Some(r);
+            }
+        }
+        false
+    });
+    assert!(c.w.nodes[0].fenced, "engine must fence past silence bound");
+    assert_eq!(c.status(0, G1).commit, commit_before, "fenced engine proposed/committed open batch on batch timer");
+    assert_eq!(c.w.log_syncs.len(), syncs_before, "fenced engine fsynced open batch on batch timer");
+    assert_eq!(w2_reply, Some(KvReply::Err(CoreError::NotReady)), "buffered write must receive NotReady on fence: {w2_reply:?}");
+
+    // Transient fence ending without DropGroup leaves the group accepting new writes.
+    c.helpers[0] = c.connect_helper(0);
+    assert!(c.run_until(3_000, |w, _| !w.nodes[0].fenced), "Map must end fence: {}", c.w.describe());
+    c.w.send_test(client, &to_bytes(&ClientFrame::Request { id: 3, request: send(k, 3) }));
+    let mut w3_reply = None;
+    assert!(c.run_until(3_000, |w, _| {
+        w3_reply = client_replies(w, client).into_iter().find(|(i, _)| *i == 3).map(|(_, r)| r).or(w3_reply.take());
+        w3_reply.is_some()
+    }), "write 3 never answered after unfence: {}", c.w.describe());
+    assert!(matches!(w3_reply, Some(KvReply::Done { .. })), "expected Done after unfence: {w3_reply:?}");
+
+    // Part B: An in-flight `ReadFor::Prepare` disk read finishes after the
+    // engine fences itself; it must refuse the write with `NotReady` and never
+    // propose, commit, or fsync it.
+    type ProbeCont = plinth_kvtest::KvProbe<true, { plinth_kvtest::CONT }>;
+    let mut p = LoneOf::<ProbeCont>::new(1, |cfg| EngineConfig {
+        voters: Voters::ONE,
+        tune: Tune { slice_ms: HOUR, snapshot_interval_ms: HOUR, ..cfg.tune },
+        ..cfg
+    });
+    p.w.disks[0].files.insert(plinth_kvtest::PROBE_PATH.to_string(), vec![1]);
+    assert_eq!(p.step(0, create(G1, &[1], &[])), Ok(()));
+    p.wait_serving(0, G1, 5_000);
+    assert_eq!(p.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    assert!(matches!(p.ask(0, 1, send(k, 1)), KvReply::Done { .. }));
+    p.w.control(p.helpers[0], &ToEngine::KeepAlive { silence_ms: 2_000 });
+    p.run_until(500, |_, _| false);
+
+    let commit_before = p.status(0, G1).commit;
+    let syncs_before = p.w.log_syncs.len();
+    let client = p.w.connect_test(0, Listener::Client);
+    p.w.send_test(client, &to_bytes(&ClientFrame::Request { id: 2, request: send(k, 2) }));
+    let prepare_io = |w: &TestWorld<ProbeCont>| {
+        w.queue.iter().any(|(to, inp)| {
+            *to == 0 && matches!(inp, Input::Opened { token, .. } | Input::Read { token, .. } if token.tag == plinth_core::io::tag::QUERY)
+        })
+    };
+    assert!((0..5_000).any(|_| { p.w.step(); prepare_io(&p.w) }), "prepare never issued disk IO: {}", p.w.describe());
+    assert!(client_replies(&mut p.w, client).is_empty(), "prepare write answered before disk IO");
+
+    p.w.now = p.w.now.plus_ms(2_500);
+    let mut got = None;
+    p.w.run_until(1_000, |w| {
+        got = client_replies(w, client).into_iter().find(|(i, _)| *i == 2).map(|(_, r)| r).or(got.take());
+        false
+    });
+    assert!(p.w.nodes[0].fenced, "engine must fence");
+    assert_eq!(p.status(0, G1).commit, commit_before, "fenced engine proposed/committed in-flight prepare write");
+    assert_eq!(p.w.log_syncs.len(), syncs_before, "fenced engine fsynced in-flight prepare write");
+    assert_eq!(got, Some(KvReply::Err(CoreError::NotReady)), "fenced engine did not refuse in-flight prepare write with NotReady: {got:?}");
+}
