@@ -1975,7 +1975,8 @@ impl<E: NodeEngine> Node<E> {
         // past the leader, round to the first member), and nothing it
         // forwards would move it.
         let me = self.cfg.node;
-        let usable = |to: NodeId| here && to != me && to != from && hops < FORWARD_HOPS_MAX;
+        let peers = &self.peers;
+        let usable = |to: NodeId| here && to != me && to != from && hops < FORWARD_HOPS_MAX && !peers.is_gone(to);
         let raft_leader = self.groups.get(&group).filter(|g| g.is_member()).and_then(|g| g.leads().err().flatten()).filter(|&to| usable(to));
         // Nobody tells a node outside the group that its target died or lacks
         // a leader: skip down/unusable members and rotate across all members
@@ -1984,7 +1985,6 @@ impl<E: NodeEngine> Node<E> {
             if !here || hops >= FORWARD_HOPS_MAX {
                 return None;
             }
-            let peers = &self.peers;
             self.routing.forward_target(group, usable, |to| peers.is_down(to))
         });
         match (next, &frame) {

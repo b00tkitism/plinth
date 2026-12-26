@@ -802,10 +802,17 @@ impl Peers {
         self.links.get(&node).and_then(|l| l.addr.as_deref())
     }
 
-    /// True if the link to `node` closed, or a connect to it failed, since
-    /// it was last up: what is sent there now is likely lost.
+    /// True if `node` is gone (`remove` / expired without an address), or
+    /// the link to it closed or failed a connect since it was last up: what
+    /// is sent there now is dropped or likely lost.
     pub fn is_down(&self, node: NodeId) -> bool {
-        self.links.get(&node).is_some_and(|l| l.backoff_ms > BACKOFF_MIN_MS)
+        self.gone.contains(&node) || self.links.get(&node).is_some_and(|l| l.backoff_ms > BACKOFF_MIN_MS)
+    }
+
+    /// True if `node` is a departed same-DC peer whose sends are dropped
+    /// until `set_addr` names it again.
+    pub fn is_gone(&self, node: NodeId) -> bool {
+        self.gone.contains(&node)
     }
 
     /// True if an address of `node` is known.
