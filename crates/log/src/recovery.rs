@@ -569,11 +569,23 @@ impl RaftLog {
         let raised = (hard.term, hard.vote) != before;
         (self.state.boot, self.state.synced) = (BOOT_CUT, false);
         self.state.only_copy = false;
-        let Some((seg, offset)) = self.segments.last().map(|s| (s.name, s.end)) else {
+        let Some((seg, mut offset)) = self.segments.last().map(|s| (s.name, s.end)) else {
             self.create_segment(1);
             self.push_sync();
             return;
         };
+        // If `seg` still carries `Record::Synced` (`segment_says_so`) and holds
+        // no entries (`state.last < seg`), we cannot roll a newer segment
+        // (`last + 1 <= seg`): rewrite `seg` from offset 0 without
+        // `Record::Synced`, backing up `Boot(BOOT_CUT)` + `HardState` past the
+        // tail first (as for `short_header`).
+        if offset > 0 && self.segment_says_so && self.state.last < seg {
+            offset = 0;
+            rec.short_header = true;
+        }
+        if offset == 0 {
+            self.segment_says_so = false;
+        }
         // From its start only if it is the group's first segment. The damage
         // may be inside its first records: then all but `Begin`. Else they
         // are there, and what came after them. A crash can leave any part of
@@ -713,6 +725,19 @@ impl RaftLog {
         if !rec.dropped.is_empty() {
             self.steps.extend(rec.dropped.iter().map(|seg| Step::Remove { seg: *seg }));
             self.steps.push_back(Step::SyncDir);
+        }
+        // If the open segment still carries `Record::Synced` (`segment_says_so`)
+        // after growing or cutting (`!is_only_copy`), roll a fresh segment
+        // without `Record::Synced` now (after any dropped segments are removed
+        // so the name cannot collide) so later damage to the old segment can
+        // never hide that other copies exist.
+        if self.segment_says_so && !self.is_only_copy() {
+            if let Some(last) = self.segments.last() {
+                if self.state.last >= last.name {
+                    self.create_segment(self.state.last.saturating_add(1));
+                    self.push_sync();
+                }
+            }
         }
         self.steps.push_back(Step::Recovered);
         self.evict();
