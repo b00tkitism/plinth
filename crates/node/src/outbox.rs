@@ -2926,6 +2926,49 @@ mod tests {
         assert_eq!(i.rebased(StreamKey { src_group: GroupId(42), ..SK }, 6, StreamSeq(0)), None);
     }
 
+    #[test]
+    fn settling_older_rebase_keeps_newer_rebase_active() {
+        let mut i = Inbound::new();
+        let d = Dst::new(5);
+        *d.epoch.borrow_mut() = 1;
+        let mut acts = Vec::new();
+        // Epoch 2 starts rebasing.
+        i.on_deliveries(SK, StreamSeq(0), 2, &[(2, StreamSeq(5))], vec![credit(6)], Vec::new(), NodeId(7), &d, &mut acts);
+        assert_eq!(rebases(&acts), vec![(2, Some(5))]);
+        // Before epoch 2's rebase settles, epoch 3 starts rebasing too.
+        acts.clear();
+        i.on_deliveries(SK, StreamSeq(0), 3, &[(2, StreamSeq(5)), (3, StreamSeq(5))], vec![credit(6)], Vec::new(), NodeId(8), &d, &mut acts);
+        assert_eq!(rebases(&acts), vec![(3, Some(5))]);
+        // Epoch 2's rebase applies and settles first while epoch 3's is still in flight.
+        *d.epoch.borrow_mut() = 2;
+        assert_eq!(i.rebased(SK, 2, StreamSeq(5)), None);
+        // A delayed epoch-2 frame arriving before epoch 3 settles must still be rejected as stale.
+        acts.clear();
+        i.on_deliveries(SK, StreamSeq(0), 2, &[], vec![credit(6)], Vec::new(), NodeId(7), &d, &mut acts);
+        assert!(acts.is_empty(), "stale epoch-2 frame must be rejected while epoch-3 rebase is in flight: {:?}", proposed(&acts));
+        // Epoch 3's rebase applies and settles: must acknowledge and resume for epoch 3.
+        *d.epoch.borrow_mut() = 3;
+        assert_eq!(i.rebased(SK, 3, StreamSeq(5)), Some(NodeId(8)));
+        assert_eq!(i.rebased(SK, 3, StreamSeq(5)), None, "settled once");
+        // If a newer rebase is dropped synchronously and only the older one applies,
+        // the stream must not stay stuck once all in-flight rebases settle.
+        acts.clear();
+        i.on_deliveries(SK, StreamSeq(0), 4, &[(4, StreamSeq(5))], vec![credit(6)], Vec::new(), NodeId(7), &d, &mut acts);
+        assert_eq!(rebases(&acts), vec![(4, Some(5))]);
+        acts.clear();
+        i.on_deliveries(SK, StreamSeq(0), 5, &[(4, StreamSeq(5)), (5, StreamSeq(5))], vec![credit(6)], Vec::new(), NodeId(8), &d, &mut acts);
+        assert_eq!(rebases(&acts), vec![(5, Some(5))]);
+        // Epoch 5's rebase dropped synchronously (state still at epoch 3).
+        assert_eq!(i.rebased(SK, 3, StreamSeq(5)), None);
+        // Epoch 4's rebase applies and settles; no rebases remain in flight.
+        *d.epoch.borrow_mut() = 4;
+        assert_eq!(i.rebased(SK, 4, StreamSeq(5)), None);
+        // A retried epoch-5 frame must now propose Rebase(5) again.
+        acts.clear();
+        i.on_deliveries(SK, StreamSeq(0), 5, &[(5, StreamSeq(5))], vec![credit(6)], Vec::new(), NodeId(8), &d, &mut acts);
+        assert_eq!(rebases(&acts), vec![(5, Some(5))]);
+    }
+
     /// The mark a frame of a newer epoch rebases to: the first base after
     /// the stream's epoch, skipping the acknowledged epoch the source keeps
     /// first if it is not newer; that epoch's mark if it is (the stream

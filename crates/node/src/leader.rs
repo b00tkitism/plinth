@@ -5742,6 +5742,10 @@ mod tests {
         }
 
         fn env(&mut self) -> Env<'_, Kv> {
+            self.env_of()
+        }
+
+        fn env_of<E: NodeEngine<Cache = (), Push = ()>>(&mut self) -> Env<'_, E> {
             Env {
                 cfg: &self.cfg,
                 routing: &mut self.routing,
@@ -5992,5 +5996,293 @@ mod tests {
         }
         assert!(!follower.gives_up(sink.now, u64::MAX), "deferred read_back slice must not give up");
         assert_eq!(follower.next_apply, 6, "deferred read_back slice applied on next spare turn");
+    }
+
+    fn drive_disk_io<E: NodeEngine<Cache = (), Push = ()>>(
+        leader: &mut Leader<E>,
+        dirs: &BTreeMap<String, Vec<String>>,
+        files: &BTreeMap<String, Vec<u8>>,
+        raw: &mut Raw,
+        te: &mut TestEnv,
+        sink: &mut Sink<E>,
+    ) {
+        let mut open: BTreeMap<FileId, String> = BTreeMap::new();
+        let mut next_fd = 1u64;
+        loop {
+            let outs = std::mem::take(&mut sink.out);
+            let mut progressed = false;
+            for out in outs {
+                match out {
+                    Output::List { token, path } => {
+                        let names = dirs.get(&path).cloned().unwrap_or_default();
+                        let mut env = te.env_of();
+                        leader.on_io(Input::Listed { token, result: Ok(names) }, raw, &mut env, sink);
+                        progressed = true;
+                    }
+                    Output::Open { token, path, .. } => {
+                        let res = match files.get(&path) {
+                            Some(b) => {
+                                let id = FileId(next_fd);
+                                next_fd += 1;
+                                open.insert(id, path);
+                                Ok((id, b.len() as u64))
+                            }
+                            None => Err(IoError::NotFound),
+                        };
+                        let mut env = te.env_of();
+                        leader.on_io(Input::Opened { token, result: res }, raw, &mut env, sink);
+                        progressed = true;
+                    }
+                    Output::Read { token, file, offset, len } => {
+                        let res = match open.get(&file).and_then(|p| files.get(p)) {
+                            Some(b) => {
+                                let start = offset as usize;
+                                let end = (start + len as usize).min(b.len());
+                                Ok(b[start..end].to_vec())
+                            }
+                            None => Err(IoError::NotFound),
+                        };
+                        let mut env = te.env_of();
+                        leader.on_io(Input::Read { token, result: res }, raw, &mut env, sink);
+                        progressed = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn spill_done_blocks_stale_dst_group_requeue_during_retarget() {
+        let g1 = GroupId::in_dc(DcId(1), 1).unwrap();
+        let dst_dc = DcId(2);
+        let g2 = GroupId::in_dc(dst_dc, 2).unwrap();
+        let g3 = GroupId::in_dc(dst_dc, 3).unwrap();
+        let mut te = TestEnv::new(Tune { outbox_ram_cap: 1, ..Tune::default() });
+        let mut sink = Sink::new(Mono(0), 0, 1);
+        let mut raw = test_raw(g1);
+        let mut leader = Leader::<Kv>::new(g1, 1, 1, &te.env(), discard_log(), &mut sink);
+        leader.phase = Phase::Serving;
+        leader.state.sh.group_tune.outbox_ram_cap = 1;
+        leader.state.sh.outbox.tally.set_cap(1);
+
+        let k_stream = key(1);
+        let k_hold = (2u64..).map(key).find(|k| k.vshard() != k_stream.vshard()).unwrap();
+        leader.state.sh.outbox.enqueue(key(100), KeyAt { key: k_stream, dc: dst_dc }, Some(g2), plinth_kvtest::KvItem::Refund { amount: 1 }, &mut Vec::new());
+        leader.state.sh.outbox.enqueue(key(101), KeyAt { key: k_hold, dc: dst_dc }, None, plinth_kvtest::KvItem::Refund { amount: 2 }, &mut Vec::new());
+        let mut fx = Effects::default();
+        leader.state.apply(LogIndex(1), 1, LogTime(1_000), &[KvCmd::Core(CoreCmd::Slice(Slice { close: true }))], &mut fx);
+        let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for f in fx.files.drain(..) {
+            files.entry(f.path).or_default().extend_from_slice(&f.bytes);
+        }
+
+        // Before `g2 -> g3` is in `routing.restored`, `requeue_read` captures `(HeldKey::Dst(..), Some(g3))`.
+        te.routing.learned.learn(dst_dc, &[plinth_core::peer::Owner { vshard: k_hold.vshard(), group: g3, epoch: MapEpoch(1) }]);
+        let read = leader.state.requeue_read(&mut leader.held_turns, |dc, v| te.routing.dest_group(dc, v)).expect("held Dst record on disk");
+        let records: Vec<Vec<u8>> = read.reads().iter().map(|r| files[&r.path][r.offset as usize..][..r.len as usize].to_vec()).collect();
+        leader.held_back = HeldBack::Out;
+
+        // While the spill read is in flight, `g2 -> g3` is learned.
+        te.routing.learn_restores(dst_dc, &[plinth_core::peer::Restore { from: g2, to: g3 }]);
+        let done = ReadDone { purpose: SpillFor::Held(read), cont: (), reads: Vec::new(), result: Ok(records) };
+        {
+            let mut env = te.env();
+            leader.spill_done(done, &mut env, &mut sink);
+            leader.requeue(false, None, &mut raw, &mut env, &mut sink);
+            leader.close_batch(Close::Window, &mut raw, &mut env, &mut sink);
+        }
+
+        let mut requeues = Vec::new();
+        for p in leader.pending.drain() {
+            for cmd in p.batch.into_iter().flat_map(|b| b.cmds) {
+                if let KvCmd::Core(CoreCmd::Requeue(ref req)) = cmd {
+                    assert!(
+                        req.keys.iter().all(|(k, g)| !matches!(k, HeldKey::Dst(..)) || *g != Some(g3)),
+                        "Requeue must not carry stale HeldKey::Dst target {g3:?} while retargeting ({g2:?} -> {g3:?}): {:?}",
+                        req.keys
+                    );
+                    requeues.push(cmd);
+                }
+            }
+        }
+        // Even if Retarget was dropped and any proposed Requeue applied first, Retarget must still succeed.
+        requeues.push(KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Retarget { from: g2, to: g3 })));
+        let mut fx = Effects::default();
+        leader.state.apply(LogIndex(2), 1, LogTime(2_000), &requeues, &mut fx);
+        assert!(leader.state.has_replaced(g2), "Retarget must succeed without colliding with an early stream to {g3:?}");
+    }
+
+    #[test]
+    fn follower_restoring_at_committed_reaches_serving_without_new_writes() {
+        let g = GroupId::in_dc(DcId(1), 1).unwrap();
+        let mut te = TestEnv::new(Tune::default());
+        let mut sink = Sink::new(Mono(1_000_000_000), 1_000, 1);
+        let mut raw = test_raw(g);
+
+        // Case 1: new group at committed == 0 with no snapshot (Spare follower).
+        let mut spare = Leader::<Kv>::follower(g, 0, FollowerApply::Spare, &te.env(), discard_log(), &mut sink);
+        let empty_dirs = BTreeMap::new();
+        let empty_files = BTreeMap::new();
+        drive_disk_io(&mut spare, &empty_dirs, &empty_files, &mut raw, &mut te, &mut sink);
+        assert_eq!(spare.phase, Phase::Serving, "spare follower at committed == 0 must reach Serving");
+        assert!(spare.fresh(sink.now, 1_000_000), "spare follower at committed == 0 must be fresh");
+        let c = ClientRef { conn: plinth_core::io::ConnId(1), id: 1 };
+        {
+            let mut env = te.env();
+            spare.follower_read(c, KvRequest::Get { key: key(1) }, Some(NodeId(1)), &mut env, &mut sink);
+        }
+        assert!(sink.replies.is_empty(), "serving follower must accept reads instead of replying NotLeader: {:?}", sink.replies);
+        assert_eq!(spare.reads.queued.len(), 1);
+        // A later entry handed long after restore must not inherit a stale pre-restore stamp.
+        let later = Mono(61_000_000_000);
+        spare.hand_committed(vec![Entry { index: 1, term: 1, ..Default::default() }], later);
+        assert_eq!(spare.staleness_ns(later), 0, "pre-restore stamp must be cleared when snapshot covers committed");
+
+        // Case 2: existing group at committed == 5 restoring a snapshot covering index 5 (Full follower).
+        let mut src = State::<Kv>::new(g, DcId(1), &Tune::default());
+        src.apply(LogIndex(5), 1, LogTime(1_000), &[], &mut Effects::default());
+        src.snapshot_whole();
+        src.snapshot_begin().unwrap();
+        let mut snap = Vec::new();
+        while let Some(chunk) = src.snapshot_next(4_096) {
+            snap.extend_from_slice(&chunk);
+        }
+        src.snapshot_done(LogIndex(5));
+
+        let mut dirs = BTreeMap::new();
+        dirs.insert(files::snap_dir(g), vec![format!("{:020}.snap", 5), format!("{:020}.sec", 5)]);
+        let mut files = BTreeMap::new();
+        files.insert(files::snap_path(g, LogIndex(5)), snap);
+        files.insert(files::side_path(g, LogIndex(5)), Vec::new());
+
+        let mut full = Leader::<Kv>::follower(g, 5, FollowerApply::Full, &te.env(), discard_log(), &mut sink);
+        drive_disk_io(&mut full, &dirs, &files, &mut raw, &mut te, &mut sink);
+        {
+            let mut env = te.env();
+            full.apply(&mut raw, 5, usize::MAX, &mut env, &mut sink);
+        }
+        assert_eq!(full.phase, Phase::Serving, "follower restoring a snapshot at committed must reach Serving without a new write");
+        assert_eq!(full.next_apply, 6);
+    }
+
+    #[test]
+    fn apply_and_on_log_read_serve_ready_reads_when_later_entry_blocks() {
+        let g = GroupId::in_dc(DcId(1), 1).unwrap();
+        let mut te = TestEnv::new(Tune::default());
+        let t0 = Mono(1_000_000_000);
+        let t1 = Mono(2_000_000_000);
+        let mut sink = Sink::new(t0, 1_000, 1);
+        let mut raw = test_raw(g);
+
+        let ok_entry = |index| Entry { index, term: 1, ..Default::default() };
+        let block_entry = |index| {
+            let import = MoveCmd::Import {
+                unit: MoveUnit::VShard(VShardId(0)),
+                object: ObjectRef { key: "move/missing.exp".into(), len: 10, crc: 1 },
+            };
+            let batch = EntryData::Batch(Batch { time: LogTime(index * 1_000), cmds: vec![KvCmd::Core(CoreCmd::Move(import))] });
+            Entry { index, term: 1, data: to_bytes(&batch).into(), ..Default::default() }
+        };
+
+        // Part 1: Leader::apply applies entry 1 and blocks on entry 2 (missing import).
+        let mut leader = Leader::<Kv>::new(g, 1, 1, &te.env(), discard_log(), &mut sink);
+        leader.phase = Phase::Serving;
+        leader.next_apply = 1;
+        let c1 = ClientRef { conn: plinth_core::io::ConnId(1), id: 1 };
+        leader.reads.waiting.push_back((1, t0, c1, Asked::Answered(KvReply::Done { version: 11 })));
+        leader.hand_committed(vec![ok_entry(1), block_entry(2)], t0);
+        {
+            let mut env = te.env();
+            leader.apply(&mut raw, 2, usize::MAX, &mut env, &mut sink);
+        }
+        assert_eq!(leader.next_apply, 2, "entry 1 applied before entry 2 blocked");
+        assert!(leader.staging_blocks_apply(), "entry 2 must block apply on missing import");
+        assert_eq!(sink.replies, vec![(c1, KvReply::Done { version: 11 })], "ready read at index 1 must be served when entry 2 blocks");
+        assert!(leader.reads.waiting.is_empty());
+
+        // Part 2: Leader::on_log_read applies entry 1 and blocks on entry 2 (missing import).
+        sink.replies.clear();
+        let mut follower = Leader::<Kv>::follower(g, 0, FollowerApply::Full, &te.env(), discard_log(), &mut sink);
+        follower.phase = Phase::Serving;
+        follower.next_apply = 1;
+        follower.caught_up(0);
+        follower.set_handed_max(0);
+        follower.hand_committed(vec![ok_entry(1)], t0);
+        follower.hand_committed(vec![block_entry(2)], t1);
+        sink.now = t1;
+        let c2 = ClientRef { conn: plinth_core::io::ConnId(1), id: 2 };
+        follower.reads.waiting.push_back((1, t1, c2, Asked::Answered(KvReply::Done { version: 22 })));
+        follower.apply_limit = 2;
+        follower.apply_read = Some(77);
+        {
+            let mut env = te.env();
+            assert!(follower.on_log_read(77, vec![ok_entry(1), block_entry(2)], &mut raw, &mut env, &mut sink));
+        }
+        assert_eq!(follower.next_apply, 2);
+        assert_eq!(sink.replies, vec![(c2, KvReply::Done { version: 22 })], "on_log_read must serve ready reads when a later entry blocks");
+        assert_eq!(follower.staleness_ns(t1), 0, "caught_up must clear stamp of already-applied entry 1");
+    }
+
+    #[test]
+    fn conflict_retry_loads_evicted_request_units_before_prepare() {
+        let g = GroupId::in_dc(DcId(1), 1).unwrap();
+        let mut te = TestEnv::new(Tune::default());
+        let mut sink = Sink::new(Mono(1_000_000_000), 1_000, 1);
+        let mut raw = test_raw(g);
+        let mut leader = Leader::<plinth_kvtest::KvCache>::new(g, 1, 1, &te.env_of(), discard_log(), &mut sink);
+        leader.phase = Phase::Serving;
+        sink.out.clear();
+
+        let k = key(1);
+        let mut fx = Effects::default();
+        leader.state.apply(
+            LogIndex(1),
+            1,
+            LogTime(1_000),
+            &[
+                KvCmd::Core(CoreCmd::Move(MoveCmd::Activate { unit: MoveUnit::VShard(k.vshard()), epoch: 1 })),
+                KvCmd::Put { key: k, value: 10, if_version: None },
+            ],
+            &mut fx,
+        );
+        leader.state.snapshot_whole();
+        leader.state.snapshot_begin().unwrap();
+        let mut snap_bytes = Vec::new();
+        while let Some(chunk) = leader.state.snapshot_next(4_096) {
+            snap_bytes.extend_from_slice(&chunk);
+        }
+        leader.state.snapshot_done(LogIndex(1));
+        leader.state.sh.units.evict_all_clean();
+        assert!(matches!(leader.state.sh.units.locate(plinth_state::store::bkey(k)), plinth_state::cache::Locate::Read(_)));
+
+        let c = ClientRef { conn: plinth_core::io::ConnId(1), id: 1 };
+        let req = KvRequest::Put { key: k, value: 20, if_version: Some(1) };
+        leader.pending.push(2, Pending { term: 1, waiters: vec![Waiter::Client(c, Mono(0))], at: Mono(0), committed: Some(Mono(0)), bytes: 1, batch: None });
+        {
+            let mut env = te.env_of();
+            leader.settle(2, 1, Some(vec![KvReply::Conflict { version: 1 }]), vec![(0, req)], &mut raw, &mut env, &mut sink);
+        }
+        assert_eq!(leader.unit_waiters.len(), 1, "conflict retry must wait for evicted request_touches unit");
+        assert!(leader.pending.is_empty(), "conflict retry must not prepare or propose while unit is out of RAM");
+
+        let dirs = BTreeMap::new();
+        let mut files = BTreeMap::new();
+        files.insert(files::snap_path(g, LogIndex(1)), snap_bytes);
+        drive_disk_io(&mut leader, &dirs, &files, &mut raw, &mut te, &mut sink);
+        assert!(sink.fatal.is_none(), "unit load failed: {:?}", sink.fatal);
+        assert!(leader.unit_waiters.is_empty(), "retry waiter must resume once unit loads");
+        assert!(matches!(leader.state.sh.units.locate(plinth_state::store::bkey(k)), plinth_state::cache::Locate::Ram));
+        leader.check_pins();
+        assert_eq!(leader.state.sh.units.cache_violations(), 0, "no cache or pin violations");
+        let proposed = leader.pending.oldest().expect("retry must be proposed once unit is back in RAM");
+        assert!(
+            matches!(proposed.waiters.as_slice(), [Waiter::Retry(who, _)] if *who == c),
+            "re-prepared conflict retry must keep Waiter::Retry, got {:?}",
+            proposed.waiters
+        );
     }
 }
