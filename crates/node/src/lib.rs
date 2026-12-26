@@ -2388,19 +2388,30 @@ impl<E: NodeEngine> Node<E> {
 
     /// A keep-alive read now: it shows the helper alive for the self-fence,
     /// but not in a stalled wake-up, nor before the first normal tick after
-    /// one.
-    fn keep_alive(&mut self, now: Mono) {
+    /// one. Returns whether it was accepted as fresh.
+    fn keep_alive(&mut self, now: Mono) -> bool {
         if !self.stalled(now) && self.ticks >= self.fresh_from_tick {
             self.kept_alive = now;
+            return true;
         }
+        false
     }
 
     /// A fresh map of this DC ended the fence: serve again, and announce
     /// the files held back. The helper sends it only after a renewal of its
-    /// registration, so it is as good as a keep-alive.
+    /// registration, so it is as good as a keep-alive. A map read during a
+    /// stalled wake-up (or before the first normal tick after one) may have
+    /// waited in the socket through the stall, so the fence stays up and the
+    /// helper connection is closed to force a fresh session.
     fn end_fence(&mut self, sink: &mut Sink<E>) {
+        if !self.keep_alive(sink.now) {
+            warn!(self.log, "ignoring map during stalled wake-up: staying fenced until a fresh helper connection");
+            if let Some(conn) = self.conns.control() {
+                self.close(conn, sink);
+            }
+            return;
+        }
         info!(self.log, "fence ended by a new map");
-        self.keep_alive(sink.now);
         self.fenced = false;
         self.dirty.insert_all();
         self.uploads.resend();
@@ -2408,10 +2419,14 @@ impl<E: NodeEngine> Node<E> {
     }
 
     /// Whether a group may start here now: the groups on disk are known,
-    /// and no files of an earlier member of it are being removed.
+    /// no files of an earlier member of it are being removed or marked
+    /// dropped, and no takeover involves it.
     fn may_start(&self, group: GroupId) -> bool {
-        let leaving = self.leaves.contains(group) || self.groups.get(&group).is_some_and(Group::leaving);
-        self.list_seq.is_none() && !leaving
+        let busy = self.leaves.contains(group)
+            || self.groups.get(&group).is_some_and(Group::leaving)
+            || self.dropping.contains_key(&group)
+            || self.takeover.as_ref().is_some_and(|t| t.to == group || t.from == group);
+        self.list_seq.is_none() && !busy
     }
 
     /// A create, join or restore of group `id`, which is here already: done,
@@ -2460,10 +2475,12 @@ impl<E: NodeEngine> Node<E> {
         self.dropping.entry(group).or_default().push(admin);
     }
 
-    /// Whether `group`'s member is here, or was and is not marked as dropped
-    /// yet.
+    /// Whether `group`'s member is here, being taken over into here, or was
+    /// here and is not marked as dropped yet.
     fn is_dropping(&self, group: GroupId) -> bool {
-        self.groups.contains_key(&group) || self.dropping.contains_key(&group)
+        self.groups.contains_key(&group)
+            || self.dropping.contains_key(&group)
+            || self.takeover.as_ref().is_some_and(|t| t.to == group)
     }
 
     /// The member of a dropped group is closed: mark it.
@@ -2495,7 +2512,8 @@ impl<E: NodeEngine> Node<E> {
         }
     }
 
-    /// The takeover came to an end, if `taken` is one: start the new group.
+    /// The takeover came to an end, if `taken` is one: start the new group,
+    /// or finish a `DropGroup` that arrived while it ran.
     fn taken(&mut self, taken: Option<Taken>, sink: &mut Sink<E>) {
         let Some(taken) = taken else { return };
         let Some(TakeOver { from, to, admin, end, committed, damage, .. }) = self.takeover.take() else { return };
@@ -2506,17 +2524,36 @@ impl<E: NodeEngine> Node<E> {
         match taken {
             Taken::Failed(why) => {
                 sink.admin_done(admin, Err(format!("taking over the log of group {}: {why}", from.0)));
+                for drop in self.dropping.remove(&to).unwrap_or_default() {
+                    sink.admin_done(drop, Err(format!("taking over the log of group {} failed: {why}", from.0)));
+                }
                 return;
             }
             Taken::Upto(last) => {
+                self.set_aside.remove(&from);
+                if self.dropping.contains_key(&to) {
+                    warn!(log, "group dropped while taking over the log of the group it was restored from";
+                        "group" => to.0, "old_group" => from.0);
+                    sink.admin_done(admin, Err(format!("group {} was dropped while taking over group {}", to.0, from.0)));
+                    self.mark_dropped(to, sink);
+                    return;
+                }
                 warn!(log, "group goes on from the log of the group it was restored from";
                     "group" => to.0, "old_group" => from.0, "snapshot" => end.0.0, "last_entry" => last.0);
-                self.set_aside.remove(&from);
                 let (env, groups) = self.env();
                 groups.insert(to, Group::rescued(to, committed, &env, seed, log, sink));
                 sink.admin_done(admin, Ok(()));
             }
             Taken::Nothing => {
+                if self.dropping.contains_key(&to) {
+                    warn!(log, "group dropped while taking over the log of the group it was restored from";
+                        "group" => to.0, "old_group" => from.0);
+                    sink.admin_done(admin, Err(format!("group {} was dropped while taking over group {}", to.0, from.0)));
+                    for drop in self.dropping.remove(&to).unwrap_or_default() {
+                        sink.admin_done(drop, Ok(()));
+                    }
+                    return;
+                }
                 warn!(log, "group goes on from a snapshot alone: no log of its old group goes on from there here"; "group" => to.0, "old_group" => from.0, "snapshot" => end.0.0);
                 let (env, groups) = self.env();
                 groups.insert(to, Group::restore(to, end, admin, &env, seed, log, sink));

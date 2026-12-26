@@ -53,7 +53,7 @@ use prost::Message as _;
 use crate::sink::{Class, IoSink, BULK_JOIN_MAX};
 use plinth_core::io::{tag, ConnId, Output};
 use plinth_core::peer::PeerMsg;
-use plinth_core::{FastMap, GroupId, Mono, NodeId};
+use plinth_core::{FastMap, FastSet, GroupId, Mono, NodeId};
 use plinth_wire::Wire;
 use raft::eraftpb::{Message as RaftMessage, MessageType};
 use std::collections::VecDeque;
@@ -74,6 +74,13 @@ const BRIEF_MS: u64 = 200;
 /// holds its place at the cap while it connects again (`Peers::make_room`):
 /// a dead node is not retried at the cost of every newcomer.
 const DEAD_AFTER_FAILS: u32 = 3;
+/// How long an address-less same-DC link waits for `set_addr` before
+/// `close_idle` evicts it and marks the peer gone (covers a dead voter
+/// recovered from a log on startup that is absent from etcd).
+const NO_ADDR_TTL_NS: u64 = 5_000 * 1_000_000;
+/// Cap on remembered departed same-DC peers so long-lived processes stay
+/// bounded across node replacements.
+const GONE_MAX: usize = 4_096;
 
 /// The class of a Raft message. Appends (empty ones too) and snapshots are
 /// bulk, in one order: an append that overtook an earlier one of its group
@@ -201,6 +208,8 @@ struct Link {
     /// Learned or learned again since the last flush (`Peers::flushed`):
     /// what was heard from it is answered at that flush.
     fresh: bool,
+    /// When this link entry was created (for expiring `addr: None` links).
+    created_at: Mono,
     /// When a frame was last sent or queued on it.
     used_at: Mono,
     /// When it was last up.
@@ -219,7 +228,7 @@ struct Held {
 }
 
 impl Link {
-    fn new() -> Self {
+    fn new(now: Mono) -> Self {
         Self {
             addr: None,
             state: State::Idle,
@@ -229,6 +238,7 @@ impl Link {
             retry_at: Mono(0),
             learned: false,
             fresh: false,
+            created_at: now,
             used_at: Mono(0),
             broke_at: Mono(0),
             failed_connects: 0,
@@ -305,6 +315,11 @@ pub(crate) struct Peers {
     /// Links with held frames, and when the first of them was held.
     holding: Vec<NodeId>,
     held_since: Option<Mono>,
+    /// Same-DC peers removed by `PeerGone` (or whose address-less link
+    /// expired): sends to them drop instead of re-creating an `addr: None`
+    /// link, until `set_addr` names them again.
+    gone: FastSet<NodeId>,
+    gone_order: VecDeque<NodeId>,
 }
 
 impl Peers {
@@ -328,6 +343,28 @@ impl Peers {
             learned_idle_ns: learned_idle_ms.saturating_mul(1_000_000),
             holding: Vec::new(),
             held_since: None,
+            gone: FastSet::default(),
+            gone_order: VecDeque::new(),
+        }
+    }
+
+    fn mark_gone(&mut self, node: NodeId) {
+        if self.other_dc(node) || !self.gone.insert(node) {
+            return;
+        }
+        self.gone_order.push_back(node);
+        if self.gone.len() > GONE_MAX {
+            if let Some(old) = self.gone_order.pop_front() {
+                self.gone.remove(&old);
+            }
+        }
+    }
+
+    fn clear_gone(&mut self, node: NodeId) {
+        if self.gone.remove(&node) {
+            if let Some(pos) = self.gone_order.iter().position(|n| *n == node) {
+                self.gone_order.remove(pos);
+            }
         }
     }
 
@@ -443,6 +480,8 @@ impl Peers {
             + addrs
             + self.learned.capacity() * size_of::<NodeId>()
             + (self.by_conn.capacity() + self.by_token.capacity()) * (size_of::<(u64, NodeId)>() + 1)
+            + self.gone.capacity() * (size_of::<NodeId>() + 1)
+            + self.gone_order.capacity() * size_of::<NodeId>()
     }
 
     /// Record a peer's address, or this process's own (`my_addr`). A changed
@@ -455,7 +494,8 @@ impl Peers {
             self.my_addr = addr;
             return;
         }
-        let link = self.links.entry(node).or_insert_with(Link::new);
+        self.clear_gone(node);
+        let link = self.links.entry(node).or_insert_with(|| Link::new(sink.now));
         if link.addr.as_deref() == Some(addr.as_str()) {
             return;
         }
@@ -482,9 +522,11 @@ impl Peers {
     }
 
     /// `node` left the view: close its link and drop it with its
-    /// queued frames, so it is neither kept nor reconnected forever. A
-    /// later send to it queues on a new link with no address.
+    /// queued frames, so it is neither kept nor reconnected forever. For a
+    /// peer of this DC, later sends are dropped until `set_addr` names it
+    /// again.
     pub fn remove(&mut self, node: NodeId, sink: &mut IoSink) {
+        self.mark_gone(node);
         let Some(link) = self.links.remove(&node) else { return };
         if link.learned {
             self.learned_queued -= link.queued();
@@ -527,10 +569,10 @@ impl Peers {
     /// queue grows outside the shared cap, and the sender's timeout sends
     /// the next frame through a front door (`remote_failed`).
     fn send_encoded(&mut self, node: NodeId, class: Class, room: usize, waits: Waits, sink: &mut IoSink, encode: impl FnOnce(&mut Vec<u8>)) -> bool {
-        if !self.links.contains_key(&node) && self.other_dc(node) {
+        if !self.links.contains_key(&node) && (self.other_dc(node) || self.gone.contains(&node)) {
             return false;
         }
-        let link = self.links.entry(node).or_insert_with(Link::new);
+        let link = self.links.entry(node).or_insert_with(|| Link::new(sink.now));
         link.used_at = sink.now;
         if let State::Up(conn) = link.state {
             if class == Class::Bulk && !link.held.bulk.is_empty() {
@@ -630,17 +672,29 @@ impl Peers {
 
     /// Close every link to a node of another DC that nothing was sent on
     /// for `Tune::learned_idle_ms`; its address stays, and the next send opens
-    /// it again. Called once a second; O(links to other DCs).
+    /// it again. Also evict any address-less same-DC link that never received
+    /// `set_addr` within `NO_ADDR_TTL_NS`. Called once a second.
     pub fn close_idle(&mut self, sink: &mut IoSink) {
         for node in &self.learned {
             let Some(link) = self.links.get_mut(node) else { continue };
             if let State::Up(conn) = link.state {
                 if sink.now.since(link.used_at) >= self.learned_idle_ns {
                     link.state = State::Idle;
+                    link.held = Held::default();
                     self.by_conn.remove(&conn);
                     sink.close(conn);
                 }
             }
+        }
+        let mut stale: Vec<NodeId> = self
+            .links
+            .iter()
+            .filter(|(_, l)| l.addr.is_none() && sink.now.since(l.created_at) >= NO_ADDR_TTL_NS)
+            .map(|(n, _)| *n)
+            .collect();
+        stale.sort_unstable();
+        for node in stale {
+            self.remove(node, sink);
         }
     }
 
@@ -699,19 +753,21 @@ impl Peers {
         let node = self.by_conn.remove(&conn)?;
         let link = self.links.get_mut(&node)?;
         if link.state == State::Up(conn) {
+            link.held = Held::default();
             link.broke_at = now;
             link.back_off(now);
         }
         Some(node)
     }
 
-    /// Reconnect idle links that have queued frames and whose backoff
-    /// passed, in node order (connect tokens are handed out in it).
+    /// Reconnect idle links that have a known address, queued frames, and
+    /// whose backoff passed, in node order (connect tokens are handed out
+    /// in it).
     pub fn tick(&mut self, sink: &mut IoSink) {
         let mut due: Vec<NodeId> = self
             .links
             .iter()
-            .filter(|(_, l)| l.state == State::Idle && l.has_pending() && sink.now >= l.retry_at)
+            .filter(|(_, l)| l.addr.is_some() && l.state == State::Idle && l.has_pending() && sink.now >= l.retry_at)
             .map(|(n, _)| *n)
             .collect();
         due.sort_unstable();

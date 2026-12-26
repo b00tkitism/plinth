@@ -363,12 +363,23 @@ impl Learned {
 
     /// Set `dc`'s front doors (`ToEngine::Dc`), up to `DOORS_KEPT`. An
     /// empty list (no entry, or discovery down) keeps what is held: a DC
-    /// already known keeps working.
+    /// already known keeps working. If a `Locate` was waiting on a door
+    /// that changed or left, or if new doors arrived, clear it so the new
+    /// doors are tried at once with fresh backoff.
     pub fn set_doors(&mut self, dc: DcId, mut doors: Vec<(NodeId, String)>) {
         if doors.is_empty() {
             return;
         }
         doors.truncate(DOORS_KEPT);
+        if let Some(asking) = self.locating.get(&dc).copied().flatten() {
+            let old = self.dcs.get(&dc).map(|d| d.doors.as_slice());
+            let still_same = |entry: &(NodeId, String)| old.is_some_and(|o| o.contains(entry));
+            let asking_kept = doors.iter().find(|(n, _)| *n == asking.door).is_some_and(still_same);
+            let has_new = doors.iter().any(|e| !still_same(e));
+            if !asking_kept || has_new {
+                self.locating.insert(dc, None);
+            }
+        }
         self.dcs.insert(dc, Doors { doors, at: 0, failed: 0 });
     }
 
