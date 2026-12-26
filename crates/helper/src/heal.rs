@@ -516,8 +516,9 @@ mod tests {
     /// `n` snapshots of the test engine: the first whole, then deltas.
     fn snapshots(n: usize) -> Vec<Vec<u8>> {
         let mut st = plinth_state::State::<Files>::new(G, DcId(1), &plinth_core::config::Tune::default());
-        (0..n)
-            .map(|_| {
+        (1..=n as u64)
+            .map(|i| {
+                st.apply(LogIndex(i), 1, LogTime(i), &[], &mut plinth_state::Effects::default());
                 st.snapshot_begin().unwrap();
                 std::iter::from_fn(|| st.snapshot_next(1 << 20)).flatten().collect()
             })

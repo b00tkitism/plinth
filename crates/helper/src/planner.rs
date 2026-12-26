@@ -31,7 +31,7 @@
 use crate::cluster::{self, each_within, Cluster, STATUS_WAIT};
 use crate::config::PlannerConfig;
 use crate::coord::Coord;
-use crate::homemove::{left_keys, LET_GO, SERVED_AGAIN};
+use crate::homemove::{arrived_key, arrived_keys, arrived_value, left_keys, LET_GO, NOT_IMPORTED, SERVED_AGAIN};
 use crate::mover::{record_of, Mover, Outcome};
 use crate::proto::FreeId;
 use crate::restore::{self, Detector, Lost};
@@ -40,7 +40,7 @@ use plinth_directory::ClusterView;
 use plinth_core::config::Voters;
 use plinth_core::control::{Admin, GroupStatus, Members, Role};
 use plinth_core::copies::{self, add_pairs, Copies, CopyStep, EngineView, Placement, Presence, Refused};
-use plinth_core::{DcId, GroupId, Key, LeftKey, LogIndex, MapEpoch, MoveUnit, NodeId, VShardId};
+use plinth_core::{DcId, DirEpoch, GroupId, Key, LeftKey, LogIndex, MapEpoch, MoveUnit, NodeId, VShardId};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
@@ -1314,6 +1314,17 @@ struct Left {
     by: Option<LogIndex>,
 }
 
+/// What a planner found out about a key that arrived in this DC
+/// ([`Driver::settle_arrived`]).
+struct Arrived {
+    epoch: DirEpoch,
+    /// The group that serves it. A restore, or a move of its vshard, makes it
+    /// another's.
+    group: GroupId,
+    /// A place in that group's log after `Activate`, once it is known.
+    by: Option<LogIndex>,
+}
+
 /// A round that a step ended before its end.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoundFailed {
@@ -1366,6 +1377,8 @@ pub struct Driver<C, K> {
     foreign: BTreeMap<VShardId, Foreign>,
     /// The keys noted as gone from this DC, as far as this driver knows.
     left: BTreeMap<Key, Left>,
+    /// The keys noted as arrived in this DC, as far as this driver knows.
+    arrived: BTreeMap<Key, Arrived>,
     /// The groups that run and etcd does not know, with an engine of each.
     unknown: BTreeMap<GroupId, NodeId>,
 }
@@ -1374,7 +1387,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     /// A driver that has not taken the lock yet.
     pub fn new(mover: Mover<C, K>, view: watch::Receiver<Arc<ClusterView>>, me: NodeId, cfg: PlannerConfig) -> Self {
         let planner = Planner::new(cfg.clone(), 0);
-        Self { mover, view, me, wait_on_takeover: true, clock: steady_ms, restored: 0, cfg, planner, detector: Detector::default(), silent: Silent::default(), leaderless: Leaderless::default(), behind: copies::Behind::default(), refused: Refused::default(), given: BTreeMap::new(), deaf_since: None, let_go_at: None, alarmed_at: BTreeMap::new(), held: false, lock_seen: None, unfinished: BTreeSet::new(), foreign: BTreeMap::new(), left: BTreeMap::new(), unknown: BTreeMap::new() }
+        Self { mover, view, me, wait_on_takeover: true, clock: steady_ms, restored: 0, cfg, planner, detector: Detector::default(), silent: Silent::default(), leaderless: Leaderless::default(), behind: copies::Behind::default(), refused: Refused::default(), given: BTreeMap::new(), deaf_since: None, let_go_at: None, alarmed_at: BTreeMap::new(), held: false, lock_seen: None, unfinished: BTreeSet::new(), foreign: BTreeMap::new(), left: BTreeMap::new(), arrived: BTreeMap::new(), unknown: BTreeMap::new() }
     }
 
     /// Take or renew the planner lock. False if another planner holds it;
@@ -1474,6 +1487,9 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         if let Err(e) = self.settle_left(&view, &statuses, log).await {
             log.push(format!("the keys that left this DC: {e}"));
         }
+        if let Err(e) = self.settle_arrived(&view, &statuses, log).await {
+            log.push(format!("the keys that arrived in this DC: {e}"));
+        }
         if let Err(e) = self.settle_strays(&statuses, log).await {
             log.push(format!("the vshards that restored groups have too much: {e}"));
         }
@@ -1558,16 +1574,24 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         let view = self.view.borrow().clone();
         if view.helpers.keys().next() != Some(&self.me) {
             self.left.clear();
+            self.arrived.clear();
             return Ok(log);
         }
         // A planner at work renews its lock.
         let lock = self.mover.map.get(self.mover.keys.planner_lock()).await.map_err(|e| e.to_string())?;
         let idle = self.lock_seen.as_ref().map(|(v, _)| v) == lock.as_ref();
         self.lock_seen = lock.map(|v| (v, now_ms));
-        if idle && !left_keys(&self.mover.map, &self.mover.keys).await.map_err(|e| e.to_string())?.is_empty() {
-            let statuses = statuses_of(&self.mover.cluster).await;
-            if let Err(e) = self.settle_left(&view, &statuses, &mut log).await {
-                log.push(format!("the keys that left this DC: {e}"));
+        if idle {
+            let has_left = !left_keys(&self.mover.map, &self.mover.keys).await.map_err(|e| e.to_string())?.is_empty();
+            let has_arrived = !arrived_keys(&self.mover.map, &self.mover.keys).await.map_err(|e| e.to_string())?.is_empty();
+            if has_left || has_arrived {
+                let statuses = statuses_of(&self.mover.cluster).await;
+                if let Err(e) = self.settle_left(&view, &statuses, &mut log).await {
+                    log.push(format!("the keys that left this DC: {e}"));
+                }
+                if let Err(e) = self.settle_arrived(&view, &statuses, &mut log).await {
+                    log.push(format!("the keys that arrived in this DC: {e}"));
+                }
             }
         }
         Ok(log)
@@ -1842,6 +1866,59 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
                 self.mover.map.delete_if(&self.mover.keys.left_key(note.key), &left_value(&note)).await.map_err(|e| e.to_string())?;
             } else {
                 self.left.insert(note.key, Left { note, group, by });
+            }
+        }
+        Ok(())
+    }
+
+    /// See to the keys that arrived in this DC (`HomeMover::note_arrived`). A
+    /// group restored from a snapshot taken between `Import` and `Activate`
+    /// may still hold one as `UnitStatus::Inactive`: it activates the key.
+    /// The note goes once no such copy can come back (the owning group's log
+    /// begins after a snapshot covering `Activate`), or once a newer `left/<key>`
+    /// note supersedes it.
+    async fn settle_arrived(&mut self, view: &ClusterView, statuses: &[(NodeId, Vec<GroupStatus>)], log: &mut Vec<String>) -> Result<(), String> {
+        let notes = arrived_keys(&self.mover.map, &self.mover.keys).await.map_err(|e| e.to_string())?;
+        let mut known = std::mem::take(&mut self.arrived);
+        if notes.is_empty() {
+            return Ok(());
+        }
+        let moving: BTreeSet<MoveUnit> = self.intents().await?.iter().map(|i| i.unit).collect();
+        for (key, epoch) in notes {
+            let Some((group, _)) = view.map.get(&key.vshard()).copied() else { continue };
+            let unit = MoveUnit::Key(key);
+            if moving.contains(&unit) {
+                continue;
+            }
+            let left_key = self.mover.keys.left_key(key);
+            let left_newer = self
+                .mover
+                .map
+                .get(&left_key)
+                .await
+                .map_err(|e| e.to_string())?
+                .and_then(|v| self.mover.keys.parse_left(&left_key, &v))
+                .is_some_and(|l| l.epoch >= epoch);
+            if left_newer {
+                self.mover.map.delete_if(&arrived_key(&self.mover.keys, key), &arrived_value(epoch)).await.map_err(|e| e.to_string())?;
+                continue;
+            }
+            let (by, over) = match known.remove(&key).filter(|a| (a.epoch, a.group) == (epoch, group)) {
+                None => {
+                    let activate = Admin::Activate { group, unit, epoch: epoch.0 };
+                    if let Err(e) = cluster::ask(&self.mover.cluster, &self.mover.cluster.voters(group), &activate, &[NOT_IMPORTED, "Moved {"], Instant::now()).await {
+                        log.push(format!("{} arrived in this DC, and group {} did not activate it yet: {e}", unit_name(unit), group.0));
+                        continue;
+                    }
+                    (None, false)
+                }
+                Some(Arrived { by: None, .. }) => (log_end(statuses, group), false),
+                Some(Arrived { by: Some(by), .. }) => (Some(by), log_start(statuses, group).is_some_and(|first| first > by)),
+            };
+            if over {
+                self.mover.map.delete_if(&arrived_key(&self.mover.keys, key), &arrived_value(epoch)).await.map_err(|e| e.to_string())?;
+            } else {
+                self.arrived.insert(key, Arrived { epoch, group, by });
             }
         }
         Ok(())

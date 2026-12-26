@@ -25,9 +25,9 @@ use crate::cluster::{self, Cluster};
 use crate::coord::{Coord, CoordError};
 use crate::files::{closed_segment, export_key, export_prefix, object_key, tmp_path, Kind};
 use crate::mover::forget_intent;
-use crate::restore::NOT_HELD;
+use crate::restore::{IMPORTED, NOT_HELD};
 use crate::store::{verifies, ObjectStore};
-use plinth_directory::keys::{intent_value, left_value, parse_map_value, unit_name, EtcdKeys, MoveIntent};
+use plinth_directory::keys::{intent_value, left_value, parse_map_value, parse_unit_name, unit_name, EtcdKeys, MoveIntent};
 use plinth_directory::{ClusterView, Directory};
 use plinth_core::cmd::ObjectRef;
 use plinth_core::control::Admin;
@@ -67,12 +67,18 @@ impl BlockReader {
 
 /// How an engine refuses `Activate` of a key its state has no import of
 /// (`plinth-state` moves.rs). `Unfreeze` would make an empty key.
-const NOT_IMPORTED: &str = "activate needs an imported key";
+pub(crate) const NOT_IMPORTED: &str = "activate needs an imported key";
 
 /// How it refuses `Freeze` of a key it let go (`CoreError::WrongDc`), or whose
 /// vshard it does not serve (`CoreError::Moved`).
 const NOT_HERE: &[&str] = &[LET_GO, "Moved {"];
 pub(crate) const LET_GO: &str = "WrongDc";
+
+/// How it refuses `Freeze` of an `Inactive` import.
+const IMPORTED_KEY: &str = "cannot be frozen";
+
+/// How it refuses `DropImport` of a unit that is no import.
+const NOT_AN_IMPORT: &str = "only an inactive import is dropped";
 
 /// How it refuses `Freeze` at a move's epoch of a key that move left with it:
 /// a restored group serves it again already.
@@ -105,6 +111,35 @@ pub async fn keys_elsewhere<K: Coord>(map: &K, keys: &EtcdKeys, dc: DcId) -> Res
 pub async fn left_keys<K: Coord>(map: &K, keys: &EtcdKeys) -> Result<Vec<LeftKey>, CoordError> {
     let notes = map.get_prefix(keys.left_prefix()).await?;
     Ok(notes.iter().filter_map(|(k, v)| keys.parse_left(k, v)).collect())
+}
+
+/// Prefix of keys noted as arrived in this DC (`HomeMover::note_arrived`).
+pub(crate) fn arrived_prefix(keys: &EtcdKeys) -> String {
+    format!("{}arrived/", keys.root())
+}
+
+/// Key of an arrived-key note for `key`.
+pub(crate) fn arrived_key(keys: &EtcdKeys, key: Key) -> String {
+    format!("{}{}", arrived_prefix(keys), unit_name(MoveUnit::Key(key)))
+}
+
+/// Value of an arrived-key note at `epoch`.
+pub(crate) fn arrived_value(epoch: DirEpoch) -> String {
+    format!("epoch={}", epoch.0)
+}
+
+/// Parse an arrived-key note.
+pub(crate) fn parse_arrived(keys: &EtcdKeys, k: &str, v: &str) -> Option<(Key, DirEpoch)> {
+    let name = k.strip_prefix(&arrived_prefix(keys))?;
+    let MoveUnit::Key(key) = parse_unit_name(name)? else { return None };
+    let epoch = v.strip_prefix("epoch=")?.parse().ok().map(DirEpoch)?;
+    Some((key, epoch))
+}
+
+/// The keys noted as arrived in the DC `map` is of ([`HomeMover::note_arrived`]).
+pub(crate) async fn arrived_keys<K: Coord>(map: &K, keys: &EtcdKeys) -> Result<Vec<(Key, DirEpoch)>, CoordError> {
+    let notes = map.get_prefix(&arrived_prefix(keys)).await?;
+    Ok(notes.iter().filter_map(|(k, v)| parse_arrived(keys, k, v)).collect())
 }
 
 /// What etcd knows of the move that a unit is frozen for.
@@ -410,6 +445,7 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
         }
         cluster::kept(&self.dst, heir, unit, next.0, self.deadline()).await?;
         self.arrived(key, e).await?;
+        self.note_arrived(key, e, next).await?;
         self.note_left(key, next).await?;
         self.release(from, key, next).await?;
         Ok(Outcome::Moved(next))
@@ -421,7 +457,18 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
     async fn undone(&self, intent: &MoveIntent, key: Key, epoch: DirEpoch, may_have_imported: bool) -> Result<Outcome, String> {
         let (unit, source) = (intent.unit, self.source_now(key, intent.from).await?);
         let unfreeze = Admin::Unfreeze { group: source, unit, epoch: epoch.0 };
-        let lost = cluster::ask(&self.src, &self.src.voters(source), &unfreeze, &[NOT_HELD], self.deadline()).await?.is_some();
+        let lost = match cluster::ask(&self.src, &self.src.voters(source), &unfreeze, &[NOT_HELD, IMPORTED], self.deadline()).await? {
+            None => false,
+            Some(0) => true,
+            Some(_) => {
+                // Restored source holds the key as an `Inactive` import from a
+                // snapshot taken before it activated the key: activate it at
+                // `epoch` so the source serves the key again.
+                let activate = Admin::Activate { group: source, unit, epoch: epoch.0 };
+                cluster::ask(&self.src, &self.src.voters(source), &activate, &[], self.deadline()).await?;
+                false
+            }
+        };
         self.dir.set_moving(key, false).await.map_err(|e| e.to_string())?;
         let heir = self.target_now(key, intent.to).await?;
         let dropped = cluster::drop_import(&self.dst, heir, unit, epoch.0, self.deadline()).await?;
@@ -430,18 +477,18 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
             return Err(self.in_no_group(intent).await);
         }
         match dropped {
-            cluster::Dropped::Done => {}
+            cluster::Dropped::Done | cluster::Dropped::Skipped => {}
             cluster::Dropped::Older => {
                 cluster::let_go(&self.dst, heir, unit, self.src_dc, epoch.0, self.deadline()).await?;
             }
-            cluster::Dropped::Skipped if may_have_imported => {
-                // Target had no helper registered (e.g. rebooting): record
-                // `left/<key>` in the target DC's etcd so `Driver::settle_left`
-                // drops any orphaned `Inactive` import once the target returns
-                // (or `Adopt` drops it if the group is restored).
-                self.note_abandoned_import(key, DirEpoch(intent.epoch), epoch).await?;
-            }
-            cluster::Dropped::Skipped => {}
+        }
+        if may_have_imported {
+            // Record `left/<key>` in the target DC's etcd even when
+            // `DropImport` succeeded: a snapshot taken between `Import` and
+            // `DropImport` still holds an `Inactive` import of `key`, so a
+            // group restored from it before the next snapshot needs `Adopt` /
+            // `Driver::settle_left` to drop that orphaned import.
+            self.note_abandoned_import(key, DirEpoch(intent.epoch), epoch).await?;
         }
         Ok(Outcome::Aborted(epoch))
     }
@@ -534,14 +581,47 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
                 return Ok(());
             }
             if self.intents.cas_if(&name, old.as_deref(), &note, &[(move_key.clone(), intent)]).await.map_err(|e| e.to_string())? {
+                let arrived = arrived_key(&self.keys, key);
+                if let Some(old_arr) = self.intents.get(&arrived).await.map_err(|e| e.to_string())?.filter(|v| parse_arrived(&self.keys, &arrived, v).is_some_and(|(_, e)| e < epoch)) {
+                    self.intents.delete_if(&arrived, &old_arr).await.map_err(|e| e.to_string())?;
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    /// Note in the target DC's etcd that `key` arrived at `epoch`, before the
+    /// move intent is deleted: a group restored from a snapshot taken between
+    /// `Import` and `Activate` activates `key` instead of leaving it stuck in
+    /// `UnitStatus::Inactive`. Guarded by `self.arrivals`'s move intent and
+    /// monotonic epoch, like `note_left`.
+    async fn note_arrived(&self, key: Key, began: DirEpoch, epoch: DirEpoch) -> Result<(), String> {
+        let name = arrived_key(&self.keys, key);
+        let move_key = self.keys.move_key(MoveUnit::Key(key));
+        let note = arrived_value(epoch);
+        loop {
+            let intent = self.arrivals.get(&move_key).await.map_err(|e| e.to_string())?;
+            if !intent
+                .as_deref()
+                .and_then(|v| self.keys.parse_intent(&move_key, v))
+                .is_some_and(|i| i.epoch == began.0 && i.dcs == Some((self.src_dc, self.dst_dc)))
+            {
+                return Ok(());
+            }
+            let old = self.arrivals.get(&name).await.map_err(|e| e.to_string())?;
+            if old.as_deref().and_then(|v| parse_arrived(&self.keys, &name, v)).is_some_and(|(_, e)| e >= epoch) {
+                return Ok(());
+            }
+            if self.arrivals.cas_if(&name, old.as_deref(), &note, &[(move_key.clone(), intent)]).await.map_err(|e| e.to_string())? {
                 return Ok(());
             }
         }
     }
 
     /// Note in the target DC's etcd that `key` stayed in `self.src_dc` at
-    /// `epoch`, when the target had no helper to answer `DropImport`. Guarded
-    /// by `self.arrivals`'s move intent and monotonic epoch, like `note_left`.
+    /// `epoch`, so `Adopt` / `Driver::settle_left` drops any orphaned `Inactive`
+    /// import from a skipped `DropImport` or a snapshot taken before it.
+    /// Guarded by `self.arrivals`'s move intent and monotonic epoch, like `note_left`.
     async fn note_abandoned_import(&self, key: Key, began: DirEpoch, epoch: DirEpoch) -> Result<(), String> {
         let name = self.keys.left_key(key);
         let move_key = self.keys.move_key(MoveUnit::Key(key));
@@ -560,6 +640,10 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
                 return Ok(());
             }
             if self.arrivals.cas_if(&name, old.as_deref(), &note, &[(move_key.clone(), intent)]).await.map_err(|e| e.to_string())? {
+                let arrived = arrived_key(&self.keys, key);
+                if let Some(old_arr) = self.arrivals.get(&arrived).await.map_err(|e| e.to_string())?.filter(|v| parse_arrived(&self.keys, &arrived, v).is_some_and(|(_, e)| e < epoch)) {
+                    self.arrivals.delete_if(&arrived, &old_arr).await.map_err(|e| e.to_string())?;
+                }
                 return Ok(());
             }
         }
@@ -590,19 +674,28 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
     async fn let_go(&self, from: GroupId, key: Key, epoch: DirEpoch) -> Result<bool, String> {
         let group = self.source_now(key, from).await?;
         let freeze = Admin::Freeze { group, unit: MoveUnit::Key(key), epoch: epoch.0 };
-        Ok(cluster::ask(&self.src, &self.src.voters(group), &freeze, &[LET_GO, SERVED_AGAIN], self.deadline()).await? == Some(0))
+        Ok(cluster::ask(&self.src, &self.src.voters(group), &freeze, &[LET_GO, SERVED_AGAIN, IMPORTED_KEY], self.deadline()).await? == Some(0))
     }
 
     /// The source lets the key go. A group restored in its place, or one the
     /// vshard moved to, may never have heard of the freeze: it freezes the key
-    /// first. If the key is gone there already, or its vshard, there is nothing
-    /// to release.
+    /// first (dropping any older `Inactive` import first so `Release` still
+    /// records `vs.away`). If the key is gone there already, or its vshard,
+    /// there is nothing to release.
     async fn release(&self, from: GroupId, key: Key, epoch: DirEpoch) -> Result<(), String> {
         let (group, unit, epoch) = (self.source_now(key, from).await?, MoveUnit::Key(key), epoch.0);
         if group != from {
             let freeze = Admin::FreezeStray { group, unit, epoch };
-            if cluster::ask(&self.src, &self.src.voters(group), &freeze, NOT_HERE, self.deadline()).await?.is_some() {
-                return Ok(());
+            match cluster::ask(&self.src, &self.src.voters(group), &freeze, &[LET_GO, "Moved {", IMPORTED_KEY], self.deadline()).await? {
+                None => {}
+                Some(0 | 1) => return Ok(()),
+                Some(_) => {
+                    let drop = Admin::DropImport { group, unit, epoch };
+                    cluster::ask(&self.src, &self.src.voters(group), &drop, &[NOT_AN_IMPORT], self.deadline()).await?;
+                    if cluster::ask(&self.src, &self.src.voters(group), &freeze, NOT_HERE, self.deadline()).await?.is_some() {
+                        return Ok(());
+                    }
+                }
             }
         }
         cluster::step(&self.src, group, &Admin::Release { group, unit, home: self.dst_dc, epoch }, self.deadline()).await

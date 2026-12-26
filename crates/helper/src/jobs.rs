@@ -945,16 +945,38 @@ pub(crate) async fn merge_chain<S: ObjectStore>(store: &S, data_dir: &str, group
     let result = async {
         let passed = fetch_chain(store, data_dir, group, index, &mut files).await?;
         files.reverse();
-        // Decodes every key: off the async threads. Each file is what was
-        // uploaded, so what does not merge is a chain with a gap.
-        tokio::task::block_in_place(|| merge_snapshots(&files, out))
-            .map_err(|e| passed.unwrap_or(FetchFailed::Missing(format!("merge of {} files up to {}: {e}", files.len(), index.0))))
+        // Decodes every key: off the async threads. Only an empty chain or a
+        // chain missing its whole start / with a gap is `FetchFailed::Missing`;
+        // local OS I/O errors (e.g. EMFILE, ENOSPC, EIO) and non-gap corruption
+        // stay `FetchFailed::Failed` so restore retries instead of rolling back.
+        tokio::task::block_in_place(|| merge_snapshots(&files, out)).map_err(|e| {
+            let msg = format!("merge of {} files up to {}: {e}", files.len(), index.0);
+            if is_incomplete_chain(&e) {
+                passed.unwrap_or(FetchFailed::Missing(msg))
+            } else {
+                FetchFailed::Failed(msg)
+            }
+        })
     }
     .await;
     for tmp in &files {
         let _ = tokio::fs::remove_file(tmp).await;
     }
     result
+}
+
+/// True when `merge_snapshots` failed because the downloaded chain is empty or
+/// missing a predecessor (no whole start or a gap), rather than a local I/O
+/// failure or non-gap record corruption.
+fn is_incomplete_chain(e: &std::io::Error) -> bool {
+    match e.kind() {
+        std::io::ErrorKind::InvalidInput => e.to_string().contains("no snapshot file"),
+        std::io::ErrorKind::InvalidData => {
+            let msg = e.to_string();
+            msg.contains("snapshot chain does not start with a whole state") || msg.contains("snapshot chain has a gap")
+        }
+        _ => false,
+    }
 }
 
 /// Download the files [`merge_chain`] merges, the newest first, and add their
@@ -1512,31 +1534,23 @@ pub fn merge_group(data_dir: &str, group: GroupId, upto: LogIndex, merge_after: 
     let dir = resolve(data_dir, &format!("snap/{}", group.0))?;
     let (bases, deltas) = scan_snaps(&dir)?;
     let newest_base = bases.last().copied();
-    let mut todo: Vec<LogIndex> = deltas.into_iter().filter(|d| *d <= upto && newest_base.is_none_or(|b| *d > b)).collect();
-    let (base_path, start_snap) = match newest_base {
-        Some(b) => (dir.join(file_name(Kind::Base, b)), None),
-        None if todo.is_empty() => return Ok(None),
-        None => {
-            // Skip leading non-whole deltas (e.g. kept by a RAM cache floor or
-            // downloaded after a damaged base) to the first whole delta; if
-            // none is whole, start from `todo[0]` so a damaged/incomplete
-            // chain still surfaces an error when due.
-            let pos = todo.iter().position(|d| is_whole(&dir.join(file_name(Kind::Snap, *d))));
-            if let Some(i) = pos {
-                todo.drain(..i);
-            }
-            let first = todo.remove(0);
-            (dir.join(file_name(Kind::Snap, first)), pos.is_some().then_some(first))
-        }
+    let pending: Vec<LogIndex> = deltas.iter().copied().filter(|d| *d <= upto && newest_base.is_none_or(|b| *d > b)).collect();
+    let Some(&last) = pending.last() else { return Ok(None) };
+    // Start from the newest whole file (base or whole delta) at or below `upto`
+    // so superseded gaps or leading non-whole deltas never wedge merges; if no
+    // whole file exists yet, start from `pending[0]` so an incomplete/damaged
+    // chain still surfaces an error when due.
+    let Some((start_kind, start_idx)) = chain_start_file(&dir, &bases, &deltas, upto).or_else(|| pending.first().map(|&d| (Kind::Snap, d))) else {
+        return Ok(None);
     };
-    let count = todo.len() + usize::from(newest_base.is_none());
+    let base_path = dir.join(file_name(start_kind, start_idx));
+    let tail: Vec<LogIndex> = pending.iter().copied().filter(|d| *d > start_idx).collect();
     let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-    let delta_bytes: u64 = todo.iter().map(|d| size(&dir.join(file_name(Kind::Snap, *d)))).sum();
-    let Some(last) = todo.last().copied().or(start_snap) else { return Ok(None) };
-    if !merge_due(count, size(&base_path), delta_bytes, merge_after, merge_pct) {
+    let delta_bytes: u64 = tail.iter().map(|d| size(&dir.join(file_name(Kind::Snap, *d)))).sum();
+    if !merge_due(pending.len(), size(&base_path), delta_bytes, merge_after, merge_pct) {
         return Ok(None);
     }
-    let inputs: Vec<PathBuf> = std::iter::once(base_path).chain(todo.iter().map(|d| dir.join(file_name(Kind::Snap, *d)))).collect();
+    let inputs: Vec<PathBuf> = std::iter::once(base_path).chain(tail.iter().map(|d| dir.join(file_name(Kind::Snap, *d)))).collect();
     let tmp = tmp_path(data_dir, "merge");
     let write = || -> std::io::Result<()> {
         merge_snapshots(&inputs, &tmp)?;
@@ -4856,10 +4870,18 @@ mod tests {
         let s = Arc::new(MemStore::new(DcId(1)));
         let stores = vec![s.clone()];
         let mut st = KvState::new(GroupId(1), DcId(1), &plinth_core::config::Tune::default());
-        let (base4, delta5) = (empty_snapshot(&mut st), empty_snapshot(&mut st));
+        st.apply(LogIndex(1), 1, LogTime(1), &[], &mut plinth_state::Effects::default());
+        let _ = empty_snapshot(&mut st);
+        st.apply(LogIndex(3), 1, LogTime(3), &[], &mut plinth_state::Effects::default());
+        let delta3 = empty_snapshot(&mut st);
+        st.apply(LogIndex(4), 1, LogTime(4), &[], &mut plinth_state::Effects::default());
+        st.snapshot_whole();
+        let base4 = empty_snapshot(&mut st);
+        st.apply(LogIndex(5), 1, LogTime(5), &[], &mut plinth_state::Effects::default());
+        let delta5 = empty_snapshot(&mut st);
         let key = |kind, i| object_key(GroupId(1), kind, LogIndex(i));
         // Delta 3 is not a whole state: any chain starting with it is refused.
-        s.insert(&key(Kind::Snap, 3), b"not whole".to_vec());
+        s.insert(&key(Kind::Snap, 3), delta3);
         s.insert(&key(Kind::Base, 4), base4.clone());
         s.insert(&key(Kind::Snap, 5), delta5.clone());
         s.insert(&key(Kind::Base, 7), b"exact base".to_vec());
@@ -4882,7 +4904,11 @@ mod tests {
         // before delta 3 is deleted, and the next base covers it.
         assert_eq!(fetch_at(5, 2).await, Ok(("fetch/5".into(), LogIndex(4))));
         assert_eq!(read("fetch/5"), base4);
-        s.insert(&object_key(GroupId(2), Kind::Snap, LogIndex(3)), b"not whole".to_vec());
+        let mut st2 = KvState::new(GroupId(2), DcId(1), &plinth_core::config::Tune::default());
+        st2.apply(LogIndex(1), 1, LogTime(1), &[], &mut plinth_state::Effects::default());
+        let _ = empty_snapshot(&mut st2);
+        st2.apply(LogIndex(3), 1, LogTime(3), &[], &mut plinth_state::Effects::default());
+        s.insert(&object_key(GroupId(2), Kind::Snap, LogIndex(3)), empty_snapshot(&mut st2));
         assert!(matches!(fetch_base(&stores, &data, 8, GroupId(2), LogIndex(2)).await, Err(FetchFailed::Missing(why)) if why.contains("merge")));
         // Nothing at or after `needed` yet: the engine asks again.
         assert!(matches!(fetch_at(6, 8).await, Err(FetchFailed::Missing(why)) if why.starts_with("not yet")));

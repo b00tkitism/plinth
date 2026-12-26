@@ -35,6 +35,13 @@ enum Restored {
 /// How an engine refuses `Freeze` of a vshard it released.
 const LET_GO: &str = "unknown vshard";
 
+/// How an engine refuses `Freeze` of an `Inactive` import.
+const IMPORTED: &str = "cannot be frozen";
+
+/// How an engine refuses `Release` of a vshard that is not frozen (e.g. an
+/// `Inactive` import in a restored source group).
+const NOT_FROZEN: &str = "only a frozen vshard is released";
+
 /// How a move ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -274,9 +281,10 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
         if came && restore::serve(&self.cluster, &nodes, at, self.deadline()).await? == Has::Served {
             return Ok(Restored::Served);
         }
-        // The source froze it for the move already: this only asks.
+        // The source froze it for the move already: this only asks. A restored
+        // source holding an older `Inactive` import has no usable copy either.
         let freeze = Admin::Freeze { group: source, unit, epoch: at.2 .0 };
-        if cluster::ask(&self.cluster, &self.cluster.voters(source), &freeze, &[LET_GO], self.deadline()).await?.is_none() {
+        if cluster::ask(&self.cluster, &self.cluster.voters(source), &freeze, &[LET_GO, IMPORTED], self.deadline()).await?.is_none() {
             return Ok(Restored::GoesBack);
         }
         match restore::serve(&self.cluster, &nodes, at, self.deadline()).await? {
@@ -292,7 +300,15 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
     async fn hand_over(&self, intent: &MoveIntent, group: GroupId, epoch: MapEpoch) -> Result<Outcome, String> {
         let (from, unit) = (intent.from, intent.unit);
         cluster::kept(&self.cluster, group, unit, epoch.0, self.deadline()).await?;
-        cluster::step(&self.cluster, from, &Admin::Release { group: from, unit, home: self.dc, epoch: epoch.0 }, self.deadline()).await?;
+        let source = self.restored_as(from).await?;
+        let release = Admin::Release { group: source, unit, home: self.dc, epoch: epoch.0 };
+        if source == from {
+            cluster::step(&self.cluster, from, &release, self.deadline()).await?;
+        } else if cluster::ask(&self.cluster, &self.cluster.voters(source), &release, &[NOT_FROZEN], self.deadline()).await?.is_some()
+            && cluster::drop_import(&self.cluster, source, unit, epoch.0, self.deadline()).await? != cluster::Dropped::Done
+        {
+            cluster::step(&self.cluster, from, &Admin::Release { group: from, unit, home: self.dc, epoch: epoch.0 }, self.deadline()).await?;
+        }
         Ok(Outcome::Moved(epoch))
     }
 

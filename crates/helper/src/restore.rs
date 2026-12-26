@@ -315,6 +315,7 @@ pub async fn restore<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterVi
     freeze_leaving_keys(mover, from, &heir, deadline).await?;
     let unserved = take_vshards(mover, from, &heir, deadline).await?;
     unfreeze_undone_keys(mover, &heir, deadline).await?;
+    activate_arrived_keys(mover, &heir, deadline).await?;
     let missing = match lost.on {
         None => "its writes after it are lost",
         Some(_) => "and that engine's log, if it had one: writes that copy had not got are lost (the engine logged from when on)",
@@ -659,6 +660,40 @@ async fn unfreeze_undone_keys<C: Cluster, K: Coord>(mover: &Mover<C, K>, heir: &
     Ok(())
 }
 
+/// Activate any key whose home move into this DC completed (`arrived/<key>`)
+/// before the group's next snapshot, so a restore from a snapshot taken between
+/// `Import` and `Activate` does not leave the key stuck in `UnitStatus::Inactive`.
+async fn activate_arrived_keys<C: Cluster, K: Coord>(mover: &Mover<C, K>, heir: &Heir, deadline: Instant) -> Result<(), String> {
+    let arrived = crate::homemove::arrived_keys(&mover.map, &mover.keys).await.map_err(|e| e.to_string())?;
+    if arrived.is_empty() {
+        return Ok(());
+    }
+    let owned: BTreeSet<VShardId> = mover.read_table().await?.into_iter().filter(|(_, (g, _))| *g == heir.group).map(|(v, _)| v).collect();
+    for (key, epoch) in arrived {
+        if !owned.contains(&key.vshard()) {
+            continue;
+        }
+        let unit = MoveUnit::Key(key);
+        if mover.map.get(&mover.keys.move_key(unit)).await.map_err(|e| e.to_string())?.is_some() {
+            continue;
+        }
+        let left_key = mover.keys.left_key(key);
+        if mover
+            .map
+            .get(&left_key)
+            .await
+            .map_err(|e| e.to_string())?
+            .and_then(|v| mover.keys.parse_left(&left_key, &v))
+            .is_some_and(|l| l.epoch >= epoch)
+        {
+            continue;
+        }
+        let activate = Admin::Activate { group: heir.group, unit, epoch: epoch.0 };
+        cluster::ask(&mover.cluster, &heir.voters, &activate, &[crate::homemove::NOT_IMPORTED, "Moved {"], deadline).await?;
+    }
+    Ok(())
+}
+
 /// Whether `a`, a group of a recorded move, and `b` are one group by now, after
 /// the restores of either.
 pub(crate) fn one_now<C: Cluster>(c: &C, a: GroupId, b: GroupId) -> bool {
@@ -754,7 +789,7 @@ pub(crate) async fn activate<C: Cluster>(c: &C, nodes: &[NodeId], (group, v, epo
 pub(crate) const NOT_HELD: &str = "at a lower epoch; found None";
 
 /// And of one it holds as an import.
-const IMPORTED: &str = "found Some((Inactive";
+pub(crate) const IMPORTED: &str = "found Some((Inactive";
 
 /// And of one that only got the base of its live move.
 const NO_DELTA: &str = "found an import without its delta";
@@ -867,7 +902,7 @@ pub async fn store_base<S: ObjectStore, K: Coord>(
     if let Some(old) = replaces {
         drop_objects(home.as_ref(), old, LogIndex(u64::MAX)).await?;
     }
-    let candidates = indices_in_any(stores, from, &[Kind::Base, Kind::Snap]).await?;
+    let (candidates, home_indices) = indices_in_any(stores, from, &[Kind::Base, Kind::Snap]).await?;
     if candidates.is_empty() {
         return Err(format!("group {} {NO_SNAPSHOT}", from.0));
     }
@@ -876,14 +911,14 @@ pub async fn store_base<S: ObjectStore, K: Coord>(
         let mut first_err = None;
         let mut chosen = None;
         for index in candidates.into_iter().rev() {
-            match merge_from_any(stores, data_dir, (from, index), &merged).await {
-                Ok(()) => {}
+            let from_home = match merge_from_any(stores, data_dir, (from, index), &merged).await {
+                Ok(from_home) => from_home,
                 Err(FetchFailed::Missing(e)) => {
                     first_err.get_or_insert(e);
                     continue;
                 }
                 Err(e) => return Err(e.to_string()),
-            }
+            };
             let over = tokio::task::block_in_place(|| side_is_over(&merged, LogTime(unix_ms().unwrap_or(0))));
             match fetch_side_part(stores, (from, index), &side, over).await? {
                 Some(time) => {
@@ -895,9 +930,16 @@ pub async fn store_base<S: ObjectStore, K: Coord>(
                     break;
                 }
                 None => {
-                    first_err.get_or_insert_with(|| {
-                        format!("ALARM: no store has the side part of group {}'s snapshot at {} (docs/DESIGN.md, \"Damaged files\")", from.0, index.0)
-                    });
+                    let alarm = format!("ALARM: no store has the side part of group {}'s snapshot at {} (docs/DESIGN.md, \"Damaged files\")", from.0, index.0);
+                    // The home store never uploads a snapshot before its side
+                    // part is verified there: a missing required side part for
+                    // an index present in the home store is a real loss, not an
+                    // out-of-order backup upload, so refuse rather than rolling
+                    // back and discarding committed writes.
+                    if from_home || home_indices.contains(&index) {
+                        return Err(alarm);
+                    }
+                    first_err.get_or_insert(alarm);
                 }
             }
         }
@@ -929,20 +971,20 @@ pub async fn store_base<S: ObjectStore, K: Coord>(
 }
 
 /// `group`'s chain up to its snapshot at `index` merged into `to`, from the
-/// first store that has all of it whole; else the most severe failure across
-/// stores (damaged > transient I/O > incomplete/missing), preferring the first
-/// store on ties.
-async fn merge_from_any<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, (group, index): (GroupId, LogIndex), to: &Path) -> Result<(), FetchFailed> {
+/// first store that has all of it whole (returning whether that was the home
+/// store `stores[0]`); else the most severe failure across stores (damaged >
+/// transient I/O > incomplete/missing), preferring the first store on ties.
+async fn merge_from_any<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, (group, index): (GroupId, LogIndex), to: &Path) -> Result<bool, FetchFailed> {
     let rank = |e: &FetchFailed| match e {
         FetchFailed::Damaged { .. } => 3u8,
         FetchFailed::Failed(_) | FetchFailed::NotChecked(_) => 2,
         FetchFailed::Missing(_) => 1,
     };
     let mut failed: Option<FetchFailed> = None;
-    for store in stores {
+    for (i, store) in stores.iter().enumerate() {
         let e = match merge_chain(store.as_ref(), data_dir, group, index, to).await {
             Ok(()) => match tokio::task::block_in_place(|| ends_at(to)) {
-                Ok(end) if end == index => return Ok(()),
+                Ok(end) if end == index => return Ok(i == 0),
                 Ok(end) => FetchFailed::Missing(format!("group {}'s snapshot at {} says it ends at {}", group.0, index.0, end.0)),
                 Err(e) => FetchFailed::Failed(format!("group {}'s snapshot at {}: {e}", group.0, index.0)),
             },
@@ -1059,12 +1101,13 @@ async fn newest<S: ObjectStore>(store: &S, group: GroupId, kinds: &[Kind]) -> Re
     Ok(indices(store, group, kinds).await?.pop_last())
 }
 
-/// All indexes of `group`'s objects of these kinds across `stores`: the
-/// home store must answer; the other stores count if they answer within
-/// `OTHER_STORES_MAX`.
-async fn indices_in_any<S: ObjectStore>(stores: &[Arc<S>], group: GroupId, kinds: &[Kind]) -> Result<BTreeSet<LogIndex>, String> {
+/// All indexes of `group`'s objects of these kinds across `stores`, plus those
+/// present in the home store (`stores[0]`): the home store must answer; the
+/// other stores count if they answer within `OTHER_STORES_MAX`.
+async fn indices_in_any<S: ObjectStore>(stores: &[Arc<S>], group: GroupId, kinds: &[Kind]) -> Result<(BTreeSet<LogIndex>, BTreeSet<LogIndex>), String> {
     let home = stores.first().ok_or("no store")?;
-    let mut all = indices(home.as_ref(), group, kinds).await?;
+    let home_indices = indices(home.as_ref(), group, kinds).await?;
+    let mut all = home_indices.clone();
     let mut failed = None;
     for answer in cluster::each_within(OTHER_STORES_MAX, stores.iter().skip(1).map(|s| indices(s.as_ref(), group, kinds))).await {
         match answer {
@@ -1079,7 +1122,7 @@ async fn indices_in_any<S: ObjectStore>(stores: &[Arc<S>], group: GroupId, kinds
     }
     match (all.is_empty(), failed) {
         (true, Some(e)) => Err(e),
-        _ => Ok(all),
+        _ => Ok((all, home_indices)),
     }
 }
 
