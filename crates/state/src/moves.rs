@@ -1305,4 +1305,182 @@ mod tests {
             fx.results[0],
         );
     }
+
+    /// `Unfreeze` for a key unit must refuse a `Frozen` or `Inactive` vshard
+    /// with `CoreError::Moved` without mutating existing/frozen keys or
+    /// returning the `NOT_HELD` `Invalid` text for a never-written key.
+    /// Absent vshards still succeed, `away` keys in an `Active` vshard still
+    /// report `found None`, and unfreezing the vshard lets the key unfreezes
+    /// proceed.
+    #[test]
+    fn unfreeze_key_refuses_frozen_or_inactive_vshard_with_moved() {
+        use plinth_core::LogTime;
+
+        let k_existing = Key::new(0, 7);
+        let v_frozen = k_existing.vshard();
+        let same: Vec<Key> = (8..).map(|id| Key::new(0, id)).filter(|k| k.vshard() == v_frozen).take(2).collect();
+        let (k_blank, k_stray) = (same[0], same[1]);
+
+        let k_inactive_existing = (8..).map(|id| Key::new(0, id)).find(|k| k.vshard() != v_frozen).unwrap();
+        let v_inactive = k_inactive_existing.vshard();
+        let k_inactive_blank = (8..).map(|id| Key::new(0, id)).find(|k| k.vshard() == v_inactive && *k != k_inactive_existing).unwrap();
+        let k_gone = (8..).map(|id| Key::new(0, id)).find(|k| k.vshard() != v_frozen && k.vshard() != v_inactive).unwrap();
+        let k_away = (8..)
+            .map(|id| Key::new(0, id))
+            .find(|k| k.vshard() != v_frozen && k.vshard() != v_inactive && k.vshard() != k_gone.vshard())
+            .unwrap();
+        let v_active = k_away.vshard();
+
+        let mut state = State::<TinyEngine<0>>::new(GroupId(1), DcId(1), &Tune::default());
+        state.sh.vshards.insert(v_frozen, VShard::new(UnitStatus::Frozen, 1));
+        state.sh.units.edit(bkey(k_existing), |u| {
+            u.n = 10;
+            u.set_epoch(1);
+        });
+        state.sh.units.edit(bkey(k_stray), |u| u.n = 5);
+
+        state.sh.vshards.insert(v_inactive, VShard::new(UnitStatus::Inactive, 1));
+        state.sh.units.edit(bkey(k_inactive_existing), |u| {
+            u.n = 11;
+            u.set_epoch(1);
+        });
+
+        let mut vs_active = VShard::new(UnitStatus::Active, 1);
+        vs_active.away.insert(k_away, DcId(2));
+        state.sh.vshards.insert(v_active, vs_active);
+
+        let mut idx = 0u64;
+        let mut run = |state: &mut State<TinyEngine<0>>, cmd: MoveCmd| {
+            idx += 1;
+            let mut fx = Effects::default();
+            state.apply(LogIndex(idx), 1, LogTime(idx), &[TinyCmd::from(CoreCmd::Move(cmd))], &mut fx);
+            fx.results.pop().unwrap()
+        };
+
+        // Freeze `k_stray` inside the frozen vshard via `FreezeStray`.
+        assert_eq!(run(&mut state, MoveCmd::FreezeStray { unit: MoveUnit::Key(k_stray), epoch: 1 }), Ok(()));
+        assert!(state.frozen(MoveUnit::Key(k_stray)));
+
+        // Unfreezing any key inside a Frozen vshard returns Moved and mutates nothing.
+        for key in [k_existing, k_blank, k_stray] {
+            let res = run(&mut state, MoveCmd::Unfreeze { unit: MoveUnit::Key(key), epoch: 2 });
+            assert!(matches!(res, Err(CoreError::Moved { .. })), "frozen vshard key {key:?} must return Moved, got {res:?}");
+        }
+        assert_eq!(state.unit_epoch(MoveUnit::Key(k_existing)), Some(1));
+        assert!(state.sh.units.get(&bkey(k_blank)).is_none());
+        assert!(state.frozen(MoveUnit::Key(k_stray)));
+        assert_eq!(state.unit_epoch(MoveUnit::Key(k_stray)), Some(0));
+
+        // Unfreezing any key inside an Inactive vshard also returns Moved and mutates nothing.
+        for key in [k_inactive_existing, k_inactive_blank] {
+            let res = run(&mut state, MoveCmd::Unfreeze { unit: MoveUnit::Key(key), epoch: 2 });
+            assert!(matches!(res, Err(CoreError::Moved { .. })), "inactive vshard key {key:?} must return Moved, got {res:?}");
+        }
+        assert_eq!(state.unit_epoch(MoveUnit::Key(k_inactive_existing)), Some(1));
+        assert!(state.sh.units.get(&bkey(k_inactive_blank)).is_none());
+
+        // Absent vshard still returns Ok; an away key in an Active vshard still reports `found None`.
+        assert_eq!(run(&mut state, MoveCmd::Unfreeze { unit: MoveUnit::Key(k_gone), epoch: 2 }), Ok(()));
+        let away_res = run(&mut state, MoveCmd::Unfreeze { unit: MoveUnit::Key(k_away), epoch: 2 });
+        assert!(
+            matches!(&away_res, Err(CoreError::Invalid(msg)) if msg.contains("at a lower epoch; found None")),
+            "away key in active vshard must still report NOT_HELD, got {away_res:?}",
+        );
+
+        // Once the vshard is unfrozen to Active, unfreezing those keys succeeds.
+        assert_eq!(run(&mut state, MoveCmd::Unfreeze { unit: MoveUnit::VShard(v_frozen), epoch: 2 }), Ok(()));
+        for key in [k_existing, k_blank, k_stray] {
+            assert_eq!(run(&mut state, MoveCmd::Unfreeze { unit: MoveUnit::Key(key), epoch: 2 }), Ok(()));
+            assert_eq!(state.unit_epoch(MoveUnit::Key(key)), Some(2));
+        }
+        assert!(!state.frozen(MoveUnit::Key(k_stray)));
+    }
+
+    /// `import_allowed` and `Import` must refuse a stale/retried `Import(Key)`
+    /// when the key is already present as a blank `Active` unit at `epoch >= 1`
+    /// or as a blank `Frozen` unit, rather than overwriting it with `Inactive`
+    /// at `epoch = 0` and re-inserting `HeldKey::Src`.
+    #[test]
+    fn import_refuses_live_active_or_frozen_blank_key() {
+        use plinth_core::LogTime;
+
+        let k_active = Key::new(0, 7);
+        let v = k_active.vshard();
+        let k_frozen = (8..).map(|id| Key::new(0, id)).find(|k| k.vshard() == v).unwrap();
+        let u_active = MoveUnit::Key(k_active);
+        let u_frozen = MoveUnit::Key(k_frozen);
+
+        let mut state = State::<TinyEngine<0>>::new(GroupId(2), DcId(2), &Tune::default());
+        state.sh.vshards.insert(v, VShard::new(UnitStatus::Active, 1));
+
+        let stage_blank = |state: &mut State<TinyEngine<0>>, key: Key, name: &str| -> ObjectRef {
+            let unit = MoveUnit::Key(key);
+            let bytes = key_export(key, &Tiny::default(), false);
+            let obj = ObjectRef { key: name.into(), len: bytes.len() as u64, crc: crc32c::crc32c(&bytes) };
+            state.import_stage_begin(unit);
+            state.import_stage_chunk(unit, &bytes).unwrap();
+            state.import_stage_finish(unit, obj.crc).unwrap();
+            obj
+        };
+
+        let mut idx = 0u64;
+        let mut apply_one = |state: &mut State<TinyEngine<0>>, cmd: TinyCmd| {
+            idx += 1;
+            let mut fx = Effects::default();
+            state.apply(LogIndex(idx), 1, LogTime(idx), &[cmd], &mut fx);
+            fx.results.pop().unwrap()
+        };
+
+        // Move a never-written (blank) key into DC 2, activate at epoch 1, and drain its Src hold.
+        let obj_active = stage_blank(&mut state, k_active, "exp-active");
+        assert_eq!(apply_one(&mut state, TinyCmd::from(CoreCmd::Move(MoveCmd::Import { unit: u_active, object: obj_active }))), Ok(()));
+        assert_eq!(apply_one(&mut state, TinyCmd::from(CoreCmd::Move(MoveCmd::Activate { unit: u_active, epoch: 1 }))), Ok(()));
+        let requeue = state.requeue_due(|_, _| Some(GroupId(3)), &[u_active], 16).expect("requeue for drained key");
+        assert_eq!(apply_one(&mut state, requeue), Ok(()));
+        assert!(state.sh.key_served(k_active));
+        assert_eq!(state.unit_epoch(u_active), Some(1));
+        assert!(state.sh.units.get(&bkey(k_active)).is_some_and(Unit::is_blank));
+        assert!(!state.sh.outbox.streams.held.contains_key(&HeldKey::Src(u_active)));
+
+        // A stale/retried Import for the live blank key at epoch 1 must be refused.
+        let allowed = state.import_allowed(u_active);
+        assert!(
+            matches!(&allowed, Err(CoreError::Invalid(msg)) if msg.contains("key already present")),
+            "import_allowed must refuse live blank key at epoch 1, got {allowed:?}",
+        );
+        let obj_retry = stage_blank(&mut state, k_active, "exp-active");
+        let retry = apply_one(&mut state, TinyCmd::from(CoreCmd::Move(MoveCmd::Import { unit: u_active, object: obj_retry })));
+        assert!(
+            matches!(&retry, Err(CoreError::Invalid(msg)) if msg.contains("key already present")),
+            "stale Import must refuse live blank key at epoch 1, got {retry:?}",
+        );
+        assert!(state.sh.key_served(k_active), "live blank key must remain served");
+        assert_eq!(state.unit_epoch(u_active), Some(1), "live blank key epoch must stay 1");
+        assert!(!state.sh.outbox.streams.held.contains_key(&HeldKey::Src(u_active)), "stale Import must not re-insert HeldKey::Src");
+
+        // A blank key frozen at epoch 0 for an outgoing move must also refuse Import.
+        assert_eq!(apply_one(&mut state, TinyCmd::from(CoreCmd::Move(MoveCmd::Freeze { unit: u_frozen, epoch: 1 }))), Ok(()));
+        assert!(state.frozen(u_frozen));
+        assert_eq!(state.unit_epoch(u_frozen), Some(0));
+        assert!(state.sh.units.get(&bkey(k_frozen)).is_some_and(Unit::is_blank));
+
+        let allowed_frozen = state.import_allowed(u_frozen);
+        assert!(
+            matches!(&allowed_frozen, Err(CoreError::Invalid(msg)) if msg.contains("key already present")),
+            "import_allowed must refuse frozen blank key, got {allowed_frozen:?}",
+        );
+        let obj_frozen = stage_blank(&mut state, k_frozen, "exp-frozen");
+        let retry_frozen = apply_one(&mut state, TinyCmd::from(CoreCmd::Move(MoveCmd::Import { unit: u_frozen, object: obj_frozen })));
+        assert!(
+            matches!(&retry_frozen, Err(CoreError::Invalid(msg)) if msg.contains("key already present")),
+            "Import must refuse frozen blank key, got {retry_frozen:?}",
+        );
+        assert!(state.frozen(u_frozen), "frozen blank key must remain frozen");
+        assert!(!state.sh.outbox.streams.held.contains_key(&HeldKey::Src(u_frozen)));
+
+        // Releasing the frozen key removes it, so a later import is allowed and the vshard can still freeze.
+        assert_eq!(apply_one(&mut state, TinyCmd::from(CoreCmd::Move(MoveCmd::Release { unit: u_frozen, home: DcId(1), epoch: 1 }))), Ok(()));
+        assert_eq!(state.import_allowed(u_frozen), Ok(()));
+        assert_eq!(apply_one(&mut state, TinyCmd::from(CoreCmd::Move(MoveCmd::Freeze { unit: MoveUnit::VShard(v), epoch: 2 }))), Ok(()));
+    }
 }
