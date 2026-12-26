@@ -986,3 +986,91 @@ fn recovery_reload_after_lower_and_tail_damage_waits_for_cut_repair() {
         assert_eq!(got, entries(11, 50, 2, 100), "long_tail={long_tail}");
     }
 }
+
+/// A torn sector write during `RaftLog::cut`'s `Step::Mark` when
+/// `end = offset + mark.len()` lands on a 512-byte sector boundary must not
+/// land valid `mark` without `STOP` and expose an intact post-damage record
+/// at `end` (which would cause `LogEvent::Fatal` on gap/commit mismatch or
+/// silently resurrect post-damage records).
+#[test]
+fn a_torn_mark_at_sector_boundary_never_exposes_old_record_after_mark() {
+    for next_is_entry in [true, false] {
+        let mut good = FakeDisk::default();
+        let mut log = RaftLog::new(GROUP, &tune(64 << 10), true);
+        log.set_boot(1);
+        let mut out = Vec::new();
+        log.start(Mono(1), &mut out);
+        assert!(recovered(&drive(&mut log, &mut good, out)));
+        let mut out = Vec::new();
+        log.bootstrap(0, ConfState { voters: vec![1, 2, 3], ..ConfState::default() }, &mut out);
+        drive(&mut log, &mut good, out);
+        whole(&mut log, &mut good);
+        persist(&mut log, &mut good, 1, vec![entry(1, 5, 10)], Some(hard(5, 1, 1)));
+        let name = good.segment_names().pop().unwrap();
+        let len0 = good.files[&name].len();
+        let mark_len = segment_bytes(&[Record::Boot { boot: u64::MAX, synced: false }, Record::HardState(hard(5, 1, 2))]).len();
+        assert_eq!(mark_len, 51);
+        let hs_len = segment_bytes(&[Record::HardState(hard(5, 1, 2))]).len();
+        let min_after = len0 + record::entries_len(&[entry(2, 5, 0)]) + hs_len;
+        let align = 512 - mark_len;
+        let rem = min_after % 512;
+        let target = if rem <= align { min_after + (align - rem) } else { min_after + (512 - rem) + align };
+        let pad = target - min_after;
+        persist(&mut log, &mut good, 2, vec![entry(2, 5, pad)], Some(hard(5, 1, 2)));
+        assert_eq!(good.files[&name].len(), target);
+        assert_eq!(target % 512, align);
+        // Entry 3 occupies exactly 51 bytes (`[target..target + 51)`), ending
+        // on the exact 512-byte sector boundary where `STOP` starts.
+        persist(&mut log, &mut good, 3, vec![entry(3, 5, 10)], None);
+        assert_eq!(good.files[&name].len(), target + mark_len);
+        assert_eq!(good.files[&name].len() % 512, 0);
+        // Intact post-damage record starting right at `target + mark_len` (sector boundary).
+        if next_is_entry {
+            persist(&mut log, &mut good, 4, vec![entry(4, 5, 10)], None);
+        } else {
+            persist(&mut log, &mut good, 4, Vec::new(), Some(hard(5, 1, 3)));
+        }
+        settle(&mut good);
+
+        let mut damaged = good.crashed_copy();
+        damaged.files.get_mut(&name).unwrap()[target + record::HEADER_LEN] ^= 0x10;
+        settle(&mut damaged);
+
+        let expected_vote = if next_is_entry { crate::VOTE_LOST } else { 1 };
+        let ends = [End::PowerLoss, End::LostSector(0), End::LostSector(1), End::OneSector(0), End::OneSector(1)];
+        for end in ends {
+            for steps in 0.. {
+                let mut disk = damaged.crashed_copy();
+                let mut log = RaftLog::new(GROUP, &tune(64 << 10), true);
+                log.set_boot(1);
+                let mut out = Vec::new();
+                log.start(Mono(1), &mut out);
+                let done = drive_some(&mut log, &mut disk, out, steps);
+                match end {
+                    End::PowerLoss => disk.crash(),
+                    End::LostSector(s) => disk.crash_torn(|i| i != s),
+                    End::OneSector(s) => disk.crash_torn(|i| i == s),
+                    _ => {}
+                }
+                let mut reopened = RaftLog::new(GROUP, &tune(64 << 10), true);
+                reopened.set_boot(1);
+                let mut out = Vec::new();
+                reopened.start(Mono(1), &mut out);
+                let events = drive(&mut reopened, &mut disk, out);
+                assert!(recovered(&events), "next_is_entry={next_is_entry}, step {steps}, {end:?}: {events:?}");
+                assert!(!fatal(&events), "next_is_entry={next_is_entry}, step {steps}, {end:?}: {events:?}");
+                assert!(reopened.is_cut(), "next_is_entry={next_is_entry}, step {steps}, {end:?}");
+                assert_eq!(reopened.last_index().unwrap(), 2, "next_is_entry={next_is_entry}, step {steps}, {end:?}");
+                let hs = hard_state(&reopened);
+                assert_eq!(
+                    (hs.term, hs.vote, hs.commit),
+                    (5, expected_vote, 2),
+                    "next_is_entry={next_is_entry}, step {steps}, {end:?}",
+                );
+                if done {
+                    break;
+                }
+            }
+        }
+    }
+}

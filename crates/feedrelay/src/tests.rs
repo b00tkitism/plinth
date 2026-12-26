@@ -3286,3 +3286,155 @@ fn node_lost_on_removed_voter_does_not_reset_new_leader() {
         "G1 must stay on N2 without backoff or rotation to N3: {out:?}",
     );
 }
+
+/// When G1 is restored as G2 at restore point S, a historical `Lane::Back`
+/// chunk ending at G1's final position `(S, seg>0, off>0)` must not compare
+/// later than G2's followed hop position `(S, 0, 0)`, regress `grp.tail` back
+/// into G1, or wake consumers parked at G2's hop.
+#[test]
+fn ancestor_back_chunk_at_restore_point_does_not_regress_restored_tail() {
+    let mid_g1 = FeedPos { group: G1, seg: LogIndex(50), offset: 2000, last: FeedMark { index: LogIndex(90), term: 3 } };
+    let end_g1 = FeedPos { group: G1, seg: LogIndex(50), offset: 4096, last: FeedMark { index: LogIndex(100), term: 3 } };
+    let hop_g2 = FeedPos { group: G2, seg: LogIndex(0), offset: 0, last: FeedMark { index: LogIndex(100), term: 3 } };
+
+    let buf = plinth_core::feed::FeedBytes::new(vec![1]);
+    let mut records = FeedRecords::new();
+    records.push(&buf, 0..1, end_g1);
+    let chunk_g1 = FeedChunk { group: G1, records, next: end_g1, at_end: false };
+    let info_g2 = FeedInfo {
+        group: G2,
+        term: 3,
+        applied: LogIndex(100),
+        stored: LogIndex(100),
+        terms: vec![(LogIndex(1), 3)],
+        restored: vec![RestoredFrom { group: G1, at: LogIndex(100), end: end_g1 }],
+    };
+
+    let mut r = Relay::new(Config::default());
+    r.handle(
+        In::Groups(vec![
+            GroupView { group: G1, voters: vec![], restored_as: Some(G2) },
+            GroupView { group: G2, voters: vec![N1, N2], restored_as: None },
+        ]),
+        0,
+        &mut Vec::new(),
+    );
+
+    // Consumer 1 parks at G2's restore hop; leader answers at_end: true.
+    let out = asks(&mut r, 0, 1, &[hop_g2], 10_000);
+    let mut tail_from = Vec::new();
+    let got = drive(&mut r, 0, out, &mut |o| match o {
+        Out::Info { ask, node: N1, .. } => Some(In::Info { ask: *ask, result: Ok((vec![info_g2.clone()], vec![])) }),
+        Out::List { req, owner: G2, .. } => Some(In::Listed { req: *req, result: Ok(None) }),
+        Out::Read { ask, node: N1, lane: Lane::Back, from, .. } => {
+            assert_eq!(*from, vec![at(hop_g2)]);
+            Some(In::Read { ask: *ask, result: Ok((vec![end(G2, hop_g2)], vec![], vec![])) })
+        }
+        Out::Read { node: N1, lane: Lane::Tail(0), from, .. } => {
+            tail_from = from.clone();
+            None
+        }
+        other => panic!("unexpected output for conn 1: {other:?}"),
+    });
+    assert!(got.is_empty(), "conn 1 must remain parked at hop_g2: {got:?}");
+    assert_eq!(tail_from, vec![at(hop_g2)]);
+
+    // Consumer 2 reads an earlier G1 position via Lane::Back (S3 error fallback).
+    let out = asks(&mut r, 1, 2, &[mid_g1], 0);
+    let mut back_ask = None;
+    let got = drive(&mut r, 1, out, &mut |o| match o {
+        Out::Fetch { req, owner: G1, .. } => Some(In::Fetched { req: *req, asked: true, result: Err("s3 down".into()) }),
+        Out::Read { ask, node: N1, lane: Lane::Back, from, .. } => {
+            assert_eq!(*from, vec![at(mid_g1)]);
+            back_ask = Some(*ask);
+            None
+        }
+        other => panic!("unexpected output for conn 2: {other:?}"),
+    });
+    assert!(got.is_empty());
+    let back_ask = back_ask.expect("conn 2 asked leader on Lane::Back");
+
+    // Leader replies with G1's chunk ending at end_g1 (same index S, seg>0, off>0):
+    // must only answer conn 2, without regressing G2's tail to G1 or waking conn 1.
+    let mut out = Vec::new();
+    r.handle(In::Read { ask: back_ask, result: Ok((vec![chunk_g1.clone()], vec![], vec![])) }, 2, &mut out);
+    assert_eq!(
+        out,
+        vec![Out::Answer { conn: 2, id: 1, answer: Answer::Feed((vec![chunk_g1], vec![], vec![])) }],
+        "ancestor G1 back chunk at restore point must not regress G2 tail or wake conn 1",
+    );
+
+    // Parked conn 1 stays at hop_g2 and completes cleanly when its wait expires.
+    let out = tick(&mut r, 10_000);
+    assert_eq!(out, vec![Out::Answer { conn: 1, id: 1, answer: Answer::Feed((vec![end(G2, hop_g2)], vec![], vec![])) }]);
+}
+
+/// When `grp.tail` is currently on an ancestor group's end `(S, seg>0, off>0)`,
+/// an `at_end: true` reply at the restored group's hop `(S, 0, 0)` must advance
+/// `grp.tail` to the hop rather than leaving it on the ancestor group.
+#[test]
+fn at_end_at_restore_hop_advances_tail_past_ancestor_end() {
+    let mid_g1 = FeedPos { group: G1, seg: LogIndex(50), offset: 2000, last: FeedMark { index: LogIndex(90), term: 3 } };
+    let end_g1 = FeedPos { group: G1, seg: LogIndex(50), offset: 4096, last: FeedMark { index: LogIndex(100), term: 3 } };
+    let hop_g2 = FeedPos { group: G2, seg: LogIndex(0), offset: 0, last: FeedMark { index: LogIndex(100), term: 3 } };
+
+    let buf = plinth_core::feed::FeedBytes::new(vec![1]);
+    let mut records = FeedRecords::new();
+    records.push(&buf, 0..1, end_g1);
+    let chunk_g1 = FeedChunk { group: G1, records, next: end_g1, at_end: true };
+    let info_g2 = FeedInfo {
+        group: G2,
+        term: 3,
+        applied: LogIndex(100),
+        stored: LogIndex(100),
+        terms: vec![(LogIndex(1), 3)],
+        restored: vec![RestoredFrom { group: G1, at: LogIndex(100), end: end_g1 }],
+    };
+
+    let mut r = Relay::new(Config::default());
+    r.handle(
+        In::Groups(vec![
+            GroupView { group: G1, voters: vec![], restored_as: Some(G2) },
+            GroupView { group: G2, voters: vec![N1, N2], restored_as: None },
+        ]),
+        0,
+        &mut Vec::new(),
+    );
+
+    // Populate G2.cache with mid_g1 -> end_g1 (at_end: true) while grp.tail == None.
+    let out = asks(&mut r, 0, 1, &[mid_g1], 0);
+    let got = drive(&mut r, 0, out, &mut |o| match o {
+        Out::Info { ask, node: N1, .. } => Some(In::Info { ask: *ask, result: Ok((vec![info_g2.clone()], vec![])) }),
+        Out::Fetch { req, owner: G1, .. } => Some(In::Fetched { req: *req, asked: true, result: Err("s3 down".into()) }),
+        Out::Read { ask, node: N1, lane: Lane::Back, .. } => Some(In::Read { ask: *ask, result: Ok((vec![chunk_g1.clone()], vec![], vec![])) }),
+        other => panic!("unexpected output for conn 1: {other:?}"),
+    });
+    assert_eq!(chunks(&got[0].1), std::slice::from_ref(&chunk_g1));
+
+    // Conn 2 asks at end_g1: Hit::AtEnd follows end_g1 (wait_ms = 0 look left in flight).
+    let out = asks(&mut r, 1, 2, &[end_g1], 10_000);
+    assert!(
+        matches!(&out[..], [Out::Read { node: N1, lane: Lane::Tail(0), from, wait_ms: 0, .. }] if *from == vec![at(end_g1)]),
+        "expected look tail at end_g1, got {out:?}",
+    );
+
+    // Conn 3 asks at hop_g2 (S3 in backoff -> Lane::Back) and leader confirms at_end: true.
+    let out = asks(&mut r, 2, 3, &[hop_g2], 10_000);
+    let back_hop = match &out[..] {
+        [Out::Read { ask, node: N1, lane: Lane::Back, from, .. }] if *from == vec![at(hop_g2)] => *ask,
+        other => panic!("expected Back read at hop_g2, got {other:?}"),
+    };
+    let mut out = Vec::new();
+    r.handle(In::Read { ask: back_hop, result: Ok((vec![end(G2, hop_g2)], vec![], vec![])) }, 3, &mut out);
+    assert!(
+        out.iter().any(|o| matches!(o, Out::Fetch { owner: G1, seg, offset: 4096, .. } if *seg == LogIndex(50))),
+        "advancing tail to hop_g2 must wake conn 2 from end_g1: {out:?}",
+    );
+
+    // Conn 4 asking hop_g2 must now park on the followed hop_g2 tail, not re-ask Lane::Back.
+    let out = asks(&mut r, 4, 4, &[hop_g2], 10_000);
+    assert!(
+        !out.iter().any(|o| matches!(o, Out::Read { lane: Lane::Back, .. })),
+        "grp.tail must have advanced to hop_g2: {out:?}",
+    );
+}
