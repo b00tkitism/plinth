@@ -249,17 +249,28 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     /// The next entry to apply if it is held: read back from the log for a
-    /// spare-time apply, or handed by raft.
-    pub(super) fn take_held(&mut self, limit: u64) -> Option<Entry> {
+    /// spare-time apply, or handed by raft (`true` if from `read_back`).
+    pub(super) fn take_held(&mut self, limit: u64) -> Option<(Entry, bool)> {
         if let Some(f) = self.follow.as_mut() {
             while f.read_back.front().is_some_and(|e| e.index < self.next_apply) {
                 f.read_back.pop_front();
             }
             if f.read_back.front().is_some_and(|e| e.index == self.next_apply && e.index <= limit) {
-                return f.read_back.pop_front();
+                return f.read_back.pop_front().map(|e| (e, true));
             }
         }
-        self.handed.take(self.next_apply, limit)
+        self.handed.take(self.next_apply, limit).map(|e| (e, false))
+    }
+
+    /// Put back an entry just taken by `take_held` when `apply_entry` deferred it.
+    pub(super) fn put_back_held(&mut self, e: Entry, from_read_back: bool) {
+        if from_read_back {
+            if let Some(f) = self.follow.as_mut() {
+                f.read_back.push_front(e);
+            }
+        } else {
+            self.handed.put_back(e);
+        }
     }
 
     /// Spare-time apply: entries read back from the log wait here for the

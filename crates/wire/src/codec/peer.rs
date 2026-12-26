@@ -5,7 +5,7 @@ use plinth_core::peer::{DurableMark, MovedUnit, Owner, PeerMsg, Restore};
 
 /// Most restores one frame names: restores are rare operator steps, and a
 /// chain of them is short.
-const RESTORES_MAX: usize = 4_096;
+pub const RESTORES_MAX: usize = 4_096;
 /// The tag of `PeerMsg::Forward`.
 const FORWARD: u8 = 13;
 use plinth_core::config::FollowerApply;

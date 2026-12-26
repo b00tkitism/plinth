@@ -257,15 +257,19 @@ enum SpillFor {
     Held(HeldRead),
 }
 
-/// The held entries on their way back from disk: those of one `Requeue` (`C`)
+/// The held entries on their way back from disk: those of one `Requeue`
 /// at a time.
-enum HeldBack<C> {
+enum HeldBack {
     /// None.
     Idle,
     /// Being read, or proposed and not applied yet.
     Out,
-    /// Read: the next tick proposes them.
-    Read(C),
+    /// Read: `requeue` parses them and resolves owners after `check_restores`.
+    Read {
+        read: HeldRead,
+        reads: Vec<plinth_state::FileRead>,
+        data: Vec<Vec<u8>>,
+    },
 }
 
 /// Where a restored chain came from.
@@ -595,7 +599,7 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// Reads of outbox records on disk.
     spill_reads: Reads<SpillFor, ()>,
     /// The held entries on their way back from disk.
-    held_back: HeldBack<E::Cmd>,
+    held_back: HeldBack,
     /// Whose are read next.
     held_turns: HeldTurns,
     /// Feed reads and segment lookups (`CoreRequest::ReadFeed`).
@@ -1120,7 +1124,7 @@ impl<E: NodeEngine> Leader<E> {
     /// Bytes of outbox records read and not used yet.
     fn spill_ram(&self) -> usize {
         let held = match &self.held_back {
-            HeldBack::Read(cmd) => E::cmd_bytes(cmd),
+            HeldBack::Read { data, .. } => data.iter().map(Vec::len).sum(),
             HeldBack::Idle | HeldBack::Out => 0,
         };
         self.spill_reads.ram_bytes() + held
@@ -1574,9 +1578,10 @@ impl<E: NodeEngine> Leader<E> {
                 }
                 break;
             }
-            if let Some(e) = self.take_held(limit) {
+            if let Some((e, from_read_back)) = self.take_held(limit) {
                 budget = budget.saturating_sub(e.data.len().max(1));
                 if !self.apply_entry(&e, raw, env, sink) {
+                    self.put_back_held(e, from_read_back);
                     return;
                 }
                 continue;
@@ -2317,8 +2322,7 @@ impl<E: NodeEngine> Leader<E> {
                 self.propose(cmd, waiter, raw, env, sink)
             }
             Prepared::Reply(r) => match waiter {
-                Waiter::Client(c, _) | Waiter::Retry(c, _) if env.fenced => sink.replies.push((c, error_reply::<E>(CoreError::NotReady))),
-                Waiter::Client(c, _) => self.answer_from_state(c, r, raw, env, sink),
+                Waiter::Client(c, _) | Waiter::Retry(c, _) => self.answer_from_state(c, r, raw, env, sink),
                 waiter => self.finish(waiter, r, env.routing, sink),
             },
             Prepared::NeedRead { reads, cont } => {
@@ -3015,17 +3019,11 @@ impl<E: NodeEngine> Leader<E> {
         }
         let moved = self.state.moved_units(&bounced);
         let epoch = self.state.inbound_epoch(stream);
-        let mut owners: Vec<plinth_core::peer::Owner> = Vec::new();
-        if stream.src_dc != routing.my_dc() {
-            for e in &bounced {
-                let v = e.key.vshard();
-                if owners.iter().any(|o| o.vshard == v) {
-                    continue;
-                }
-                owners.extend(routing.owner_entry(v).filter(|o| o.group != stream.dst_group));
-            }
-        }
-        let restores = if owners.is_empty() { Vec::new() } else { routing.restores_into(&owners.iter().map(|o| o.group).collect::<Vec<_>>()) };
+        let (owners, restores) = if stream.src_dc != routing.my_dc() && !bounced.is_empty() {
+            routing.owners_with_restores(bounced.iter().map(|e| e.key.vshard()), Some(stream.dst_group), plinth_wire::RESTORES_MAX, false)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         PeerMsg::Ack { stream, applied, epoch, bounced, moved, owners, restores }
     }
 
@@ -3308,18 +3306,25 @@ impl<E: NodeEngine> Leader<E> {
                 None
             }
         };
-        env.disk.begin_step(reads, sink);
         let (stream, from) = match purpose {
             SpillFor::Stream(stream, from) => (stream, from),
             SpillFor::Held(read) => {
-                let group_of = |dc, v| dest_group(env.routing, &self.retargeting, dc, v);
-                let cmd = if refused { None } else { self.state.requeue_records(&mut self.held_turns, read, data, group_of) };
-                env.disk.end_step(sink);
-                self.requeue_now |= cmd.is_some();
-                self.held_back = cmd.map_or(HeldBack::Idle, HeldBack::Read);
+                match data {
+                    Some(data) => {
+                        self.requeue_now = true;
+                        self.held_back = HeldBack::Read { read, reads, data };
+                    }
+                    None => {
+                        if !refused {
+                            let _ = self.state.requeue_records(&mut self.held_turns, read, None, |_, _| None);
+                        }
+                        self.held_back = HeldBack::Idle;
+                    }
+                }
                 return;
             }
         };
+        env.disk.begin_step(reads, sink);
         let bytes = data.and_then(|mut data| data.pop());
         let entries = self.outbox.on_spill_read(stream, from, bytes.as_deref(), &self.state, sink.now);
         env.disk.end_step(sink);
@@ -3450,7 +3455,16 @@ impl<E: NodeEngine> Leader<E> {
             }
         }
         match std::mem::replace(&mut self.held_back, HeldBack::Out) {
-            HeldBack::Read(cmd) => self.propose(cmd, Waiter::Requeue { records: true }, raw, env, sink),
+            HeldBack::Read { read, reads, data } => {
+                env.disk.begin_step(reads, sink);
+                let group_of = |dc, v| usable(&self.retargeting, env.routing.dest_group(dc, v).or_else(|| located_group(env.routing, located, dc, v))?);
+                let cmd = self.state.requeue_records(&mut self.held_turns, read, Some(data), group_of);
+                env.disk.end_step(sink);
+                match cmd {
+                    Some(cmd) => self.propose(cmd, Waiter::Requeue { records: true }, raw, env, sink),
+                    None => self.held_back = HeldBack::Idle,
+                }
+            }
             other => self.held_back = other,
         }
         if !ask {

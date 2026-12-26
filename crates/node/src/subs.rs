@@ -280,11 +280,18 @@ impl<P: Clone> Subs<P> {
             let Some(sub) = self.conns.get_mut(&conn) else { continue };
             sub.listed = false;
             if !sub.ended.is_empty() {
-                let frame = PushFrame::<P>::Ended { groups: std::mem::take(&mut sub.ended) };
-                send(conn, &frame, false);
-                if let ClientFrame::Ended { mut groups } = frame {
-                    groups.clear();
-                    sub.ended = groups;
+                if sub.ended.len() <= SUBSCRIBE_GROUPS_MAX {
+                    let frame = PushFrame::<P>::Ended { groups: std::mem::take(&mut sub.ended) };
+                    send(conn, &frame, false);
+                    if let ClientFrame::Ended { mut groups } = frame {
+                        groups.clear();
+                        sub.ended = groups;
+                    }
+                } else {
+                    let ended = std::mem::take(&mut sub.ended);
+                    for groups in ended.chunks(SUBSCRIBE_GROUPS_MAX) {
+                        send(conn, &PushFrame::<P>::Ended { groups: groups.to_vec() }, false);
+                    }
                 }
             }
             if !sub.started.is_empty() {

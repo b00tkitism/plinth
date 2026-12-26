@@ -59,6 +59,13 @@ impl Handed {
         None
     }
 
+    /// Put back the entry just taken (`take`), when apply deferred it.
+    pub(crate) fn put_back(&mut self, e: Entry) {
+        debug_assert!(self.entries.front().is_none_or(|f| e.index + 1 == f.index));
+        self.bytes += e.data.len();
+        self.entries.push_front(e);
+    }
+
     /// Bytes of entry data held.
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
@@ -111,5 +118,16 @@ mod tests {
         h.offer(vec![e(7, 1)], 7);
         assert_eq!(h.take(6, 9).map(|e| e.index), None, "7 is ahead of the next apply");
         assert_eq!(indexes(&h), vec![7]);
+    }
+
+    #[test]
+    fn put_back_restores_deferred_entry_and_bytes() {
+        let mut h = Handed::default();
+        h.offer(vec![e(3, 2), e(4, 3)], 3);
+        let taken = h.take(3, 9).expect("entry 3");
+        assert_eq!((indexes(&h), h.bytes()), (vec![4], 3));
+        h.put_back(taken);
+        assert_eq!((indexes(&h), h.bytes()), (vec![3, 4], 5));
+        assert_eq!(h.take(3, 9).map(|e| e.index), Some(3));
     }
 }

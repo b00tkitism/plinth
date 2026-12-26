@@ -176,6 +176,9 @@ impl Routing {
             let Some(froms) = self.by_successor.get(&to) else { return Vec::new() };
             let mut out: Vec<Restore> = froms.iter().filter(|g| g.is_in(self.my_dc)).map(|g| Restore { from: *g, to }).collect();
             out.sort_unstable_by_key(|r| r.from);
+            if out.len() > plinth_wire::RESTORES_MAX {
+                out.drain(..out.len() - plinth_wire::RESTORES_MAX);
+            }
             return out;
         }
         let mut seen = FastSet::default();
@@ -189,7 +192,71 @@ impl Routing {
             }
         }
         out.sort_unstable_by_key(|r| r.from);
+        if out.len() > plinth_wire::RESTORES_MAX {
+            out.drain(..out.len() - plinth_wire::RESTORES_MAX);
+        }
         out
+    }
+
+    /// Look up owners for `vshards` (skipping duplicates and any owner in
+    /// `exclude`), together with every local-DC restore ending at any of the
+    /// returned owners' groups, keeping `restores.len() <= max_restores`.
+    /// When `require_one` is true and even the first resolved group alone has
+    /// more than `max_restores` local restores, that owner is still returned
+    /// with its newest `max_restores` restores so the caller makes progress.
+    pub fn owners_with_restores(
+        &self,
+        vshards: impl IntoIterator<Item = VShardId>,
+        exclude: Option<GroupId>,
+        max_restores: usize,
+        require_one: bool,
+    ) -> (Vec<Owner>, Vec<Restore>) {
+        let mut owners = Vec::new();
+        let mut seen_vshards = FastSet::default();
+        if self.by_successor.is_empty() {
+            for v in vshards {
+                if !seen_vshards.insert(v) {
+                    continue;
+                }
+                if let Some(o) = self.owner_entry(v).filter(|o| exclude != Some(o.group)) {
+                    owners.push(o);
+                }
+            }
+            return (owners, Vec::new());
+        }
+        let mut seen_groups = FastSet::default();
+        let mut restores = Vec::new();
+        for v in vshards {
+            if !seen_vshards.insert(v) {
+                continue;
+            }
+            let Some(o) = self.owner_entry(v).filter(|o| exclude != Some(o.group)) else { continue };
+            if seen_groups.contains(&o.group) {
+                owners.push(o);
+                continue;
+            }
+            let froms = self.by_successor.get(&o.group);
+            let local_count = froms.map_or(0, |f| f.iter().filter(|g| g.is_in(self.my_dc)).count());
+            if restores.len() + local_count <= max_restores {
+                seen_groups.insert(o.group);
+                owners.push(o);
+                if let Some(froms) = froms.filter(|_| local_count > 0) {
+                    restores.extend(froms.iter().filter(|g| g.is_in(self.my_dc)).map(|g| Restore { from: *g, to: o.group }));
+                }
+            } else if require_one && owners.is_empty() {
+                seen_groups.insert(o.group);
+                owners.push(o);
+                if let Some(froms) = froms {
+                    let mut group_restores: Vec<Restore> =
+                        froms.iter().filter(|g| g.is_in(self.my_dc)).map(|g| Restore { from: *g, to: o.group }).collect();
+                    group_restores.sort_unstable_by_key(|r| r.from);
+                    let keep = group_restores.len().saturating_sub(max_restores);
+                    restores.extend(group_restores.drain(keep..));
+                }
+            }
+        }
+        restores.sort_unstable_by_key(|r| r.from);
+        (owners, restores)
     }
 
     /// Note `restores` of another DC `dc` (named by a node of `dc`, which

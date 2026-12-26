@@ -127,7 +127,7 @@ use plinth_core::engine::{CoreAnswer, CoreError, Engine, ReplyClass, Route};
 use plinth_state::hooks::LeaderEngine;
 use plinth_core::io::{tag, ConnId, Input, IoError, Listener, Machine, Output, Token};
 use plinth_core::limits::{BATCH_CLOSE_MAX, CLIENT_BATCH_MAX_ITEMS, CLIENT_FRAME_MAX};
-use plinth_core::peer::{DurableMark, Owner, PeerMsg, Restore, FORWARD_HOPS_MAX};
+use plinth_core::peer::{DurableMark, PeerMsg, Restore, FORWARD_HOPS_MAX};
 use plinth_core::request::{ClientRequest, CoreRequestRef};
 use plinth_core::{DcId, FastMap, GroupId, MapEpoch, Mono, NodeId, VShardId};
 use plinth_core::feed::FeedFrom;
@@ -1831,9 +1831,7 @@ impl<E: NodeEngine> Node<E> {
             // A front door: answered from this DC's own map; nothing is
             // written.
             PeerMsg::Locate { asker, vshards } => {
-                let owners: Vec<Owner> = vshards.iter().filter_map(|v| self.routing.owner_entry(*v)).collect();
-                let groups: Vec<GroupId> = owners.iter().map(|o| o.group).collect();
-                let restores = self.routing.restores_into(&groups);
+                let (owners, restores) = self.routing.owners_with_restores(vshards, None, plinth_wire::RESTORES_MAX, true);
                 sink.peer.push((from, PeerMsg::Located { asker, dc: self.cfg.dc, owners, restores }));
             }
             // What a front door names is learned for the whole process:
