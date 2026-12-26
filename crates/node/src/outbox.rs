@@ -1105,6 +1105,8 @@ pub struct InStream<I> {
     /// The source epoch a `Rebase` was proposed for (0: none in flight):
     /// frames wait (are dropped) until it settles.
     rebasing: SourceEpoch,
+    /// `Rebase` proposals currently in flight for this stream.
+    rebases_inflight: u32,
     /// A `Raise` is in flight: frames are dropped until it settles.
     raising: bool,
     /// The disk read in flight (`reading`) is for an entry of an epoch
@@ -1270,6 +1272,7 @@ impl<I: Item> Inbound<I> {
                     held: false,
                     resume_due: false,
                     rebasing: 0,
+                    rebases_inflight: 0,
                     raising: false,
                     stale_read: false,
                     counts: InCounts::default(),
@@ -1293,6 +1296,7 @@ impl<I: Item> Inbound<I> {
                 // The queue and a read in flight hold entries of the old
                 // epoch: none may be proposed after the rebase.
                 s.rebasing = epoch;
+                s.rebases_inflight = s.rebases_inflight.saturating_add(1);
                 clear_queue(s);
                 s.stale_read |= s.reading;
                 s.counts.rebases = s.counts.rebases.saturating_add(1);
@@ -1595,14 +1599,23 @@ impl<I: Item> Inbound<I> {
     /// Otherwise (the proposal was dropped) the next frame proposes again.
     pub fn rebased(&mut self, stream: StreamKey, epoch: SourceEpoch, applied: StreamSeq) -> Option<NodeId> {
         let s = self.get_mut(stream)?;
-        let wanted = std::mem::take(&mut s.rebasing);
-        if wanted == 0 || epoch < wanted {
+        s.rebases_inflight = s.rebases_inflight.saturating_sub(1);
+        if s.rebasing == 0 {
             return None;
         }
-        clear_queue(s);
-        s.proposed = applied.0;
-        settled(s, applied.0);
-        Some(s.from)
+        if epoch >= s.rebasing {
+            s.rebasing = 0;
+            clear_queue(s);
+            s.proposed = applied.0;
+            settled(s, applied.0);
+            return Some(s.from);
+        }
+        if s.rebases_inflight == 0 {
+            // The newest rebase proposal did not raise the stream's epoch
+            // (it was dropped): allow the next frame to propose it again.
+            s.rebasing = 0;
+        }
+        None
     }
 
     /// The `Raise` proposed for `stream` settled; the stream's mark is now
@@ -1710,7 +1723,16 @@ impl<I: Item> Inbound<I> {
                 break;
             };
             seen += 1;
-            if !(s.queue.is_empty() && s.skips.is_empty() && !s.reading && !s.held && !s.resume_due && s.rebasing == 0 && !s.raising && s.proposed <= s.acked) {
+            if !(s.queue.is_empty()
+                && s.skips.is_empty()
+                && !s.reading
+                && !s.held
+                && !s.resume_due
+                && s.rebasing == 0
+                && s.rebases_inflight == 0
+                && !s.raising
+                && s.proposed <= s.acked)
+            {
                 self.sweep += 1;
                 continue;
             }
@@ -3149,6 +3171,7 @@ mod tests {
                     held: false,
                     resume_due: false,
                     rebasing: 0,
+                    rebases_inflight: 0,
                     raising: false,
                     stale_read: false,
                     counts: InCounts::default(),

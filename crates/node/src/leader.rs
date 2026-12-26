@@ -192,7 +192,7 @@ pub(crate) enum ReadFor<T> {
     Query(ClientRef, Cost, T),
     /// A fill query of the engine's read cache, and what its answer does.
     Fill(T),
-    /// An inbound delivery that needs origins resolved.
+    /// An inbound delivery that needs disk reads before proposing.
     Delivery(StreamKey, StreamSeq),
     /// An optional repair of the engine's (`Pace::Pass`).
     Repair,
@@ -793,6 +793,8 @@ pub(crate) struct Leader<E: NodeEngine> {
     units_wait: Option<Admin>,
     /// Requests and steps waiting for a unit to be read back.
     unit_waiters: Vec<(units::Pinned, UnitWaiter<E>)>,
+    /// Client conflict retries currently waiting in `unit_waiters` (resumed as `Waiter::Retry`).
+    retry_unit_waiters: Vec<ClientRef>,
     /// Leader jobs (timers, repairs, cold jobs) waiting for a unit.
     job_waits: Vec<(units::Pinned, units::Job)>,
     /// When the last `FromEngine::DrainKeys` went (one at a time; sent
@@ -946,6 +948,7 @@ impl<E: NodeEngine> Leader<E> {
             apply_wait_vshard: None,
             units_wait: None,
             unit_waiters: Vec::new(),
+            retry_unit_waiters: Vec::new(),
             job_waits: Vec::new(),
             drain_ask: None,
             drain_found: Vec::new(),
@@ -1361,11 +1364,11 @@ impl<E: NodeEngine> Leader<E> {
 
     /// The side part of the snapshot at `index` did not come. The whole log
     /// makes up for it, and a newer snapshot in the stores has its own part.
-    fn side_failed(&mut self, index: LogIndex, chain: Chain, why: String, sink: &mut Sink<E>) {
+    fn side_failed(&mut self, index: LogIndex, chain: Chain, why: String, env: &Env<'_, E>, sink: &mut Sink<E>) {
         warn!(self.log, "side part fetch failed, looking for a newer snapshot"; "group" => self.group.0, "index" => index.0, "error" => why);
         self.stores_late_at = Some(sink.now);
         if chain == (Chain::Local { needed: LogIndex(0) }) {
-            self.restored(LogIndex(0), sink);
+            self.restored(LogIndex(0), env, sink);
         } else {
             self.fetch_base(LogIndex(index.0 + 1), sink);
         }
@@ -1437,7 +1440,7 @@ impl<E: NodeEngine> Leader<E> {
             // log replays from index 1. `restore_finish` is only for a state
             // that was fed snapshot chunks.
             self.load = LoadStep::Done;
-            self.restored(LogIndex(0), sink);
+            self.restored(LogIndex(0), env, sink);
             return;
         }
         let files = if Self::evicting() { self.newest_first(files) } else { files };
@@ -1499,7 +1502,7 @@ impl<E: NodeEngine> Leader<E> {
                             self.announce = Some(LogIndex(needed.0 + 1)..=index);
                         }
                         self.load = LoadStep::Done;
-                        self.restored(index, sink);
+                        self.restored(index, env, sink);
                         return;
                     }
                     Err(e) => e,
@@ -1536,7 +1539,7 @@ impl<E: NodeEngine> Leader<E> {
             self.state.never_snapshot();
         }
         if needed == LogIndex(0) {
-            self.restored(LogIndex(0), sink);
+            self.restored(LogIndex(0), env, sink);
         } else {
             self.fetch_base(needed, sink);
         }
@@ -1544,7 +1547,7 @@ impl<E: NodeEngine> Leader<E> {
 
     /// The snapshot chain covering `index` is loaded (0: there was none;
     /// the state is the empty state of `State::new`).
-    fn restored(&mut self, index: LogIndex, sink: &mut Sink<E>) {
+    fn restored(&mut self, index: LogIndex, env: &Env<'_, E>, sink: &mut Sink<E>) {
         self.batcher.observe_time(self.state.last_time());
         if let Some((epoch, owned)) = &self.map {
             self.state.set_map(*epoch, owned);
@@ -1556,7 +1559,12 @@ impl<E: NodeEngine> Leader<E> {
         self.next_apply = index.0 + 1;
         self.last_snapshot_index = index;
         self.phase = Phase::Replaying;
+        self.caught_up(self.apply_limit);
         sink.wake = true;
+        if self.next_apply > self.ready_at && !self.old_streams() {
+            self.start.had.get_or_insert(self.state.last_time());
+            self.start_serving(env, sink);
+        }
     }
 
     // ----- applying -----------------------------------------------------
@@ -1573,21 +1581,19 @@ impl<E: NodeEngine> Leader<E> {
         while self.next_apply <= limit && budget > 0 {
             if !self.chunk_rest.is_empty() {
                 let rest = std::mem::take(&mut self.chunk_rest);
-                if !self.apply_chunk(rest, raw, env, sink) {
-                    return;
-                }
+                let _ = self.apply_chunk(rest, raw, env, sink);
                 break;
             }
             if let Some((e, from_read_back)) = self.take_held(limit) {
                 budget = budget.saturating_sub(e.data.len().max(1));
                 if !self.apply_entry(&e, raw, env, sink) {
                     self.put_back_held(e, from_read_back);
-                    return;
+                    break;
                 }
                 continue;
             }
             if self.spare_gives_up_on_log() {
-                return;
+                break;
             }
             if sink.catch_up_left == 0 {
                 break;
@@ -1595,7 +1601,7 @@ impl<E: NodeEngine> Leader<E> {
             let entries = match self.take_ahead() {
                 Some(Ahead { request, entries, .. }) if entries.is_empty() => {
                     self.apply_read = Some(request);
-                    return;
+                    break;
                 }
                 Some(a) => {
                     self.read_ahead(&a.entries, raw, env, sink);
@@ -1605,7 +1611,7 @@ impl<E: NodeEngine> Leader<E> {
                     let (from, to) = (LogIndex(self.next_apply), LogIndex(limit + 1));
                     let Some(entries) = raw.store().committed_in_ram(from, to, apply_chunk_bytes(&env.cfg.tune)) else {
                         self.apply_read = Some(self.read_log(from, raw, env, sink));
-                        return;
+                        break;
                     };
                     entries
                 }
@@ -1615,14 +1621,14 @@ impl<E: NodeEngine> Leader<E> {
             }
             budget = budget.saturating_sub(entries.iter().map(|e| e.data.len().max(1)).sum());
             if !self.apply_chunk(entries.into(), raw, env, sink) {
-                return;
+                break;
             }
         }
         // Entries handed over by raft went past it.
         self.ahead.take_if(|a| a.from < self.next_apply);
         // A follower applying with spare time is called again by the
         // node when it has spare time (`Group::wants_spare`), not woken.
-        if self.next_apply <= limit && !self.spare() {
+        if self.next_apply <= limit && !self.spare() && !self.apply_blocked() {
             sink.wake = true;
         }
         self.caught_up(limit);
@@ -1741,10 +1747,10 @@ impl<E: NodeEngine> Leader<E> {
             return true;
         }
         self.read_ahead(&entries, raw, env, sink);
-        if !self.apply_chunk(entries.into(), raw, env, sink) {
-            return true;
+        if self.apply_chunk(entries.into(), raw, env, sink) {
+            sink.wake = true;
         }
-        sink.wake = true;
+        self.caught_up(self.apply_limit);
         self.after_apply(raw, env, sink);
         true
     }
@@ -1960,6 +1966,7 @@ impl<E: NodeEngine> Leader<E> {
         self.phase = Phase::Serving;
         // A follower copy serves reads only: no subscriptions, no outbox.
         if self.follow.is_some() {
+            self.caught_up(self.apply_limit);
             return;
         }
         let StartTimes { began, loaded, replayed, reads, .. } = self.start;
@@ -2010,8 +2017,7 @@ impl<E: NodeEngine> Leader<E> {
             if let Waiter::Client(c, decoded) = &w {
                 if let Some(at) = retries.iter().position(|(pos, _)| *pos == i) {
                     let (_, req) = retries.swap_remove(at);
-                    let again = self.state.prepare(req, self.batcher.stamp(sink.wall_ms));
-                    self.prepared(again, Waiter::Retry(*c, *decoded), Round::First, raw, env, sink);
+                    self.retry_write(*c, *decoded, req, raw, env, sink);
                     continue;
                 }
             }
@@ -2254,6 +2260,14 @@ impl<E: NodeEngine> Leader<E> {
     /// An admitted client write (admitted at `at`): prepare it once its
     /// units are in RAM.
     fn client_write_ready(&mut self, c: ClientRef, at: Mono, req: E::Request, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if let Some(pos) = self.retry_unit_waiters.iter().position(|r| *r == c) {
+            self.retry_unit_waiters.swap_remove(pos);
+            if env.fenced || self.phase != Phase::Serving {
+                sink.replies.push((c, error_reply::<E>(CoreError::NotReady)));
+                return;
+            }
+            return self.retry_write(c, at, req, raw, env, sink);
+        }
         if Self::evicting() {
             match self.request_units(&req, env.disk, sink) {
                 Missing::None => {}
@@ -2263,6 +2277,22 @@ impl<E: NodeEngine> Leader<E> {
         }
         let p = self.state.prepare(req, self.batcher.stamp(sink.wall_ms));
         self.prepared(p, Waiter::Client(c, at), Round::First, raw, env, sink);
+    }
+
+    /// Prepare a conflict retry (`Waiter::Retry`) once its units are in RAM.
+    fn retry_write(&mut self, c: ClientRef, at: Mono, req: E::Request, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if Self::evicting() {
+            match self.request_units(&req, env.disk, sink) {
+                Missing::None => {}
+                Missing::Wait(p) => {
+                    self.retry_unit_waiters.push(c);
+                    return self.unit_waiters.push((p, UnitWaiter::Write(c, at, req)));
+                }
+                Missing::Refused(why) => return self.units_refused(c, why, sink),
+            }
+        }
+        let again = self.state.prepare(req, self.batcher.stamp(sink.wall_ms));
+        self.prepared(again, Waiter::Retry(c, at), Round::First, raw, env, sink);
     }
 
     /// `Ok`, or why the write is refused and the reply.
@@ -2547,7 +2577,7 @@ impl<E: NodeEngine> Leader<E> {
             sink.replies.push((c, error_reply::<E>(e)));
             return;
         }
-        // History and Difference reads make a key hot (filled in the read cache).
+        // Reads that the engine tracks make a key hot (filled in the read cache).
         let now = self.batcher.stamp(sink.wall_ms);
         self.state.note_read(&req, now);
         self.lease_wanted = true;
@@ -3114,7 +3144,11 @@ impl<E: NodeEngine> Leader<E> {
             return;
         }
         let state = &self.state;
+        let before = self.retargeting.len();
         self.retargeting.retain(|(from, _)| !state.has_replaced(*from));
+        if self.retargeting.len() < before {
+            self.requeue_now = true;
+        }
         if again {
             for (from, to) in self.retargeting.clone() {
                 self.propose_retarget(from, to, raw, env, sink);
@@ -3461,7 +3495,11 @@ impl<E: NodeEngine> Leader<E> {
                 let cmd = self.state.requeue_records(&mut self.held_turns, read, Some(data), group_of);
                 env.disk.end_step(sink);
                 match cmd {
-                    Some(cmd) => self.propose(cmd, Waiter::Requeue { records: true }, raw, env, sink),
+                    Some(cmd) if !self.requeue_blocked(&cmd) => self.propose(cmd, Waiter::Requeue { records: true }, raw, env, sink),
+                    Some(_) => {
+                        self.held_back = HeldBack::Idle;
+                        self.requeue_now = true;
+                    }
                     None => self.held_back = HeldBack::Idle,
                 }
             }
@@ -3480,6 +3518,23 @@ impl<E: NodeEngine> Leader<E> {
             }
         }
         self.ask_drained(None, env, sink);
+    }
+
+    /// True if a `Requeue` names a `HeldKey::Dst` target group currently in
+    /// `self.retargeting` (the spill read captured that group before
+    /// `check_restores` learned the restore).
+    fn requeue_blocked(&self, cmd: &E::Cmd) -> bool {
+        if self.retargeting.is_empty() {
+            return false;
+        }
+        let Some(CoreCmdRef::Requeue(req)) = cmd.core() else { return false };
+        req.keys.iter().any(|(key, group)| {
+            matches!(key, HeldKey::Dst(..))
+                && group.is_some_and(|g| {
+                    let g = self.state.sh.outbox.streams.replaced.get(&g).copied().unwrap_or(g);
+                    usable(&self.retargeting, g).is_none()
+                })
+        })
     }
 
     /// Invalidate cached `DrainQuery` contexts when an import/drop/release,
@@ -4643,7 +4698,7 @@ impl<E: NodeEngine> Leader<E> {
             let LoadStep::FetchingSide { files, index, chain, .. } = std::mem::replace(&mut self.load, LoadStep::Done) else { return true };
             match result {
                 Ok(part) => self.on_side_fetched(part, files, index, chain, sink),
-                Err(e) => self.side_failed(index, chain, e, sink),
+                Err(e) => self.side_failed(index, chain, e, env, sink),
             }
             return true;
         }
