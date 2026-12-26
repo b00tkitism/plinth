@@ -315,6 +315,16 @@ fn drive_members_prunes_removed_voter_from_behind() {
 
     assert!(run_until(&mut w, 30_000, &|w| w.member_changes_done == 1), "member change did not finish");
     assert!(!w.groups[&g].contains(&victim), "fresh_voters should replace victim with spare");
+    assert!(
+        run_until(&mut w, 15_000, &|w| {
+            w.groups[&g].iter().all(|&n| {
+                w.nodes[n].machine.as_ref().is_some_and(|m| {
+                    m.debug_voters(g).len() >= 3 && m.debug_raft().into_iter().any(|(h, r)| h == g && r.voter)
+                })
+            })
+        }),
+        "replacement voters did not apply 3-voter conf"
+    );
     let survivor = w.groups[&g][0];
     assert!(w.others_whole(g, survivor), "others_whole must not be suppressed by removed voter");
 
@@ -430,7 +440,21 @@ fn power_loss_on_removed_partitioned_voter_does_not_reinsert_behind() {
         "power loss on already-removed voter must not re-insert it into behind"
     );
     let survivor = w.groups[&g][0];
-    assert!(w.others_whole(g, survivor), "others_whole must stay true after removed voter power loss");
+    assert!(!w.others_whole(g, survivor), "others_whole must be false while group has fewer than 3 voters");
+
+    assert!(run_until(&mut w, 30_000, &|w| w.member_changes_done == 1), "member change did not finish");
+    assert!(
+        run_until(&mut w, 15_000, &|w| {
+            w.groups[&g].iter().all(|&n| {
+                w.nodes[n].machine.as_ref().is_some_and(|m| {
+                    m.debug_voters(g).len() >= 3 && m.debug_raft().into_iter().any(|(h, r)| h == g && r.voter)
+                })
+            })
+        }),
+        "replacement voters did not apply 3-voter conf"
+    );
+    assert!(!w.behind.contains_key(&(g, victim)));
+    assert!(w.others_whole(g, survivor), "others_whole must stay true once back to 3 applied voters");
 
     w.unguarded.insert(g);
     let at = w.now + MS;
@@ -1017,6 +1041,119 @@ fn removed_voter_stays_excluded_after_non_voter_update_and_same_commit_lag() {
         assert!(
             w.votes_in(n0).contains(&G),
             "genuine re-promotion strictly past rem_commit must still be recognized"
+        );
+    }
+}
+
+/// `World::others_whole` must return `false` (blocking `damage_log`) whenever
+/// a group has fewer than 3 voters, has an active `member_change`, or has a
+/// live surviving voter that has not yet applied a 3-voter configuration —
+/// even when `Extra::grows` is false (sim `open` seed 826206780).
+#[test]
+fn others_whole_blocks_log_damage_on_two_voter_and_unapplied_member_change() {
+    let mk = |is_leader: bool, is_voter: bool, voters: Vec<NodeId>| Shown {
+        view: RaftView { leader: is_leader, term: 5, commit: 31, last_index: 31, unguarded: 0, voter: is_voter, guarded: false, time: plinth_core::LogTime(0) },
+        log: BTreeMap::new(),
+        voters,
+    };
+
+    // Part A: 2-voter group (`grows == false`, `sync_on_commit == true`) must
+    // return `false` from `others_whole` and block `damage_log`.
+    {
+        let cfg = SimConfig {
+            dcs: 1,
+            nodes: 3,
+            groups: 1,
+            sync_on_commit: Some(true),
+            ..SimConfig::default()
+        };
+        let mut w = World::<Shown, KvSim>::new(cfg, Box::new(|_, _| leader(0, 0, 0)));
+        assert_eq!(*w.groups.keys().next().expect("one group"), G);
+        let initial = w.groups[&G].clone();
+        assert_eq!(initial.len(), 3);
+        let (n0, n1, n2) = (initial[0], initial[1], initial[2]);
+        let two_ids = w.node_ids(&[n0, n1]);
+        let three_ids = w.node_ids(&[n0, n1, n2]);
+
+        w.nodes[n0].machine = Some(mk(true, true, two_ids.clone()));
+        w.nodes[n1].machine = Some(mk(false, true, two_ids.clone()));
+        w.set_group_voters(G, vec![n0, n1]);
+
+        assert!(
+            !w.others_whole(G, n0),
+            "others_whole must be false on a 2-voter group even with grows=false"
+        );
+        let path = format!("log/{}/000001.log", G.0);
+        w.nodes[n0].disk.put_durable(&path, vec![0xAB; 8192]);
+        w.faults_on = true;
+        for step in 1..=200 {
+            w.now = step * MS;
+            w.damage_log(n0);
+        }
+        assert!(
+            !w.history.notes.iter().any(|n| n.contains("damaged:")),
+            "damage_log must not damage a 2-voter group's log"
+        );
+
+        // Part B: back to 3 recorded voters (`grows == false`), but live
+        // surviving voter `n2` has not yet applied the 3-voter configuration.
+        w.nodes[n0].machine = Some(mk(true, true, three_ids.clone()));
+        w.nodes[n1].machine = Some(mk(false, true, three_ids.clone()));
+        w.nodes[n2].machine = Some(mk(false, false, two_ids));
+        w.set_group_voters(G, vec![n0, n1, n2]);
+        assert!(
+            !w.others_whole(G, n0),
+            "others_whole must be false while a live surviving voter has not applied 3-voter conf"
+        );
+        w.nodes[n2].machine = Some(mk(false, true, three_ids));
+        assert!(
+            w.others_whole(G, n0),
+            "others_whole must be true once all surviving voters have applied 3-voter conf"
+        );
+    }
+
+    // Part C: real cluster — an active `member_change` on `g` must make
+    // `others_whole` return `false` even while `World::groups[&g]` still has 3 voters.
+    {
+        let cfg = SimConfig {
+            dcs: 1,
+            nodes: 3,
+            groups: 1,
+            clients: 0,
+            faults: false,
+            moves: false,
+            members: true,
+            sync_on_commit: Some(true),
+            ..SimConfig::default()
+        };
+        let mut w = crate::kv::world(cfg);
+        let g = *w.groups.keys().next().expect("one group");
+        let initial = w.groups[&g].clone();
+        assert_eq!(initial.len(), 3);
+        for i in 0..w.nodes.len() {
+            w.start_node(i);
+        }
+        w.schedule(MS, Event::AdminTick);
+        let run_until = |w: &mut crate::kv::KvWorld, max_ms: u64, pred: &dyn Fn(&crate::kv::KvWorld) -> bool| -> bool {
+            let end = w.now + max_ms * MS;
+            while w.now < end {
+                if pred(w) {
+                    return true;
+                }
+                let Some(Reverse(s)) = w.queue.pop() else { break };
+                w.now = s.at;
+                w.handle(s.event);
+            }
+            pred(w)
+        };
+        assert!(run_until(&mut w, 30_000, &|w| w.bootstrapped()), "cluster did not bootstrap");
+        w.faults_on = true;
+        assert!(run_until(&mut w, 60_000, &|w| w.member_change.is_some()), "member change did not start");
+        w.faults_on = false;
+        assert_eq!(w.groups[&g].len(), 3, "member_change starts in Remove with 3 recorded voters");
+        assert!(
+            !w.others_whole(g, initial[0]),
+            "others_whole must be false while a member_change is active on g"
         );
     }
 }
