@@ -375,10 +375,9 @@ pub struct Shell<E: ShellEngine> {
     /// (`spill_outbox`). A hint for the leader, not group state: a slice
     /// spills by the counts alone.
     pub(crate) spill_more: bool,
-    /// Counts moves (and rare by-media changes) that may change what any
+    /// Counts moves and other group-wide changes that may change what any
     /// index lookup sees; lookups started before the latest one are asked
-    /// again (`walk::gen_of`; slices and merges count per key). Not
-    /// encoded.
+    /// again (slices and merges count per key). Not encoded.
     pub data_gen: u64,
     /// Log index of the batch that opened the newest segment (its name).
     /// One batch opens at most one segment, so a name has one content.
@@ -1279,7 +1278,7 @@ impl<E: ShellEngine> State<E> {
     // whole state and have no gap (`snapfile::merge`), else an error.
     /// Restore: feed chunks of a base snapshot then of each delta, in order,
     /// then (if there is one) the side part of the last file. Without a
-    /// side part every device key restores with an empty queue.
+    /// side part any per-key side state restores empty.
     pub fn restore_chunk(&mut self, chunk: &[u8]) -> Result<(), plinth_wire::DecodeError> {
         self.restore_chunk_impl(chunk)
     }
@@ -1383,9 +1382,9 @@ impl<E: LeaderEngine> State<E> {
         E::prepare(self, request, now)
     }
 
-    /// Resolve an incoming delivery (origins -> local ids) into a `Deliver`
-    /// command, or a reply that it is a duplicate / not served. Takes the
-    /// entry by value: its body moves into the command, never copied.
+    /// Resolve an incoming delivery into a log command, or a reply that it is
+    /// a duplicate / not served. Takes the entry by value: its body moves into
+    /// the command, never copied.
     // CONTRACT: takes the entry by value (like `prepare`); was `&DeliveryEntry`.
     pub fn prepare_delivery(&self, stream: StreamKey, entry: StreamEntry<<E as Engine>::Item>) -> PreparedDelivery<E> {
         E::prepare_delivery(self, stream, entry)
@@ -1444,11 +1443,11 @@ impl<E: LeaderEngine> State<E> {
     // ----- leader statistics (not logged) -------------------------------
 
     // CONTRACT: added (RAM policy).
-    /// Leader: note a client read. `History` and `Difference` of a key count
-    /// towards making it hot for the node's read cache (`tune.hot_reads`
-    /// within `tune.hot_read_window_ms`); other requests are ignored.
-    /// Bounded: at most `tune.hot_read_boxes_max` keys are tracked; expired
-    /// entries make room in O(1) amortised time (`readstats`).
+    /// Leader: note a client read. Tracked reads of a key count towards
+    /// making it hot for the node's read cache (`tune.hot_reads` within
+    /// `tune.hot_read_window_ms`); other requests are ignored. Bounded: at
+    /// most `tune.hot_read_keys_max` keys are tracked; expired entries make
+    /// room in O(1) amortised time.
     pub fn note_read(&mut self, request: &E::Request, now: LogTime) {
         E::note_read(self, request, now)
     }

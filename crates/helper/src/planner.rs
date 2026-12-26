@@ -1855,7 +1855,15 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         let freeze = Admin::Freeze { group, unit, epoch };
         match cluster::ask(c, &c.voters(group), &freeze, &[LET_GO, SERVED_AGAIN, "cannot be frozen"], Instant::now()).await? {
             Some(0) => Ok(true),
-            Some(1) => Ok(false),
+            Some(1) => {
+                // Re-check before letting `settle_left` delete `left/<key>`: a
+                // concurrent home move back to this DC may have started while
+                // `Freeze` was in flight and not yet finished committing.
+                if self.mover.map.get(&self.mover.keys.move_key(unit)).await.map_err(|e| e.to_string())?.is_some() {
+                    return Err("a move of the key is recorded now".into());
+                }
+                Ok(false)
+            }
             Some(_) => {
                 // Re-check before dropping an `Inactive` import: a concurrent
                 // home move may have started and imported the key after

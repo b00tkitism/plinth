@@ -300,6 +300,17 @@ impl<E: ShellEngine> State<E> {
     /// that state goes with the vshard, and entries held in it go on. A key's
     /// move may still be undone: its entries go on with its `Release`.
     fn freeze(&mut self, ctx: Ctx, unit: MoveUnit, epoch: u64, gone: bool, fx: &mut Effects<E>) -> CoreReply {
+        // For an ordinary `Freeze` (unlike `FreezeStray`, which `cluster::came`
+        // uses to check whether a restored target already holds a move's
+        // import at `epoch`), an unactivated `Inactive` import must report
+        // `"cannot be frozen"` rather than `"stale freeze"` even when its
+        // exported epoch is `>= epoch`.
+        if !gone && self.unit_inactive(unit) {
+            return invalid(match unit {
+                MoveUnit::VShard(_) => "an imported vshard cannot be frozen",
+                MoveUnit::Key(_) => "an imported key cannot be frozen",
+            });
+        }
         if self.stale_step(unit, epoch) {
             return invalid("stale freeze: the unit has the move's epoch already");
         }

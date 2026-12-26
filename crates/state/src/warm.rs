@@ -4,16 +4,15 @@
 //!
 //! File `warm/<group>/<index:020>.seg` (index = log index of the slice that
 //! opened it) is a sequence of records (see `codec`): one header, then per
-//! slice, for each key that had something in RAM (in key key order, so the
-//! bytes depend only on the log), the key record and the key's index run
-//! (`runfile`), then outbox records. A new leader replays the log from the
-//! snapshot and writes the same bytes at the same offsets.
+//! slice, for each key that had something in RAM (in key order, so the
+//! bytes depend only on the log), the key record and the key's index run,
+//! then outbox records. A new leader replays the log from the snapshot and
+//! writes the same bytes at the same offsets.
 //!
 //! A key record holds the engine's entries that left RAM, as the engine
 //! encodes them (new entries and changes to older ones since the last
-//! slice). Update records go only into the
-//! run (by pts). A record or run is found through the index, never by
-//! walking records.
+//! slice). Index-only updates go into the run alone. A record or run is
+//! found through the index, never by walking records.
 //!
 //! The open segment closes after a slice with `close` (proposed before a
 //! snapshot, so a snapshot point is always a segment boundary and every
@@ -216,8 +215,8 @@ pub struct WarmRef {
 }
 
 impl WarmRef {
-    /// The location of a copy still in RAM: it has no record yet. Only its
-    /// facts are used (`StoredMsg::idx_copy` in `prepare`); never read.
+    /// The location of an entry still in RAM: it has no record yet. Only its
+    /// metadata is used during `prepare`; never read.
     pub const UNWRITTEN: WarmRef = WarmRef { group: GroupId(0), seg: LogIndex(0), offset: 0, len: 0 };
 
     /// Append the location.
@@ -538,9 +537,8 @@ impl SegmentWriter {
         WarmRef { group: self.group, seg: self.index, offset: self.base + at, len }
     }
 
-    /// Append one run that `put` encodes whole (it writes its own frame,
-    /// `runfile::encode_slice`); returns where it is and what `put`
-    /// returned.
+    /// Append one run that `put` encodes whole (writing its own frame);
+    /// returns where it is and what `put` returned.
     pub fn add_run_with<T>(&mut self, put: impl FnOnce(&mut Vec<u8>) -> T) -> (RunRef, T) {
         let start = self.bytes.len() as u64;
         let facts = put(&mut self.bytes);

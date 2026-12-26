@@ -4,8 +4,8 @@
 //! - One Raft entry = one [`Batch`]; the leader stamps `time` once per batch,
 //!   never lower than the previous batch's time.
 //! - Commands are **fully resolved** before they are proposed: anything that
-//!   needs a disk read (origin -> local id, read receipts) is looked up by the
-//!   leader first. Applying a command never reads disk, so replay is pure.
+//!   needs a disk read is looked up by the leader first. Applying a command
+//!   never reads disk, so replay is pure.
 //! - Applying the same log always gives the same state on every member.
 
 use crate::cold::FileId;

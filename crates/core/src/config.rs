@@ -234,7 +234,7 @@ pub struct Tune {
     pub cache_mib: u64,
     /// Newest entries cached per hot key.
     pub cache_entries: u32,
-    /// A key is hot after this many `History`/`Difference` reads...
+    /// A key is hot after this many tracked reads...
     pub hot_reads: u32,
     /// ...within this window (leader-local, not logged).
     pub hot_read_window_ms: u64,
