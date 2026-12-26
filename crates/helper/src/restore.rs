@@ -3573,4 +3573,111 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    /// When the home store fails to read `from`'s side part during `store_base`
+    /// while a backup store holds an intact copy, `store_base` falls back to
+    /// the backup store instead of aborting. If no backup store holds it,
+    /// `store_base` returns the home store's error without rolling back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn store_base_falls_back_to_backup_on_home_side_part_read_error() {
+        let d = std::env::temp_dir().join(format!("plinth-restore-side-get-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let data = d.to_string_lossy().to_string();
+        crate::files::reset_tmp(&data).await.unwrap();
+        let (home, backup) = (Arc::new(MemStore::new(DcId(1))), Arc::new(MemStore::new(DcId(2))));
+        let stores = vec![home.clone(), backup.clone()];
+        let (etcd, keys) = (MemCoord::new(), EtcdKeys::default());
+        let claim = || Claim { etcd: &etcd, keys: &keys, node: NodeId(3) };
+        let now = unix_ms().unwrap();
+        let mut st = plinth_state::State::<plinth_kvtest::Kv>::new(G1, DcId(1), &plinth_core::config::Tune::default());
+        let mut snap = |at: u64| {
+            st.apply(LogIndex(at), at / 2, LogTime(now), &[], &mut plinth_state::Effects::default());
+            st.snapshot_begin().unwrap();
+            std::iter::from_fn(|| st.snapshot_next(1 << 20)).flatten().collect::<Vec<u8>>()
+        };
+        let (base4, snap5) = (snap(4), snap(5));
+        let key = |g, kind, i| object_key(g, kind, LogIndex(i));
+        let side5 = side_key(G1, LogIndex(5), LogTime(now));
+
+        for s in [&home, &backup] {
+            s.insert(&key(G1, Kind::Base, 4), base4.clone());
+            s.insert(&side_key(G1, LogIndex(4), LogTime(now)), b"side4".to_vec());
+            s.insert(&key(G1, Kind::Snap, 5), snap5.clone());
+            s.insert(&side5, b"side5".to_vec());
+        }
+
+        // Home returns a read error on G1's side part; backup has an intact copy.
+        *lock(&home.fail_get_of) = Some(side5.clone());
+        assert_eq!(store_base(&stores, &data, (G1, G3), None, &[], claim()).await, Ok((LogIndex(5), 2)));
+        assert!(lock(&home.fail_get_of).is_none(), "home side-part read error must have fired");
+        assert!(home.get(&key(G3, Kind::Base, 5)).is_some());
+        assert_eq!(home.get(&side_key(G3, LogIndex(5), LogTime(now))), Some(b"side5".to_vec()));
+
+        // When backup also lacks the side part, return the home store error
+        // without silently rolling back to index 4.
+        backup.remove(&side5);
+        *lock(&home.fail_get_of) = Some(side5.clone());
+        let err = store_base(&stores, &data, (G1, dc1(4)), None, &[], claim()).await.unwrap_err();
+        assert!(err.contains(&side5) && err.contains("injected get failure"), "{err}");
+        assert!(home.get(&key(dc1(4), Kind::Base, 4)).is_none(), "must not roll back to 4");
+
+        assert_eq!(std::fs::read_dir(d.join(crate::files::TMP_DIR)).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `fetch_side_part` records list and download errors and continues to
+    /// later stores instead of aborting early, including when `over` is true
+    /// and an intermediate store lacks the object.
+    #[tokio::test]
+    async fn fetch_side_part_falls_back_on_store_list_and_read_errors() {
+        let d = std::env::temp_dir().join(format!("plinth-restore-side-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let out = d.join("side");
+        let home = Arc::new(MemStore::new(DcId(1)));
+        let empty = Arc::new(MemStore::new(DcId(2)));
+        let backup = Arc::new(MemStore::new(DcId(3)));
+        let key = side_key(G1, LogIndex(5), LogTime(77));
+        home.insert(&key, b"side5".to_vec());
+        backup.insert(&key, b"side5".to_vec());
+
+        // List error on home falls back to backup.
+        *lock(&home.fail_lists) = 1;
+        assert_eq!(fetch_side_part(&[home.clone(), backup.clone()], (G1, LogIndex(5)), &out, false).await, Ok(Some(LogTime(77))));
+        assert_eq!(std::fs::read(&out).unwrap(), b"side5");
+        assert_eq!(*lock(&home.fail_lists), 0);
+
+        // Download error on home falls back to backup.
+        *lock(&home.fail_gets) = 1;
+        assert_eq!(fetch_side_part(&[home.clone(), backup.clone()], (G1, LogIndex(5)), &out, false).await, Ok(Some(LogTime(77))));
+        assert_eq!(std::fs::read(&out).unwrap(), b"side5");
+        assert_eq!(*lock(&home.fail_gets), 0);
+
+        // Even with `over == true`, a list error on home must not cause an
+        // intermediate empty store to short-circuit before reaching backup.
+        *lock(&home.fail_lists) = 1;
+        assert_eq!(
+            fetch_side_part(&[home.clone(), empty.clone(), backup.clone()], (G1, LogIndex(5)), &out, true).await,
+            Ok(Some(LogTime(77)))
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), b"side5");
+
+        // When home errors and no other store has the side part, return the
+        // error rather than `Ok(None)` (even when `over == true`).
+        *lock(&home.fail_lists) = 1;
+        let err = fetch_side_part(&[home.clone(), empty.clone()], (G1, LogIndex(5)), &out, true).await.unwrap_err();
+        assert!(err.contains("injected list failure"), "{err}");
+
+        // When no store errors and none holds the side part, return `Ok(None)`.
+        let empty2 = Arc::new(MemStore::new(DcId(4)));
+        assert_eq!(fetch_side_part(&[empty.clone(), empty2], (G1, LogIndex(5)), &out, false).await, Ok(None));
+
+        // When home lacks the side part and backup fails to list, return the
+        // error rather than `Ok(None)`.
+        *lock(&home.fail_lists) = 1;
+        let err = fetch_side_part(&[empty, home], (G1, LogIndex(5)), &out, false).await.unwrap_err();
+        assert!(err.contains("injected list failure"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
