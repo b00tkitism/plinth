@@ -197,7 +197,7 @@ pub struct Args {
     pub copies: bool,
     /// With --copies: two of a group's three engines die for good at once,
     /// and the group is rescued on the third.
-    #[arg(long)]
+    #[arg(long, requires = "copies")]
     pub rescues: bool,
     /// With --copies: groups have one voter at first, and get to three once
     /// their engines start again with that.

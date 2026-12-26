@@ -10,8 +10,9 @@
 //! which state is newer and the `(group, index)` of the record that wrote
 //! it. A group restored as another is asked of that group with the same
 //! position, and read on there past the restore point (`restored_as`).
-//! Halfway through the run it starts over (`feed_over`): what a reader at
-//! the end needs no longer, closed segments, is read too.
+//! Halfway through the run a second reader starts from every group's
+//! start (`feed_over`): closed segments are read too, while the first
+//! reader keeps its position so any lost record it saw is still rewound.
 //!
 //! A `rewound` answer means records the reader saw were lost (design
 //! §3.3): the reader notes the lost range of indexes, lets any later
@@ -60,8 +61,6 @@ struct Follow {
     asking: Option<(u64, u64)>,
     /// Asks sent, to tell a late timeout from the current ask's.
     asks: u64,
-    /// The next ask starts over from the group's start (`feed_over`).
-    over: bool,
 }
 
 /// A unit's newest state as the feed told it.
@@ -112,7 +111,7 @@ impl<F> FeedReader<F> {
     /// reader draws from its own rng; reader 0's is the one reader's of a
     /// run without the relay).
     pub(crate) fn new(seed: u64, index: u64, groups: impl Iterator<Item = GroupId>) -> Self {
-        let follow = |g| Follow { from: FeedFrom { pos: FeedPos::start(g), checkpoints: Vec::new() }, leader: None, asking: None, asks: 0, over: false };
+        let follow = |g| Follow { from: FeedFrom { pos: FeedPos::start(g), checkpoints: Vec::new() }, leader: None, asking: None, asks: 0 };
         FeedReader {
             rng: ChaCha8Rng::seed_from_u64(seed ^ 0xfeed_feed_feed_feed ^ index.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
             groups: groups.map(|g| (g, follow(g))).collect(),
@@ -207,8 +206,6 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         self.feeds = (0..readers).map(|i| FeedReader::new(self.cfg.seed, i as u64, groups.iter().copied())).collect();
         if self.cfg.relay {
             self.relay_start();
-        } else {
-            self.schedule_in((2_000 + self.cfg.duration_ms / 2) * MS, Event::FeedOver);
         }
         for reader in 0..readers {
             // Through the relay, the last reader starts halfway through the
@@ -220,12 +217,19 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
     }
 
-    /// The reader of a run without the relay starts over with its next asks,
-    /// from every group's start. What it held stays: a record read again
-    /// changes no document.
+    /// Halfway through a run without the relay, start a second independent
+    /// reader from every group's start: closed segments are read too, while
+    /// reader 0 keeps its position so any lost record it saw is still rewound.
     pub(crate) fn feed_over(&mut self) {
-        let follows = self.feeds.first_mut().into_iter().flat_map(|r| r.groups.values_mut());
-        follows.for_each(|f| f.over = true);
+        if self.feed_drain_since.is_some() {
+            return;
+        }
+        let Some(groups) = self.feeds.first().map(|r| r.groups.keys().copied().collect::<Vec<_>>()) else { return };
+        let reader = self.feeds.len();
+        self.feeds.push(FeedReader::new(self.cfg.seed, reader as u64, groups.iter().copied()));
+        for g in groups {
+            self.schedule_in(0, Event::FeedAsk { reader, group: g, ask: 0 });
+        }
     }
 
     /// Reader `reader` asks for group `g`'s next records (`ask`: the asks
@@ -248,9 +252,6 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
         let Some(f) = r.groups.get_mut(&g) else { return };
         f.asks += 1;
-        if std::mem::take(&mut f.over) {
-            f.from = FeedFrom { pos: FeedPos::start(g), checkpoints: Vec::new() };
-        }
         let next = f.asks;
         let relay = self.cfg.relay;
         let node = match f.leader {
@@ -278,7 +279,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             return;
         }
         let Some(request) = E::core_request(CoreRequest::ReadFeed { from, wait_ms, max_bytes }) else { return };
-        let conn = self.feed_conn(node, g);
+        let conn = self.feed_conn(reader, node, g);
         let mut bytes = Vec::new();
         frame_into(&plinth_wire::to_bytes(&Frame::<E>::Request { id: next, request }), &mut bytes);
         if let Some(f) = self.feeds.get_mut(reader).and_then(|r| r.groups.get_mut(&g)) {
@@ -288,16 +289,15 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         self.schedule_in(ASK_TIMEOUT + u64::from(wait_ms) * MS, Event::FeedTimeout { reader, group: g, ask: next });
     }
 
-    /// The reader's connection to `node` for group `g`, opened if needed
+    /// Reader `reader`'s connection to `node` for group `g`, opened if needed
     /// (one per group: the engine keeps one ask per connection).
-    fn feed_conn(&mut self, node: usize, g: GroupId) -> u64 {
-        let reader = 0;
+    fn feed_conn(&mut self, reader: usize, node: usize, g: GroupId) -> u64 {
         if let Some(conn) = self.feeds.get(reader).and_then(|r| r.conns.get(&(node, g))) {
             if self.links.get(conn).is_some_and(|l| l.open) {
                 return *conn;
             }
         }
-        let (mine, theirs) = self.new_link(End::Feed(g), End::Node(node));
+        let (mine, theirs) = self.new_link(End::Feed(reader, g), End::Node(node));
         let at = self.now + self.net_delay(node);
         self.input_at(node, at, Input::Accepted { conn: ConnId(theirs), listener: Listener::Client });
         self.set_next_at(mine, at);
@@ -327,10 +327,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         self.feed_ask(reader, g, ask);
     }
 
-    /// Bytes (or a close) on the reader's connection of group `g` (the
-    /// one reader of a run without the relay).
-    pub(crate) fn feed_net(&mut self, g: GroupId, conn: u64, data: Option<Vec<u8>>) {
-        let reader = 0;
+    /// Bytes (or a close) on reader `reader`'s connection of group `g` (a run
+    /// without the relay).
+    pub(crate) fn feed_net(&mut self, reader: usize, g: GroupId, conn: u64, data: Option<Vec<u8>>) {
         let Some(r) = self.feeds.get_mut(reader) else { return };
         let node = r.conns.iter().find(|(_, c)| **c == conn).map(|((n, _), _)| *n);
         let Some(data) = data else {

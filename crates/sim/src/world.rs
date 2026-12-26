@@ -453,8 +453,8 @@ pub(crate) enum End {
     Helper(usize),
     /// A simulated client.
     Client(usize),
-    /// The feed reader's connection for a group.
-    Feed(GroupId),
+    /// A feed reader's connection for a group.
+    Feed(usize, GroupId),
     /// One of the feed relay's connections to a node.
     Relay,
 }
@@ -524,7 +524,7 @@ pub(crate) enum Event {
     FeedAsk { reader: usize, group: GroupId, ask: u64 },
     /// The feed reader's ask got no answer in time.
     FeedTimeout { reader: usize, group: GroupId, ask: u64 },
-    /// The feed reader starts over, from every group's start.
+    /// A second feed reader starts from every group's start.
     FeedOver,
     /// An S3 answer reaches the feed relay.
     RelayIn(Box<plinth_feedrelay::In>),
@@ -1081,6 +1081,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         self.schedule(MS, Event::AdminTick);
         self.schedule(MS, Event::Sample);
         self.feed_start();
+        if !self.feeds.is_empty() && !self.cfg.relay {
+            self.schedule((2_000 + self.cfg.duration_ms / 2) * MS, Event::FeedOver);
+        }
         self.schedule(2_000 * MS, Event::ClientNext { client: 0 });
         for c in 1..self.cfg.clients {
             self.schedule(2_000 * MS + c as u64 * MS, Event::ClientNext { client: c });
@@ -1627,7 +1630,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     pub(crate) fn new_link(&mut self, a: End, b: End) -> (u64, u64) {
         let inc_of = |w: &Self, e: End| match e {
             End::Node(i) | End::Helper(i) => w.nodes[i].inc,
-            End::Client(_) | End::Feed(_) | End::Relay => 0,
+            End::Client(_) | End::Feed(_, _) | End::Relay => 0,
         };
         let (ia, ib) = (inc_of(self, a), inc_of(self, b));
         self.next_conn += 2;
@@ -1670,7 +1673,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
         let from = match owner {
             End::Node(i) | End::Helper(i) => i,
-            End::Client(_) | End::Feed(_) | End::Relay => usize::MAX,
+            End::Client(_) | End::Feed(_, _) | End::Relay => usize::MAX,
         };
         let wan = match nodes {
             (Some(a), Some(b)) => self.wan_delay(a, b),
@@ -1744,7 +1747,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             // not its current one.
             End::Helper(i) => self.helper_net(i, conn, data),
             End::Client(c) => self.client_net(c, conn, data),
-            End::Feed(g) => self.feed_net(g, conn, data),
+            End::Feed(reader, g) => self.feed_net(reader, g, conn, data),
             End::Relay => self.relay_net(conn, data),
         }
     }
