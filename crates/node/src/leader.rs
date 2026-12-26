@@ -7346,4 +7346,357 @@ mod tests {
             assert!(frames.is_empty(), "serve announced Started with known={known}, fenced={fenced}: {frames:?}");
         }
     }
+
+    fn take_admin_done(sink: &mut Sink<Kv>) -> Vec<(Admin, Result<(), plinth_core::control::AdminError>)> {
+        let mut out = Vec::new();
+        sink.helper.retain(|msg| match msg {
+            FromEngine::AdminDone { admin, result } => {
+                out.push((admin.clone(), result.clone()));
+                false
+            }
+            _ => true,
+        });
+        out
+    }
+
+    fn apply_up_to(leader: &mut Leader<Kv>, raw: &mut Raw, upto: u64, te: &mut TestEnv, sink: &mut Sink<Kv>) {
+        if leader.next_apply <= upto {
+            let entries = raw
+                .raft
+                .raft_log
+                .slice(leader.next_apply, upto + 1, None, raft::GetEntriesContext::empty(false))
+                .expect("raft_log slice");
+            leader.hand_committed(entries, sink.now);
+            let mut env = te.env();
+            leader.apply(raw, upto, usize::MAX, &mut env, sink);
+            assert_eq!(leader.next_apply, upto + 1, "expected entries up to {upto} to apply");
+        }
+    }
+
+    #[test]
+    fn refused_set_followers_and_set_replicas_do_not_latch_into_later_tune_updates() {
+        use plinth_core::control::AdminError;
+
+        let g = GroupId::in_dc(DcId(1), 1).unwrap();
+        let mut te = TestEnv::new(Tune::default());
+        let now = Mono(1_000_000_000);
+        let mut sink = Sink::new(now, 1_000, 1);
+        let mut raw = test_raw(g);
+        let mut leader = Leader::<Kv>::new(g, raw.raft.term, 1, &te.env(), discard_log(), &mut sink);
+        leader.phase = Phase::Serving;
+        leader.next_apply = raw.raft.raft_log.last_index() + 1;
+        sink.helper.clear();
+
+        // 1. `SetFollowers(Full)` dropped by Raft (`ProposalDropped`), followed
+        // by an unrelated `SetReplicas(1)`. The refused follower setting must
+        // not be carried into the later `SetGroupTune`.
+        let before = raw.raft.raft_log.last_index();
+        raw.raft.lead_transferee = Some(raw.raft.id + 1);
+        let set_full = Admin::SetFollowers { group: g, mode: FollowerApply::Full };
+        {
+            let mut env = te.env();
+            leader.admin(set_full.clone(), &mut raw, &mut env, &mut sink);
+        }
+        assert_eq!(raw.raft.raft_log.last_index(), before, "dropped SetFollowers must not append");
+        let done = take_admin_done(&mut sink);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].0, set_full);
+        assert!(matches!(done[0].1, Err(AdminError::Refused(_))), "expected Refused, got {:?}", done[0].1);
+
+        raw.raft.lead_transferee = None;
+        let set_rep1 = Admin::SetReplicas { group: g, count: 1 };
+        {
+            let mut env = te.env();
+            leader.admin(set_rep1.clone(), &mut raw, &mut env, &mut sink);
+        }
+        let last = raw.raft.raft_log.last_index();
+        assert_eq!(last, before + 1);
+        apply_up_to(&mut leader, &mut raw, last, &mut te, &mut sink);
+        assert_eq!(take_admin_done(&mut sink), vec![(set_rep1, Ok(()))]);
+        assert_eq!(leader.state.group_tune().replicas, 1);
+        assert_eq!(
+            leader.state.group_tune().followers,
+            FollowerApply::Off,
+            "refused SetFollowers(Full) must not latch into subsequent SetReplicas"
+        );
+
+        // 2. `SetReplicas(2)` dropped by Raft (`ProposalDropped`), followed by
+        // `slices()` propagating a node `Tune` change.
+        let before = raw.raft.raft_log.last_index();
+        raw.raft.lead_transferee = Some(raw.raft.id + 1);
+        let set_rep2 = Admin::SetReplicas { group: g, count: 2 };
+        {
+            let mut env = te.env();
+            leader.admin(set_rep2.clone(), &mut raw, &mut env, &mut sink);
+        }
+        assert_eq!(raw.raft.raft_log.last_index(), before, "dropped SetReplicas must not append");
+        let done = take_admin_done(&mut sink);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].0, set_rep2);
+        assert!(matches!(done[0].1, Err(AdminError::Refused(_))), "expected Refused, got {:?}", done[0].1);
+
+        raw.raft.lead_transferee = None;
+        let new_feed = !leader.state.group_tune().feed;
+        leader.state.sh.tune.feed = new_feed;
+        leader.next_slice_check = sink.now;
+        {
+            let mut env = te.env();
+            leader.slices(&mut raw, &mut env, &mut sink);
+        }
+        let last = raw.raft.raft_log.last_index();
+        assert_eq!(last, before + 1, "slices() must propose tune_change");
+        apply_up_to(&mut leader, &mut raw, last, &mut te, &mut sink);
+        assert_eq!(leader.state.group_tune().feed, new_feed);
+        assert_eq!(
+            leader.state.group_tune().replicas,
+            1,
+            "refused SetReplicas(2) must not latch into subsequent slices() tune_change"
+        );
+
+        // 3. `SetFollowers(Spare)` refused immediately because `env.fenced`.
+        let set_spare = Admin::SetFollowers { group: g, mode: FollowerApply::Spare };
+        {
+            let mut env = te.env();
+            env.fenced = true;
+            leader.admin(set_spare.clone(), &mut raw, &mut env, &mut sink);
+        }
+        let done = take_admin_done(&mut sink);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].0, set_spare);
+        assert!(matches!(done[0].1, Err(AdminError::Refused(_))), "expected Refused while fenced, got {:?}", done[0].1);
+
+        let set_rep0 = Admin::SetReplicas { group: g, count: 0 };
+        {
+            let mut env = te.env();
+            leader.admin(set_rep0.clone(), &mut raw, &mut env, &mut sink);
+        }
+        let last = raw.raft.raft_log.last_index();
+        apply_up_to(&mut leader, &mut raw, last, &mut te, &mut sink);
+        assert_eq!(take_admin_done(&mut sink), vec![(set_rep0, Ok(()))]);
+        assert_eq!(leader.state.group_tune().replicas, 0);
+        assert_eq!(
+            leader.state.group_tune().followers,
+            FollowerApply::Off,
+            "fenced SetFollowers(Spare) must not latch into subsequent SetReplicas"
+        );
+
+        // 4. `SetFollowers(Full)` buffered in `batcher` while another write is
+        // pending, then refused by a transient fence (`refuse_open_batch`).
+        {
+            let mut env = te.env();
+            leader.propose(KvCmd::Put { key: key(1), value: 1, if_version: None }, Waiter::Nobody, &mut raw, &mut env, &mut sink);
+        }
+        let dummy_idx = raw.raft.raft_log.last_index();
+        assert!(!leader.pending.is_empty());
+        {
+            let mut env = te.env();
+            leader.admin(set_full.clone(), &mut raw, &mut env, &mut sink);
+        }
+        assert!(leader.batch_open(), "SetFollowers must buffer in open batch while pending is non-empty");
+        leader.refuse_open_batch(&mut sink);
+        assert!(!leader.batch_open());
+        let done = take_admin_done(&mut sink);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].0, set_full);
+        assert!(matches!(done[0].1, Err(AdminError::Refused(_))), "expected Refused from refuse_open_batch, got {:?}", done[0].1);
+
+        apply_up_to(&mut leader, &mut raw, dummy_idx, &mut te, &mut sink);
+        let set_rep1 = Admin::SetReplicas { group: g, count: 1 };
+        {
+            let mut env = te.env();
+            leader.admin(set_rep1.clone(), &mut raw, &mut env, &mut sink);
+        }
+        let last = raw.raft.raft_log.last_index();
+        apply_up_to(&mut leader, &mut raw, last, &mut te, &mut sink);
+        assert_eq!(take_admin_done(&mut sink), vec![(set_rep1, Ok(()))]);
+        assert_eq!(leader.state.group_tune().replicas, 1);
+        assert_eq!(
+            leader.state.group_tune().followers,
+            FollowerApply::Off,
+            "refuse_open_batch SetFollowers(Full) must not latch into subsequent SetReplicas"
+        );
+    }
+
+    #[test]
+    fn in_flight_set_followers_and_set_replicas_survive_refused_followups_and_oscillation() {
+        use plinth_core::control::AdminError;
+
+        let g = GroupId::in_dc(DcId(1), 1).unwrap();
+        let now = Mono(1_000_000_000);
+
+        // Case A: accepted `SetFollowers(Full)` in `pending`, then refused
+        // `SetReplicas(2)` (fenced), then `slices()` `tune_change` before apply
+        // must preserve `Full` without leaking `replicas = 2`.
+        {
+            let mut te = TestEnv::new(Tune::default());
+            let mut sink = Sink::new(now, 1_000, 1);
+            let mut raw = test_raw(g);
+            let mut leader = Leader::<Kv>::new(g, raw.raft.term, 1, &te.env(), discard_log(), &mut sink);
+            leader.phase = Phase::Serving;
+            leader.next_apply = raw.raft.raft_log.last_index() + 1;
+            sink.helper.clear();
+
+            let set_full = Admin::SetFollowers { group: g, mode: FollowerApply::Full };
+            {
+                let mut env = te.env();
+                leader.admin(set_full.clone(), &mut raw, &mut env, &mut sink);
+            }
+            let i1 = raw.raft.raft_log.last_index();
+            let set_rep2 = Admin::SetReplicas { group: g, count: 2 };
+            {
+                let mut env = te.env();
+                env.fenced = true;
+                leader.admin(set_rep2.clone(), &mut raw, &mut env, &mut sink);
+            }
+            let done = take_admin_done(&mut sink);
+            assert_eq!(done.len(), 1);
+            assert_eq!(done[0].0, set_rep2);
+            assert!(matches!(done[0].1, Err(AdminError::Refused(_))));
+
+            let new_feed = !leader.state.group_tune().feed;
+            leader.state.sh.tune.feed = new_feed;
+            leader.next_slice_check = sink.now;
+            {
+                let mut env = te.env();
+                leader.slices(&mut raw, &mut env, &mut sink);
+                leader.close_batch(Close::Window, &mut raw, &mut env, &mut sink);
+            }
+            let i2 = raw.raft.raft_log.last_index();
+            assert_eq!(i2, i1 + 1);
+            apply_up_to(&mut leader, &mut raw, i2, &mut te, &mut sink);
+            assert_eq!(take_admin_done(&mut sink), vec![(set_full, Ok(()))]);
+            assert_eq!(leader.state.group_tune().followers, FollowerApply::Full, "accepted in-flight SetFollowers must survive refused SetReplicas");
+            assert_eq!(leader.state.group_tune().replicas, 0, "refused SetReplicas must not leak into tune_change");
+            assert_eq!(leader.state.group_tune().feed, new_feed);
+
+            // Case B: accepted `SetFollowers(Spare)` in `pending`, then refused
+            // `SetFollowers(Off)` (fenced), then accepted `SetReplicas(1)`
+            // before apply must preserve `Spare` (neither `Full` nor `Off`).
+            let set_spare = Admin::SetFollowers { group: g, mode: FollowerApply::Spare };
+            {
+                let mut env = te.env();
+                leader.admin(set_spare.clone(), &mut raw, &mut env, &mut sink);
+            }
+            let set_off = Admin::SetFollowers { group: g, mode: FollowerApply::Off };
+            {
+                let mut env = te.env();
+                env.fenced = true;
+                leader.admin(set_off.clone(), &mut raw, &mut env, &mut sink);
+            }
+            let done = take_admin_done(&mut sink);
+            assert_eq!(done.len(), 1);
+            assert_eq!(done[0].0, set_off);
+            assert!(matches!(done[0].1, Err(AdminError::Refused(_))));
+
+            let set_rep1 = Admin::SetReplicas { group: g, count: 1 };
+            {
+                let mut env = te.env();
+                leader.admin(set_rep1.clone(), &mut raw, &mut env, &mut sink);
+                leader.close_batch(Close::Window, &mut raw, &mut env, &mut sink);
+            }
+            let last = raw.raft.raft_log.last_index();
+            apply_up_to(&mut leader, &mut raw, last, &mut te, &mut sink);
+            assert_eq!(take_admin_done(&mut sink), vec![(set_spare, Ok(())), (set_rep1, Ok(()))]);
+            assert_eq!(leader.state.group_tune().followers, FollowerApply::Spare);
+            assert_eq!(leader.state.group_tune().replicas, 1);
+        }
+
+        // Case C: `Off -> Full -> Off` both accepted in `pending`, `send_follow`
+        // runs while `applied == Off`, then `Full` applies and `SetReplicas(2)`
+        // arrives before `Off` applies. `SetReplicas(2)` must still carry `Off`.
+        {
+            let mut te = TestEnv::new(Tune::default());
+            let mut sink = Sink::new(now, 1_000, 1);
+            let mut raw = test_raw(g);
+            let mut leader = Leader::<Kv>::new(g, raw.raft.term, 1, &te.env(), discard_log(), &mut sink);
+            leader.phase = Phase::Serving;
+            leader.next_apply = raw.raft.raft_log.last_index() + 1;
+            sink.helper.clear();
+
+            let set_full = Admin::SetFollowers { group: g, mode: FollowerApply::Full };
+            let set_off = Admin::SetFollowers { group: g, mode: FollowerApply::Off };
+            let set_rep2 = Admin::SetReplicas { group: g, count: 2 };
+            {
+                let mut env = te.env();
+                leader.admin(set_full.clone(), &mut raw, &mut env, &mut sink);
+            }
+            let i1 = raw.raft.raft_log.last_index();
+            {
+                let mut env = te.env();
+                leader.admin(set_off.clone(), &mut raw, &mut env, &mut sink);
+                leader.close_batch(Close::Window, &mut raw, &mut env, &mut sink);
+            }
+            let i2 = raw.raft.raft_log.last_index();
+            assert_eq!(i2, i1 + 1);
+            {
+                let env = te.env();
+                leader.send_follow(&raw, (i2, raw.raft.term), &env, &mut sink);
+            }
+            apply_up_to(&mut leader, &mut raw, i1, &mut te, &mut sink);
+            assert_eq!(leader.state.group_tune().followers, FollowerApply::Full);
+            {
+                let mut env = te.env();
+                leader.admin(set_rep2.clone(), &mut raw, &mut env, &mut sink);
+                leader.close_batch(Close::Window, &mut raw, &mut env, &mut sink);
+            }
+            let i3 = raw.raft.raft_log.last_index();
+            assert_eq!(i3, i2 + 1);
+            apply_up_to(&mut leader, &mut raw, i3, &mut te, &mut sink);
+            assert_eq!(take_admin_done(&mut sink), vec![(set_full, Ok(())), (set_off, Ok(())), (set_rep2, Ok(()))]);
+            assert_eq!(leader.state.group_tune().followers, FollowerApply::Off, "SetReplicas must not clobber in-flight SetFollowers(Off)");
+            assert_eq!(leader.state.group_tune().replicas, 2);
+        }
+
+        // Case D: `SetFollowers(Full)` buffered in `batcher` is dropped when a
+        // subsequent `SetReplicas(1)` flushes the open batch; `SetReplicas(1)`
+        // later succeeds and must not carry the refused `Full`.
+        {
+            let one_cmd = std::mem::size_of::<KvCmd>();
+            let mut te = TestEnv::new(Tune { batch_close_bytes: one_cmd + 1, ..Tune::default() });
+            let mut sink = Sink::new(now, 1_000, 1);
+            let mut raw = test_raw(g);
+            let mut leader = Leader::<Kv>::new(g, raw.raft.term, 1, &te.env(), discard_log(), &mut sink);
+            leader.phase = Phase::Serving;
+            leader.next_apply = raw.raft.raft_log.last_index() + 1;
+            sink.helper.clear();
+
+            {
+                let mut env = te.env();
+                leader.propose(KvCmd::Put { key: key(1), value: 1, if_version: None }, Waiter::Nobody, &mut raw, &mut env, &mut sink);
+            }
+            let set_full = Admin::SetFollowers { group: g, mode: FollowerApply::Full };
+            {
+                let mut env = te.env();
+                leader.admin(set_full.clone(), &mut raw, &mut env, &mut sink);
+            }
+            assert!(leader.batch_open());
+
+            raw.raft.lead_transferee = Some(raw.raft.id + 1);
+            let set_rep1 = Admin::SetReplicas { group: g, count: 1 };
+            {
+                let mut env = te.env();
+                leader.admin(set_rep1.clone(), &mut raw, &mut env, &mut sink);
+            }
+            let done = take_admin_done(&mut sink);
+            assert_eq!(done.len(), 1);
+            assert_eq!(done[0].0, set_full);
+            assert!(matches!(done[0].1, Err(AdminError::Refused(_))), "flushed SetFollowers must be refused, got {:?}", done[0].1);
+            assert!(leader.batch_open(), "SetReplicas should remain buffered while dummy write is pending");
+
+            raw.raft.lead_transferee = None;
+            {
+                let mut env = te.env();
+                leader.close_batch(Close::Window, &mut raw, &mut env, &mut sink);
+            }
+            let last = raw.raft.raft_log.last_index();
+            apply_up_to(&mut leader, &mut raw, last, &mut te, &mut sink);
+            assert_eq!(take_admin_done(&mut sink), vec![(set_rep1, Ok(()))]);
+            assert_eq!(leader.state.group_tune().replicas, 1);
+            assert_eq!(
+                leader.state.group_tune().followers,
+                FollowerApply::Off,
+                "SetReplicas must not commit a SetFollowers dropped during its batch flush"
+            );
+        }
+    }
 }
