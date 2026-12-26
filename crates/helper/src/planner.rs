@@ -4112,6 +4112,77 @@ pub(crate) mod tests {
         assert!(d.mover.cluster.steps().is_empty(), "must not drop import for a superseded note: {:?}", d.mover.cluster.steps());
     }
 
+    /// A concurrent return home move may record its intent in etcd while
+    /// `Driver::let_go`'s `Admin::Freeze` is in flight (after the pre-`Freeze`
+    /// check). Even if `Freeze` returns `SERVED_AGAIN` (`"stale freeze"`) or
+    /// `"cannot be frozen"`, `let_go` must re-check `move_key` and return `Err`
+    /// so `settle_left` keeps `left/<key>` while the return move is still open.
+    #[tokio::test]
+    async fn let_go_keeps_left_note_when_move_starts_while_freeze_is_in_flight() {
+        struct RacingCluster {
+            inner: FakeCluster,
+            map: Arc<MemCoord>,
+            move_key: String,
+            move_val: String,
+        }
+        impl Cluster for RacingCluster {
+            async fn step_on(&self, node: NodeId, admin: Admin) -> Result<(), String> {
+                if matches!(admin, Admin::Freeze { .. }) {
+                    self.map.seed(&self.move_key, &self.move_val);
+                }
+                self.inner.step_on(node, admin).await
+            }
+            async fn export_on(&self, node: NodeId, step: Admin, key: String) -> Result<plinth_core::cmd::ObjectRef, String> {
+                self.inner.export_on(node, step, key).await
+            }
+            async fn restore_base_on(&self, node: NodeId, from: GroupId, to: GroupId, replaces: Option<GroupId>) -> Result<crate::proto::SnapEnd, String> {
+                self.inner.restore_base_on(node, from, to, replaces).await
+            }
+            async fn free_group_on(&self, node: NodeId, ask: FreeId) -> Result<GroupId, String> {
+                self.inner.free_group_on(node, ask).await
+            }
+            async fn status_of(&self, node: NodeId) -> Result<Vec<GroupStatus>, String> {
+                self.inner.status_of(node).await
+            }
+            fn voters(&self, group: GroupId) -> Vec<NodeId> {
+                self.inner.voters(group)
+            }
+            fn restored_as(&self, group: GroupId) -> GroupId {
+                self.inner.restored_as(group)
+            }
+            fn nodes(&self) -> Vec<NodeId> {
+                self.inner.nodes()
+            }
+        }
+
+        let freeze = let_go(1).remove(0);
+        for says in [
+            "Invalid(\"stale freeze: the unit has the move's epoch already\")",
+            "Invalid(\"an imported key cannot be frozen\")",
+        ] {
+            let mut inner = fake();
+            inner.says.push((freeze.clone(), says.into()));
+            for (n, role) in [(1, Role::Leader), (2, Role::Keeper), (3, Role::Keeper)] {
+                inner.statuses.insert(NodeId(n), vec![GroupStatus { first_index: LogIndex(1), ..status(1, role, 1, 100) }]);
+            }
+            let mut view = view_for(&inner);
+            view.map.insert(GONE.key.vshard(), (dc1(1), MapEpoch(1)));
+            let (_tx, rx) = plinth_directory::static_view(view);
+            let keys = EtcdKeys::default();
+            let map = Arc::new(MemCoord::new());
+            map.put(&keys.left_key(GONE.key), &left_value(&GONE)).await.unwrap();
+            let open = MoveIntent { unit: MoveUnit::Key(GONE.key), from: GroupId(9), to: dc1(1), epoch: 4, dcs: Some((DcId(2), DcId(1))), dir: "app".into(), object: None };
+            let cluster = RacingCluster { inner, map: map.clone(), move_key: keys.move_key(open.unit), move_val: intent_value(&open) };
+            let m = Mover { cluster, map: map.clone(), keys: keys.clone(), dc: DcId(1), step_timeout: Duration::from_secs(1) };
+            let mut d = Driver { clock: || 1_000, ..Driver::new(m, rx, NodeId(7), cfg()) };
+
+            let log = d.round(1_000).await.unwrap();
+            assert!(log.iter().any(|l| l.contains("did not let it go yet")), "{says}: {log:?}");
+            assert!(d.mover.cluster.inner.steps().is_empty(), "{says}: {:?}", d.mover.cluster.inner.steps());
+            assert_eq!(left_keys(&map, &keys).await.unwrap(), vec![GONE], "{says}: left/<key> must stay while return move is open");
+        }
+    }
+
     /// A group restored from an older copy has a vshard that went to another
     /// group since. That copy is the last one if the other group loses its
     /// engine: it stays until that group has the vshard for good.

@@ -1230,4 +1230,68 @@ mod tests {
         state.apply(LogIndex(3), 1, LogTime(3), &[TinyCmd::from(CoreCmd::Move(MoveCmd::Freeze { unit: vunit, epoch: 2 }))], &mut fx);
         assert_eq!(fx.results[0], Ok(()));
     }
+
+    /// An ordinary `Freeze` on an unactivated `Inactive` import whose exported
+    /// epoch is already `>= freeze.epoch` (e.g. a concurrent return move
+    /// importing a key back at the epoch it previously left at) must report
+    /// `"cannot be frozen"`, not `"stale freeze"`, so `Driver::let_go` does
+    /// not treat the uncommitted import as `SERVED_AGAIN` and delete
+    /// `left/<key>`. `FreezeStray` (used by `cluster::came`) still reports
+    /// `"stale freeze"` to recognize that a restored target has the move's
+    /// import.
+    #[test]
+    fn freeze_of_inactive_import_at_same_epoch_reports_imported_not_stale() {
+        use plinth_core::LogTime;
+
+        let key = Key::new(0, 7);
+        let v = key.vshard();
+        let v2 = VShardId(v.0.wrapping_add(1));
+        let kunit = MoveUnit::Key(key);
+        let vunit = MoveUnit::VShard(v2);
+        let mut state = State::<TinyEngine<0>>::new(GroupId(2), DcId(2), &Tune::default());
+        let mut vs = VShard::new(UnitStatus::Active, 1);
+        vs.away.insert(key, DcId(1));
+        state.sh.vshards.insert(v, vs);
+        state.sh.units.edit(bkey(key), |u| {
+            u.n = 42;
+            u.set_status(UnitStatus::Inactive);
+            u.set_epoch(4);
+        });
+        state.sh.vshards.insert(v2, VShard::new(UnitStatus::Inactive, 4));
+
+        // Ordinary Freeze on Inactive key at epoch 4 must report imported, not stale.
+        let mut fx = Effects::default();
+        state.apply(LogIndex(1), 1, LogTime(1), &[TinyCmd::from(CoreCmd::Move(MoveCmd::Freeze { unit: kunit, epoch: 4 }))], &mut fx);
+        assert!(
+            matches!(&fx.results[0], Err(CoreError::Invalid(msg)) if msg.contains("cannot be frozen")),
+            "ordinary Freeze on Inactive key at same epoch must not report stale freeze, got {:?}",
+            fx.results[0],
+        );
+
+        // FreezeStray on Inactive key at epoch 4 still reports stale freeze for `cluster::came`.
+        let mut fx = Effects::default();
+        state.apply(LogIndex(2), 1, LogTime(2), &[TinyCmd::from(CoreCmd::Move(MoveCmd::FreezeStray { unit: kunit, epoch: 4 }))], &mut fx);
+        assert!(
+            matches!(&fx.results[0], Err(CoreError::Invalid(msg)) if msg.contains("stale freeze")),
+            "FreezeStray on Inactive key at same epoch must still report stale freeze, got {:?}",
+            fx.results[0],
+        );
+
+        // Same distinction for an Inactive vshard import.
+        let mut fx = Effects::default();
+        state.apply(LogIndex(3), 1, LogTime(3), &[TinyCmd::from(CoreCmd::Move(MoveCmd::Freeze { unit: vunit, epoch: 4 }))], &mut fx);
+        assert!(
+            matches!(&fx.results[0], Err(CoreError::Invalid(msg)) if msg.contains("cannot be frozen")),
+            "ordinary Freeze on Inactive vshard at same epoch must not report stale freeze, got {:?}",
+            fx.results[0],
+        );
+
+        let mut fx = Effects::default();
+        state.apply(LogIndex(4), 1, LogTime(4), &[TinyCmd::from(CoreCmd::Move(MoveCmd::FreezeStray { unit: vunit, epoch: 4 }))], &mut fx);
+        assert!(
+            matches!(&fx.results[0], Err(CoreError::Invalid(msg)) if msg.contains("stale freeze")),
+            "FreezeStray on Inactive vshard at same epoch must still report stale freeze, got {:?}",
+            fx.results[0],
+        );
+    }
 }
