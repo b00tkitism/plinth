@@ -874,7 +874,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 disk: SimDisk::new(),
                 config: EngineConfig {
                     read_only: i >= voting,
-                    ..engine_config(i, node_id_in(i, per_dc, dcs, cfg.readers), &cfg.tune, sync_on_commit, memory_mib, voters_of(i))
+                    ..engine_config(i, node_id_in(i, per_dc, dcs, cfg.readers), &cfg.tune, sync_on_commit || (cfg.extra.grows && voters_of(i) == Voters::ONE), memory_mib, voters_of(i))
                 },
                 mono_offset: rng.gen_range(0..1_000_000) * MS,
                 wall_skew_ms: rng.gen_range(0..50),

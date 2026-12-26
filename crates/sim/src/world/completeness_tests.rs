@@ -107,6 +107,7 @@ fn a_power_loss_records_what_the_group_served() {
 fn key_came(w: &mut World<Shown, KvSim>, key: Key, commit: u64) {
     w.committed.insert(G, Committed { index: commit, term: 1, leader_term: 1, at: w.now });
     let from = GroupId((2 << GroupId::DC_SHIFT) | 1);
+    w.homes.insert(key, (DcId(1), DirEpoch(2)));
     w.begin_move(MoveUnit::Key(key), (DcId(2), DcId(1)), (from, G), 1, false);
     w.finish_move();
 }

@@ -348,6 +348,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             while let Ok(Some(p)) = frames.next_payload() {
                 match plinth_wire::from_bytes::<Frame<E>>(p) {
                     Ok(ClientFrame::Reply { id, reply }) => replies.push((id, reply)),
+                    Ok(ClientFrame::ReplyBatch { items }) => replies.extend(items),
                     other => {
                         let what = format!("feed reader: bad frame from the engine: {:?}", other.err());
                         r.violations.push(Violation(what));

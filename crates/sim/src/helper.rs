@@ -1614,7 +1614,16 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
         if let Some(rc) = self.replica_change.as_ref() {
             let (g, learners, changing, started) = (rc.group, rc.learners.clone(), rc.changing, rc.started);
-            if !rc.tasks.iter().all(|t| self.task_done(*t)) {
+            let done = rc.tasks.iter().all(|t| self.task_done(*t));
+            if self.restored.contains_key(&g) || self.groups.get(&g).is_none_or(|v| v.len() < 3) {
+                if let Some(rc) = self.replica_change.take() {
+                    for t in rc.tasks {
+                        self.tasks[t].done = true;
+                    }
+                }
+                return;
+            }
+            if !done {
                 if self.cfg.extra.copies && self.now.saturating_sub(started) > REPLICA_CHANGE_MAX {
                     self.give_up_replicas();
                 }
@@ -1632,30 +1641,44 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             }
             return;
         }
-        let Some((at, g, count)) = self.replica_plan.as_ref().and_then(|p| p.last().copied()) else { return };
-        if at > self.now || self.member_change.is_some() || self.planner.works() || self.copy_on_its_way(g) {
+        while let Some((at, g, count)) = self.replica_plan.as_ref().and_then(|p| p.last().copied()) {
+            if at > self.now || self.member_change.is_some() || self.planner.works() {
+                return;
+            }
+            if self.restored.contains_key(&g) || self.groups.get(&g).is_none_or(|v| v.len() < 3) {
+                if let Some(p) = self.replica_plan.as_mut() {
+                    p.pop();
+                }
+                continue;
+            }
+            if self.copy_on_its_way(g) {
+                return;
+            }
+            if let Some(p) = self.replica_plan.as_mut() {
+                p.pop();
+            }
+            self.follow_members_of(g);
+            let voters = self.groups.get(&g).cloned().unwrap_or_default();
+            if self.restored.contains_key(&g) || voters.len() < 3 {
+                continue;
+            }
+            let mut learners = self.replicas.get(&g).cloned().unwrap_or_default();
+            learners.truncate(usize::from(count));
+            let dc = self.group_dc.get(&g).copied().unwrap_or(DcId(1));
+            // Added on the readers with the fewest replicas, as the planner.
+            let mut free: Vec<usize> = self.readers_in(dc).into_iter().filter(|r| !learners.contains(r)).collect();
+            free.sort_by_key(|r| (self.replicas.values().filter(|l| l.contains(r)).count(), *r));
+            let added: Vec<usize> = free.into_iter().take(usize::from(count).saturating_sub(learners.len())).collect();
+            learners.extend(&added);
+            self.note(format!("group {} read replicas {count}", g.0));
+            let mut tasks = vec![self.add_task(Admin::SetReplicas { group: g, count }, voters.clone(), false, false)];
+            let start = Admin::CreateGroup { group: g, voters: self.node_ids(&voters), learners: self.node_ids(&learners) };
+            for r in added {
+                tasks.push(self.add_task(start.clone(), vec![r], false, false));
+            }
+            self.replica_change = Some(ReplicaChange { group: g, learners, changing: false, tasks, started: self.now });
             return;
         }
-        if let Some(p) = self.replica_plan.as_mut() {
-            p.pop();
-        }
-        self.follow_members_of(g);
-        let voters = self.groups.get(&g).cloned().unwrap_or_default();
-        let mut learners = self.replicas.get(&g).cloned().unwrap_or_default();
-        learners.truncate(usize::from(count));
-        let dc = self.group_dc.get(&g).copied().unwrap_or(DcId(1));
-        // Added on the readers with the fewest replicas, as the planner.
-        let mut free: Vec<usize> = self.readers_in(dc).into_iter().filter(|r| !learners.contains(r)).collect();
-        free.sort_by_key(|r| (self.replicas.values().filter(|l| l.contains(r)).count(), *r));
-        let added: Vec<usize> = free.into_iter().take(usize::from(count).saturating_sub(learners.len())).collect();
-        learners.extend(&added);
-        self.note(format!("group {} read replicas {count}", g.0));
-        let mut tasks = vec![self.add_task(Admin::SetReplicas { group: g, count }, voters.clone(), false, false)];
-        let start = Admin::CreateGroup { group: g, voters: self.node_ids(&voters), learners: self.node_ids(&learners) };
-        for r in added {
-            tasks.push(self.add_task(start.clone(), vec![r], false, false));
-        }
-        self.replica_change = Some(ReplicaChange { group: g, learners, changing: false, tasks, started: self.now });
     }
 
     /// The change of read replicas under way is dropped, and planned again.
@@ -1665,8 +1688,12 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             self.tasks[t].done = true;
         }
         self.note(format!("group {}: the change of read replicas is given up for now", rc.group.0));
-        let entry = (self.now, rc.group, rc.learners.len() as u8);
-        self.replica_plan.get_or_insert_with(Vec::new).push(entry);
+        if self.restored.contains_key(&rc.group) || self.groups.get(&rc.group).is_none_or(|v| v.len() < 3) {
+            return;
+        }
+        let plan = self.replica_plan.get_or_insert_with(Vec::new);
+        plan.push((self.now + 2_000 * MS, rc.group, rc.learners.len() as u8));
+        plan.sort_by_key(|p| std::cmp::Reverse(p.0));
     }
 
     /// Whether a member of `g` says it is a learner on an engine for voters.
@@ -2124,7 +2151,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         if let Some(m) = self.moving.take() {
             self.note(format!("move of {:?} finished", m.unit));
             if let MoveUnit::Key(key) = m.unit {
-                self.note_came(key, self.restored_as(m.to));
+                if self.home_of(key) == m.dst_dc {
+                    self.note_came(key, self.restored_as(m.to));
+                }
             }
             self.start_quiet_window(m.unit);
         }

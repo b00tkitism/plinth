@@ -179,9 +179,12 @@ impl Cache {
                 out.push_from(&span.records, k);
                 next = after;
             }
-            // The whole span is taken: go on where the leader said.
+            // The whole span is taken: go on where the leader said. Do not
+            // chain across a restore group boundary: a chunk carries one
+            // group's records (`pos.group`).
             next = span.next;
-            match self.span_at(&span.next).filter(|&n| n != s) {
+            let next_span = if span.next.group == pos.group { self.span_at(&span.next).filter(|&n| n != s) } else { None };
+            match next_span {
                 Some(n) => (s, i) = (n, 0),
                 None if out.is_empty() && next == *pos => return (span.at_end > 0).then_some(Hit::AtEnd),
                 // No records, but the leader moved the reader on (past

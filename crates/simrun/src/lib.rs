@@ -111,7 +111,7 @@ pub struct Args {
     pub stop: bool,
     /// Share of uploads the helper refuses as with a full queue (with
     /// faults; default 0.02). 0 runs as the library's own seed tests.
-    #[arg(long)]
+    #[arg(long, value_parser = parse_share)]
     pub upload_refusals: Option<f64>,
     /// With faults: a DC's first front door crashes now and then.
     #[arg(long)]
@@ -143,7 +143,7 @@ pub struct Args {
     pub probe_ops: usize,
     /// Share of the attempts (0 to 1) sent to any voter instead of the
     /// leader the client knows.
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, default_value = "0.0", value_parser = parse_share)]
     pub stray: f64,
     /// Every node's clock runs up to this many parts per million slow or
     /// fast.
@@ -232,6 +232,16 @@ pub enum SyncMode {
 /// `1` or `3`.
 fn parse_voters(s: &str) -> Result<Voters, String> {
     Voters::try_from(s.parse::<u64>().map_err(|_| format!("bad voters {s}"))?)
+}
+
+/// A share in `0..=1`.
+fn parse_share(s: &str) -> Result<f64, String> {
+    let v: f64 = s.parse().map_err(|_| format!("bad share {s}"))?;
+    if (0.0..=1.0).contains(&v) {
+        Ok(v)
+    } else {
+        Err(format!("share {s} must be between 0 and 1"))
+    }
 }
 
 /// `POINT:NTH:process|power`.

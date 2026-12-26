@@ -106,7 +106,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
 
     /// Client `c`'s next workload operation, if it has one left.
     pub(crate) fn client_next(&mut self, c: usize) {
-        if self.closed || c >= self.final_client() || self.clients[c].ops_done >= self.cfg.ops_per_client {
+        let limit = if self.probing { self.cfg.probe_ops } else { self.cfg.ops_per_client };
+        if self.closed || c >= self.final_client() || self.clients[c].ops_done >= limit {
             return;
         }
         let request = E::next_request(self);
@@ -163,7 +164,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         // Half the reads of a group with read replicas go to one of them.
         let replicas = self.replicas.get(&group).map_or(0, Vec::len);
         let to_replica = replicas > 0 && E::is_read(&request) && self.rng.gen_bool(0.5);
-        let stray = self.cfg.stray > 0.0 && self.rng.gen_bool(self.cfg.stray);
+        let stray = self.cfg.stray > 0.0 && self.rng.gen_bool(self.cfg.stray.min(1.0));
         let node = match self.clients[c].leaders.get(&group) {
             _ if to_replica => self.replicas[&group][self.rng.gen_range(0..replicas)],
             Some(n) if voters.contains(n) && !spread && !stray => *n,
@@ -436,10 +437,10 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             self.note("probe operations start".to_string());
             (self.probing, self.closed) = (true, false);
             for client in workers {
-                self.clients[client].ops_done = self.cfg.ops_per_client.saturating_sub(self.cfg.probe_ops);
+                self.clients[client].ops_done = 0;
                 self.schedule_in(0, Event::ClientNext { client });
             }
-        } else if workers.clone().all(|c| self.clients[c].ops_done >= self.cfg.ops_per_client) {
+        } else if workers.clone().all(|c| self.clients[c].ops_done >= self.cfg.probe_ops) {
             (self.probing, self.closed, self.probed) = (false, true, true);
             self.schedule_in(self.cfg.settle_ms * MS, Event::FinalReads);
             return;
