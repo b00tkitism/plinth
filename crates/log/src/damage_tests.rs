@@ -728,3 +728,79 @@ fn a_record_inside_an_entry_does_not_raise_the_term_for_good() {
     assert!(log.is_cut());
     assert_eq!((hard_state(&log).term, hard_state(&log).vote), (TERM, VOTE));
 }
+
+/// Disk damage destroying a tail `HardState` vote record after an earlier
+/// `HardState { term: T, vote: 0 }` (with nothing valid behind the damage,
+/// or only `{ term: T, vote: 0 }` behind an earlier damaged record) must
+/// mark the vote as `VOTE_LOST`, never leaving `vote == 0` open to double-vote.
+#[test]
+fn damage_destroying_a_tail_vote_after_open_hard_state_sets_vote_lost() {
+    let mut base = FakeDisk::default();
+    let mut log = RaftLog::new(GROUP, &tune(64 << 10), true);
+    log.set_boot(1);
+    let mut out = Vec::new();
+    log.start(Mono(1), &mut out);
+    assert!(recovered(&drive(&mut log, &mut base, out)));
+    let mut out = Vec::new();
+    log.bootstrap(0, ConfState { voters: vec![1, 2, 3], ..ConfState::default() }, &mut out);
+    drive(&mut log, &mut base, out);
+    whole(&mut log, &mut base);
+    persist(&mut log, &mut base, 1, vec![entry(1, 5, 4200)], Some(hard(5, 1, 1)));
+    // Became follower in term 6 before voting (in block 1, >= 4096), then
+    // granted vote to peer 2 in a later 4 KiB block (>= 8192) so an EIO on
+    // the tail block leaves `HardState { term: 6, vote: 0 }` readable.
+    persist(&mut log, &mut base, 2, Vec::new(), Some(hard(6, 0, 1)));
+    persist(&mut log, &mut base, 3, vec![entry(2, 5, 4000)], None);
+    persist(&mut log, &mut base, 4, Vec::new(), Some(hard(6, 2, 1)));
+    settle(&mut base);
+    let name = base.segment_names().pop().unwrap();
+    let tail_start = last_record(&base.files[&name]);
+    let end = base.files[&name].len();
+    assert!(tail_start >= 8192, "tail vote record must sit in its own 4 KiB block: {tail_start}");
+
+    // 1. Bitflip inside the tail vote record (`rec.behind == (0, 0)`).
+    let mut bitflip = base.crashed_copy();
+    bitflip.files.get_mut(&name).unwrap()[tail_start + record::HEADER_LEN] ^= 0x10;
+    settle(&mut bitflip);
+    let log = reopen_long(&mut bitflip);
+    assert!(log.is_cut());
+    assert_eq!((hard_state(&log).term, hard_state(&log).vote), (6, crate::VOTE_LOST));
+    bitflip.crash();
+    let log2 = reopen_long(&mut bitflip);
+    assert_eq!((hard_state(&log2).term, hard_state(&log2).vote), (6, crate::VOTE_LOST));
+
+    // 2. Unreadable block (EIO) covering the tail vote record.
+    let mut eio = base.crashed_copy();
+    eio.unreadable = Some((name.clone(), tail_start as u64..end as u64));
+    let log = reopen_long(&mut eio);
+    assert!(log.is_cut());
+    assert_eq!((hard_state(&log).term, hard_state(&log).vote), (6, crate::VOTE_LOST));
+
+    // 3. `HardState { term: 6, vote: 0 }` behind an earlier damaged record,
+    //    followed by a damaged vote record in term 6 (`rec.behind == (6, 0)`).
+    let mut behind_open = FakeDisk::default();
+    let mut log = RaftLog::new(GROUP, &tune(64 << 10), true);
+    log.set_boot(1);
+    let mut out = Vec::new();
+    log.start(Mono(1), &mut out);
+    assert!(recovered(&drive(&mut log, &mut behind_open, out)));
+    let mut out = Vec::new();
+    log.bootstrap(0, ConfState { voters: vec![1, 2, 3], ..ConfState::default() }, &mut out);
+    drive(&mut log, &mut behind_open, out);
+    whole(&mut log, &mut behind_open);
+    persist(&mut log, &mut behind_open, 1, vec![entry(1, 5, 60)], Some(hard(5, 1, 1)));
+    persist(&mut log, &mut behind_open, 2, vec![entry(2, 5, 60)], None);
+    persist(&mut log, &mut behind_open, 3, Vec::new(), Some(hard(6, 0, 1)));
+    persist(&mut log, &mut behind_open, 4, Vec::new(), Some(hard(6, 2, 1)));
+    settle(&mut behind_open);
+    let name2 = behind_open.segment_names().pop().unwrap();
+    let recs = record::decode_all(&behind_open.files[&name2]).unwrap();
+    let e2_at = recs.iter().find_map(|(at, r)| matches!(r, Record::Entries { first, .. } if *first == 2).then_some(*at)).unwrap();
+    let tail2 = recs.last().unwrap().0;
+    behind_open.files.get_mut(&name2).unwrap()[e2_at + record::HEADER_LEN] ^= 0x10;
+    behind_open.files.get_mut(&name2).unwrap()[tail2 + record::HEADER_LEN] ^= 0x10;
+    settle(&mut behind_open);
+    let log = reopen_long(&mut behind_open);
+    assert!(log.is_cut());
+    assert_eq!((hard_state(&log).term, hard_state(&log).vote), (6, crate::VOTE_LOST));
+}

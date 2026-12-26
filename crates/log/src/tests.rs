@@ -2639,3 +2639,45 @@ fn a_received_snapshot_ends_an_owed_trim() {
     assert_eq!(log.owed_trim(), None);
     assert_eq!(reopen(&mut disk, 1 << 20).owed_trim(), None);
 }
+
+/// Recovery that replays `Record::Lower` after earlier `Entries` were evicted
+/// from `RamTail` (e.g. a torn write landed `Record::Lower` without the
+/// replacing entries) must reload `(applied, ram_first())` from disk before
+/// `LogEvent::Recovered`, so synchronous `Storage::entries` calls never fail
+/// with `LogTemporarilyUnavailable`.
+#[test]
+fn recovery_reloads_entries_above_lowered_applied_floor() {
+    let mut disk = FakeDisk::default();
+    let small = Tune { log_segment_bytes: 1 << 20, log_ram_bytes: 1024, ..Tune::default() };
+    let mut log = RaftLog::new(GROUP, &small, true);
+    let mut out = Vec::new();
+    log.start(Mono(1), &mut out);
+    assert!(recovered(&drive(&mut log, &mut disk, out)));
+    let mut out = Vec::new();
+    log.bootstrap(0, voters(&[1, 2, 3]), &mut out);
+    drive(&mut log, &mut disk, out);
+    // Persist in two batches with `Applied(45)` in between so recovery evicts
+    // 1..=45 when replaying the second `Entries` record, before `Record::Lower(10)`.
+    persist(&mut log, &mut disk, 1, entries(1, 45, 2, 100), Some(hard(2, 1, 45)));
+    log.set_applied(LogIndex(45));
+    persist(&mut log, &mut disk, 2, entries(46, 50, 2, 100), Some(hard(2, 1, 50)));
+    log.set_applied(LogIndex(50));
+    assert!(log.committed_in_ram(LogIndex(10), LogIndex(11), usize::MAX).is_none());
+    let mut out = Vec::new();
+    log.lower_floors(LogIndex(10), &mut out);
+    drive(&mut log, &mut disk, out);
+    // Flush `Record::Lower(10)` without replacing entries 11..=50.
+    persist(&mut log, &mut disk, 3, Vec::new(), Some(hard(2, 1, 10)));
+    settle(&mut disk);
+
+    let mut reopened = RaftLog::new(GROUP, &small, true);
+    let mut out = Vec::new();
+    reopened.start(Mono(1), &mut out);
+    let ev = drive(&mut reopened, &mut disk, out);
+    assert!(recovered(&ev), "{ev:?}");
+    assert_eq!(reopened.applied(), LogIndex(10));
+    assert_eq!(reopened.last_index().unwrap(), 50);
+    // Non-async Storage::entries over (applied, last] must succeed from RAM.
+    let got = reopened.entries(11, 51, None, GetEntriesContext::empty(false)).expect("reloaded into RamTail");
+    assert_eq!(got, entries(11, 50, 2, 100));
+}

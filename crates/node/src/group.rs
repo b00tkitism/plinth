@@ -3714,4 +3714,275 @@ mod tests {
         }
         assert!(s.peer.is_empty(), "same (leader, term) should not re-emit");
     }
+
+    /// A follower that compacted up to `(100, term 2)` must not blindly
+    /// acknowledge `min(committed, m.index + len)` when a new leader's append
+    /// (`m.index < committed`) carries conflicting term-3 entries across the
+    /// compacted boundary: doing so lets the leader falsely commit 99..=100
+    /// on a single copy and permanently wedges the follower at `matched == 100`.
+    #[test]
+    fn compacted_boundary_conflict_does_not_false_ack_or_wedge() {
+        let cs = ConfState::from((vec![1, 2, 3], vec![]));
+
+        // Follower 1 compacted 1..=100 at term 2 and holds 101..=105 (term 2),
+        // committed up to 105.
+        let store_a = raft::storage::MemStorage::new_with_conf_state(cs.clone());
+        let mut snap = raft::eraftpb::Snapshot::default();
+        let meta = snap.mut_metadata();
+        (meta.index, meta.term) = (100, 2);
+        meta.set_conf_state(cs.clone());
+        store_a.wl().apply_snapshot(snap).unwrap();
+        let tail_a: Vec<Entry> = (101..=105).map(|index| Entry { index, term: 2, ..Default::default() }).collect();
+        store_a.wl().append(&tail_a).unwrap();
+        store_a.wl().mut_hard_state().commit = 105;
+        let cfg_a = raft_config(NodeId(1), GroupId(1), 7, &Tune::default(), 105);
+        let mut a = raft::Raft::new(&cfg_a, store_a, &raft_logger()).unwrap();
+        a.become_follower(2, 0);
+
+        // Leader 2 lost 99..=105, won term 3 with peer 3 (now down), and wrote
+        // 99..=101 in term 3 with commit still at 98.
+        let store_b = raft::storage::MemStorage::new_with_conf_state(cs);
+        let prefix_b: Vec<Entry> = (1..=98).map(|index| Entry { index, term: 2, ..Default::default() }).collect();
+        store_b.wl().append(&prefix_b).unwrap();
+        store_b.wl().mut_hard_state().commit = 98;
+        let cfg_b = raft_config(NodeId(2), GroupId(1), 7, &Tune::default(), 98);
+        let mut b = raft::Raft::new(&cfg_b, store_b, &raft_logger()).unwrap();
+        b.become_follower(2, 0);
+        b.become_candidate();
+        b.become_leader(); // appends no-op at 99 (term 3)
+        let persist_b = |r: &mut raft::Raft<raft::storage::MemStorage>| {
+            let (idx, term) = (r.raft_log.last_index(), r.raft_log.last_term());
+            let unstable = r.raft_log.unstable_entries().to_vec();
+            if !unstable.is_empty() {
+                r.raft_log.store().wl().append(&unstable).unwrap();
+                r.raft_log.stable_entries(idx, term);
+                r.on_persist_entries(idx, term);
+            }
+        };
+        persist_b(&mut b);
+        assert!(b.append_entry(&mut [Entry::default(), Entry::default()]));
+        persist_b(&mut b);
+        b.msgs.clear();
+        assert_eq!((b.term, b.raft_log.committed, b.raft_log.last_index()), (3, 98, 101));
+
+        // While peer 3 is down, leader 2 has no snapshot >= 100 yet.
+        b.mut_store().wl().trigger_snap_unavailable();
+
+        // Simulate leader 2 backing up and sending prev=98 (term 2) with
+        // entries 99..=101 (term 3) to follower 1.
+        let append_from_98 = RaftMessage {
+            msg_type: MessageType::MsgAppend.into(),
+            from: 2,
+            to: 1,
+            term: 3,
+            index: 98,
+            log_term: 2,
+            commit: 98,
+            entries: (99..=101).map(|index| Entry { index, term: 3, ..Default::default() }).collect(),
+            ..Default::default()
+        };
+        if let Some(at) = lost_commit_at(&a, &append_from_98) {
+            a.lower_commit(at - 1);
+        }
+        a.step(append_from_98).unwrap();
+        let resp = a.msgs.iter().find(|m| m.get_msg_type() == MessageType::MsgAppendResponse).expect("append response").clone();
+        assert!(resp.reject, "follower must reject conflicting entries across compacted boundary, got {resp:?}");
+        assert_eq!(resp.request_snapshot, 100, "follower must request a snapshot at or above its compacted boundary");
+
+        // Leader 2 steps follower 1's response while it has no snapshot >= 100:
+        // it must not advance matched or falsely commit 99..=100.
+        b.mut_prs().get_mut(1).unwrap().next_idx = 99;
+        b.step(resp).unwrap();
+        assert_eq!(b.prs().get(1).unwrap().matched, 0, "matched must not advance across compacted conflict");
+        assert_eq!(b.raft_log.committed, 98, "leader must not falsely commit 99..=100 without follower 1 holding them");
+        assert_eq!(b.prs().get(1).unwrap().pending_request_snapshot, 100);
+
+        // Once peer 3 returns, commits 101, and leader 2 has a snapshot at 101,
+        // follower 1 restores the snapshot and catches up cleanly.
+        let ack_3 = RaftMessage {
+            msg_type: MessageType::MsgAppendResponse.into(),
+            from: 3,
+            to: 2,
+            term: 3,
+            index: 101,
+            commit: 98,
+            ..Default::default()
+        };
+        b.step(ack_3).unwrap();
+        assert_eq!(b.raft_log.committed, 101);
+        b.mut_store().wl().commit_to(101).unwrap();
+        b.msgs.clear();
+        a.msgs.clear();
+
+        b.bcast_heartbeat();
+        let hb = std::mem::take(&mut b.msgs).into_iter().find(|m| m.to == 1).expect("heartbeat to 1");
+        a.step(hb).unwrap();
+        let hb_resp = std::mem::take(&mut a.msgs).into_iter().find(|m| m.to == 2).expect("heartbeat response");
+        b.step(hb_resp).unwrap();
+        let snap_msg = std::mem::take(&mut b.msgs)
+            .into_iter()
+            .find(|m| m.to == 1 && m.get_msg_type() == MessageType::MsgSnapshot)
+            .expect("leader sends snapshot to recover follower 1");
+        if let Some(at) = lost_commit_at(&a, &snap_msg) {
+            a.lower_commit(at - 1);
+        }
+        a.step(snap_msg).unwrap();
+        assert_eq!(a.raft_log.last_index(), 101);
+        assert_eq!(a.raft_log.term(101).unwrap(), 3);
+        let snap_ack = std::mem::take(&mut a.msgs)
+            .into_iter()
+            .find(|m| m.to == 2 && m.get_msg_type() == MessageType::MsgAppendResponse)
+            .expect("snapshot ack");
+        assert!(!snap_ack.reject);
+        b.step(snap_ack).unwrap();
+        assert_eq!(b.prs().get(1).unwrap().matched, 101);
+    }
+
+    /// A mismatching `MsgAppend` probe from a new leader that will be rejected
+    /// must not lower `committed`/`applied`/`commit_since_index` below
+    /// `RamTail::first_index()`, or advancing `committed` later panics with
+    /// `LogTemporarilyUnavailable` in `RawNode::ready()`.
+    #[test]
+    fn rejected_append_probe_does_not_lower_commit_below_ram_tail() {
+        use crate::cluster_tests::{activate, ask, send};
+        use crate::testkit::{serving_cluster_with, GROUP};
+        use plinth_core::config::Tune;
+        use plinth_core::io::Listener;
+        use plinth_kvtest::{key, Kv, KvReply};
+
+        let (mut w, helpers, l) = serving_cluster_with::<Kv>(Tune { log_ram_bytes: 1024, ..Tune::default() });
+        let k = key(9);
+        activate(&mut w, helpers[l], k);
+        let client = w.connect_test(l, Listener::Client);
+        for i in 1..=25u64 {
+            assert!(matches!(ask(&mut w, client, i, send(k, i)), KvReply::Done { .. }));
+        }
+        let f = (l + 1) % 3;
+        let evicted = w.run_until(5_000, |w| {
+            w.nodes[f].groups.get(&GROUP).is_some_and(|g| {
+                let Store::Running(raw) = &g.store else { return false };
+                raw.raft.raft_log.committed >= 20
+                    && raw.raft.raft_log.applied >= 20
+                    && raw.store().committed_in_ram(LogIndex(5), LogIndex(6), usize::MAX).is_none()
+            })
+        });
+        assert!(evicted, "follower did not apply and evict early entries from RamTail");
+
+        let f_id = to_raft(GROUP, w.nodes[f].cfg.node);
+        let other_id = to_raft(GROUP, w.nodes[(f + 1) % 3].cfg.node);
+        let (term, last, committed_before, applied_before) = {
+            let g = w.nodes[f].groups.get(&GROUP).expect("follower group");
+            let Store::Running(raw) = &g.store else { panic!("not running") };
+            (raw.raft.term, raw.raft.raft_log.last_index(), raw.raft.raft_log.committed, raw.raft.raft_log.applied)
+        };
+
+        // Higher-term mismatching probe at evicted index 5 (no replacing entries).
+        let probe = RaftMessage {
+            msg_type: MessageType::MsgAppend.into(),
+            from: other_id,
+            to: f_id,
+            term: term + 1,
+            index: 5,
+            log_term: term + 1,
+            commit: 4,
+            ..Default::default()
+        };
+        let mut s = crate::sink::Sink::new(Mono(0), 0, 1);
+        let g = w.nodes[f].groups.get_mut(&GROUP).expect("follower group");
+        g.on_raft_message(probe, &mut s);
+        let Store::Running(raw) = &mut g.store else { panic!("not running") };
+        assert_eq!(raw.raft.raft_log.committed, committed_before, "rejected probe must not lower committed");
+        assert_eq!(raw.raft.raft_log.applied, applied_before, "rejected probe must not lower applied");
+        let reply = raw.raft.msgs.iter().find(|m| m.get_msg_type() == MessageType::MsgAppendResponse).expect("append response");
+        assert!(reply.reject, "mismatching probe must be rejected, got {reply:?}");
+        assert_eq!(reply.index, 5);
+        // Advancing commit later without overwriting index 5 must not panic in Ready.
+        raw.raft.raft_log.commit_to(last);
+        let _ = raw.ready();
+    }
+
+    /// A singleton voter (`voters = {self}`) with an appended entry still
+    /// persisting asynchronously must not fire `MsgHup` or `MsgTimeoutNow`
+    /// before `on_persist_ready`, or `Raft::become_leader` panics on
+    /// `assert_eq!(last_index, self.raft_log.persisted)`.
+    #[test]
+    fn singleton_voter_waits_for_in_flight_persist_before_campaigning() {
+        use crate::testkit::{serving_cluster_with, GROUP};
+        use plinth_core::config::Tune;
+        use plinth_kvtest::Kv;
+
+        let (mut w, _, l) = serving_cluster_with::<Kv>(Tune::default());
+        let f = (l + 1) % 3;
+        let settled = w.run_until(2_000, |w| {
+            w.nodes[f].groups.get(&GROUP).is_some_and(|g| {
+                let Store::Running(raw) = &g.store else { return false };
+                g.waiting.is_empty()
+                    && !raw.has_ready()
+                    && raw.raft.raft_log.persisted == raw.raft.raft_log.last_index()
+            })
+        });
+        assert!(settled, "follower did not settle");
+
+        let f_id = to_raft(GROUP, w.nodes[f].cfg.node);
+        let l_id = to_raft(GROUP, w.nodes[l].cfg.node);
+        let (term, last, log_term, timeout) = {
+            let g = w.nodes[f].groups.get_mut(&GROUP).expect("follower group");
+            let Store::Running(raw) = &mut g.store else { panic!("not running") };
+            let singleton = ConfState { voters: vec![f_id], ..Default::default() };
+            raw.raft.lower_conf(&singleton).expect("singleton conf");
+            let last = raw.raft.raft_log.last_index();
+            let log_term = raw.raft.raft_log.term(last).expect("last term");
+            (raw.raft.term, last, log_term, raw.raft.randomized_election_timeout())
+        };
+
+        let mut s = crate::sink::Sink::new(Mono(0), 0, 1);
+        let append = RaftMessage {
+            msg_type: MessageType::MsgAppend.into(),
+            from: l_id,
+            to: f_id,
+            term,
+            index: last,
+            log_term,
+            commit: last,
+            entries: vec![Entry { index: last + 1, term, ..Default::default() }],
+            ..Default::default()
+        };
+        let number = {
+            let g = w.nodes[f].groups.get_mut(&GROUP).expect("follower group");
+            g.on_raft_message(append, &mut s);
+            g.one_ready(&mut s);
+            let Store::Running(raw) = &g.store else { panic!("not running") };
+            assert_eq!(raw.raft.raft_log.last_index(), last + 1);
+            assert_eq!(raw.raft.raft_log.persisted, last);
+            g.waiting.back().expect("in-flight persist").0
+        };
+
+        // Tick past election timeout and also deliver MsgTimeoutNow while
+        // persist `number` is still in flight: must not panic.
+        {
+            let (mut env, groups) = w.nodes[f].env();
+            let g = groups.get_mut(&GROUP).expect("follower group");
+            for _ in 0..timeout + 2 {
+                g.tick(false, &mut env, &mut s);
+            }
+            let timeout_now = RaftMessage {
+                msg_type: MessageType::MsgTimeoutNow.into(),
+                from: l_id,
+                to: f_id,
+                term,
+                ..Default::default()
+            };
+            g.on_raft_message(timeout_now, &mut s);
+            let Store::Running(raw) = &g.store else { panic!("not running") };
+            assert_eq!(raw.raft.state, StateRole::Follower, "must wait for persist before electing");
+
+            // Once the persist completes, the next tick elects cleanly and
+            // `one_ready` passes RawNode::ready's drained-records assert.
+            g.persisted(number, &mut env, &mut s);
+            g.tick(false, &mut env, &mut s);
+            g.one_ready(&mut s);
+            let Store::Running(raw) = &g.store else { panic!("not running") };
+            assert_eq!(raw.raft.state, StateRole::Leader);
+        }
+    }
 }
