@@ -697,3 +697,71 @@ fn votes_in_tracks_promoted_voter_before_world_groups_records_it() {
     );
     assert!(w.double_loss_allowed(g, at), "double power loss involving newly promoted voter must be allowed");
 }
+
+/// Damaging the log of a newly promoted voter (already voting in Raft, or
+/// counted in the leader's `debug_voters`, before `World::groups[&g]` records
+/// the promotion) during `crash()` must record `(g, i)` in `World::behind` so
+/// `others_whole` blocks simultaneous disk damage on a second voter (sim
+/// offspread seed 824401257).
+#[test]
+fn damage_log_on_newly_promoted_voter_records_behind_and_blocks_second_damage() {
+    for promoted_self_applied in [true, false] {
+        let cfg = SimConfig {
+            dcs: 1,
+            nodes: 3,
+            groups: 1,
+            sync_on_commit: Some(false),
+            ..SimConfig::default()
+        };
+        let mut w = World::<Shown, KvSim>::new(cfg, Box::new(|_, _| leader(0, 0, 0)));
+        let g = *w.groups.keys().next().expect("one group");
+        let all = w.groups[&g].clone();
+        assert_eq!(all.len(), 3);
+        let (promoted, other, ldr) = (all[0], all[1], all[2]);
+        let all_ids = w.node_ids(&all);
+
+        // `promoted` was previously removed and is not yet back in `w.groups[&g]`.
+        w.set_group_voters(g, vec![other, ldr]);
+        assert!(!w.groups[&g].contains(&promoted));
+
+        let make = |is_leader: bool, is_voter: bool, commit: u64, voters: Vec<NodeId>| Shown {
+            view: RaftView { leader: is_leader, term: 9, commit, last_index: commit, unguarded: 0, voter: is_voter, guarded: false, time: plinth_core::LogTime(0) },
+            log: BTreeMap::new(),
+            voters,
+        };
+
+        // Leader `ldr` has promoted `promoted` in term 9, commit 56 (`all_ids`).
+        w.nodes[ldr].machine = Some(make(true, true, 56, all_ids.clone()));
+        w.nodes[other].machine = Some(make(false, true, 55, all_ids.clone()));
+        w.nodes[promoted].machine = Some(make(false, promoted_self_applied, 56, if promoted_self_applied { all_ids.clone() } else { Vec::new() }));
+
+        let path = format!("log/{}/000001.log", g.0);
+        w.nodes[promoted].disk.put_durable(&path, vec![0xAB; 8192]);
+        w.nodes[ldr].disk.put_durable(&path, vec![0xAB; 8192]);
+        w.faults_on = true;
+
+        // Find a timestamp where `damage_log` triggers during `crash(promoted, false)`.
+        let mut hit = false;
+        for step in 1..=200 {
+            w.now = step * MS;
+            w.history.notes.clear();
+            w.behind.clear();
+            w.nodes[promoted].machine = Some(make(false, promoted_self_applied, 56, if promoted_self_applied { all_ids.clone() } else { Vec::new() }));
+            w.nodes[promoted].disk.put_durable(&path, vec![0xAB; 8192]);
+            w.crash(promoted, false);
+            if w.history.notes.iter().any(|n| n.contains("damaged:")) {
+                hit = true;
+                break;
+            }
+        }
+        assert!(hit, "promoted_self_applied={promoted_self_applied}: expected crash to damage promoted voter's log");
+        assert!(
+            w.behind.contains_key(&(g, promoted)),
+            "promoted_self_applied={promoted_self_applied}: damaged newly promoted voter must enter behind"
+        );
+        assert!(
+            !w.others_whole(g, ldr),
+            "promoted_self_applied={promoted_self_applied}: others_whole must block damaging a second voter in the same turn"
+        );
+    }
+}
