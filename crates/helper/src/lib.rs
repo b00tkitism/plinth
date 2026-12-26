@@ -1999,4 +1999,72 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// `Action::NextSegment` falls back to `backup_s3` during a `home_s3`
+    /// outage and takes the lowest archived segment across all answering
+    /// stores so a segment lost from `home_s3` is never silently skipped.
+    #[tokio::test]
+    async fn next_segment_falls_back_to_backup_store_and_takes_lowest_across_stores() {
+        use crate::files::{object_key, object_prefix, Kind};
+        use plinth_core::{DcId, LogIndex};
+
+        let dir = std::env::temp_dir().join(format!("plinth-next-seg-backup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let home = Arc::new(store::MemStore::new(DcId(1)));
+        let backup = Arc::new(store::MemStore::new(DcId(2)));
+        let g = GroupId(1);
+        let prefix = object_prefix(g, Kind::Warm);
+        // Segment 10 was lost from home_s3 (which only holds 20), while
+        // backup_s3 still holds both 10 and 20.
+        home.insert(&object_key(g, Kind::Warm, LogIndex(20)), b"seg20".to_vec());
+        backup.insert(&object_key(g, Kind::Warm, LogIndex(10)), b"seg10".to_vec());
+        backup.insert(&object_key(g, Kind::Warm, LogIndex(20)), b"seg20".to_vec());
+
+        let (mut rt, _reported) = runtime(&dir, vec![home.clone(), backup.clone()]).await;
+        let (out_tx, mut out_rx) = mpsc::channel(16);
+        rt.out = out_tx;
+
+        // Path A: home_s3 outage -> must fall back to backup_s3 and return 10.
+        *store::lock(&home.fail_lists) = u32::MAX;
+        rt.execute(Action::NextSegment {
+            request: 1,
+            group: g,
+            prefix: prefix.clone(),
+            after: LogIndex(5),
+            read: LogIndex(5),
+            below: None,
+        });
+        let ans = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.expect("answered").unwrap();
+        assert_eq!(ans, ToEngine::NextSegment { request: 1, result: Ok(Some(LogIndex(10))) });
+
+        // Path B: home_s3 healthy but missing 10 (returns 20), backup_s3 has 10 ->
+        // must return 10, never silently skipping to 20.
+        *store::lock(&home.fail_lists) = 0;
+        rt.execute(Action::NextSegment {
+            request: 2,
+            group: g,
+            prefix: prefix.clone(),
+            after: LogIndex(5),
+            read: LogIndex(5),
+            below: None,
+        });
+        let ans = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.expect("answered").unwrap();
+        assert_eq!(ans, ToEngine::NextSegment { request: 2, result: Ok(Some(LogIndex(10))) });
+
+        // Path C: backup_s3 outage while home_s3 is healthy -> home_s3 still answers.
+        *store::lock(&backup.fail_lists) = u32::MAX;
+        rt.execute(Action::NextSegment {
+            request: 3,
+            group: g,
+            prefix,
+            after: LogIndex(5),
+            read: LogIndex(5),
+            below: None,
+        });
+        let ans = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.expect("answered").unwrap();
+        assert_eq!(ans, ToEngine::NextSegment { request: 3, result: Ok(Some(LogIndex(20))) });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

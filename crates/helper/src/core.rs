@@ -2775,4 +2775,169 @@ mod tests {
         let (a, _rx2) = call(&mut c, AdminRequest::Export { step: EXPORT, key: "move/v4/7".into() });
         assert_eq!(a, vec![Action::ToEngine(ToEngine::Admin(EXPORT))]);
     }
+
+    /// When a move ends (`Unfreeze` or `Release`) or is superseded by a later
+    /// export step, any stale waiter in `export_waiters` must be failed and
+    /// never woken with the later move's export object.
+    #[test]
+    fn stale_export_waiter_is_failed_when_move_ends_and_never_woken_by_later_move() {
+        // Case 1: Move 1's export upload stalls; Move 1 is aborted via Unfreeze;
+        // Move 2 exports at a higher epoch. Move 1's waiter must fail on Unfreeze
+        // and never receive Move 2's export.
+        let mut c = core();
+        let unit = MoveUnit::Key(Key::new(0, 5));
+        let exp1 = Admin::Export { group: GroupId(1), unit, epoch: 4 };
+        let (_, mut rx1) = call(&mut c, AdminRequest::Export { step: exp1.clone(), key: "move/1/k5/4".into() });
+        c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: exp1, result: Ok(()) }));
+        c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: GroupId(1),
+            object: Uploaded::Export { unit },
+            path: "move/k5.exp".into(),
+            sum: Some((10, 11)),
+        }));
+        c.handle(CoreEvent::Engine(FromEngine::AdminDone {
+            admin: Admin::Unfreeze { group: GroupId(1), unit, epoch: 4 },
+            result: Ok(()),
+        }));
+        assert!(matches!(rx1.try_recv(), Ok(AdminReply::Exported(Err(_)))), "ended move must fail its waiting exporter");
+
+        let exp2 = Admin::Export { group: GroupId(1), unit, epoch: 5 };
+        let (_, mut rx2) = call(&mut c, AdminRequest::Export { step: exp2.clone(), key: "move/1/k5/5".into() });
+        c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: exp2, result: Ok(()) }));
+        let up = c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: GroupId(1),
+            object: Uploaded::Export { unit },
+            path: "move/k5.exp".into(),
+            sum: Some((20, 22)),
+        }));
+        let home = up
+            .into_iter()
+            .find_map(|a| match a {
+                Action::Upload(j) if j.store == 0 => Some(j),
+                _ => None,
+            })
+            .expect("home upload");
+        c.handle(CoreEvent::UploadDone { job: home, result: Ok((20, 22)) });
+        assert_eq!(rx2.try_recv(), Ok(AdminReply::Exported(Ok(ObjectRef { key: "move/1/k5/5-20-22".into(), len: 20, crc: 22 }))));
+
+        // Case 2: A newer export step supersedes an earlier waiter without
+        // Unfreeze/Release passing through this helper; the older waiter must
+        // fail and never receive the newer step's export.
+        let mut c = core();
+        let mut rx1 = export_announced(&mut c, "move/v4/3");
+        let exp2 = Admin::Export { group: GroupId(1), unit: V, epoch: 4 };
+        let (_, mut rx2) = call(&mut c, AdminRequest::Export { step: exp2.clone(), key: "move/v4/4".into() });
+        c.handle(CoreEvent::Engine(FromEngine::AdminDone { admin: exp2, result: Ok(()) }));
+        c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: GroupId(1),
+            object: Uploaded::Export { unit: V },
+            path: "move/v4.exp".into(),
+            sum: Some((10, 11)),
+        }));
+        export_upload_done(&mut c, "move/v4/4");
+        assert!(
+            matches!(rx1.try_recv(), Ok(AdminReply::Exported(Err(_)))),
+            "superseded export waiter must never receive a later move's export"
+        );
+        assert_eq!(rx2.try_recv(), Ok(AdminReply::Exported(Ok(ObjectRef { key: "move/v4/4-10-11".into(), len: 10, crc: 11 }))));
+    }
+
+    /// A backup store (`store > 0`) must never receive a `Snapshot` or merged
+    /// `Base` upload at index `I` while any `Warm` segment `<= I` or `.sec`
+    /// side part at `I` for that group has not yet succeeded on that store.
+    #[test]
+    fn backup_snapshot_and_base_wait_for_backup_warm_and_side_uploads() {
+        let mut c = core();
+        let g = GroupId(1);
+        let split = |actions: Vec<Action>| -> (Option<UploadJob>, Option<UploadJob>) {
+            let mut home = None;
+            let mut backup = None;
+            for a in actions {
+                let Action::Upload(j) = a else { continue };
+                if j.store == 0 {
+                    home = Some(j);
+                } else if j.store == 1 {
+                    backup = Some(j);
+                }
+            }
+            (home, backup)
+        };
+
+        let (warm_home, warm_backup) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Warm { index: LogIndex(45) },
+            path: local_path(g, Kind::Warm, LogIndex(45)),
+            sum: Some((10, 1)),
+        })));
+        let (warm_home, warm_backup) = (warm_home.expect("warm home"), warm_backup.expect("warm backup"));
+
+        let (side_home, side_backup) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Side { index: LogIndex(50), time: LogTime(100) },
+            path: local_path(g, Kind::Sec, LogIndex(50)),
+            sum: Some((20, 2)),
+        })));
+        let (side_home, side_backup) = (side_home.expect("side home"), side_backup.expect("side backup"));
+
+        // Home verifies Warm(45) and Side(50) while backup has not finished either.
+        c.handle(CoreEvent::UploadDone { job: warm_home, result: Ok((10, 1)) });
+        c.handle(CoreEvent::UploadDone { job: side_home, result: Ok((20, 2)) });
+
+        // Engine releases Snapshot(50): home uploads immediately, backup holds.
+        let (snap_home, snap_backup_early) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Snapshot { index: LogIndex(50) },
+            path: local_path(g, Kind::Snap, LogIndex(50)),
+            sum: Some((30, 3)),
+        })));
+        let snap_home = snap_home.expect("snap home");
+        assert!(snap_backup_early.is_none(), "backup must hold Snapshot(50) until Warm(45) and Side(50) reach backup");
+
+        // Home verifies Snapshot(50) -> merge produces Base(50): home uploads immediately, backup holds.
+        let done = c.handle(CoreEvent::UploadDone { job: snap_home, result: Ok((30, 3)) });
+        assert!(done.contains(&Action::Merge(g, LogIndex(50))));
+        let (base_home, base_backup_early) = split(c.handle(CoreEvent::MergeDone { group: g, result: Ok(Some(LogIndex(50))) }));
+        let base_home = base_home.expect("base home");
+        assert!(base_backup_early.is_none(), "backup must hold Base(50) until Warm(45) and Side(50) reach backup");
+        assert!(c.handle(CoreEvent::UploadDone { job: base_home, result: Ok((40, 4)) }).is_empty());
+
+        // Transient failure of Warm(45) on backup must not release Snapshot(50) or Base(50).
+        let failed = c.handle(CoreEvent::UploadDone { job: warm_backup, result: Err("timeout".into()) });
+        assert!(!failed.iter().any(|a| matches!(a, Action::Upload(j) if j.store == 1)), "failed warm must not release backup snap/base: {failed:?}");
+
+        // Engine retries Warm(45); it succeeds on backup, but Side(50) is still pending on backup.
+        let (warm_home_retry, warm_backup_retry) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Warm { index: LogIndex(45) },
+            path: local_path(g, Kind::Warm, LogIndex(45)),
+            sum: Some((10, 1)),
+        })));
+        if let Some(j) = warm_home_retry {
+            c.handle(CoreEvent::UploadDone { job: j, result: Ok((10, 1)) });
+        }
+        let after_warm = c.handle(CoreEvent::UploadDone { job: warm_backup_retry.expect("warm retry"), result: Ok((10, 1)) });
+        assert!(!after_warm.iter().any(|a| matches!(a, Action::Upload(j) if j.store == 1)), "Side(50) still pending on backup: {after_warm:?}");
+
+        // Once Side(50) succeeds on backup, both Snapshot(50) and Base(50) are released to backup.
+        let after_side = c.handle(CoreEvent::UploadDone { job: side_backup, result: Ok((20, 2)) });
+        let mut snap_backup = None;
+        let mut base_backup = None;
+        for a in after_side {
+            let Action::Upload(j) = a else { continue };
+            if j.store != 1 {
+                continue;
+            }
+            match j.what {
+                UploadWhat::Engine(Uploaded::Snapshot { index: LogIndex(50) }) => snap_backup = Some(j),
+                UploadWhat::Base(LogIndex(50)) => base_backup = Some(j),
+                other => panic!("unexpected backup upload: {other:?}"),
+            }
+        }
+        let snap_backup = snap_backup.expect("Snapshot(50) released to backup");
+        let base_backup = base_backup.expect("Base(50) released to backup");
+        c.handle(CoreEvent::UploadDone { job: snap_backup, result: Ok((30, 3)) });
+        let cleanup = c.handle(CoreEvent::UploadDone { job: base_backup, result: Ok((40, 4)) });
+        assert_eq!(cleanup, vec![Action::Cleanup { group: g, base: LogIndex(50) }]);
+        assert_eq!(c.uploads_in_flight(), 0);
+    }
 }
