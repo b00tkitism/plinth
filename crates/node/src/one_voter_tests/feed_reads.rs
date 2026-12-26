@@ -687,6 +687,64 @@ fn a_reader_stays_in_a_missing_segment_until_the_next_one_can_be_read() {
     assert_eq!(past.entries, 1);
 }
 
+/// A reader between two records of one multi-record step in a missing
+/// segment (`Ask::From`): when the next segment is already opened in state
+/// (`feed_end` is past the missing segment) yet the helper's `NextSegment`
+/// listing returns `Ok(None)` (e.g., before the new segment's `Open` hits
+/// disk, or after filtering out a stale segment), `feed_looked_up` must not
+/// move the reader straight to `feed_newest` without checking `feed_leave`
+/// (`before.is_past(&left)`), which would silently skip the rest of the step.
+#[test]
+fn a_reader_inside_a_step_of_a_missing_segment_never_skips_when_listing_returns_none() {
+    let (mut c, afters) = long_step();
+    let end = *afters.last().expect("records");
+    let inside = *afters.iter().find(|a| a.last == end.last).expect("the step's first record");
+    assert!(inside.seg == end.seg && inside.offset < end.offset);
+    let k = write_in_next_segment(&mut c);
+    let away = take_away(&mut c, 0, G1, &[end.seg]);
+    assert_eq!(c.step(0, Admin::Freeze { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 2 }), Ok(()));
+    assert!(c.w.nodes[0].leader_state(G1).expect("leader").last_fed().seg > end.seg);
+
+    // Ask from `inside` without the helper stand-ins so we answer `Fetch`
+    // as missing and `NextSegment` with `Ok(None)` (the race where the new
+    // segment is not yet visible on disk or in S3).
+    let h = c.helpers[0];
+    let _ = c.w.take_frames(h);
+    let client = send_on_new(&mut c, 0, 1, read_feed(vec![at(inside)], 0));
+    let mut lookup = None;
+    let asked = c.w.run_until(5_000, |w| {
+        for f in w.take_frames(h) {
+            match plinth_wire::from_bytes::<FromEngine>(&f) {
+                Ok(FromEngine::Fetch { request, .. }) => {
+                    w.control(h, &ToEngine::Fetched { request, result: Err("not in S3".into()), covers: None });
+                }
+                Ok(FromEngine::NextSegment { request, group, after, .. }) if group == G1 && after.0 + 1 == end.seg.0 => {
+                    lookup = Some(request);
+                }
+                _ => {}
+            }
+        }
+        lookup.is_some()
+    });
+    assert!(asked, "no NextSegment lookup for missing segment: {}", c.w.describe());
+    assert!(client_replies(&mut c.w, client).is_empty(), "must wait for NextSegment");
+    c.w.control(h, &ToEngine::NextSegment { request: lookup.unwrap_or(0), result: Ok(None) });
+    let mut got = None;
+    let answered = c.w.run_until(1_000, |w| {
+        got = got.take().or_else(|| client_replies(w, client).into_iter().next().map(|(_, r)| r));
+        got.is_some()
+    });
+    assert!(answered, "no reply after NextSegment(None): {}", c.w.describe());
+    assert!(got.as_ref().is_some_and(retry_later), "moved past unread records of step {:?}: {got:?}", end.last);
+
+    // Once the missing segment returns, the reader receives the rest of the step.
+    put_back(&mut c, away);
+    let mut rest = Reader::default();
+    follow(&mut c, 0, inside, &mut rest);
+    let unread: Vec<FeedPos> = afters.iter().skip_while(|a| **a != inside).skip(1).copied().collect();
+    assert!(rest.afters.starts_with(&unread), "missing records of step: got {:?}, want prefix {:?}", rest.afters, unread);
+}
+
 /// A restored group whose old group's segments S3 lost, all or any one of
 /// them: a reader is answered "retry later" within a few asks, wherever it
 /// starts, never sent round between the two groups, and has every record

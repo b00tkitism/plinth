@@ -3650,3 +3650,168 @@ fn a_late_drained_reply_from_an_earlier_move_neither_activates_nor_releases_held
     assert_eq!(c.step(1, Admin::Release { group: gb, unit, home: DcId(1), epoch: 3 }), Ok(()));
     assert!(c.run_until(5_000, |w, _| held_ga(w).is_some_and(|h| h.is_empty())), "move 3 real Drained never released HeldKey::Src");
 }
+
+/// A restarted 1-voter engine whose helper has not delivered `DropGroup` +
+/// `Map` yet must refuse incoming `PeerMsg::Deliveries` (both direct and
+/// via `Forward`), ignore `PeerMsg::DrainQuery`, and run no serving
+/// `Leader::tick` work (such as firing due timers) before its first `Map`.
+#[test]
+fn a_restarted_lone_voter_without_a_map_refuses_deliveries_drain_queries_and_timers() {
+    use plinth_core::engine::StreamEntry;
+    use plinth_core::limits::PEER_FRAME_MAX;
+    use plinth_core::{StreamKey, StreamSeq};
+    use plinth_kvtest::KvItem;
+    use plinth_wire::{from_bytes, FrameReader};
+    type PeerMsg = plinth_core::peer::PeerMsg<KvItem>;
+
+    let k = key(42);
+    let (mut c, ga, gb) = two_dcs(&[k], vec![(far(2), String::new())]);
+    // Restart node 0 without connecting its helper: `!routing.known()`,
+    // `fenced == false`, and `ga` still lives on its local disk.
+    c.w.restart(0, EngineConfig { voters: Voters::ONE, ..config(1) });
+    c.wait_serving(0, ga, 5_000);
+    assert!(!c.w.nodes[0].routing.known() && !c.w.nodes[0].fenced);
+
+    let origin = c.w.nodes[1].cfg.node;
+    let origin_addr = c.w.addrs[1].clone();
+    let stream = StreamKey { src_dc: DcId(2), src_group: gb, dst_dc: DcId(1), dst_group: ga };
+    let entry = StreamEntry { seq: StreamSeq(1), key: k, item: KvItem::Refund { amount: 7 }, unblocks: false };
+    let deliveries = PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: vec![entry], skipped: Vec::new(), restores: Vec::new() };
+    let drain = PeerMsg::DrainQuery { group: ga, unit: MoveUnit::VShard(k.vshard()), asker: gb, ctx: 99 };
+
+    let p = c.w.connect_test(0, Listener::Peer);
+    c.w.send_test(p, &to_bytes(&PeerMsg::Hello { node: origin, addr: origin_addr.clone() }));
+    c.w.send_test(p, &to_bytes(&deliveries));
+    c.w.send_test(p, &to_bytes(&drain));
+    c.w.send_test(p, &to_bytes(&PeerMsg::Forward { origin, addr: origin_addr, hops: 0, frame: Box::new(deliveries.clone()) }));
+
+    let (mut acks, mut drained, mut not_heres) = (0u32, 0u32, 0u32);
+    c.run_until(1_500, |w, _| {
+        if let Some((1, Input::Received { data, .. })) = w.queue.front() {
+            let mut r = FrameReader::new(PEER_FRAME_MAX);
+            r.push(data);
+            while let Ok(Some(frame)) = r.next_frame() {
+                match from_bytes::<PeerMsg>(&frame) {
+                    Ok(PeerMsg::Ack { .. }) => acks += 1,
+                    Ok(PeerMsg::Drained { .. }) => drained += 1,
+                    Ok(PeerMsg::NotHere { stream: s }) if s == stream => not_heres += 1,
+                    _ => {}
+                }
+            }
+        }
+        false
+    });
+    assert_eq!(c.w.nodes[0].leader_state(ga).expect("leads").inbound_applied(stream), StreamSeq(0), "delivery applied before first Map");
+    assert_eq!(acks, 0, "Ack sent before first Map");
+    assert_eq!(drained, 0, "Drained answered before first Map");
+    assert!(not_heres >= 2, "Deliveries before Map must be refused with NotHere (got {not_heres})");
+
+    // Once the helper delivers the first Map, deliveries are accepted and applied.
+    c.helpers[0] = c.connect_helper(0);
+    c.w.send_test(p, &to_bytes(&deliveries));
+    assert!(c.run_until(2_000, |w, _| w.nodes[0].leader_state(ga).is_some_and(|st| st.inbound_applied(stream) == StreamSeq(1))), "delivery never applied after Map");
+
+    // Non-restored restarted 1-voter group must not fire due timers before its first Map.
+    type Timed = plinth_kvtest::KvProbe<true, { plinth_kvtest::DUE }>;
+    let mut t = LoneOf::<Timed>::new(1, restore_tune);
+    t.w.disks[0].files.insert(plinth_kvtest::PROBE_PATH.into(), vec![0]);
+    assert_eq!(t.step(0, create(G1, &[1], &[])), Ok(()));
+    t.wait_serving(0, G1, 5_000);
+    assert_eq!(t.step(0, Admin::Activate { group: G1, unit: MoveUnit::VShard(k.vshard()), epoch: 1 }), Ok(()));
+    assert!(matches!(t.ask(0, 1, send(k, 1)), KvReply::Done { .. }));
+    t.w.restart(0, restore_tune(config(1)));
+    t.wait_serving(0, G1, 5_000);
+    assert!(!t.w.nodes[0].routing.known());
+    t.run_until(1_500, |_, _| false);
+    assert_eq!(t.w.nodes[0].leader_timers(G1).expect("leads").1, 0, "timers fired before first Map");
+    t.helpers[0] = t.connect_helper(0);
+    t.run_until(1_500, |_, _| false);
+    assert!(t.w.nodes[0].leader_timers(G1).expect("leads").1 > 0, "timers never fired after Map");
+}
+
+/// A doubly restored group (`G1 -> G2 -> G3` before `G2` wrote a snapshot of
+/// its own) must stay `unsettled()` — neither firing timers nor applying
+/// deliveries — while the map still names the intermediate group `G2`.
+#[test]
+fn a_doubly_restored_group_stays_unsettled_while_the_map_still_names_its_intermediate_group() {
+    use plinth_core::engine::StreamEntry;
+    use plinth_core::{StreamKey, StreamSeq};
+    use plinth_kvtest::KvItem;
+    type PeerMsg = plinth_core::peer::PeerMsg<KvItem>;
+    type Timed = plinth_kvtest::KvProbe<true, { plinth_kvtest::DUE }>;
+
+    let (k, other) = (key(42), key(7));
+    let (mut c, s) = lone_with_snapshot_of::<Timed>(&[k, other]);
+    c.w.disks[1].files.insert(plinth_kvtest::PROBE_PATH.into(), vec![0]);
+    c.w.frozen = Some(0);
+    // Double restore G1 -> G2 -> G3 before G2 ever writes its own snapshot.
+    let _ = store_restored_base(&mut c.s3, G1, G2, s);
+    let start = store_restored_base(&mut c.s3, G2, G3, s);
+    assert_eq!(c.step(1, Admin::DropGroup { group: G1, to: G2 }), Ok(()));
+    assert_eq!(c.step(1, Admin::DropGroup { group: G2, to: G3 }), Ok(()));
+    c.epoch = MapEpoch(3);
+    c.map[usize::from(k.vshard().0)] = (k.vshard(), G3, MapEpoch(3));
+    c.map[usize::from(other.vshard().0)] = (other.vshard(), G2, MapEpoch(2));
+    c.w.control(c.helpers[1], &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    assert_eq!(c.step(1, start), Ok(()));
+    c.wait_serving(1, G3, 5_000);
+    assert!(matches!(c.ask(1, 4, send(k, 4)), KvReply::Done { .. }), "{}", c.w.describe());
+
+    let origin = far(9);
+    let src_group = GroupId::in_dc(DcId(2), 1).unwrap();
+    let stream = StreamKey { src_dc: DcId(2), src_group, dst_dc: DcId(1), dst_group: G3 };
+    let entry = StreamEntry { seq: StreamSeq(1), key: other, item: KvItem::Refund { amount: 5 }, unblocks: false };
+    let deliveries = PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: vec![entry], skipped: Vec::new(), restores: Vec::new() };
+    let p = c.w.connect_test(1, Listener::Peer);
+    c.w.send_test(p, &to_bytes(&PeerMsg::Hello { node: origin, addr: String::new() }));
+    c.w.send_test(p, &to_bytes(&deliveries));
+    c.run_until(1_500, |_, _| false);
+    assert_eq!(c.w.nodes[1].leader_timers(G3).expect("leads").1, 0, "timers fired while map still names intermediate group G2");
+    assert_eq!(c.w.nodes[1].leader_state(G3).expect("leads").inbound_applied(stream), StreamSeq(0), "delivery applied while map still names intermediate group G2");
+
+    // Once the map moves `other`'s vshard to G3, G3 settles: timers fire and deliveries apply.
+    c.epoch = MapEpoch(4);
+    c.map[usize::from(other.vshard().0)] = (other.vshard(), G3, MapEpoch(3));
+    c.w.control(c.helpers[1], &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    c.run_until(1_500, |_, _| false);
+    assert!(c.w.nodes[1].leader_timers(G3).expect("leads").1 > 0, "timers never fired after map moved to G3");
+    c.w.send_test(p, &to_bytes(&deliveries));
+    assert!(c.run_until(2_000, |w, _| w.nodes[1].leader_state(G3).is_some_and(|st| st.inbound_applied(stream) == StreamSeq(1))), "delivery never applied after map moved to G3");
+}
+
+/// An orphaned `Inactive` vshard import left on a non-restored target after an
+/// aborted vshard move must be reported in `GroupStatus::strays` once the map
+/// moves past the import's epoch so `Driver::settle_strays` can drop it.
+#[test]
+fn an_orphaned_inactive_vshard_import_on_a_non_restored_group_is_reported_as_a_stray() {
+    let k = key(42);
+    let unit = MoveUnit::VShard(k.vshard());
+    let mut c = Lone::new(2, restore_tune);
+    assert_eq!(c.step(0, create(G1, &[1], &[])), Ok(()));
+    assert_eq!(c.step(1, create(G2, &[2], &[])), Ok(()));
+    c.wait_serving(0, G1, 5_000);
+    c.wait_serving(1, G2, 5_000);
+    assert_eq!(c.step(0, Admin::Activate { group: G1, unit, epoch: 1 }), Ok(()));
+    assert!(matches!(c.ask(0, 1, send(k, 1)), KvReply::Done { .. }));
+    c.exports.clear();
+    assert_eq!(c.step(0, Admin::Freeze { group: G1, unit, epoch: 2 }), Ok(()));
+    assert_eq!(c.step(0, Admin::Export { group: G1, unit, epoch: 2 }), Ok(()));
+    c.run_until(1_000, |_, _| false);
+    let obj = c.exports.last().cloned().expect("export");
+    assert_eq!(c.step(1, Admin::Import { group: G2, unit, object: obj }), Ok(()));
+
+    let strays = |c: &mut Lone| c.w.nodes[1].groups.get_mut(&G2).expect("G2").take_status(c.w.now, 0, &mut 0, &mut 1).strays;
+    c.run_until(1_500, |_, _| false);
+    assert!(strays(&mut c).is_empty(), "live import at map epoch == here must not be a stray");
+
+    // Move aborts and advances map epoch on G1 while G2 kept its Inactive import.
+    c.epoch = MapEpoch(2);
+    c.map[usize::from(k.vshard().0)] = (k.vshard(), G1, MapEpoch(2));
+    c.w.control(c.helpers[1], &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+    c.run_until(1_500, |_, _| false);
+    assert_eq!(strays(&mut c), vec![k.vshard()], "orphaned Inactive vshard must be reported in strays");
+
+    assert_eq!(c.step(1, Admin::DropImport { group: G2, unit, epoch: 2 }), Ok(()));
+    c.run_until(1_500, |_, _| false);
+    assert!(strays(&mut c).is_empty(), "dropped import must leave strays empty");
+}

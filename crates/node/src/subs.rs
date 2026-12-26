@@ -514,6 +514,41 @@ mod tests {
         assert_eq!(frames(&mut s), vec![(C1, ClientFrame::Ended { groups: vec![(GroupId(1), None)] }, false)]);
     }
 
+    /// A connection that uses both `SubscribeLed` and explicit `Subscribe`
+    /// for a group whose leadership ends in the same turn it was queued in
+    /// `started` (`subscribe_led` or `started`) must receive `Ended` without
+    /// a stale `Started` afterward.
+    #[test]
+    fn ending_a_group_clears_pending_started_for_a_connection_with_both_subscribe_led_and_subscribe() {
+        // Path A: explicitly subscribed, then `subscribe_led` and `ended` in one turn.
+        let mut s = Subs::default();
+        s.subscribe(C1, &[GroupId(1)], false, leads).unwrap();
+        s.subscribe_led(C1, [GroupId(1), GroupId(2)]);
+        s.ended(GroupId(1), Some(NodeId(4)));
+        assert_eq!(
+            frames(&mut s),
+            vec![
+                (C1, ClientFrame::Ended { groups: vec![(GroupId(1), Some(NodeId(4)))] }, false),
+                (C1, ClientFrame::Started { groups: vec![GroupId(2)] }, false),
+            ],
+            "Ended(1) must not be followed by a stale Started(1)"
+        );
+
+        // Path B: `subscribe_led` + explicit `Subscribe` before `started`, then
+        // `started` and `ended` in the same turn.
+        let mut s = Subs::default();
+        s.subscribe_led(C1, []);
+        s.subscribe(C1, &[GroupId(3)], false, leads).unwrap();
+        let _ = frames(&mut s);
+        s.started(GroupId(3));
+        s.ended(GroupId(3), Some(NodeId(5)));
+        assert_eq!(
+            frames(&mut s),
+            vec![(C1, ClientFrame::Ended { groups: vec![(GroupId(3), Some(NodeId(5)))] }, false)],
+            "Ended(3) must not be followed by a stale Started(3)"
+        );
+    }
+
     #[test]
     fn events_go_to_each_subscriber_once_per_turn_in_order() {
         let mut s = Subs::default();
