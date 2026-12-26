@@ -1037,12 +1037,12 @@ pub fn drain_keys<F: EngineFiles>(data_dir: &str, group: GroupId, (files, after,
     use std::io::{BufReader, Read};
     let dir = resolve(data_dir, &format!("snap/{}", group.0))?;
     let (bases, deltas) = scan_snaps(&dir)?;
-    let newest_base = bases.last().copied();
-    let mut chain: Vec<PathBuf> = newest_base.map(|b| dir.join(file_name(Kind::Base, b))).into_iter().collect();
-    chain.extend(deltas.iter().filter(|d| newest_base.is_none_or(|b| **d > b)).map(|d| dir.join(file_name(Kind::Snap, *d))));
-    let Some((first, rest)) = chain.split_first() else { return Ok(Vec::new()) };
+    let start = chain_start_file(&dir, &bases, &deltas, LogIndex(u64::MAX)).or_else(|| deltas.first().map(|d| (Kind::Snap, *d)));
+    let Some((kind, start_idx)) = start else { return Ok(Vec::new()) };
+    let first = dir.join(file_name(kind, start_idx));
+    let rest: Vec<PathBuf> = deltas.iter().filter(|d| **d > start_idx).map(|d| dir.join(file_name(Kind::Snap, *d))).collect();
     let open = |p: &PathBuf| std::fs::File::open(p).map(BufReader::new).map_err(|e| format!("{}: {e}", p.display()));
-    let mut base = open(first)?;
+    let mut base = open(&first)?;
     let mut readers = rest.iter().map(open).collect::<Result<Vec<_>, String>>()?;
     let mut refs: Vec<&mut dyn Read> = readers.iter_mut().map(|r| r as &mut dyn Read).collect();
     plinth_state::snapfile::keys_referring::<F>(group, &mut base, &mut refs, (files, after, max)).map_err(|e| format!("snapshots of group {}: {e}", group.0))
@@ -1513,18 +1513,29 @@ pub fn merge_group(data_dir: &str, group: GroupId, upto: LogIndex, merge_after: 
     let (bases, deltas) = scan_snaps(&dir)?;
     let newest_base = bases.last().copied();
     let mut todo: Vec<LogIndex> = deltas.into_iter().filter(|d| *d <= upto && newest_base.is_none_or(|b| *d > b)).collect();
-    let count = todo.len();
-    let base_path = match newest_base {
-        Some(b) => dir.join(file_name(Kind::Base, b)),
+    let (base_path, start_snap) = match newest_base {
+        Some(b) => (dir.join(file_name(Kind::Base, b)), None),
         None if todo.is_empty() => return Ok(None),
-        None => dir.join(file_name(Kind::Snap, todo.remove(0))),
+        None => {
+            // Skip leading non-whole deltas (e.g. kept by a RAM cache floor or
+            // downloaded after a damaged base) to the first whole delta; if
+            // none is whole, start from `todo[0]` so a damaged/incomplete
+            // chain still surfaces an error when due.
+            let pos = todo.iter().position(|d| is_whole(&dir.join(file_name(Kind::Snap, *d))));
+            if let Some(i) = pos {
+                todo.drain(..i);
+            }
+            let first = todo.remove(0);
+            (dir.join(file_name(Kind::Snap, first)), pos.is_some().then_some(first))
+        }
     };
+    let count = todo.len() + usize::from(newest_base.is_none());
     let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     let delta_bytes: u64 = todo.iter().map(|d| size(&dir.join(file_name(Kind::Snap, *d)))).sum();
-    if todo.is_empty() || !merge_due(count, size(&base_path), delta_bytes, merge_after, merge_pct) {
+    let Some(last) = todo.last().copied().or(start_snap) else { return Ok(None) };
+    if !merge_due(count, size(&base_path), delta_bytes, merge_after, merge_pct) {
         return Ok(None);
     }
-    let Some(last) = todo.last().copied() else { return Ok(None) };
     let inputs: Vec<PathBuf> = std::iter::once(base_path).chain(todo.iter().map(|d| dir.join(file_name(Kind::Snap, *d)))).collect();
     let tmp = tmp_path(data_dir, "merge");
     let write = || -> std::io::Result<()> {
@@ -1655,10 +1666,14 @@ pub fn cleanup_superseded(data_dir: &str, group: GroupId, base: LogIndex, floor:
 /// or one written while the one before was not yet verified). Blocking:
 /// reads the headers of the deltas after the newest such base, newest
 /// first.
-fn chain_start(dir: &Path, bases: &[LogIndex], deltas: &[LogIndex], limit: LogIndex) -> Option<LogIndex> {
+fn chain_start_file(dir: &Path, bases: &[LogIndex], deltas: &[LogIndex], limit: LogIndex) -> Option<(Kind, LogIndex)> {
     let base = bases.iter().rev().find(|b| **b <= limit).copied();
     let newer = deltas.iter().rev().filter(|d| **d <= limit && base.is_none_or(|b| **d > b));
-    newer.copied().find(|d| is_whole(&dir.join(file_name(Kind::Snap, *d)))).or(base)
+    newer.copied().find(|d| is_whole(&dir.join(file_name(Kind::Snap, *d)))).map(|d| (Kind::Snap, d)).or_else(|| base.map(|b| (Kind::Base, b)))
+}
+
+fn chain_start(dir: &Path, bases: &[LogIndex], deltas: &[LogIndex], limit: LogIndex) -> Option<LogIndex> {
+    chain_start_file(dir, bases, deltas, limit).map(|(_, i)| i)
 }
 
 /// True if the delta file at `path` holds every key (it starts at 0). An

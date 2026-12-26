@@ -75,8 +75,7 @@ const NOT_HERE: &[&str] = &[LET_GO, "Moved {"];
 pub(crate) const LET_GO: &str = "WrongDc";
 
 /// How it refuses `Freeze` at a move's epoch of a key that move left with it:
-/// a restored group serves it again already (or its vshard went on).
-const STILL_HERE: &[&str] = &[SERVED_AGAIN, "Moved {"];
+/// a restored group serves it again already.
 pub(crate) const SERVED_AGAIN: &str = "stale freeze";
 
 /// The epoch at which a key goes back to the source of a move that committed at
@@ -395,7 +394,7 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
         let (e, next) = (DirEpoch(intent.epoch), DirEpoch(intent.epoch + 1));
         let heir = self.target_now(key, to).await?;
         if !(self.came(heir, to, unit, e).await? && self.serve(heir, to, unit, next).await?) {
-            if !self.let_go(from, unit, next).await? {
+            if !self.let_go(from, key, next).await? {
                 self.forget_left(key, next).await?;
                 let back = swap_back(next);
                 if !self.dir.cas_home(key, (self.dst_dc, next), (self.src_dc, back)).await.map_err(|err| format!("swap back: {err}"))? {
@@ -412,7 +411,7 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
         cluster::kept(&self.dst, heir, unit, next.0, self.deadline()).await?;
         self.arrived(key, e).await?;
         self.note_left(key, next).await?;
-        self.release(from, unit, next).await?;
+        self.release(from, key, next).await?;
         Ok(Outcome::Moved(next))
     }
 
@@ -420,7 +419,7 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
     /// before anything of the target DC is asked, which may be cut off or gone.
     /// Then the target drops what it has.
     async fn undone(&self, intent: &MoveIntent, key: Key, epoch: DirEpoch, may_have_imported: bool) -> Result<Outcome, String> {
-        let (unit, source) = (intent.unit, self.src.restored_as(intent.from));
+        let (unit, source) = (intent.unit, self.source_now(key, intent.from).await?);
         let unfreeze = Admin::Unfreeze { group: source, unit, epoch: epoch.0 };
         let lost = cluster::ask(&self.src, &self.src.voters(source), &unfreeze, &[NOT_HELD], self.deadline()).await?.is_some();
         self.dir.set_moving(key, false).await.map_err(|e| e.to_string())?;
@@ -454,6 +453,12 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
         let name = self.keys.move_key(unit);
         let record = self.intents.get(&name).await.map_err(|e| e.to_string())?;
         Ok(record.and_then(|r| self.keys.parse_intent(&name, &r)).is_some_and(|i| i.epoch == began.0))
+    }
+
+    /// The group of the source DC that has the key's vshard now: the move's,
+    /// unless that was lost and restored or the vshard went on to another.
+    async fn source_now(&self, key: Key, from: GroupId) -> Result<GroupId, String> {
+        Ok(self.src.restored_as(self.owner_in(&self.intents, key).await?.unwrap_or(from)))
     }
 
     /// The group of the target DC that has the key now, if the key came: the
@@ -578,19 +583,22 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
     }
 
     /// Whether the source released the key at the move's `epoch`. It froze the
-    /// key for the move already: this only asks.
-    async fn let_go(&self, from: GroupId, unit: MoveUnit, epoch: DirEpoch) -> Result<bool, String> {
-        let group = self.src.restored_as(from);
-        let refusals = [&[LET_GO], STILL_HERE].concat();
-        let freeze = Admin::Freeze { group, unit, epoch: epoch.0 };
-        Ok(cluster::ask(&self.src, &self.src.voters(group), &freeze, &refusals, self.deadline()).await? == Some(0))
+    /// key for the move already: this only asks. Queries the group that owns
+    /// the key's vshard now (`source_now`); `CoreError::Moved` is not treated
+    /// as still here, because the vshard may have moved (or be moving) after
+    /// the key was released.
+    async fn let_go(&self, from: GroupId, key: Key, epoch: DirEpoch) -> Result<bool, String> {
+        let group = self.source_now(key, from).await?;
+        let freeze = Admin::Freeze { group, unit: MoveUnit::Key(key), epoch: epoch.0 };
+        Ok(cluster::ask(&self.src, &self.src.voters(group), &freeze, &[LET_GO, SERVED_AGAIN], self.deadline()).await? == Some(0))
     }
 
-    /// The source lets the key go. A group restored in its place may never
-    /// have heard of the freeze: it freezes the key first. If the key is gone
-    /// there already, or its vshard, there is nothing to release.
-    async fn release(&self, from: GroupId, unit: MoveUnit, epoch: DirEpoch) -> Result<(), String> {
-        let (group, epoch) = (self.src.restored_as(from), epoch.0);
+    /// The source lets the key go. A group restored in its place, or one the
+    /// vshard moved to, may never have heard of the freeze: it freezes the key
+    /// first. If the key is gone there already, or its vshard, there is nothing
+    /// to release.
+    async fn release(&self, from: GroupId, key: Key, epoch: DirEpoch) -> Result<(), String> {
+        let (group, unit, epoch) = (self.source_now(key, from).await?, MoveUnit::Key(key), epoch.0);
         if group != from {
             let freeze = Admin::FreezeStray { group, unit, epoch };
             if cluster::ask(&self.src, &self.src.voters(group), &freeze, NOT_HERE, self.deadline()).await?.is_some() {
@@ -869,14 +877,12 @@ mod tests {
         assert_eq!((m.src.steps(), m.dst.steps()), (vec![FREEZE, unfreeze], vec![Admin::DropImport { group: C, unit: U, epoch: 5 }]));
         assert_eq!(recorded(&m).await, [false, false]);
 
-        // The source has it, however it says so.
-        for (name, says) in [("heir3", "Invalid(\"stale freeze: the unit has the move's epoch already\")"), ("heir4", "Moved { epoch: MapEpoch(7) }")] {
-            let mut m = restored(name);
-            m.dst.says.push((CAME, "WrongDc".into()));
-            m.src.says.push((FREEZE, says.into()));
-            crashed(&m, 2, 4).await;
-            assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(DirEpoch(5))))], "{says}");
-        }
+        // The source still has it at the move's epoch already.
+        let mut m = restored("heir3");
+        m.dst.says.push((CAME, "WrongDc".into()));
+        m.src.says.push((FREEZE, stale()));
+        crashed(&m, 2, 4).await;
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(DirEpoch(5))))]);
 
         let mut m = restored("heir5");
         m.dst.says.push((CAME, "WrongDc".into()));

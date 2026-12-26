@@ -57,7 +57,7 @@ use crate::cluster::{self, Cluster};
 use crate::config::RESTORE_AFTER_MIN_MS;
 use crate::coord::Coord;
 use crate::files::{file_crc, object_key, object_prefix, parse_object_key, parse_side_key, side_key, tmp_path, Kind};
-use crate::jobs::{list_all, list_until, merge_chain, put_and_verify, side_is_over, stored_side, Backoff, Put, PutRule};
+use crate::jobs::{list_all, list_until, merge_chain, put_and_verify, side_is_over, stored_side, Backoff, FetchFailed, Put, PutRule};
 use crate::mover::Mover;
 use crate::planner::{host_of, next_group_id, placement, servers_of};
 use crate::proto::{FreeId, SnapEnd, NO_ANSWER};
@@ -867,12 +867,43 @@ pub async fn store_base<S: ObjectStore, K: Coord>(
     if let Some(old) = replaces {
         drop_objects(home.as_ref(), old, LogIndex(u64::MAX)).await?;
     }
-    let index = newest_in_any(stores, from, &[Kind::Base, Kind::Snap])
-        .await?
-        .ok_or_else(|| format!("group {} {NO_SNAPSHOT}", from.0))?;
+    let candidates = indices_in_any(stores, from, &[Kind::Base, Kind::Snap]).await?;
+    if candidates.is_empty() {
+        return Err(format!("group {} {NO_SNAPSHOT}", from.0));
+    }
     let (merged, base, side) = (tmp_path(data_dir, "restore-chain"), tmp_path(data_dir, "restore-base"), tmp_path(data_dir, "restore-side"));
     let result = async {
-        merge_from_any(stores, data_dir, (from, index), &merged).await?;
+        let mut first_err = None;
+        let mut chosen = None;
+        for index in candidates.into_iter().rev() {
+            match merge_from_any(stores, data_dir, (from, index), &merged).await {
+                Ok(()) => {}
+                Err(FetchFailed::Missing(e)) => {
+                    first_err.get_or_insert(e);
+                    continue;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+            let over = tokio::task::block_in_place(|| side_is_over(&merged, LogTime(unix_ms().unwrap_or(0))));
+            match fetch_side_part(stores, (from, index), &side, over).await? {
+                Some(time) => {
+                    chosen = Some((index, Some(time)));
+                    break;
+                }
+                None if over => {
+                    chosen = Some((index, None));
+                    break;
+                }
+                None => {
+                    first_err.get_or_insert_with(|| {
+                        format!("ALARM: no store has the side part of group {}'s snapshot at {} (docs/DESIGN.md, \"Damaged files\")", from.0, index.0)
+                    });
+                }
+            }
+        }
+        let Some((index, side_time)) = chosen else {
+            return Err(first_err.unwrap_or_else(|| format!("group {} {NO_SNAPSHOT}", from.0)));
+        };
         let end = tokio::task::block_in_place(|| regroup(&merged, to, left, &base)).map_err(|e| format!("regroup of group {}'s snapshot at {}: {e}", from.0, index.0))?;
         let key = object_key(to, Kind::Base, index);
         if let Some(stored) = newest(home.as_ref(), to, &[Kind::Base]).await? {
@@ -885,11 +916,8 @@ pub async fn store_base<S: ObjectStore, K: Coord>(
             }
         }
         put_whole(home.as_ref(), &key, &base, PutRule::CreateOnly).await?;
-        let over = tokio::task::block_in_place(|| side_is_over(&merged, LogTime(unix_ms().unwrap_or(0))));
-        match fetch_side_part(stores, (from, index), &side, over).await? {
-            Some(time) => put_whole(home.as_ref(), &side_key(to, index, time), &side, PutRule::CreateOnly).await?,
-            None if over => {}
-            None => return Err(format!("ALARM: no store has the side part of group {}'s snapshot at {} (docs/DESIGN.md, \"Damaged files\")", from.0, index.0)),
+        if let Some(time) = side_time {
+            put_whole(home.as_ref(), &side_key(to, index, time), &side, PutRule::CreateOnly).await?;
         }
         Ok(end)
     }
@@ -901,20 +929,30 @@ pub async fn store_base<S: ObjectStore, K: Coord>(
 }
 
 /// `group`'s chain up to its snapshot at `index` merged into `to`, from the
-/// first store that has all of it whole; else what is wrong in the first.
-async fn merge_from_any<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, (group, index): (GroupId, LogIndex), to: &Path) -> Result<(), String> {
-    let mut failed = None;
+/// first store that has all of it whole; else the most severe failure across
+/// stores (damaged > transient I/O > incomplete/missing), preferring the first
+/// store on ties.
+async fn merge_from_any<S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, (group, index): (GroupId, LogIndex), to: &Path) -> Result<(), FetchFailed> {
+    let rank = |e: &FetchFailed| match e {
+        FetchFailed::Damaged { .. } => 3u8,
+        FetchFailed::Failed(_) | FetchFailed::NotChecked(_) => 2,
+        FetchFailed::Missing(_) => 1,
+    };
+    let mut failed: Option<FetchFailed> = None;
     for store in stores {
-        let merged = merge_chain(store.as_ref(), data_dir, group, index, to).await.map_err(|e| e.to_string());
-        let end = merged.and_then(|()| tokio::task::block_in_place(|| ends_at(to)).map_err(|e| format!("group {}'s snapshot at {}: {e}", group.0, index.0)));
-        let e = match end {
-            Ok(end) if end == index => return Ok(()),
-            Ok(end) => format!("group {}'s snapshot at {} says it ends at {}", group.0, index.0, end.0),
+        let e = match merge_chain(store.as_ref(), data_dir, group, index, to).await {
+            Ok(()) => match tokio::task::block_in_place(|| ends_at(to)) {
+                Ok(end) if end == index => return Ok(()),
+                Ok(end) => FetchFailed::Missing(format!("group {}'s snapshot at {} says it ends at {}", group.0, index.0, end.0)),
+                Err(e) => FetchFailed::Failed(format!("group {}'s snapshot at {}: {e}", group.0, index.0)),
+            },
             Err(e) => e,
         };
-        failed.get_or_insert(e);
+        if failed.as_ref().is_none_or(|prev| rank(&e) > rank(prev)) {
+            failed = Some(e);
+        }
     }
-    Err(failed.unwrap_or_else(|| "no store".to_string()))
+    Err(failed.unwrap_or_else(|| FetchFailed::Failed("no store".to_string())))
 }
 
 /// Where the snapshot file at `path` ends. Blocking.
@@ -936,11 +974,12 @@ async fn fetch_side_part<S: ObjectStore>(stores: &[Arc<S>], (group, index): (Gro
             continue;
         };
         let Some((_, time)) = parse_side_key(&object_prefix(group, Kind::Sec), &key) else { return Err(format!("{key} is no side part's key")) };
-        failed = Some(match store.get_to_file(&key, to).await.map_err(|e| format!("{key}: {e}"))? {
+        let err = match store.get_to_file(&key, to).await.map_err(|e| format!("{key}: {e}"))? {
             Some(d) if d.intact() => return Ok(Some(time)),
             Some(d) => format!("{key}: CRC {} does not match {:?}", d.crc, d.meta_crc),
             None => format!("{key} vanished"),
-        });
+        };
+        failed.get_or_insert(err);
     }
     failed.map_or(Ok(None), Err)
 }
@@ -1004,27 +1043,32 @@ async fn drop_objects<S: ObjectStore>(store: &S, group: GroupId, end: LogIndex) 
     Ok(())
 }
 
-/// The newest index of `group`'s objects of these kinds under `dc`.
-async fn newest<S: ObjectStore>(store: &S, group: GroupId, kinds: &[Kind]) -> Result<Option<LogIndex>, String> {
-    let mut best = None;
+/// All indexes of `group`'s objects of these kinds in `store`.
+async fn indices<S: ObjectStore>(store: &S, group: GroupId, kinds: &[Kind]) -> Result<BTreeSet<LogIndex>, String> {
+    let mut out = BTreeSet::new();
     for kind in kinds {
         let prefix = object_prefix(group, *kind);
         let keys = list_all(store, &prefix, None).await?;
-        best = best.max(keys.iter().filter_map(|k| parse_object_key(&prefix, k)).max());
+        out.extend(keys.iter().filter_map(|k| parse_object_key(&prefix, k)));
     }
-    Ok(best)
+    Ok(out)
 }
 
-/// The newest index of `group`'s objects of these kinds across `stores`: the
+/// The newest index of `group`'s objects of these kinds under `dc`.
+async fn newest<S: ObjectStore>(store: &S, group: GroupId, kinds: &[Kind]) -> Result<Option<LogIndex>, String> {
+    Ok(indices(store, group, kinds).await?.pop_last())
+}
+
+/// All indexes of `group`'s objects of these kinds across `stores`: the
 /// home store must answer; the other stores count if they answer within
 /// `OTHER_STORES_MAX`.
-async fn newest_in_any<S: ObjectStore>(stores: &[Arc<S>], group: GroupId, kinds: &[Kind]) -> Result<Option<LogIndex>, String> {
+async fn indices_in_any<S: ObjectStore>(stores: &[Arc<S>], group: GroupId, kinds: &[Kind]) -> Result<BTreeSet<LogIndex>, String> {
     let home = stores.first().ok_or("no store")?;
-    let mut best = newest(home.as_ref(), group, kinds).await?;
+    let mut all = indices(home.as_ref(), group, kinds).await?;
     let mut failed = None;
-    for answer in cluster::each_within(OTHER_STORES_MAX, stores.iter().skip(1).map(|s| newest(s.as_ref(), group, kinds))).await {
+    for answer in cluster::each_within(OTHER_STORES_MAX, stores.iter().skip(1).map(|s| indices(s.as_ref(), group, kinds))).await {
         match answer {
-            Some(Ok(idx)) => best = best.max(idx),
+            Some(Ok(found)) => all.extend(found),
             Some(Err(e)) => {
                 failed.get_or_insert(e);
             }
@@ -1033,10 +1077,9 @@ async fn newest_in_any<S: ObjectStore>(stores: &[Arc<S>], group: GroupId, kinds:
             }
         }
     }
-    match (best, failed) {
-        (Some(idx), _) => Ok(Some(idx)),
-        (None, Some(e)) => Err(e),
-        (None, None) => Ok(None),
+    match (all.is_empty(), failed) {
+        (true, Some(e)) => Err(e),
+        _ => Ok(all),
     }
 }
 
