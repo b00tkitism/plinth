@@ -429,13 +429,18 @@ impl<E: NodeEngine> Leader<E> {
         if scanned.records.is_empty() && scanned.next == job.pos && !lost {
             self.feed.quiet.note(job.src.owner, job.pos, &scanned);
         }
+        if scanned.stop == Stop::Damaged {
+            if scanned.records.is_empty() {
+                return Some(self.feed_damaged(&job, "a record that fails its check", env, sink));
+            }
+            let _ = self.feed_damaged(&job, "a record that fails its check", env, sink);
+        }
         match scanned.stop {
             Stop::Gap { prev } => self.feed_back(job.part, job.pos, prev, job.budget, env, sink),
-            Stop::Damaged if scanned.records.is_empty() => Some(self.feed_damaged(&job, "a record that fails its check", env, sink)),
             Stop::WindowEnd if lost && scanned.records.is_empty() => Some(self.feed_damaged(&job, "no trailer at the segment's end", env, sink)),
             // Read whole and still cut: the file ends inside it. (No writer
-            // makes one longer than a reply frame: `FEED_RECORD_MAX`.)
-            Stop::Big { frame } if job.reread || frame > FEED_REPLY_MAX as u64 => Some(self.feed_damaged(&job, "a record past the segment's end", env, sink)),
+            // makes one longer than a reply frame.)
+            Stop::Big { frame } if job.reread || whole || frame > FEED_REPLY_MAX as u64 => Some(self.feed_damaged(&job, "a record past the segment's end", env, sink)),
             Stop::Big { frame } => {
                 // Read the record whole, from where it starts (the scan
                 // passed the records before it).
@@ -452,7 +457,13 @@ impl<E: NodeEngine> Leader<E> {
                 // no record to stop at). The reader stays where it is until
                 // a feed record moves it.
                 (job.asked, job.whole) = self.feed_window(job.src, job.pos.seg, scanned.passed, FEED_REPLY_MAX);
+                if job.asked == 0 {
+                    self.stats.feed.waits += 1;
+                    self.feed_watch(sink.now);
+                    return Some(waits(job.pos));
+                }
                 job.at = scanned.passed;
+                job.reread = false;
                 self.feed_read(job, Round::Later, env, sink)
             }
             _ if !scanned.holes.is_empty() => {

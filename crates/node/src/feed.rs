@@ -384,18 +384,20 @@ pub(crate) fn scan_tail(tail: &FeedTail, pos: FeedPos, budget: usize, held: &dyn
 }
 
 /// The bytes end inside the frame at `at` (at file offset `out.passed`).
-/// A frame other than a feed record is passed by its header alone; the
-/// first feed record, if it is the cut one, is `Big`; anything else waits
-/// for the next window.
+/// Never skip a cut frame by its unverified header: disk corruption on a cut
+/// feed record's tag byte could otherwise disguise it as a non-feed record
+/// and skip it without checking its CRC. When nothing has been passed or
+/// returned yet, ask to read the frame whole (`Stop::Big`); otherwise return
+/// `Stop::WindowEnd` at `out.passed` so the caller either returns prefix
+/// records or reads a wider window from `at`.
 fn skip_cut_frame(bytes: &[u8], at: usize, out: &mut Scanned) {
     out.stop = Stop::WindowEnd;
-    let Some(head) = bytes.get(at..at + FRAME_HEADER + 1) else { return };
-    let frame = FRAME_HEADER as u64 + u64::from(u32::from_le_bytes([head[0], head[1], head[2], head[3]]));
-    match head[FRAME_HEADER] {
-        REC_FEED if out.records.is_empty() => out.stop = Stop::Big { frame },
-        REC_FEED | REC_SEG_TRAILER => {}
-        _ => out.passed += frame,
+    if !out.records.is_empty() || out.passed > out.from {
+        return;
     }
+    let Some(head) = bytes.get(at..at + FRAME_HEADER) else { return };
+    let frame = FRAME_HEADER as u64 + u64::from(u32::from_le_bytes([head[0], head[1], head[2], head[3]]));
+    out.stop = Stop::Big { frame };
 }
 
 // ----- spans without feed records ---------------------------------------------
@@ -1039,10 +1041,11 @@ mod tests {
         let at_mark = FeedPos { offset: m1, last: FeedMark { index: LogIndex(5), term: 2 }, ..pos(m1) };
         let out = scan(units, m1, at_mark, None, usize::MAX, &|_| true);
         assert_eq!((out.records.len(), out.next, out.stop, out.passed), (0, at_mark, Stop::WindowEnd, u3.0 + u64::from(u3.1)));
-        // Cut inside the second unit: passed by its header.
+        // Cut inside the second unit: stops at its start so the next read
+        // verifies its CRC before passing it.
         let cut = &s.bytes[(m1 - 100) as usize..(u3.0 - 100) as usize + FRAME_HEADER + 1];
         let out = scan(cut, m1, at_mark, None, usize::MAX, &|_| true);
-        assert_eq!((out.next, out.passed), (at_mark, u3.0 + u64::from(u3.1)));
+        assert_eq!((out.next, out.passed), (at_mark, u3.0));
         // Read on from there: the step's record moves the reader.
         let rest = &s.bytes[(out.passed - 100) as usize..];
         let on = scan(rest, out.passed, at_mark, None, usize::MAX, &|_| true);
@@ -1206,7 +1209,7 @@ mod tests {
         let u = s.unit(&[1; 50]);
         let cut = &s.bytes[..20];
         let out = scan(cut, 100, pos(100), None, usize::MAX, &|_| true);
-        assert_eq!((out.stop, out.next, out.passed), (Stop::WindowEnd, pos(100), u.0 + u64::from(u.1)), "an engine record is passed by its header: the read goes on, the reader stays");
+        assert_eq!((out.stop, out.next, out.passed), (Stop::Big { frame: u64::from(u.1) }, pos(100), 100), "an engine record cut at window start is read whole and CRC-verified");
         let mut f = Seg::new(100);
         let frame = f.feed(5, 2, false, &[(&[], &[1; 50])]) - 100;
         let out = scan(&f.bytes[..20], 100, pos(100), None, usize::MAX, &|_| true);
