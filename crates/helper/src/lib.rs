@@ -2007,9 +2007,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `Action::NextSegment` falls back to `backup_s3` during a `home_s3`
-    /// outage and takes the lowest archived segment across all answering
-    /// stores so a segment lost from `home_s3` is never silently skipped.
+    /// `Action::NextSegment` requires `home_s3` to answer (so a lagging
+    /// `backup_s3` never causes feed readers to skip warm segments absent from
+    /// `backup_s3`), takes the lowest archived segment across `home_s3` and any
+    /// answering `backup_s3`, and tolerates a `backup_s3` outage.
     #[tokio::test]
     async fn next_segment_falls_back_to_backup_store_and_takes_lowest_across_stores() {
         use crate::files::{object_key, object_prefix, Kind};
@@ -2032,7 +2033,8 @@ mod tests {
         let (out_tx, mut out_rx) = mpsc::channel(16);
         rt.out = out_tx;
 
-        // Path A: home_s3 outage -> must fall back to backup_s3 and return 10.
+        // Path A: home_s3 outage -> must return Err rather than trusting
+        // backup_s3 alone (which may lag behind home_s3 and skip segments).
         *store::lock(&home.fail_lists) = u32::MAX;
         rt.execute(Action::NextSegment {
             request: 1,
@@ -2043,7 +2045,10 @@ mod tests {
             below: None,
         });
         let ans = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.expect("answered").unwrap();
-        assert_eq!(ans, ToEngine::NextSegment { request: 1, result: Ok(Some(LogIndex(10))) });
+        assert!(
+            matches!(ans, ToEngine::NextSegment { request: 1, result: Err(_) }),
+            "home_s3 outage must error instead of answering from backup_s3 alone: {ans:?}"
+        );
 
         // Path B: home_s3 healthy but missing 10 (returns 20), backup_s3 has 10 ->
         // must return 10, never silently skipping to 20.
@@ -2237,5 +2242,247 @@ mod tests {
         drop(events_rx);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(done, Ok(true), "backup startup sweep must notify Core with BackupSweepDone");
+    }
+
+    /// When startup backup `upload_sweep` fails to upload a pre-restart `Warm`
+    /// segment or `Side` part (e.g. damaged on local disk), `BackupSweepDone`
+    /// must NOT release held dependent `Snapshot(50)`/`Base(50)` uploads to
+    /// `backup_s3` without the missing prerequisite.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn startup_backup_sweep_failures_do_not_release_held_snapshot_or_base() {
+        use crate::core::{UploadJob, UploadWhat};
+        use crate::files::{local_path, object_key, side_key, Kind};
+        use plinth_core::{DcId, LogIndex, LogTime};
+
+        let split = |actions: Vec<Action>| -> (Option<UploadJob>, Option<UploadJob>) {
+            let mut home = None;
+            let mut backup = None;
+            for a in actions {
+                let Action::Upload(j) = a else { continue };
+                if j.store == 0 {
+                    home = Some(j);
+                } else if j.store == 1 {
+                    backup = Some(j);
+                }
+            }
+            (home, backup)
+        };
+
+        let g = GroupId(1);
+        let good_warm = files::sealed(b"warm45");
+        let mut st = plinth_state::State::<plinth_kvtest::Kv>::new(g, DcId(1), &plinth_core::config::Tune::default());
+        st.apply(LogIndex(50), 1, LogTime(100), &[], &mut plinth_state::Effects::default());
+        st.snapshot_begin().unwrap();
+        let mut snap = Vec::new();
+        while let Some(chunk) = st.snapshot_next(1 << 20) {
+            snap.extend_from_slice(&chunk);
+        }
+        let (side_idx, side_time) = st.side_begin();
+        assert_eq!((side_idx, side_time), (LogIndex(50), LogTime(100)));
+        let mut good_side = Vec::new();
+        while let Some(chunk) = st.side_next(1 << 20) {
+            good_side.extend_from_slice(&chunk);
+        }
+
+        // Case 1: damaged local Warm(45) at restart; Side(50) and Snapshot(50) intact.
+        {
+            let dir = std::env::temp_dir().join(format!("plinth-backup-sweep-fail-warm-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let data = dir.to_string_lossy().into_owned();
+            files::reset_tmp(&data).await.unwrap();
+            let write_rel = |rel: &str, bytes: &[u8]| {
+                let p = dir.join(rel);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, bytes).unwrap();
+            };
+            let warm_rel = local_path(g, Kind::Warm, LogIndex(45));
+            write_rel(&warm_rel, b"corrupt warm bytes");
+            write_rel(&local_path(g, Kind::Sec, LogIndex(50)), &good_side);
+            write_rel(&local_path(g, Kind::Snap, LogIndex(50)), &snap);
+
+            let home = Arc::new(store::MemStore::new(DcId(1)));
+            let backup = Arc::new(store::MemStore::new(DcId(2)));
+            home.insert(&object_key(g, Kind::Warm, LogIndex(45)), good_warm.clone());
+            home.insert(&side_key(g, LogIndex(50), LogTime(100)), good_side.clone());
+
+            let mut core = Core::new(vec![DcId(1), DcId(2)], 16);
+            core.handle(CoreEvent::EngineUp);
+            core.wait_for_backup_sweeps();
+            let (snap_h, snap_b) = split(core.handle(CoreEvent::Engine(FromEngine::Upload {
+                group: g,
+                object: Uploaded::Snapshot { index: LogIndex(50) },
+                path: local_path(g, Kind::Snap, LogIndex(50)),
+                sum: Some((30, 50)),
+            })));
+            assert!(snap_b.is_none());
+            core.handle(CoreEvent::UploadDone { job: snap_h.expect("snap home"), result: Ok((30, 50)) });
+            let (base_h, base_b) = split(core.handle(CoreEvent::MergeDone { group: g, result: Ok(Some(LogIndex(50))) }));
+            assert!(base_b.is_none());
+            core.handle(CoreEvent::UploadDone { job: base_h.expect("base home"), result: Ok((40, 50)) });
+
+            let mut cfg = test_config();
+            cfg.data_dir = data;
+            cfg.upload.retry_min_ms = 1;
+            cfg.upload.retry_max_ms = 5;
+            let slots = Arc::new(vec![Semaphore::new(2), Semaphore::new(2)]);
+            let (_statuses, statuses) = watch::channel(Vec::new());
+            let (events_tx, mut events_rx) = mpsc::channel(16);
+            spawn_background::<plinth_kvtest::Kv, _>(
+                &cfg,
+                &[home.clone(), backup.clone()],
+                slots,
+                statuses,
+                jobs::KeptLists::default(),
+                jobs::LeftGroups::new(KEEPERS),
+                events_tx,
+            );
+            let sweep_ev = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(ev) = events_rx.recv().await {
+                    if matches!(ev, CoreEvent::BackupSweepDone { store: 1, .. }) {
+                        return Some(ev);
+                    }
+                }
+                None
+            })
+            .await
+            .expect("backup sweep done")
+            .expect("BackupSweepDone");
+            let acts = core.handle(sweep_ev);
+            assert!(
+                !acts.iter().any(|a| matches!(
+                    a,
+                    Action::Upload(j)
+                        if j.store == 1 && matches!(j.what, UploadWhat::Engine(Uploaded::Snapshot { .. }) | UploadWhat::Base(_))
+                )),
+                "BackupSweepDone must not release Snapshot(50)/Base(50) when Warm(45) failed sweep: {acts:?}"
+            );
+            assert!(acts.contains(&Action::Heal { path: warm_rel.clone() }), "must heal lacking Warm(45): {acts:?}");
+
+            // Once Warm(45) heals and uploads to backup, Snapshot(50) and Base(50) release.
+            let (_, warm_retry) = split(core.handle(CoreEvent::HealDone { path: warm_rel, result: Ok(()) }));
+            let warm_retry = warm_retry.expect("HealDone must retry lacking Warm(45) on backup");
+            assert_eq!(warm_retry.what, UploadWhat::Engine(Uploaded::Warm { index: LogIndex(45) }));
+            let released = core.handle(CoreEvent::UploadDone { job: warm_retry, result: Ok((10, 45)) });
+            assert!(
+                released.iter().any(|a| matches!(a, Action::Upload(j) if j.store == 1 && j.what == UploadWhat::Engine(Uploaded::Snapshot { index: LogIndex(50) }))),
+                "Snapshot(50) must release after Warm(45) succeeds: {released:?}"
+            );
+            assert!(
+                released.iter().any(|a| matches!(a, Action::Upload(j) if j.store == 1 && j.what == UploadWhat::Base(LogIndex(50)))),
+                "Base(50) must release after Warm(45) succeeds: {released:?}"
+            );
+            drop(events_rx);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Case 2: damaged local Side(50) at restart; Warm(45) and Snapshot(50) intact.
+        {
+            let dir = std::env::temp_dir().join(format!("plinth-backup-sweep-fail-side-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let data = dir.to_string_lossy().into_owned();
+            files::reset_tmp(&data).await.unwrap();
+            let write_rel = |rel: &str, bytes: &[u8]| {
+                let p = dir.join(rel);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, bytes).unwrap();
+            };
+            write_rel(&local_path(g, Kind::Warm, LogIndex(45)), &good_warm);
+            write_rel(&local_path(g, Kind::Sec, LogIndex(50)), b"corrupt side bytes");
+            write_rel(&local_path(g, Kind::Snap, LogIndex(50)), &snap);
+
+            let home = Arc::new(store::MemStore::new(DcId(1)));
+            let backup = Arc::new(store::MemStore::new(DcId(2)));
+            home.insert(&object_key(g, Kind::Warm, LogIndex(45)), good_warm.clone());
+            home.insert(&side_key(g, LogIndex(50), LogTime(100)), good_side.clone());
+
+            let mut core = Core::new(vec![DcId(1), DcId(2)], 16);
+            core.handle(CoreEvent::EngineUp);
+            core.wait_for_backup_sweeps();
+            let (snap_h, snap_b) = split(core.handle(CoreEvent::Engine(FromEngine::Upload {
+                group: g,
+                object: Uploaded::Snapshot { index: LogIndex(50) },
+                path: local_path(g, Kind::Snap, LogIndex(50)),
+                sum: Some((30, 50)),
+            })));
+            assert!(snap_b.is_none());
+            core.handle(CoreEvent::UploadDone { job: snap_h.expect("snap home"), result: Ok((30, 50)) });
+            let (base_h, base_b) = split(core.handle(CoreEvent::MergeDone { group: g, result: Ok(Some(LogIndex(50))) }));
+            assert!(base_b.is_none());
+            core.handle(CoreEvent::UploadDone { job: base_h.expect("base home"), result: Ok((40, 50)) });
+
+            let mut cfg = test_config();
+            cfg.data_dir = data;
+            cfg.upload.retry_min_ms = 1;
+            cfg.upload.retry_max_ms = 5;
+            let slots = Arc::new(vec![Semaphore::new(2), Semaphore::new(2)]);
+            let (_statuses, statuses) = watch::channel(Vec::new());
+            let (events_tx, mut events_rx) = mpsc::channel(16);
+            spawn_background::<plinth_kvtest::Kv, _>(
+                &cfg,
+                &[home.clone(), backup.clone()],
+                slots,
+                statuses,
+                jobs::KeptLists::default(),
+                jobs::LeftGroups::new(KEEPERS),
+                events_tx,
+            );
+            let sweep_ev = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(ev) = events_rx.recv().await {
+                    if matches!(ev, CoreEvent::BackupSweepDone { store: 1, .. }) {
+                        return Some(ev);
+                    }
+                }
+                None
+            })
+            .await
+            .expect("backup sweep done")
+            .expect("BackupSweepDone");
+            let acts = core.handle(sweep_ev);
+            assert!(
+                !acts.iter().any(|a| matches!(
+                    a,
+                    Action::Upload(j)
+                        if j.store == 1 && matches!(j.what, UploadWhat::Engine(Uploaded::Snapshot { .. }) | UploadWhat::Base(_))
+                )),
+                "BackupSweepDone must not release Snapshot(50)/Base(50) when Side(50) failed sweep: {acts:?}"
+            );
+            // A subsequent engine retry of Snapshot(50) also must not upload without Side(50).
+            let (snap50_retry_h, snap50_retry_b) = split(core.handle(CoreEvent::Engine(FromEngine::Upload {
+                group: g,
+                object: Uploaded::Snapshot { index: LogIndex(50) },
+                path: local_path(g, Kind::Snap, LogIndex(50)),
+                sum: Some((30, 50)),
+            })));
+            assert!(snap50_retry_b.is_none(), "retried Snapshot(50) must stay blocked while Side(50) is missing on backup");
+            if let Some(h) = snap50_retry_h {
+                core.handle(CoreEvent::UploadDone { job: h, result: Ok((30, 50)) });
+            }
+
+            // Later Side(60)/Snapshot(60)/Base(60) are not wedged and trigger Cleanup(60).
+            let (s60_h, s60_b) = split(core.handle(CoreEvent::Engine(FromEngine::Upload {
+                group: g,
+                object: Uploaded::Side { index: LogIndex(60), time: LogTime(200) },
+                path: local_path(g, Kind::Sec, LogIndex(60)),
+                sum: Some((20, 60)),
+            })));
+            core.handle(CoreEvent::UploadDone { job: s60_h.expect("side60 home"), result: Ok((20, 60)) });
+            core.handle(CoreEvent::UploadDone { job: s60_b.expect("side60 backup"), result: Ok((20, 60)) });
+            let (snap60_h, snap60_b) = split(core.handle(CoreEvent::Engine(FromEngine::Upload {
+                group: g,
+                object: Uploaded::Snapshot { index: LogIndex(60) },
+                path: local_path(g, Kind::Snap, LogIndex(60)),
+                sum: Some((30, 60)),
+            })));
+            core.handle(CoreEvent::UploadDone { job: snap60_h.expect("snap60 home"), result: Ok((30, 60)) });
+            core.handle(CoreEvent::UploadDone { job: snap60_b.expect("snap60 backup"), result: Ok((30, 60)) });
+            let (base60_h, base60_b) = split(core.handle(CoreEvent::MergeDone { group: g, result: Ok(Some(LogIndex(60))) }));
+            assert!(core.handle(CoreEvent::UploadDone { job: base60_h.expect("base60 home"), result: Ok((40, 60)) }).is_empty());
+            assert_eq!(
+                core.handle(CoreEvent::UploadDone { job: base60_b.expect("base60 backup"), result: Ok((40, 60)) }),
+                vec![Action::Cleanup { group: g, base: LogIndex(60) }]
+            );
+            drop(events_rx);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

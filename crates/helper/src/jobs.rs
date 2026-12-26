@@ -4652,6 +4652,23 @@ mod tests {
         assert_eq!(stores[0].keys(), [Kind::Snap, Kind::Warm].map(|kind| object_key(GroupId(1), kind, LogIndex(5))));
     }
 
+    /// A closed newest warm segment (carrying a valid `MSWE` trailer on disk)
+    /// must be uploaded by startup `upload_sweep` even when no snapshot at or
+    /// above it exists on disk yet, while an unsealed open segment is still skipped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn startup_sweep_uploads_closed_newest_warm_without_snapshot() {
+        let (_d, data) = data("sweep-closed-newest-warm").await;
+        let closed = sealed(b"closed warm segment");
+        put(&data, &local_path(GroupId(1), Kind::Warm, LogIndex(45)), &closed);
+        put(&data, &local_path(GroupId(2), Kind::Warm, LogIndex(10)), b"still open without trailer");
+        let backup = Arc::new(MemStore::new(DcId(2)));
+        let slots = [Semaphore::new(2)];
+        let uploaded = upload_sweep::<plinth_kvtest::Kv, _>(std::slice::from_ref(&backup), &data, B, &slots).await;
+        assert_eq!(uploaded, 1, "closed newest Warm(45) must be uploaded; unsealed Warm(10) skipped");
+        assert_eq!(backup.get(&object_key(GroupId(1), Kind::Warm, LogIndex(45))), Some(closed));
+        assert!(backup.get(&object_key(GroupId(2), Kind::Warm, LogIndex(10))).is_none());
+    }
+
     #[tokio::test]
     async fn a_listing_of_side_parts_ends_at_the_first_young_one() {
         let s = MemStore::new(DcId(1));
@@ -4932,6 +4949,52 @@ mod tests {
         std::fs::write(Path::new(&data).join("warm/4"), b"not a folder").unwrap();
         let got = next_segment(&[s], &data, g, &prefix, (LogIndex(0), LogIndex(0), None)).await;
         assert!(got.as_ref().is_err_and(|e| e.contains("warm/4")), "{got:?}");
+    }
+
+    /// A failing or timing-out `home_s3` must make `next_segment` return `Err`
+    /// even when `backup_s3` answers `Ok(vec![])` or `Ok(vec![later])`, so feed
+    /// readers never permanently skip warm segments not yet in `backup_s3`.
+    #[tokio::test(start_paused = true)]
+    async fn next_segment_errors_when_home_store_fails_despite_backup_answer() {
+        let (_d, data) = data("next-seg-home-fail").await;
+        let home = Arc::new(MemStore::new(DcId(1)));
+        let backup = Arc::new(MemStore::new(DcId(2)));
+        let stores = [home.clone(), backup.clone()];
+        let g = GroupId(1);
+        let prefix = object_prefix(g, Kind::Warm);
+        home.insert(&object_key(g, Kind::Warm, LogIndex(100)), b"seg100".to_vec());
+        home.insert(&object_key(g, Kind::Warm, LogIndex(120)), b"seg120".to_vec());
+
+        // Case 1: home_s3 fails while backup_s3 is empty -> must Err, never Ok(None).
+        *lock(&home.fail_lists) = u32::MAX;
+        let got = next_segment(&stores, &data, g, &prefix, (LogIndex(80), LogIndex(80), None)).await;
+        assert!(got.is_err(), "home_s3 failure with empty backup_s3 must error, got {got:?}");
+
+        // Case 2: home_s3 fails while backup_s3 only holds later Warm(120) -> must Err, never Ok(Some(120)).
+        backup.insert(&object_key(g, Kind::Warm, LogIndex(120)), b"seg120".to_vec());
+        let got = next_segment(&stores, &data, g, &prefix, (LogIndex(80), LogIndex(80), None)).await;
+        assert!(got.is_err(), "home_s3 failure with lagging backup_s3 must error, got {got:?}");
+
+        // Case 3: local disk also holds later Warm(120) without a header following read=80 -> still Err.
+        put(&data, &local_path(g, Kind::Warm, LogIndex(120)), b"later without header");
+        let got = next_segment(&stores, &data, g, &prefix, (LogIndex(80), LogIndex(80), None)).await;
+        assert!(got.is_err(), "home_s3 failure with non-following local Warm(120) must error, got {got:?}");
+
+        // Case 4: home_s3 times out past NEXT_SEGMENT_WAIT while backup_s3 answers immediately -> must Err.
+        *lock(&home.fail_lists) = 0;
+        *lock(&home.hangs) = true;
+        let got = tokio::time::timeout(
+            Duration::from_secs(60),
+            next_segment(&stores, &data, g, &prefix, (LogIndex(80), LogIndex(80), None)),
+        )
+        .await
+        .expect("must time out in NEXT_SEGMENT_WAIT");
+        assert!(got.is_err(), "home_s3 timeout with answering backup_s3 must error, got {got:?}");
+
+        // Case 5: home_s3 recovers -> returns Warm(100).
+        *lock(&home.hangs) = false;
+        let got = next_segment(&stores, &data, g, &prefix, (LogIndex(80), LogIndex(80), None)).await;
+        assert_eq!(got, Ok(Some(LogIndex(100))));
     }
 
     #[tokio::test]

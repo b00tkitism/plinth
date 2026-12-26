@@ -3491,10 +3491,21 @@ mod tests {
         assert!(warm10_backup.is_none(), "backup must refuse Warm(10) when queue is full");
         c.handle(CoreEvent::UploadDone { job: warm10_home.expect("warm10 home"), result: Ok((10, 10)) });
         // Drain backup fillers; engine drops Warm(10) (!wants_copy_elsewhere) and never retries it.
+        // The helper must automatically dispatch the refused Warm(10) once a backup slot frees.
+        let mut warm10_b_retried = None;
         for b in filler_backups {
-            c.handle(CoreEvent::UploadDone { job: b, result: Ok((10, 1)) });
+            let released = c.handle(CoreEvent::UploadDone { job: b, result: Ok((10, 1)) });
+            for a in released {
+                if let Action::Upload(j) = a {
+                    if j.store == 1 && j.what == UploadWhat::Engine(Uploaded::Warm { index: LogIndex(10) }) {
+                        warm10_b_retried = Some(j);
+                    }
+                }
+            }
         }
-        // Later Side(20), Snapshot(20), and Base(20) must proceed on backup and trigger Cleanup(20).
+        let warm10_b_retried = warm10_b_retried.expect("helper must auto-dispatch refused Warm(10) once a backup slot frees");
+        // Later Side(20), Snapshot(20), and Base(20): Snapshot(20) and Base(20) wait for
+        // the helper-retried Warm(10), then release and trigger Cleanup(20) with zero engine retries.
         let (s20_h, s20_b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
             group: g,
             object: Uploaded::Side { index: LogIndex(20), time: LogTime(200) },
@@ -3503,31 +3514,52 @@ mod tests {
         })));
         c.handle(CoreEvent::UploadDone { job: s20_h.expect("side20 home"), result: Ok((20, 2)) });
         c.handle(CoreEvent::UploadDone { job: s20_b.expect("side20 backup"), result: Ok((20, 2)) });
-        let (snap20_h, snap20_b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+        let (snap20_h, snap20_b_early) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
             group: g,
             object: Uploaded::Snapshot { index: LogIndex(20) },
             path: local_path(g, Kind::Snap, LogIndex(20)),
             sum: Some((30, 3)),
         })));
-        let snap20_b = snap20_b.expect("refused Warm(10) must not wedge Snapshot(20) on backup");
+        assert!(snap20_b_early.is_none(), "Snapshot(20) must wait until helper-retried Warm(10) succeeds on backup");
         c.handle(CoreEvent::UploadDone { job: snap20_h.expect("snap20 home"), result: Ok((30, 3)) });
-        c.handle(CoreEvent::UploadDone { job: snap20_b, result: Ok((30, 3)) });
-        let (base20_h, base20_b) = split(c.handle(CoreEvent::MergeDone { group: g, result: Ok(Some(LogIndex(20))) }));
-        let base20_b = base20_b.expect("refused Warm(10) must not wedge Base(20) on backup");
+        let (base20_h, base20_b_early) = split(c.handle(CoreEvent::MergeDone { group: g, result: Ok(Some(LogIndex(20))) }));
+        assert!(base20_b_early.is_none(), "Base(20) must wait until helper-retried Warm(10) succeeds on backup");
         assert!(c.handle(CoreEvent::UploadDone { job: base20_h.expect("base20 home"), result: Ok((40, 4)) }).is_empty());
-        assert_eq!(c.handle(CoreEvent::UploadDone { job: base20_b, result: Ok((40, 4)) }), vec![Action::Cleanup { group: g, base: LogIndex(20) }]);
+        let after_warm10 = c.handle(CoreEvent::UploadDone { job: warm10_b_retried, result: Ok((10, 10)) });
+        let mut snap20_b = None;
+        let mut base20_b = None;
+        for a in after_warm10 {
+            let Action::Upload(j) = a else { continue };
+            if j.store != 1 {
+                continue;
+            }
+            match j.what {
+                UploadWhat::Engine(Uploaded::Snapshot { index: LogIndex(20) }) => snap20_b = Some(j),
+                UploadWhat::Base(LogIndex(20)) => base20_b = Some(j),
+                other => panic!("unexpected backup upload: {other:?}"),
+            }
+        }
+        c.handle(CoreEvent::UploadDone { job: snap20_b.expect("Snapshot(20) released after Warm(10)"), result: Ok((30, 3)) });
+        assert_eq!(
+            c.handle(CoreEvent::UploadDone { job: base20_b.expect("Base(20) released after Warm(10)"), result: Ok((40, 4)) }),
+            vec![Action::Cleanup { group: g, base: LogIndex(20) }]
+        );
         assert_eq!(c.uploads_in_flight(), 0);
 
         // Case B: failed Warm(10) on backup_s3 when engine never retries it.
+        // Dependent Snapshot(20)/Base(20) wait while helper heals and retries Warm(10),
+        // then release cleanly without wedging.
         let mut c = core();
+        let warm10_path = local_path(g, Kind::Warm, LogIndex(10));
         let (w10_h, w10_b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
             group: g,
             object: Uploaded::Warm { index: LogIndex(10) },
-            path: local_path(g, Kind::Warm, LogIndex(10)),
+            path: warm10_path.clone(),
             sum: Some((10, 10)),
         })));
         c.handle(CoreEvent::UploadDone { job: w10_h.expect("warm10 home"), result: Ok((10, 10)) });
-        c.handle(CoreEvent::UploadDone { job: w10_b.expect("warm10 backup"), result: Err("missing".into()) });
+        let fail_acts = c.handle(CoreEvent::UploadDone { job: w10_b.expect("warm10 backup"), result: Err("missing".into()) });
+        assert!(fail_acts.contains(&Action::Heal { path: warm10_path.clone() }), "failed Warm(10) must trigger Heal: {fail_acts:?}");
         let (s20_h, s20_b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
             group: g,
             object: Uploaded::Side { index: LogIndex(20), time: LogTime(200) },
@@ -3536,19 +3568,41 @@ mod tests {
         })));
         c.handle(CoreEvent::UploadDone { job: s20_h.expect("side20 home"), result: Ok((20, 2)) });
         c.handle(CoreEvent::UploadDone { job: s20_b.expect("side20 backup"), result: Ok((20, 2)) });
-        let (snap20_h, snap20_b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+        let (snap20_h, snap20_b_early) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
             group: g,
             object: Uploaded::Snapshot { index: LogIndex(20) },
             path: local_path(g, Kind::Snap, LogIndex(20)),
             sum: Some((30, 3)),
         })));
-        let snap20_b = snap20_b.expect("failed Warm(10) must not permanently wedge Snapshot(20) on backup");
+        assert!(snap20_b_early.is_none(), "Snapshot(20) must not upload to backup before failed Warm(10) succeeds");
         c.handle(CoreEvent::UploadDone { job: snap20_h.expect("snap20 home"), result: Ok((30, 3)) });
-        c.handle(CoreEvent::UploadDone { job: snap20_b, result: Ok((30, 3)) });
-        let (base20_h, base20_b) = split(c.handle(CoreEvent::MergeDone { group: g, result: Ok(Some(LogIndex(20))) }));
-        let base20_b = base20_b.expect("failed Warm(10) must not permanently wedge Base(20) on backup");
+        let (base20_h, base20_b_early) = split(c.handle(CoreEvent::MergeDone { group: g, result: Ok(Some(LogIndex(20))) }));
+        assert!(base20_b_early.is_none(), "Base(20) must not upload to backup before failed Warm(10) succeeds");
         assert!(c.handle(CoreEvent::UploadDone { job: base20_h.expect("base20 home"), result: Ok((40, 4)) }).is_empty());
-        assert_eq!(c.handle(CoreEvent::UploadDone { job: base20_b, result: Ok((40, 4)) }), vec![Action::Cleanup { group: g, base: LogIndex(20) }]);
+        // Healing finishes -> helper retries Warm(10) on backup with zero engine retries.
+        let heal_acts = c.handle(CoreEvent::HealDone { path: warm10_path, result: Ok(()) });
+        let (_, w10_b_retry) = split(heal_acts);
+        let w10_b_retry = w10_b_retry.expect("HealDone must trigger helper-side retry of failed backup Warm(10)");
+        assert_eq!(w10_b_retry.what, UploadWhat::Engine(Uploaded::Warm { index: LogIndex(10) }));
+        let after_warm10 = c.handle(CoreEvent::UploadDone { job: w10_b_retry, result: Ok((10, 10)) });
+        let mut snap20_b = None;
+        let mut base20_b = None;
+        for a in after_warm10 {
+            let Action::Upload(j) = a else { continue };
+            if j.store != 1 {
+                continue;
+            }
+            match j.what {
+                UploadWhat::Engine(Uploaded::Snapshot { index: LogIndex(20) }) => snap20_b = Some(j),
+                UploadWhat::Base(LogIndex(20)) => base20_b = Some(j),
+                other => panic!("unexpected backup upload: {other:?}"),
+            }
+        }
+        c.handle(CoreEvent::UploadDone { job: snap20_b.expect("Snapshot(20) released after healed Warm(10)"), result: Ok((30, 3)) });
+        assert_eq!(
+            c.handle(CoreEvent::UploadDone { job: base20_b.expect("Base(20) released after healed Warm(10)"), result: Ok((40, 4)) }),
+            vec![Action::Cleanup { group: g, base: LogIndex(20) }]
+        );
         assert_eq!(c.uploads_in_flight(), 0);
 
         // Case C: failed Side(10) must not release Snapshot(10) without Side(10),
@@ -3864,6 +3918,149 @@ mod tests {
             c.handle(CoreEvent::UploadDone { job: base_b.expect("base backup"), result: Ok((40, 50)) }),
             vec![Action::Cleanup { group: g, base: LogIndex(50) }]
         );
+        assert_eq!(c.uploads_in_flight(), 0);
+    }
+
+    /// A failed or queue-refused backup `Warm` upload must never release held
+    /// dependent `Snapshot(>= index)` or `Base(>= index)` uploads to `backup_s3`
+    /// even when `Side(index)` has already verified on `backup_s3`.
+    #[test]
+    fn failed_or_refused_backup_warm_never_releases_dependent_snapshot_or_base() {
+        let split = |actions: Vec<Action>| -> (Option<UploadJob>, Option<UploadJob>) {
+            let mut home = None;
+            let mut backup = None;
+            for a in actions {
+                let Action::Upload(j) = a else { continue };
+                if j.store == 0 {
+                    home = Some(j);
+                } else if j.store == 1 {
+                    backup = Some(j);
+                }
+            }
+            (home, backup)
+        };
+        let g = GroupId(1);
+
+        // Path A: Side(50) already verified on backup while Warm(45) is still
+        // uploading; Snapshot(50) and Base(50) are held. When Warm(45) fails on
+        // backup, neither Snapshot(50) nor Base(50) may release until Warm(45)
+        // is healed, retried, and verified on backup.
+        let mut c = core();
+        let warm45_path = local_path(g, Kind::Warm, LogIndex(45));
+        let (w45_h, w45_b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Warm { index: LogIndex(45) },
+            path: warm45_path.clone(),
+            sum: Some((10, 1)),
+        })));
+        c.handle(CoreEvent::UploadDone { job: w45_h.expect("warm45 home"), result: Ok((10, 1)) });
+        let (s50_h, s50_b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Side { index: LogIndex(50), time: LogTime(100) },
+            path: local_path(g, Kind::Sec, LogIndex(50)),
+            sum: Some((20, 2)),
+        })));
+        c.handle(CoreEvent::UploadDone { job: s50_h.expect("side50 home"), result: Ok((20, 2)) });
+        c.handle(CoreEvent::UploadDone { job: s50_b.expect("side50 backup"), result: Ok((20, 2)) });
+        // Side(50) is verified on backup (backup_side_pending empty); Snapshot(50) and Base(50) wait on Warm(45).
+        let (snap50_h, snap50_b_early) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Snapshot { index: LogIndex(50) },
+            path: local_path(g, Kind::Snap, LogIndex(50)),
+            sum: Some((30, 3)),
+        })));
+        assert!(snap50_b_early.is_none());
+        c.handle(CoreEvent::UploadDone { job: snap50_h.expect("snap50 home"), result: Ok((30, 3)) });
+        let (base50_h, base50_b_early) = split(c.handle(CoreEvent::MergeDone { group: g, result: Ok(Some(LogIndex(50))) }));
+        assert!(base50_b_early.is_none());
+        assert!(c.handle(CoreEvent::UploadDone { job: base50_h.expect("base50 home"), result: Ok((40, 4)) }).is_empty());
+
+        let failed = c.handle(CoreEvent::UploadDone { job: w45_b.expect("warm45 backup"), result: Err("damaged".into()) });
+        assert!(
+            !failed.iter().any(|a| matches!(a, Action::Upload(j) if j.store == 1)),
+            "failed Warm(45) must never release Snapshot(50) or Base(50) to backup: {failed:?}"
+        );
+        assert!(failed.contains(&Action::Heal { path: warm45_path.clone() }));
+
+        let heal_acts = c.handle(CoreEvent::HealDone { path: warm45_path, result: Ok(()) });
+        let (_, w45_b_retry) = split(heal_acts);
+        let w45_b_retry = w45_b_retry.expect("HealDone must retry Warm(45) on backup");
+        let released = c.handle(CoreEvent::UploadDone { job: w45_b_retry, result: Ok((10, 1)) });
+        let mut snap50_b = None;
+        let mut base50_b = None;
+        for a in released {
+            let Action::Upload(j) = a else { continue };
+            if j.store != 1 {
+                continue;
+            }
+            match j.what {
+                UploadWhat::Engine(Uploaded::Snapshot { index: LogIndex(50) }) => snap50_b = Some(j),
+                UploadWhat::Base(LogIndex(50)) => base50_b = Some(j),
+                other => panic!("unexpected backup upload: {other:?}"),
+            }
+        }
+        c.handle(CoreEvent::UploadDone { job: snap50_b.expect("Snapshot(50) released"), result: Ok((30, 3)) });
+        assert_eq!(
+            c.handle(CoreEvent::UploadDone { job: base50_b.expect("Base(50) released"), result: Ok((40, 4)) }),
+            vec![Action::Cleanup { group: g, base: LogIndex(50) }]
+        );
+        assert_eq!(c.uploads_in_flight(), 0);
+
+        // Path B: queue-full refusal of Warm(100) on backup_s3 must keep
+        // Snapshot(120) held behind Warm(100) until Warm(100) is dispatched
+        // and verified on backup.
+        let mut c = Core::new(vec![DcId(1), DcId(2)], 4); // share = 2 per store
+        c.handle(CoreEvent::EngineUp);
+        let mut fillers = Vec::new();
+        for i in 1..=2u64 {
+            let (h, b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+                group: GroupId(99),
+                object: Uploaded::Warm { index: LogIndex(i) },
+                path: local_path(GroupId(99), Kind::Warm, LogIndex(i)),
+                sum: Some((10, i as u32)),
+            })));
+            c.handle(CoreEvent::UploadDone { job: h.expect("filler home"), result: Ok((10, i as u32)) });
+            fillers.push(b.expect("filler backup"));
+        }
+        let (w100_h, w100_b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Warm { index: LogIndex(100) },
+            path: local_path(g, Kind::Warm, LogIndex(100)),
+            sum: Some((10, 100)),
+        })));
+        assert!(w100_b.is_none(), "Warm(100) refused on full backup queue");
+        c.handle(CoreEvent::UploadDone { job: w100_h.expect("warm100 home"), result: Ok((10, 100)) });
+        let (snap120_h, snap120_b_early) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Snapshot { index: LogIndex(120) },
+            path: local_path(g, Kind::Snap, LogIndex(120)),
+            sum: Some((30, 120)),
+        })));
+        assert!(snap120_b_early.is_none(), "Snapshot(120) must be held behind refused Warm(100)");
+        c.handle(CoreEvent::UploadDone { job: snap120_h.expect("snap120 home"), result: Ok((30, 120)) });
+
+        // First filler completes -> Warm(100) dispatches first, never Snapshot(120).
+        let after_f1 = c.handle(CoreEvent::UploadDone { job: fillers.remove(0), result: Ok((10, 1)) });
+        assert!(
+            !after_f1.iter().any(|a| matches!(a, Action::Upload(j) if j.store == 1 && matches!(j.what, UploadWhat::Engine(Uploaded::Snapshot { .. })))),
+            "Snapshot(120) must not dispatch before Warm(100): {after_f1:?}"
+        );
+        let (_, w100_b_dispatched) = split(after_f1);
+        let w100_b_dispatched = w100_b_dispatched.expect("Warm(100) must dispatch when first slot opens");
+        assert_eq!(w100_b_dispatched.what, UploadWhat::Engine(Uploaded::Warm { index: LogIndex(100) }));
+
+        // Second filler completes -> Snapshot(120) still waits while Warm(100) is in flight.
+        let after_f2 = c.handle(CoreEvent::UploadDone { job: fillers.remove(0), result: Ok((10, 2)) });
+        assert!(
+            !after_f2.iter().any(|a| matches!(a, Action::Upload(j) if j.store == 1)),
+            "Snapshot(120) must still wait while Warm(100) is in flight: {after_f2:?}"
+        );
+
+        // Warm(100) finishes -> Snapshot(120) now releases to backup.
+        let (_, snap120_b) = split(c.handle(CoreEvent::UploadDone { job: w100_b_dispatched, result: Ok((10, 100)) }));
+        let snap120_b = snap120_b.expect("Snapshot(120) releases once Warm(100) succeeds");
+        assert_eq!(snap120_b.what, UploadWhat::Engine(Uploaded::Snapshot { index: LogIndex(120) }));
+        c.handle(CoreEvent::UploadDone { job: snap120_b, result: Ok((30, 120)) });
         assert_eq!(c.uploads_in_flight(), 0);
     }
 }
