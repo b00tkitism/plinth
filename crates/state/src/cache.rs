@@ -306,37 +306,65 @@ pub fn decode_sidecar(bytes: &[u8]) -> Result<(Pages, KeyFilter), DecodeError> {
 /// The page index and key filter of whole snapshot file `r` (a base the
 /// helper merged: its `.pidx` sidecar), from one sequential read of it.
 pub fn index_file(r: &mut dyn std::io::Read) -> std::io::Result<(Pages, KeyFilter)> {
-    use crate::snapshot::{get_bkey, REC_KEY, REC_TOMB};
+    use crate::codec::{get_index, read_record_io};
+    use crate::snapshot::{get_bkey, header_index, is_last_global, REC_END, REC_HEADER, REC_KEY, REC_TOMB};
     let bad = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("indexing a snapshot file: {what}"));
     let (mut pages, mut filter) = (Pages::default(), KeyFilter::default());
     let mut offset = 0u64;
-    let mut head = [0u8; FRAME_HEADER];
-    let mut payload = Vec::new();
+    let header = read_record_io(r)?.ok_or_else(|| bad("empty snapshot file"))?;
+    offset = offset.saturating_add(FRAME_HEADER as u64 + header.len() as u64);
+    let expected_index = {
+        let mut d = Dec::new(&header);
+        if d.u8().map_err(|_| bad("header tag"))? != REC_HEADER {
+            return Err(bad("snapshot must start with a header"));
+        }
+        let idx = header_index(&mut d).map_err(|_| bad("snapshot header"))?;
+        d.finish().map_err(|_| bad("snapshot header trailing"))?;
+        idx
+    };
     loop {
-        match r.read_exact(&mut head) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(e),
+        let rec = read_record_io(r)?.ok_or_else(|| bad("snapshot without a global record"))?;
+        offset = offset.saturating_add(FRAME_HEADER as u64 + rec.len() as u64);
+        if is_last_global(&rec).map_err(|_| bad("global record"))? {
+            break;
         }
-        let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
-        let crc = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
-        payload.resize(len as usize, 0);
-        r.read_exact(&mut payload)?;
-        if crc32c::crc32c(&payload) != crc {
-            return Err(bad("record checksum"));
-        }
-        let next = offset + FRAME_HEADER as u64 + u64::from(len);
-        if let Some(&tag @ (REC_KEY | REC_TOMB)) = payload.first() {
-            let k = get_bkey(&mut Dec::new(&payload[1..])).map_err(|_| bad("record key"))?;
-            pages.note(k, offset);
-            pages.end(next);
-            if tag == REC_KEY {
-                filter.insert(k.1);
-            }
-        }
-        offset = next;
     }
-    Ok((pages, filter))
+    let mut last: Option<BKey> = None;
+    let mut seen = 0u64;
+    loop {
+        let rec = read_record_io(r)?.ok_or_else(|| bad("snapshot without an end record"))?;
+        let next = offset.saturating_add(FRAME_HEADER as u64 + rec.len() as u64);
+        let mut d = Dec::new(&rec);
+        match d.u8().map_err(|_| bad("empty record"))? {
+            tag @ (REC_KEY | REC_TOMB) => {
+                let k = get_bkey(&mut d).map_err(|_| bad("record key"))?;
+                if last.is_some_and(|prev| prev >= k) {
+                    return Err(bad("snapshot keys out of order"));
+                }
+                last = Some(k);
+                seen += 1;
+                pages.note(k, offset);
+                if tag == REC_KEY {
+                    filter.insert(k.1);
+                }
+                offset = next;
+            }
+            REC_END => {
+                let index = get_index(&mut d).map_err(|_| bad("end index"))?;
+                let count = d.u64().map_err(|_| bad("end count"))?;
+                d.finish().map_err(|_| bad("end trailing"))?;
+                if index != expected_index || count != seen {
+                    return Err(bad("snapshot end does not match"));
+                }
+                if read_record_io(r)?.is_some() {
+                    return Err(bad("data after the snapshot end"));
+                }
+                pages.end(offset);
+                return Ok((pages, filter));
+            }
+            _ => return Err(bad("unexpected snapshot record")),
+        }
+    }
 }
 
 /// A slot id that names no file.
@@ -575,9 +603,29 @@ impl Cache {
         if index_only {
             let (slots, first) = (&self.slots, self.first);
             let covered = |s: u32| s.checked_sub(first).is_none_or(|i| slots.get(i as usize).is_some_and(|sl| sl.alias == b));
-            self.out.retain(|_, o| match *o {
-                Out::In(s) | Out::Gone(s) => !covered(s),
+            let strict = self.strict;
+            let res = &self.res;
+            let left_in_base = &mut self.left_in_base;
+            self.out.retain(|k, o| match *o {
+                Out::In(s) if covered(s) => {
+                    if strict && !res.contains_key(k) {
+                        left_in_base.insert(*k);
+                    }
+                    false
+                }
+                Out::Gone(s) if covered(s) => {
+                    if strict {
+                        left_in_base.remove(k);
+                    }
+                    false
+                }
+                Out::In(_) | Out::Gone(_) => true,
             });
+            if self.out.is_empty() {
+                self.out = FastMap::default();
+            } else if self.out.len().saturating_mul(4) < self.out.capacity() {
+                self.out.shrink_to_fit();
+            }
         }
     }
 

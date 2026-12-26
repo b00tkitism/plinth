@@ -451,12 +451,25 @@ impl<U: Unit> Units<U> {
 
     /// Insert or replace a whole unit.
     pub fn insert(&mut self, k: BKey, u: U) {
+        self.insert_inner(k, u, true);
+    }
+
+    /// Insert a unit decoded during snapshot restore without dirty-marking
+    /// `snap.dirty` (restore clears dirty marks on finish, and marking every
+    /// base key would spike RAM to O(all keys)).
+    pub(crate) fn insert_restored(&mut self, k: BKey, u: U) {
+        self.insert_inner(k, u, false);
+    }
+
+    fn insert_inner(&mut self, k: BKey, u: U, mark_dirty: bool) {
         let mut u = u;
         u.tidy();
         let after = U::facts(&self.marks, &u, None);
         let (new, old) = match self.map.entry(k.1) {
             Entry::Occupied(o) => {
-                self.snap.before_change(k, Some(o.get()));
+                if mark_dirty {
+                    self.snap.before_change(k, Some(o.get()));
+                }
                 let new = o.into_mut();
                 let old = std::mem::replace(new, u);
                 (&*new, Some(old))
@@ -465,7 +478,9 @@ impl<U: Unit> Units<U> {
                 if U::EVICT != Evict::Off {
                     guard(&mut self.cache, k);
                 }
-                self.snap.before_change::<U>(k, None);
+                if mark_dirty {
+                    self.snap.before_change::<U>(k, None);
+                }
                 (&*v.insert(u), None)
             }
         };
@@ -511,6 +526,15 @@ impl<U: Unit> Units<U> {
 
     /// Remove a unit.
     pub fn remove(&mut self, k: BKey) -> Option<U> {
+        self.remove_inner(k, true)
+    }
+
+    /// Remove a unit during snapshot restore without dirty-marking `snap.dirty`.
+    pub(crate) fn remove_restored(&mut self, k: BKey) -> Option<U> {
+        self.remove_inner(k, false)
+    }
+
+    fn remove_inner(&mut self, k: BKey, mark_dirty: bool) -> Option<U> {
         if U::EVICT != Evict::Off {
             if !self.map.contains_key(&k.1) {
                 guard(&mut self.cache, k);
@@ -519,7 +543,9 @@ impl<U: Unit> Units<U> {
             self.cache.left_in_base.remove(&k.1);
         }
         let old = self.map.remove(&k.1)?;
-        self.snap.before_change(k, Some(&old));
+        if mark_dirty {
+            self.snap.before_change(k, Some(&old));
+        }
         U::removed(&mut self.marks, k.1, &old);
         let cold = &mut self.cold;
         old.cold_refs(self.home, |f, n| {
@@ -732,14 +758,15 @@ impl<U: Unit> Units<U> {
     }
 
     /// Restore placed unit `k`, read from `slot`, in RAM: keep it there
-    /// while the budget allows, else drop it (it is clean).
-    pub(crate) fn restored_unit(&mut self, k: BKey, slot: u32) {
+    /// while the budget allows, else drop it (it is clean). `whole` is true
+    /// while streaming the chain's base file before `restored_base` adopts it.
+    pub(crate) fn restored_unit(&mut self, k: BKey, slot: u32, whole: bool) {
         if let Some(r) = self.cache.res.get_mut(&k.1) {
             r.file = slot;
         }
         let active = self.map.get(&k.1).is_some_and(|u| u.status() == UnitStatus::Active);
         if active && self.cache.budget > 0 && self.cache.bytes > self.cache.budget {
-            self.evict_one(k, slot);
+            self.evict_one_in(k, slot, whole);
         }
     }
 
@@ -1177,19 +1204,24 @@ impl<U: Unit> Units<U> {
     }
 
     fn evict_one(&mut self, k: BKey, file: u32) {
+        self.evict_one_in(k, file, false);
+    }
+
+    fn evict_one_in(&mut self, k: BKey, file: u32, in_base_file: bool) {
         // Its vshard's base span must be read again before a move.
         self.span_loaded.remove(&k.0);
         self.span_progress.remove(&k.0);
         self.cache.gone_from_ram(k.1);
-        self.drop_unit(k, file);
+        self.drop_unit(k, file, in_base_file);
     }
 
-    /// Unit `k` left RAM; its newest bytes are in `file`.
-    fn drop_unit(&mut self, k: BKey, file: u32) {
+    /// Unit `k` left RAM; its newest bytes are in `file`. `in_base_file` is
+    /// true when `file` is the whole base currently being restored.
+    fn drop_unit(&mut self, k: BKey, file: u32, in_base_file: bool) {
         let Some(u) = self.map.remove(&k.1) else { return };
         let cold = &mut self.cold;
         u.cold_refs(self.home, |f, _| cold.left_ram(f, k));
-        let in_base = self.cache.base().is_some_and(|b| self.cache.file_of(file) == self.cache.file_of(b));
+        let in_base = in_base_file || self.cache.base().is_some_and(|b| self.cache.file_of(file) == self.cache.file_of(b));
         if U::EVICT == Evict::IndexOnly && in_base {
             self.cache.out.remove(&k.1);
             if self.cache.strict {

@@ -839,8 +839,9 @@ impl<I> Held<I> {
     }
 
     /// Remove the first record returned by `next_records` and its `entries`
-    /// from its `HeldDisk`, normalizing `mid` if a disk run emptied.
-    pub(crate) fn pop_next_record(&mut self, entries: &[HeldEntry<I>]) {
+    /// from its `HeldDisk`, normalizing `mid` if a disk run emptied. Returns
+    /// the popped record's `WarmRef`.
+    pub(crate) fn pop_next_record(&mut self, entries: &[HeldEntry<I>]) -> Option<WarmRef> {
         let d = if !self.bounced_disk.records.is_empty() {
             &mut self.bounced_disk
         } else if let Some(HeldMid::Disk(d)) = self.mid.front_mut() {
@@ -848,7 +849,7 @@ impl<I> Held<I> {
         } else {
             &mut self.disk
         };
-        d.records.pop_front();
+        let popped = d.records.pop_front().map(|r| r.at);
         for e in entries {
             d.remove(e);
         }
@@ -856,6 +857,7 @@ impl<I> Held<I> {
             self.mid.pop_front();
             self.normalize_mid();
         }
+        popped
     }
 
     /// Nothing leaves before `stream` is consumed up to `seq` (`wait`).

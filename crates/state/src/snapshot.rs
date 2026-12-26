@@ -174,6 +174,13 @@ fn follower_apply_of(tag: u8) -> Result<FollowerApply, DecodeError> {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn test_head(out: &mut Vec<u8>, group: GroupId, since: LogIndex, index: LogIndex) {
+    let kind = if since == LogIndex(0) { KIND_BASE } else { KIND_DELTA };
+    put_record(out, &header_record(kind, Header { group, since, index, term: 1, from: None }));
+    put_positions_part(out, &mut Positions::default());
+}
+
 /// A snapshot file of `group` from `since` to `index` holding `records`
 /// (key records and tombstones, in key order) and an empty global record
 /// (tests: the chain readers check only the frame).
@@ -289,6 +296,16 @@ fn parse_header(d: &mut Dec<'_>) -> Result<Header, DecodeError> {
     Ok(h)
 }
 
+/// Parse a snapshot header record (after its type byte) and return its covered log index.
+pub(crate) fn header_index(d: &mut Dec<'_>) -> Result<LogIndex, DecodeError> {
+    Ok(parse_header(d)?.index)
+}
+
+/// Validate a global record payload; true if it is the final global record.
+pub(crate) fn is_last_global(payload: &[u8]) -> Result<bool, DecodeError> {
+    Ok(global_part(payload)?.0 == PART_LAST)
+}
+
 fn parse_origin(d: &mut Dec<'_>) -> Result<Origin, DecodeError> {
     let group = GroupId(d.u64()?);
     let n = d.len("keys let go", 19)?;
@@ -363,6 +380,8 @@ struct NewestFirst {
     offset: u64,
     /// The file being read holds every key (the chain's start).
     whole: bool,
+    /// Last key seen in the current file (keys must be strictly ascending).
+    last_key: Option<BKey>,
     /// The file before it in the feed (newer): `(since, index)`.
     newer: Option<(LogIndex, LogIndex)>,
     /// The newest file's index.
@@ -619,6 +638,7 @@ impl<E: ShellEngine> State<E> {
                     r.side_from = h.from;
                 }
                 nf.whole = h.since == LogIndex(0);
+                nf.last_key = None;
                 r.in_file = true;
                 r.index = h.index;
                 r.count = 0;
@@ -634,21 +654,27 @@ impl<E: ShellEngine> State<E> {
                     return Ok(());
                 }
                 let k = get_bkey(&mut d)?;
+                if nf.last_key.is_some_and(|last| last >= k) {
+                    return Err(DecodeError::Invalid("snapshot keys out of order"));
+                }
+                nf.last_key = Some(k);
                 self.sh.units.restore_note(slot, k, at, whole);
                 let nf = &mut self.sh.restore.newest_first;
                 if nf.gone.contains(&k.1) || self.sh.units.restore_seen(&k) {
                     return Ok(());
                 }
                 if tag == REC_TOMB {
-                    nf.gone.insert(k.1);
-                    self.sh.units.restored_gone(k, slot);
+                    if !whole {
+                        nf.gone.insert(k.1);
+                        self.sh.units.restored_gone(k, slot);
+                    }
                     return Ok(());
                 }
                 let b = E::Unit::decode(&mut d)?;
                 d.finish()?;
                 self.eng.unit_restored(k, &b);
-                self.sh.units.insert(k, b);
-                self.sh.units.restored_unit(k, slot);
+                self.sh.units.insert_restored(k, b);
+                self.sh.units.restored_unit(k, slot, whole);
                 return Ok(());
             }
             REC_END => {
@@ -739,7 +765,7 @@ impl<E: ShellEngine> State<E> {
                         // it: it has no tombstone for a key removed in between.
                         let keys: Vec<BKey> = self.sh.units.iter().map(|(k, _)| k).collect();
                         for k in keys {
-                            self.sh.units.remove(k);
+                            self.sh.units.remove_restored(k);
                         }
                     }
                     self.sh.restore.in_file = true;
@@ -751,12 +777,12 @@ impl<E: ShellEngine> State<E> {
                 REC_GLOBAL => return self.restore_global(payload),
                 REC_KEY => {
                     let (k, b) = decode_key_record(&mut d)?;
-                    self.sh.units.insert(k, b);
+                    self.sh.units.insert_restored(k, b);
                     self.sh.restore.count += 1;
                 }
                 REC_TOMB => {
                     let k = get_bkey(&mut d)?;
-                    self.sh.units.remove(k);
+                    self.sh.units.remove_restored(k);
                     self.sh.restore.count += 1;
                 }
                 REC_END => {

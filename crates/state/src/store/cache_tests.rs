@@ -51,7 +51,8 @@ fn snapshot<U: Unit>(s: &mut Units<U>, disk: &mut Disk, index: u64, whole: bool)
         }
     }
     let mut f = Vec::new();
-    put_record(&mut f, b"header and global");
+    crate::snapshot::test_head(&mut f, HOME, since, LogIndex(index));
+    let mut count = 0u64;
     for turn in 0.. {
         assert!(turn < 1_000_000, "the snapshot never ends");
         let next = if s.whole_active() {
@@ -74,6 +75,7 @@ fn snapshot<U: Unit>(s: &mut Units<U>, disk: &mut Disk, index: u64, whole: bool)
                     s.file_note(k, f.len() as u64);
                 }
                 put_record(&mut f, &p);
+                count += 1;
             }
             None => break,
         }
@@ -81,7 +83,7 @@ fn snapshot<U: Unit>(s: &mut Units<U>, disk: &mut Disk, index: u64, whole: bool)
     if U::EVICT != Evict::Off {
         s.file_note_end(f.len() as u64);
     }
-    put_record(&mut f, b"end");
+    put_record(&mut f, &crate::snapshot::end_record(LogIndex(index), count));
     disk.0.insert(file, f);
     s.snapshot_done(LogIndex(index));
 }
@@ -524,11 +526,13 @@ fn merged(disk: &Disk, index: u64) -> Vec<u8> {
         newest.extend(records(f));
     }
     let mut f = Vec::new();
-    put_record(&mut f, b"header and global");
+    crate::snapshot::test_head(&mut f, HOME, LogIndex(0), LogIndex(index));
+    let mut count = 0u64;
     for rec in newest.values().filter(|r| r.first() == Some(&REC_KEY)) {
         put_record(&mut f, rec);
+        count += 1;
     }
-    put_record(&mut f, b"end");
+    put_record(&mut f, &crate::snapshot::end_record(LogIndex(index), count));
     f
 }
 

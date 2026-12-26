@@ -499,13 +499,13 @@ impl<I: Item> Outbox<I> {
             // place is one whatever group wrote it: a rescued group replays the
             // log of the old one, and wrote these records under its own name.
             let same = |a: &WarmRef, b: &WarmRef| (a.seg, a.offset, a.len) == (b.seg, b.offset, b.len);
-            while let Some((at, mut entries)) = records.next_if(|(at, _)| h.next_records().next().is_some_and(|r| same(&r.at, at))) {
+            while let Some((_, mut entries)) = records.next_if(|(at, _)| h.next_records().next().is_some_and(|r| same(&r.at, at))) {
                 if let HeldKey::Dst(dc, _) = *key {
                     for e in &mut entries {
                         e.to.dc = dc;
                     }
                 }
-                self.take_record(&mut h, at, &entries);
+                self.take_record(&mut h, &entries);
                 first.extend(entries);
             }
             room = room.saturating_sub(first.len());
@@ -536,12 +536,13 @@ impl<I: Item> Outbox<I> {
         self.requeue(&keys, Vec::new(), &[], new);
     }
 
-    /// The first record of `h` on disk, at `at`, is read back.
-    fn take_record(&mut self, h: &mut Held<I>, at: WarmRef, entries: &[HeldEntry<I>]) {
+    /// The first record of `h` on disk is read back.
+    fn take_record(&mut self, h: &mut Held<I>, entries: &[HeldEntry<I>]) {
         #[cfg(any(test, feature = "testkit"))]
         crate::streams::RECORDS_BACK.set(crate::streams::RECORDS_BACK.get() + 1);
-        h.pop_next_record(entries);
-        self.tally.sub_seg(&at);
+        if let Some(popped) = h.pop_next_record(entries) {
+            self.tally.sub_seg(&popped);
+        }
         self.slack = self.slack.saturating_sub(std::mem::size_of::<HeldSpill>());
         for e in entries {
             self.tally.sub_held_disk(e.to.dc);
