@@ -1207,6 +1207,10 @@ pub struct Executor<M: Machine + StatsSource> {
     /// Test only: every fsync ends in `EIO`.
     #[cfg(test)]
     fail_syncs: bool,
+    /// Test only: synthetic `io_uring_enter` errors returned before calling
+    /// the kernel in `push` and `wait`.
+    #[cfg(test)]
+    inject_enter_errors: VecDeque<i32>,
     /// Bytes per receive buffer.
     recv_bytes: usize,
     machine: M,
@@ -1337,6 +1341,8 @@ impl<M: Machine + StatsSource> Executor<M> {
             refuse_multishot: false,
             #[cfg(test)]
             fail_syncs: false,
+            #[cfg(test)]
+            inject_enter_errors: VecDeque::new(),
             recv_bytes: recv.buffer_bytes.max(1),
             machine,
             data_dir: data_dir.to_path_buf(),
@@ -1626,15 +1632,7 @@ impl<M: Machine + StatsSource> Executor<M> {
         if spare_work {
             how = how.at_most(SPARE_PROBE_NS);
         }
-        let result = match how {
-            WaitFor::Nothing => self.submit_no_wait(),
-            WaitFor::Ns(ns) => {
-                let ts = types::Timespec::new().sec(ns / 1_000_000_000).nsec((ns % 1_000_000_000) as u32);
-                let args = types::SubmitArgs::new().timespec(&ts);
-                self.ring.submitter().submit_with_args(1, &args)
-            }
-            WaitFor::Completion => self.ring.submitter().submit_and_wait(1),
-        };
+        let result = self.enter_wait(how);
         self.awake_at = mono_now().0;
         let slept = self.awake_at.saturating_sub(entered_at);
         self.stats.woke(slept);
@@ -1650,6 +1648,22 @@ impl<M: Machine + StatsSource> Executor<M> {
             Ok(_) => Ok(()),
             Err(e) if matches!(e.raw_os_error(), Some(libc::ETIME) | Some(libc::EINTR) | Some(libc::EBUSY)) => Ok(()),
             Err(e) => Err(e),
+        }
+    }
+
+    fn enter_wait(&mut self, how: WaitFor) -> io::Result<usize> {
+        #[cfg(test)]
+        if let Some(errno) = self.inject_enter_errors.pop_front() {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        match how {
+            WaitFor::Nothing => self.submit_no_wait(),
+            WaitFor::Ns(ns) => {
+                let ts = types::Timespec::new().sec(ns / 1_000_000_000).nsec((ns % 1_000_000_000) as u32);
+                let args = types::SubmitArgs::new().timespec(&ts);
+                self.ring.submitter().submit_with_args(1, &args)
+            }
+            WaitFor::Completion => self.ring.submitter().submit_and_wait(1),
         }
     }
 
@@ -1814,8 +1828,16 @@ impl<M: Machine + StatsSource> Executor<M> {
             // (`ENOBUFS`).
             self.publish_recv_buffers();
             self.stats.entered();
-            self.ring.submit()?;
+            self.enter_submit()?;
         }
+    }
+
+    fn enter_submit(&mut self) -> io::Result<usize> {
+        #[cfg(test)]
+        if let Some(errno) = self.inject_enter_errors.pop_front() {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        self.ring.submit()
     }
 
     // ----- outputs --------------------------------------------------------
@@ -4971,6 +4993,80 @@ mod tests {
         assert!(exec.conns.contains(fast.0), "fast client must stay open after put_off shedding");
         assert!(!exec.conns.contains(s2.0), "next largest slow client must be closed when put_off overflows global cap");
         assert!(total_client_bytes(&exec) <= cap, "client buffers {} exceed global cap {} after put_off", total_client_bytes(&exec), cap);
+
+        drop(exec);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Filling the submission queue past `RING_ENTRIES` while `io_uring_enter`
+    /// returns transient errors (`EINTR`, `EBUSY`, `EAGAIN`) must retry (and
+    /// drain ready CQEs on `EBUSY`/`EAGAIN`) rather than crashing the loop,
+    /// while still propagating fatal errors.
+    #[test]
+    fn push_retries_transient_submit_errors_and_drains_cqes_on_full_sq() {
+        let (mut exec, dir) = idle_executor("push-transient", RecvRingSize { buffers: 0, buffer_bytes: 1 << 10 });
+        let batch = usize::try_from(RING_ENTRIES).expect("ring entries");
+        // Push 3 full SQ batches without reaping: the first 2 batches fill the
+        // 2 * RING_ENTRIES CQ ring, and the 3rd fills the SQ again.
+        let total = batch * 3 + 1;
+        for seq in 1..=(total as u64) {
+            if seq == total as u64 {
+                exec.inject_enter_errors.extend([libc::EINTR, libc::EBUSY, libc::EAGAIN]);
+            }
+            let nop = opcode::Nop::new().build();
+            // SAFETY: a nop points at nothing.
+            unsafe { exec.push(nop, Op::Allocate { token: Token { tag: 1, group: 0, seq } }) }
+                .expect("push must survive transient errors");
+        }
+        assert!(exec.inject_enter_errors.is_empty(), "all transient errors must have been hit");
+        assert!(
+            exec.ring.completion().len() <= batch,
+            "EBUSY/EAGAIN retry must drain ready CQEs from the full CQ ring"
+        );
+        while exec.ops.len() > 0 {
+            exec.wait().expect("wait");
+            exec.reap().expect("reap");
+        }
+        let mut seqs: Vec<u64> = exec
+            .inputs
+            .drain(..)
+            .filter_map(|i| match i {
+                Input::Allocated { token, result: Ok(()) } => Some(token.seq),
+                _ => None,
+            })
+            .collect();
+        seqs.sort_unstable();
+        assert!(seqs.iter().copied().eq(1..=(total as u64)), "every pushed op must complete once");
+
+        // A non-transient submit error (e.g. ENOMEM) must still propagate.
+        for seq in 1..=(batch as u64) {
+            let nop = opcode::Nop::new().build();
+            // SAFETY: a nop points at nothing.
+            unsafe { exec.push(nop, Op::Allocate { token: Token { tag: 1, group: 0, seq } }) }.expect("fill sq");
+        }
+        exec.inject_enter_errors.push_back(libc::ENOMEM);
+        let nop = opcode::Nop::new().build();
+        // SAFETY: a nop points at nothing.
+        let err = unsafe { exec.push(nop, Op::Allocate { token: Token { tag: 1, group: 0, seq: batch as u64 + 1 } }) }
+            .expect_err("fatal submit error must propagate");
+        assert_eq!(err.raw_os_error(), Some(libc::ENOMEM));
+
+        drop(exec);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Executor::wait` must treat transient `EAGAIN` from `io_uring_enter`
+    /// the same as `EINTR`/`EBUSY`, while still propagating fatal errors.
+    #[test]
+    fn wait_ignores_transient_eagain() {
+        let (mut exec, dir) = idle_executor("wait-eagain", RecvRingSize { buffers: 0, buffer_bytes: 1 << 10 });
+        exec.inject_enter_errors.push_back(libc::EAGAIN);
+        exec.wait().expect("wait must ignore transient EAGAIN");
+        assert!(exec.inject_enter_errors.is_empty());
+
+        exec.inject_enter_errors.push_back(libc::ENOMEM);
+        let err = exec.wait().expect_err("fatal wait error must propagate");
+        assert_eq!(err.raw_os_error(), Some(libc::ENOMEM));
 
         drop(exec);
         let _ = std::fs::remove_dir_all(&dir);

@@ -804,3 +804,185 @@ fn damage_destroying_a_tail_vote_after_open_hard_state_sets_vote_lost() {
     assert!(log.is_cut());
     assert_eq!((hard_state(&log).term, hard_state(&log).vote), (6, crate::VOTE_LOST));
 }
+
+/// A torn sector write during `RaftLog::cut`'s in-place `Mark` must not
+/// resurrect `vote == 0` when `cut` closes an open vote (`0 -> VOTE_LOST`)
+/// after disk damage destroys the tail vote record.
+#[test]
+fn a_torn_mark_never_reopens_vote_when_cut_closes_open_vote() {
+    let align = 479usize;
+    let mut good = FakeDisk::default();
+    let mut log = RaftLog::new(GROUP, &tune(64 << 10), true);
+    log.set_boot(1);
+    let mut out = Vec::new();
+    log.start(Mono(1), &mut out);
+    assert!(recovered(&drive(&mut log, &mut good, out)));
+    let mut out = Vec::new();
+    log.bootstrap(0, ConfState { voters: vec![1, 2, 3], ..ConfState::default() }, &mut out);
+    drive(&mut log, &mut good, out);
+    whole(&mut log, &mut good);
+    persist(&mut log, &mut good, 1, vec![entry(1, 5, 10)], Some(hard(5, 1, 1)));
+    let name = good.segment_names().pop().unwrap();
+    let len0 = good.files[&name].len();
+    let hs_len = segment_bytes(&[Record::HardState(hard(6, 0, 1))]).len();
+    let min_after = len0 + record::entries_len(&[entry(2, 5, 0)]) + hs_len;
+    let rem = min_after % 512;
+    let target = if rem <= align { min_after + (align - rem) } else { min_after + (512 - rem) + align };
+    let pad = target - min_after;
+    persist(&mut log, &mut good, 2, vec![entry(2, 5, pad)], Some(hard(6, 0, 1)));
+    assert_eq!(good.files[&name].len(), target);
+    assert_eq!(target % 512, align);
+    // Tail vote record (33 B) ends right at the 512-byte sector boundary.
+    persist(&mut log, &mut good, 3, Vec::new(), Some(hard(6, 2, 1)));
+    assert_eq!(good.files[&name].len(), target + hs_len);
+    settle(&mut good);
+
+    let mut damaged = good.crashed_copy();
+    damaged.files.get_mut(&name).unwrap()[target + record::HEADER_LEN] ^= 0x10;
+    settle(&mut damaged);
+
+    let ends = [End::PowerLoss, End::LostSector(0), End::LostSector(1), End::OneSector(0), End::OneSector(1)];
+    for end in ends {
+        for steps in 0.. {
+            let mut disk = damaged.crashed_copy();
+            let mut log = RaftLog::new(GROUP, &tune(64 << 10), true);
+            log.set_boot(1);
+            let mut out = Vec::new();
+            log.start(Mono(1), &mut out);
+            let done = drive_some(&mut log, &mut disk, out, steps);
+            match end {
+                End::PowerLoss => disk.crash(),
+                End::LostSector(s) => disk.crash_torn(|i| i != s),
+                End::OneSector(s) => disk.crash_torn(|i| i == s),
+                _ => {}
+            }
+            let reopened = reopen_long(&mut disk);
+            let hs = hard_state(&reopened);
+            assert!(reopened.is_cut(), "step {steps}, {end:?}");
+            assert_eq!((hs.term, hs.vote), (6, crate::VOTE_LOST), "step {steps}, {end:?}: vote reopened");
+            if done {
+                break;
+            }
+        }
+    }
+}
+
+/// A torn sector write during `RaftLog::cut`'s `short_header` `Mark` on a
+/// non-first segment must not overwrite the damage before `Boot(BOOT_CUT)`
+/// lands and silently clear `is_cut()`.
+#[test]
+fn a_torn_short_header_mark_never_clears_is_cut() {
+    let mut good = FakeDisk::default();
+    let mut log = RaftLog::new(GROUP, &tune(SEGMENT), true);
+    log.set_boot(1);
+    let mut out = Vec::new();
+    log.start(Mono(1), &mut out);
+    assert!(recovered(&drive(&mut log, &mut good, out)));
+    let mut out = Vec::new();
+    // 43 voters makes Segment 2's header before `Boot` end at byte 453,
+    // followed by `Boot` (18 B) and one empty entry (41 B) = 512 B exact.
+    let big_voters: Vec<u64> = (1..=43).collect();
+    log.bootstrap(0, ConfState { voters: big_voters.clone(), ..ConfState::default() }, &mut out);
+    drive(&mut log, &mut good, out);
+    whole(&mut log, &mut good);
+    persist(&mut log, &mut good, 1, vec![entry(1, 5, 200)], Some(hard(5, 1, 1)));
+    log.set_applied(LogIndex(1));
+    persist(&mut log, &mut good, 2, vec![entry(2, 5, 0)], None);
+    settle(&mut good);
+
+    let names = good.segment_names();
+    assert_eq!(names.len(), 2);
+    let seg2 = names[1].clone();
+    assert_eq!(good.files[&seg2].len(), 512);
+    let recs = record::decode_all(&good.files[&seg2]).unwrap();
+    let boot_at = recs.iter().find_map(|(at, r)| matches!(r, Record::Boot { .. }).then_some(*at)).unwrap();
+    let entry_at = recs.iter().find_map(|(at, r)| matches!(r, Record::Entries { .. }).then_some(*at)).unwrap();
+    assert_eq!(boot_at, 453);
+
+    // Corrupt `Boot` and the tail entry so `rec.short_header == true` and
+    // `rec.behind == (0, 0)` (`raised == false`).
+    let mut damaged = good.crashed_copy();
+    damaged.files.get_mut(&seg2).unwrap()[boot_at + record::HEADER_LEN] ^= 0x10;
+    damaged.files.get_mut(&seg2).unwrap()[entry_at + record::HEADER_LEN] ^= 0x10;
+    settle(&mut damaged);
+
+    let ends = [End::PowerLoss, End::LostSector(0), End::LostSector(1), End::OneSector(0), End::OneSector(1)];
+    for end in ends {
+        for steps in 0.. {
+            let mut disk = damaged.crashed_copy();
+            let mut log = RaftLog::new(GROUP, &tune(SEGMENT), true);
+            log.set_boot(1);
+            let mut out = Vec::new();
+            log.start(Mono(1), &mut out);
+            let done = drive_some(&mut log, &mut disk, out, steps);
+            match end {
+                End::PowerLoss => disk.crash(),
+                End::LostSector(s) => disk.crash_torn(|i| i != s),
+                End::OneSector(s) => disk.crash_torn(|i| i == s),
+                _ => {}
+            }
+            let reopened = reopen(&mut disk);
+            assert!(reopened.is_cut(), "step {steps}, {end:?}: is_cut() cleared");
+            assert!(reopened.may_lack_writes(), "step {steps}, {end:?}");
+            assert_eq!(known(&reopened), big_voters, "step {steps}, {end:?}");
+            if done {
+                break;
+            }
+        }
+    }
+}
+
+/// Recovery that replays `Record::Lower` (requiring a `ReadJob::reload` from
+/// disk into `RamTail`) AND detects tail damage (`RaftLog::cut`) must finish
+/// repairing the segment before issuing the reload read, never emitting
+/// `LogEvent::Fatal` from a short read or corrupt un-repaired tail.
+#[test]
+fn recovery_reload_after_lower_and_tail_damage_waits_for_cut_repair() {
+    let small = plinth_core::config::Tune { log_segment_bytes: 1 << 20, log_ram_bytes: 1024, ..plinth_core::config::Tune::default() };
+    for long_tail in [false, true] {
+        let mut disk = FakeDisk::default();
+        let mut log = RaftLog::new(GROUP, &small, true);
+        log.set_boot(1);
+        let mut out = Vec::new();
+        log.start(Mono(1), &mut out);
+        assert!(recovered(&drive(&mut log, &mut disk, out)));
+        let mut out = Vec::new();
+        log.bootstrap(0, ConfState { voters: vec![1, 2, 3], ..ConfState::default() }, &mut out);
+        drive(&mut log, &mut disk, out);
+        whole(&mut log, &mut disk);
+        persist(&mut log, &mut disk, 1, entries(1, 45, 2, 100), Some(hard(2, 1, 45)));
+        log.set_applied(LogIndex(45));
+        persist(&mut log, &mut disk, 2, entries(46, 50, 2, 100), Some(hard(2, 1, 50)));
+        log.set_applied(LogIndex(50));
+        let mut out = Vec::new();
+        log.lower_floors(LogIndex(10), &mut out);
+        drive(&mut log, &mut disk, out);
+        persist(&mut log, &mut disk, 3, Vec::new(), Some(hard(2, 1, 10)));
+        if long_tail {
+            // Tail record longer than the 51-byte cut mark (triggers bad CRC if read before Mark).
+            persist(&mut log, &mut disk, 4, vec![entry(51, 2, 100)], None);
+        } else {
+            // Tail record shorter than the 51-byte cut mark (triggers short read if read before Mark).
+            persist(&mut log, &mut disk, 4, Vec::new(), Some(hard(3, 2, 10)));
+        }
+        settle(&mut disk);
+
+        let name = disk.segment_names().pop().unwrap();
+        let tail = last_record(&disk.files[&name]);
+        disk.files.get_mut(&name).unwrap()[tail + record::HEADER_LEN] ^= 0x10;
+        settle(&mut disk);
+
+        let mut reopened = RaftLog::new(GROUP, &small, true);
+        reopened.set_boot(1);
+        let mut out = Vec::new();
+        reopened.start(Mono(1), &mut out);
+        let ev = drive(&mut reopened, &mut disk, out);
+        assert!(recovered(&ev), "long_tail={long_tail}: {ev:?}");
+        assert!(!fatal(&ev), "long_tail={long_tail}: {ev:?}");
+        assert!(reopened.is_cut(), "long_tail={long_tail}");
+        assert_eq!(reopened.applied(), LogIndex(10), "long_tail={long_tail}");
+        assert_eq!(reopened.last_index().unwrap(), 50, "long_tail={long_tail}");
+        let got = reopened.entries(11, 51, None, raft::GetEntriesContext::empty(false)).expect("reloaded into RamTail");
+        assert_eq!(got, entries(11, 50, 2, 100), "long_tail={long_tail}");
+    }
+}
