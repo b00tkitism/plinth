@@ -22,9 +22,9 @@ use plinth_core::feed::{FeedBytes, FeedChunk, FeedFrom, FeedMark, FeedPos, FeedR
 use plinth_core::io::ConnId;
 use plinth_core::limits::CLIENT_FRAME_MAX;
 use plinth_core::{FastMap, GroupId, LogIndex, Mono, NodeId};
-use plinth_state::codec::FRAME_HEADER;
+use plinth_state::codec::{FRAME_HEADER, RECORD_MAX};
 use plinth_state::feed::{checked_records, feed_head, join, next_frame, put_wire_record, FeedHead, FeedTail, Hole, FEED_HEAD_BYTES, FEED_SPAN_MAX, REC_FEED};
-use plinth_state::segment::{REC_SEG_HEADER, REC_SEG_TRAILER};
+use plinth_state::segment::REC_SEG_TRAILER;
 use plinth_state::warm::fed_before;
 
 /// Smallest read window of one group's part: enough for a usual step's
@@ -254,7 +254,7 @@ pub fn scan(bytes: &[u8], at: u64, pos: FeedPos, limit: Option<LogIndex>, budget
             None => {
                 if at + in_bytes as u64 > 0 {
                     skip_cut_frame(bytes, in_bytes, &mut out);
-                } else if bytes.len() >= FEED_READ_MIN && bytes.get(FRAME_HEADER) == Some(&REC_SEG_HEADER) {
+                } else if bytes.len() >= FEED_READ_MIN {
                     // The header is never passed unread (it may tell of a
                     // gap), and is never this long.
                     out.stop = Stop::Damaged;
@@ -392,11 +392,16 @@ pub(crate) fn scan_tail(tail: &FeedTail, pos: FeedPos, budget: usize, held: &dyn
 /// records or reads a wider window from `at`.
 fn skip_cut_frame(bytes: &[u8], at: usize, out: &mut Scanned) {
     out.stop = Stop::WindowEnd;
+    let Some(head) = at.checked_add(FRAME_HEADER).and_then(|end| bytes.get(at..end)) else { return };
+    let len = u64::from(u32::from_le_bytes([head[0], head[1], head[2], head[3]]));
+    if len > RECORD_MAX as u64 {
+        out.stop = Stop::Damaged;
+        return;
+    }
     if !out.records.is_empty() || out.passed > out.from {
         return;
     }
-    let Some(head) = bytes.get(at..at + FRAME_HEADER) else { return };
-    let frame = FRAME_HEADER as u64 + u64::from(u32::from_le_bytes([head[0], head[1], head[2], head[3]]));
+    let frame = FRAME_HEADER as u64 + len;
     out.stop = Stop::Big { frame };
 }
 
@@ -474,6 +479,12 @@ impl QuietSpans {
             self.spans.pop_first();
         }
         self.spans.insert(key, q);
+    }
+
+    /// Note a verified non-feed span `[from..to)` for a reader at `pos`
+    /// (after streaming-CRC verification of an oversized non-feed frame).
+    pub(crate) fn note_span(&mut self, owner: GroupId, pos: FeedPos, from: u64, to: u64) {
+        self.note(owner, pos, &Scanned { passed: to, ..Scanned::new(pos, from) });
     }
 
     /// Segment `seg` of `owner` is damaged: what was noted of it may be wrong.

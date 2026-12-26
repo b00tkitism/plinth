@@ -48,7 +48,9 @@ use super::lookups::{Lookups, Question, Wanted};
 use super::*;
 use crate::feed::{scan, scan_tail, waits, PartDone, PartOf, PartOut, QuietSpans, Scanned, Stop, FEED_READ_MIN, FEED_REPLY_MAX};
 use plinth_core::feed::{FeedChunk, FeedFrom, FeedMark, FeedPos, FeedRecords, FEED_WAIT_MS_MAX};
-use plinth_state::feed::{FeedCheck, FeedSource, FeedTail};
+use plinth_state::codec::{FRAME_HEADER, RECORD_MAX};
+use plinth_state::feed::{FeedCheck, FeedSource, FeedTail, REC_FEED};
+use plinth_state::segment::{REC_SEG_HEADER, REC_SEG_TRAILER};
 use plinth_state::warm::segment_path;
 use plinth_state::FileRead;
 
@@ -113,6 +115,54 @@ struct FeedJob {
     /// the one after it is read from its start: its header tells whether
     /// the reader has read all of the one it is in.
     left: Option<FeedPos>,
+    /// Streaming CRC verification of an oversized non-feed frame
+    /// (`> FEED_REPLY_MAX`) in bounded chunks.
+    big: Option<BigSkip>,
+}
+
+/// Streaming CRC verification of a cut non-feed frame longer than
+/// `FEED_REPLY_MAX`: reads fixed-size chunks until `end`, checks the
+/// payload's CRC32C, and only then advances past the frame.
+struct BigSkip {
+    /// File offset where the frame starts.
+    start: u64,
+    /// File offset where the frame ends (`start + frame`).
+    end: u64,
+    /// Expected CRC32C from the frame header.
+    expected_crc: u32,
+    /// Running CRC32C of payload bytes verified so far.
+    crc: u32,
+    /// First payload byte (record tag), once read.
+    tag: Option<u8>,
+}
+
+/// True if `tag` names a record kind that can never validly exceed
+/// `FEED_REPLY_MAX` (`REC_FEED`, `REC_SEG_HEADER`, `REC_SEG_TRAILER`).
+fn is_small_only_tag(tag: u8) -> bool {
+    matches!(tag, REC_FEED | REC_SEG_HEADER | REC_SEG_TRAILER)
+}
+
+/// Prepare streaming CRC verification for a cut frame at `at` of total length
+/// `frame` (`> FEED_REPLY_MAX`), using the prefix already read in `bytes`.
+/// Returns `None` if the frame cannot be a valid non-feed warm record.
+fn init_big_skip(bytes: &[u8], at: u64, frame: u64) -> Option<BigSkip> {
+    let payload_len = frame.checked_sub(FRAME_HEADER as u64)?;
+    if payload_len == 0 || payload_len > RECORD_MAX as u64 {
+        return None;
+    }
+    let head = bytes.get(..FRAME_HEADER)?;
+    let expected_crc = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+    let first = bytes.get(FRAME_HEADER..)?;
+    if first.len() as u64 >= payload_len {
+        return None;
+    }
+    let tag = first.first().copied();
+    if tag.is_some_and(is_small_only_tag) {
+        return None;
+    }
+    let end = at.checked_add(frame)?;
+    let crc = crc32c::crc32c_append(0, first);
+    Some(BigSkip { start: at, end, expected_crc, crc, tag })
 }
 
 /// What a lookup asks the helper about the position's segment.
@@ -274,7 +324,7 @@ impl<E: NodeEngine> Leader<E> {
             // Nothing more in the segment: on in the next.
             return self.feed_lookup(Lookup { part, pos, ask: Ask::After, src, records: FeedRecords::new(), budget }, env, sink);
         }
-        self.feed_read(FeedJob { part, pos, at, src, budget, asked, whole, scanned: None, reread: false, back: None, left: None }, Round::First, env, sink)
+        self.feed_read(FeedJob { part, pos, at, src, budget, asked, whole, scanned: None, reread: false, back: None, left: None, big: None }, Round::First, env, sink)
     }
 
     /// The position after the last feed record of `group`'s part of the
@@ -305,14 +355,23 @@ impl<E: NodeEngine> Leader<E> {
         self.whole_history(pos).unwrap_or(FeedPos { offset: 0, last: pos.last, ..end })
     }
 
+    /// Bytes written of `seg` if it is this leader's open segment; `None`
+    /// for closed segments or another group's segments.
+    fn feed_open_end(&self, src: FeedSource, seg: LogIndex) -> Option<u64> {
+        if src.owner != self.group {
+            return None;
+        }
+        let open = self.state.open_segment().filter(|o| o.index == seg).map(|o| o.len);
+        self.writer.warm_written(seg).or(open)
+    }
+
     /// The window of a part's next read, from file offset `at` of segment
     /// `seg`: up to what is written of this leader's open segment
     /// (`whole`: it reaches that end), else the reply's share.
     fn feed_window(&self, src: FeedSource, seg: LogIndex, at: u64, budget: usize) -> (u32, bool) {
-        let open = self.state.open_segment().filter(|o| o.index == seg).map(|o| o.len);
-        match self.writer.warm_written(seg).or(open) {
-            Some(end) if src.owner == self.group => window_to(end, at, budget),
-            _ => (budget.min(FEED_REPLY_MAX) as u32, false),
+        match self.feed_open_end(src, seg) {
+            Some(end) => window_to(end, at, budget),
+            None => (budget.min(FEED_REPLY_MAX) as u32, false),
         }
     }
 
@@ -343,7 +402,7 @@ impl<E: NodeEngine> Leader<E> {
         self.feed_watch(sink.now);
         let src = FeedSource { owner: self.group, restore: None };
         let whole = next.offset >= end;
-        let job = FeedJob { part, pos, at: pos.offset, src, budget, asked: 0, whole, scanned: None, reread: false, back: None, left: None };
+        let job = FeedJob { part, pos, at: pos.offset, src, budget, asked: 0, whole, scanned: None, reread: false, back: None, left: None, big: None };
         self.feed_answer(job, records, next, stop, env, sink)
     }
 
@@ -401,8 +460,49 @@ impl<E: NodeEngine> Leader<E> {
             let (next, stop) = (scanned.next, scanned.stop);
             return self.feed_answer(job, scanned.into_records(), next, stop, env, sink);
         }
+        if let Some(mut big) = job.big.take() {
+            let bytes = data.pop().unwrap_or_default();
+            let got = bytes.len() as u64;
+            self.stats.feed.read_bytes += got;
+            let short = got != u64::from(job.asked);
+            if big.tag.is_none() {
+                big.tag = bytes.first().copied();
+            }
+            let bad_tag = big.tag.is_some_and(is_small_only_tag);
+            if !short && !bad_tag {
+                big.crc = crc32c::crc32c_append(big.crc, &bytes);
+            }
+            plinth_core::buf::recycle(bytes);
+            if short || bad_tag {
+                return Some(self.feed_damaged(&job, "a record past the segment's end", env, sink));
+            }
+            let next_at = job.at + got;
+            if next_at < big.end {
+                let left = big.end - next_at;
+                job.at = next_at;
+                job.asked = left.min(files::CHUNK_BYTES as u64) as u32;
+                job.whole = false;
+                job.reread = false;
+                job.big = Some(big);
+                return self.feed_read(job, Round::Later, env, sink);
+            }
+            if big.crc != big.expected_crc {
+                return Some(self.feed_damaged(&job, "a record that fails its check", env, sink));
+            }
+            self.feed.quiet.note_span(job.src.owner, job.pos, big.start, big.end);
+            (job.asked, job.whole) = self.feed_window(job.src, job.pos.seg, big.end, FEED_REPLY_MAX);
+            if job.asked == 0 {
+                self.stats.feed.waits += 1;
+                self.feed_watch(sink.now);
+                return Some(waits(job.pos));
+            }
+            job.at = big.end;
+            job.reread = false;
+            return self.feed_read(job, Round::Later, env, sink);
+        }
         let bytes = data.pop().unwrap_or_default();
-        self.stats.feed.read_bytes += bytes.len() as u64;
+        let bytes_len = bytes.len() as u64;
+        self.stats.feed.read_bytes += bytes_len;
         // A window shorter than asked: the closed file ends there.
         let cut = !job.whole && bytes.len() < job.asked as usize;
         let whole = job.whole || cut;
@@ -412,6 +512,10 @@ impl<E: NodeEngine> Leader<E> {
         let history = self.state.feed_history();
         let held = |m: FeedMark| history.term_at(m.index) == Some(m.term);
         let scanned = scan(&bytes, job.at, job.pos, job.src.restore.map(|(s, _)| s), job.budget, &held);
+        let big_init = match scanned.stop {
+            Stop::Big { frame } if frame > FEED_REPLY_MAX as u64 => init_big_skip(&bytes, job.at, frame),
+            _ => None,
+        };
         plinth_core::buf::recycle(bytes);
         self.stats.feed.stops[stop_slot(scanned.stop)] += 1;
         let stays = job.left.take().is_some_and(|left| match scanned.before {
@@ -426,7 +530,11 @@ impl<E: NodeEngine> Leader<E> {
         // followed the length of a damaged frame. (Records it found are
         // answered first: the next read, from after them, ends here again.)
         let lost = cut && scanned.stop == Stop::WindowEnd;
-        if scanned.records.is_empty() && scanned.next == job.pos && !lost {
+        // An open segment (`job.whole`) is read to an exact frame boundary
+        // (`warm_written` / `open_segment`): trailing unparsed bytes or a
+        // short read mean a damaged or truncated frame at its end.
+        let trailing = job.whole && scanned.stop == Stop::WindowEnd && (scanned.passed < job.at + bytes_len || bytes_len < u64::from(job.asked));
+        if scanned.records.is_empty() && scanned.next == job.pos && !lost && !trailing {
             self.feed.quiet.note(job.src.owner, job.pos, &scanned);
         }
         if scanned.stop == Stop::Damaged {
@@ -435,12 +543,36 @@ impl<E: NodeEngine> Leader<E> {
             }
             let _ = self.feed_damaged(&job, "a record that fails its check", env, sink);
         }
+        if trailing {
+            if scanned.records.is_empty() {
+                return Some(self.feed_damaged(&job, "a record past the segment's end", env, sink));
+            }
+            let _ = self.feed_damaged(&job, "a record past the segment's end", env, sink);
+        }
         match scanned.stop {
             Stop::Gap { prev } => self.feed_back(job.part, job.pos, prev, job.budget, env, sink),
             Stop::WindowEnd if lost && scanned.records.is_empty() => Some(self.feed_damaged(&job, "no trailer at the segment's end", env, sink)),
-            // Read whole and still cut: the file ends inside it. (No writer
-            // makes one longer than a reply frame.)
-            Stop::Big { frame } if job.reread || whole || frame > FEED_REPLY_MAX as u64 => Some(self.feed_damaged(&job, "a record past the segment's end", env, sink)),
+            // Read whole and still cut, or extends past the open segment's
+            // written length: the file ends inside it.
+            Stop::Big { frame } if job.reread || whole || self.feed_open_end(job.src, job.pos.seg).is_some_and(|end| job.at.checked_add(frame).is_none_or(|to| to > end)) => {
+                Some(self.feed_damaged(&job, "a record past the segment's end", env, sink))
+            }
+            Stop::Big { frame } if frame > FEED_REPLY_MAX as u64 => {
+                // Non-feed warm frames (unit records, index runs, outbox
+                // spills) may exceed `FEED_REPLY_MAX`: stream-verify the full
+                // payload's CRC32C in bounded chunks before skipping past it.
+                let Some(big) = big_init else {
+                    return Some(self.feed_damaged(&job, "a record past the segment's end", env, sink));
+                };
+                let next_at = job.at + bytes_len;
+                let left = big.end - next_at;
+                job.at = next_at;
+                job.asked = left.min(files::CHUNK_BYTES as u64) as u32;
+                job.whole = false;
+                job.reread = false;
+                job.big = Some(big);
+                self.feed_read(job, Round::Later, env, sink)
+            }
             Stop::Big { frame } => {
                 // Read the record whole, from where it starts (the scan
                 // passed the records before it).
@@ -472,12 +604,12 @@ impl<E: NodeEngine> Leader<E> {
                 self.stats.feed.attach_reads += 1;
                 self.stats.feed.attach_bytes += hi - lo;
                 job.scanned = Some(scanned);
-                job.whole = whole && !lost;
+                job.whole = whole && !lost && !trailing;
                 let done = self.feed.reads.start(vec![read], (), job, Round::Later, &self.writer, env.disk, sink)?;
                 self.feed_read_done(done, env, sink)
             }
             _ => {
-                job.whole = whole && !lost;
+                job.whole = whole && !lost && !trailing;
                 let (next, stop) = (scanned.next, scanned.stop);
                 self.feed_answer(job, scanned.into_records(), next, stop, env, sink)
             }
@@ -514,7 +646,7 @@ impl<E: NodeEngine> Leader<E> {
         }
         let Some(src) = self.feed_source(prev.0) else { return Some(PartOut::Busy) };
         let to = FeedPos { group: prev.0, seg: prev.1, offset: 0, last: pos.last };
-        let job = FeedJob { part, pos: to, at: 0, src, budget, asked: FEED_READ_MIN as u32, whole: false, scanned: None, reread: false, back: Some(pos.group), left: None };
+        let job = FeedJob { part, pos: to, at: 0, src, budget, asked: FEED_READ_MIN as u32, whole: false, scanned: None, reread: false, back: Some(pos.group), left: None, big: None };
         self.feed_read(job, Round::Later, env, sink)
     }
 
@@ -527,7 +659,7 @@ impl<E: NodeEngine> Leader<E> {
             // Its first write has not landed.
             return Some(PartOut::Busy);
         }
-        let job = FeedJob { part: l.part, pos: to, at: 0, src: l.src, budget: l.budget, asked, whole, scanned: None, reread: false, back: None, left: Some(l.pos) };
+        let job = FeedJob { part: l.part, pos: to, at: 0, src: l.src, budget: l.budget, asked, whole, scanned: None, reread: false, back: None, left: Some(l.pos), big: None };
         self.feed_read(job, Round::Later, env, sink)
     }
 
