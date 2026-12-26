@@ -4554,6 +4554,126 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// True while the pipe's write end is still open (non-blocking read returns
+    /// `WouldBlock`); false once the write end has closed (read returns EOF 0).
+    fn pipe_write_end_open(read_end: &OwnedFd) -> bool {
+        let mut b = [0u8; 1];
+        loop {
+            // SAFETY: reads at most one byte into `b`, a live one-byte array.
+            let n = unsafe { libc::read(read_end.as_raw_fd(), b.as_mut_ptr().cast(), 1) };
+            if n == 0 {
+                return false;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            assert!(n < 0 && err.kind() == io::ErrorKind::WouldBlock, "unexpected pipe read result: n={n}, err={err}");
+            return true;
+        }
+    }
+
+    /// Checks whether a descriptor in `closing` stays open across `wait()`
+    /// while an SQE remains unsubmitted, and exits once the delayed write
+    /// completes (or on timeout).
+    struct DelayedClose {
+        read_end: OwnedFd,
+        open_before_submit: Option<bool>,
+        closed_after_submit: Option<bool>,
+        written_seen: bool,
+        timed_out: bool,
+        exit: bool,
+    }
+
+    impl Machine for DelayedClose {
+        fn handle(&mut self, now: Mono, _wall_ms: u64, input: Input, out: &mut Vec<Output>) {
+            match input {
+                Input::Start => {
+                    out.push(Output::SetTimer { token: Token { tag: 6, group: 0, seq: 99 }, at: now.plus_ms(5_000) });
+                }
+                Input::Allocated { token, .. } if matches!(token.seq, 1 | 2) => {
+                    self.open_before_submit.get_or_insert_with(|| pipe_write_end_open(&self.read_end));
+                }
+                Input::Written { token, .. } if token.seq == 3 => {
+                    self.closed_after_submit = Some(!pipe_write_end_open(&self.read_end));
+                    self.written_seen = true;
+                    self.exit = true;
+                }
+                Input::Timer { .. } => {
+                    self.timed_out = true;
+                    self.exit = true;
+                }
+                _ => {}
+            }
+        }
+
+        fn should_exit(&self) -> bool {
+            self.exit
+        }
+    }
+
+    impl StatsSource for DelayedClose {
+        fn stats_lines(&mut self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    /// Descriptors in `closing` must stay open across `wait()` when the
+    /// submission queue still holds unsubmitted entries (for example after an
+    /// early submission stop without `IORING_SETUP_SUBMIT_ALL`), and close once
+    /// a later submit empties the queue.
+    #[test]
+    fn closing_descriptors_stay_open_when_wait_leaves_unsubmitted_sqes() {
+        let dir = std::env::temp_dir().join(format!("plinth-runtime-closing-wait-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join("out"), b"").expect("create");
+        let file = std::fs::File::options().read(true).write(true).open(dir.join("out")).expect("open");
+        let mut ends = [0 as RawFd; 2];
+        // SAFETY: pipe2 writes two descriptors into `ends`, a live array of two.
+        assert_eq!(unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) }, 0);
+        // SAFETY: both are new descriptors owned by nothing else.
+        let (read_end, write_end) = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+        let machine = DelayedClose {
+            read_end,
+            open_before_submit: None,
+            closed_after_submit: None,
+            written_seen: false,
+            timed_out: false,
+            exit: false,
+        };
+        let mut exec = Executor::new(machine, &dir, &[], [0, 0], RecvRingSize { buffers: 0, buffer_bytes: 1 << 10 }, 0, usize::MAX).expect("executor");
+        let file_id = FileId(exec.files.insert(File { fd: file.into(), memory: false, nowait: true }).expect("file slot"));
+        // Two SQEs that fail `io_init_req` (unregistered personality): without
+        // `IORING_SETUP_SUBMIT_ALL`, `release_closing()` stops after the first
+        // and `wait()` stops after the second, leaving the trailing `Write`
+        // unsubmitted when `wait()` returns.
+        for seq in 1..=2 {
+            let bad = opcode::Nop::new().build().personality(u16::MAX);
+            // SAFETY: a nop points at nothing.
+            unsafe { exec.push(bad, Op::Allocate { token: Token { tag: 1, group: 0, seq } }) }.expect("push bad");
+        }
+        exec.exec(Output::Write { token: Token { tag: 1, group: 0, seq: 3 }, file: file_id, offset: 0, data: b"hello".to_vec() }).expect("write");
+        exec.exec(Output::CloseFile { file: file_id }).expect("close file");
+        exec.closing.push(write_end);
+
+        exec.run().expect("run");
+
+        let (open_before_submit, closed_after_submit, written_seen, timed_out) = (
+            exec.machine.open_before_submit,
+            exec.machine.closed_after_submit,
+            exec.machine.written_seen,
+            exec.machine.timed_out,
+        );
+        drop(exec);
+        let wrote = std::fs::read(dir.join("out")).expect("read out");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!timed_out, "delayed write never completed");
+        assert!(written_seen, "delayed write completion was not delivered");
+        assert_eq!(open_before_submit, Some(true), "closing fd was closed while SQEs were still unsubmitted");
+        assert_eq!(wrote, b"hello", "unsubmitted write did not land because its fd closed early");
+        assert_eq!(closed_after_submit, Some(true), "closing fd was not released after the submission queue emptied");
+    }
+
     #[test]
     fn sockaddr_layout() {
         let v4 = SockAddr::new("127.0.0.1:80".parse().expect("literal"));
