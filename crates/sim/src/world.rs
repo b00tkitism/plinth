@@ -1527,6 +1527,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             self.record_active();
             self.note_power_loss(i);
         }
+        let voting = self.votes_in(i);
         if let Some(m) = self.nodes[i].machine.take() {
             self.learned_gone.add(m.debug_learned_counts());
             let (g, r) = m.debug_copy_give_ups();
@@ -1562,7 +1563,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             *sync = !*sync;
             self.note(format!("node {} comes back with sync_on_commit={}", i + 1, self.nodes[i].config.sync_on_commit));
         }
-        self.damage_log(i);
+        self.damage_log_with(i, &voting);
         let quick = if power { None } else { self.quick_restart() };
         let back = quick.unwrap_or_else(|| self.rng.gen_range(100..RESTART_MAX_MS) * MS);
         self.schedule_in(back, Event::Restart { node: i });
@@ -1572,7 +1573,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// log of a group whose other members hold all they ever did, so
     /// nothing may be lost. With `Extra::grows` none a second time before it
     /// is whole again: what is left may be from when it was the only copy.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn damage_log(&mut self, i: usize) {
+        let voting = self.votes_in(i);
+        self.damage_log_with(i, &voting);
+    }
+
+    fn damage_log_with(&mut self, i: usize, voting: &BTreeSet<GroupId>) {
         // Numbers of its own: a seed without damage runs as before.
         let mut rng = ChaCha8Rng::seed_from_u64(self.cfg.seed ^ DAMAGE_SALT ^ self.now);
         if !self.faults_on || (self.cfg.voters == Voters::ONE && !self.cfg.extra.grows) || !rng.gen_bool(0.15) {
@@ -1583,7 +1590,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let Some((g, path)) = logs.get(rng.gen_range(0..logs.len().max(1))) else { return };
         if let Some(what) = self.nodes[i].disk.damage(path, &mut rng) {
             self.note(format!("node {} file {path} damaged: {what}", i + 1));
-            if self.groups.get(g).is_some_and(|v| v.contains(&i)) {
+            if voting.contains(g) {
                 self.behind.entry((*g, i)).or_default().push(self.now);
             }
         }
@@ -2230,6 +2237,26 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 if v.voter && !groups.contains(&g) && !self.restored.contains_key(&g) && self.promoted_voter(g, i, v) {
                     groups.insert(g);
                 }
+            }
+        }
+        let id = self.node_id(i);
+        for (&g, voters) in &self.groups {
+            if groups.contains(&g) || self.restored.contains_key(&g) || voters.is_empty() {
+                continue;
+            }
+            let min_pos = self.removed_voters.get(&(g, i)).copied().unwrap_or((0, 0));
+            let counted_by_newest = voters
+                .iter()
+                .filter_map(|&n| {
+                    let m = self.nodes[n].machine.as_ref()?;
+                    let rv = m.debug_raft().into_iter().find_map(|(h, v)| (h == g).then_some(v))?;
+                    Some(((rv.term, rv.commit), m.debug_voters(g)))
+                })
+                .filter(|(pos, v)| *pos >= min_pos && !v.is_empty())
+                .max_by_key(|(pos, _)| *pos)
+                .is_some_and(|(_, v)| v.contains(&id));
+            if counted_by_newest {
+                groups.insert(g);
             }
         }
         groups
