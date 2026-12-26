@@ -3277,4 +3277,203 @@ mod tests {
         assert_eq!(std::fs::read_dir(d.join(crate::files::TMP_DIR)).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    /// Non-gap corruption in the newest snapshot (even with intact S3 object
+    /// metadata) must fail `store_base` instead of silently rolling back to an
+    /// older snapshot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn store_base_does_not_roll_back_on_non_gap_merge_error() {
+        let d = std::env::temp_dir().join(format!("plinth-restore-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let data = d.to_string_lossy().to_string();
+        crate::files::reset_tmp(&data).await.unwrap();
+        let home = Arc::new(MemStore::new(DcId(1)));
+        let stores = vec![home.clone()];
+        let (etcd, keys) = (MemCoord::new(), EtcdKeys::default());
+        let claim = || Claim { etcd: &etcd, keys: &keys, node: NodeId(3) };
+        let now = unix_ms().unwrap();
+        let mut st = plinth_state::State::<plinth_kvtest::Kv>::new(G1, DcId(1), &plinth_core::config::Tune::default());
+        let mut snap = |at: u64| {
+            st.apply(LogIndex(at), at / 2, LogTime(now), &[], &mut plinth_state::Effects::default());
+            st.snapshot_begin().unwrap();
+            std::iter::from_fn(|| st.snapshot_next(1 << 20)).flatten().collect::<Vec<u8>>()
+        };
+        let base4 = snap(4);
+        let mut corrupt5 = snap(5);
+        let mid = corrupt5.len() / 2;
+        corrupt5[mid] ^= 0x10;
+        let key = |g, kind, i| object_key(g, kind, LogIndex(i));
+
+        home.insert(&key(G1, Kind::Base, 4), base4);
+        home.insert(&side_key(G1, LogIndex(4), LogTime(now)), b"side4".to_vec());
+        home.insert(&key(G1, Kind::Snap, 5), corrupt5);
+        home.insert(&side_key(G1, LogIndex(5), LogTime(now)), b"side5".to_vec());
+
+        let err = store_base(&stores, &data, (G1, G3), None, &[], claim()).await.unwrap_err();
+        assert!(err.contains("merge"), "{err}");
+        assert!(home.get(&key(G3, Kind::Base, 4)).is_none(), "must not roll back to older base 4");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// When the home store itself holds the newest snapshot index and its
+    /// required (`!side_is_over`) side part is missing from every store,
+    /// `store_base` must refuse with `ALARM` rather than silently rolling back
+    /// to an older snapshot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn store_base_refuses_with_alarm_when_home_store_newest_snapshot_lacks_side_part() {
+        let d = std::env::temp_dir().join(format!("plinth-restore-home-noside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let data = d.to_string_lossy().to_string();
+        crate::files::reset_tmp(&data).await.unwrap();
+        let (home, backup) = (Arc::new(MemStore::new(DcId(1))), Arc::new(MemStore::new(DcId(2))));
+        let stores = vec![home.clone(), backup.clone()];
+        let (etcd, keys) = (MemCoord::new(), EtcdKeys::default());
+        let claim = || Claim { etcd: &etcd, keys: &keys, node: NodeId(3) };
+        let now = unix_ms().unwrap();
+        let mut st = plinth_state::State::<plinth_kvtest::Kv>::new(G1, DcId(1), &plinth_core::config::Tune::default());
+        let mut snap = |at: u64| {
+            st.apply(LogIndex(at), at / 2, LogTime(now), &[], &mut plinth_state::Effects::default());
+            st.snapshot_begin().unwrap();
+            std::iter::from_fn(|| st.snapshot_next(1 << 20)).flatten().collect::<Vec<u8>>()
+        };
+        let (base4, snap5, snap6) = (snap(4), snap(5), snap(6));
+        let key = |g, kind, i| object_key(g, kind, LogIndex(i));
+
+        for s in [&home, &backup] {
+            s.insert(&key(G1, Kind::Base, 4), base4.clone());
+            s.insert(&key(G1, Kind::Snap, 5), snap5.clone());
+            s.insert(&side_key(G1, LogIndex(5), LogTime(now)), b"side5".to_vec());
+        }
+        // Home store itself holds snapshot 6, whose required side part was lost.
+        home.insert(&key(G1, Kind::Snap, 6), snap6);
+
+        let err = store_base(&stores, &data, (G1, G3), None, &[], claim()).await.unwrap_err();
+        assert!(err.contains("ALARM") && err.contains("side part") && err.contains("6"), "{err}");
+        assert!(home.get(&key(G3, Kind::Base, 5)).is_none(), "must not silently roll back to 5");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Restoring a group from a snapshot taken between `Import` and `Activate`
+    /// (after the key's home move completed) must activate the `Inactive` key
+    /// rather than leaving it stuck. Analogously, after an aborted move that
+    /// ran `Import` and `DropImport`, restoring from a pre-`DropImport`
+    /// snapshot must receive a `LeftKey` note via `keys_elsewhere` so `Adopt`
+    /// drops the orphaned `Inactive` import.
+    #[tokio::test]
+    async fn a_restore_handles_inactive_keys_after_completed_or_aborted_home_move() {
+        use crate::homemove::{keys_elsewhere, BlockReader, HomeMover, Outcome as HomeOutcome};
+        use plinth_core::{DirEpoch, Key};
+        use plinth_directory::{Directory as _, Home, MemDirectory};
+
+        let k_done = Key::new(0, 42);
+        let k_aborted = Key::new(0, 43);
+        let dc2_g = GroupId((2 << GroupId::DC_SHIFT) | 1);
+        let keys = EtcdKeys::default();
+        let dc1_etcd = Arc::new(MemCoord::new());
+        let dc2_etcd = Arc::new(MemCoord::new());
+
+        let mut v = view(&[(1, &[1]), (2, &[2])], &[2, 3]);
+        v.map.insert(k_done.vshard(), (G1, MapEpoch(1)));
+        v.map.insert(k_aborted.vshard(), (G1, MapEpoch(1)));
+        for n in [2, 3] {
+            v.peers.insert(NodeId(n), format!("server{n}:1"));
+        }
+        for (vs, (g, e)) in &v.map {
+            dc1_etcd.put(&keys.map_key(*vs), &map_value(*g, *e)).await.unwrap();
+        }
+        for (g, members) in &v.groups {
+            dc1_etcd.put(&keys.group_key(*g), &group_value(members)).await.unwrap();
+        }
+        for k in [k_done, k_aborted] {
+            dc2_etcd.put(&keys.map_key(k.vshard()), &map_value(dc2_g, MapEpoch(1))).await.unwrap();
+        }
+
+        let mut src_cluster = FakeCluster::default();
+        src_cluster.voters.insert(dc2_g, vec![NodeId(10)]);
+        lock(&src_cluster.leader).insert(dc2_g, NodeId(10));
+        let mut dst_cluster = FakeCluster::default();
+        dst_cluster.voters.insert(G1, vec![NodeId(1)]);
+        lock(&dst_cluster.leader).insert(G1, NodeId(1));
+
+        let dir = MemDirectory::new(DcId(2));
+        let dir_name = dir.name().to_string();
+        dir.set(k_done, Home { dc: DcId(1), epoch: DirEpoch(5), moving: true });
+        dir.set(k_aborted, Home { dc: DcId(2), epoch: DirEpoch(4), moving: true });
+
+        let hm = HomeMover {
+            src: src_cluster,
+            dst: dst_cluster,
+            src_dc: DcId(2),
+            dst_dc: DcId(1),
+            intents: dc2_etcd.clone(),
+            arrivals: dc1_etcd.clone(),
+            keys: keys.clone(),
+            dir,
+            src_store: Arc::new(MemStore::new(DcId(2))),
+            dst_store: Arc::new(MemStore::new(DcId(1))),
+            scratch: std::env::temp_dir().join(format!("plinth-restore-hm-{}", std::process::id())).to_string_lossy().to_string(),
+            reader: BlockReader { files: |_, _| Ok(vec![]) },
+            step_timeout: Duration::ZERO,
+        };
+
+        // 1. Committed move DC 2 -> DC 1 into G1 finishes and clears `moves/<k_done>`.
+        let i_done = MoveIntent {
+            unit: MoveUnit::Key(k_done),
+            from: dc2_g,
+            to: G1,
+            epoch: 4,
+            dcs: Some((DcId(2), DcId(1))),
+            dir: dir_name.clone(),
+            object: None,
+        };
+        for etcd in [&dc2_etcd, &dc1_etcd] {
+            etcd.put(&keys.move_key(i_done.unit), &intent_value(&i_done)).await.unwrap();
+        }
+        assert_eq!(hm.resolve(&i_done).await, Ok(HomeOutcome::Moved(DirEpoch(5))));
+        assert_eq!(dc1_etcd.get(&keys.move_key(i_done.unit)).await.unwrap(), None);
+
+        // 2. Aborted move DC 2 -> DC 1 into G1 (after Import) runs DropImport and clears `moves/<k_aborted>`.
+        let i_aborted = MoveIntent {
+            unit: MoveUnit::Key(k_aborted),
+            from: dc2_g,
+            to: G1,
+            epoch: 4,
+            dcs: Some((DcId(2), DcId(1))),
+            dir: dir_name,
+            object: None,
+        };
+        for etcd in [&dc2_etcd, &dc1_etcd] {
+            etcd.put(&keys.move_key(i_aborted.unit), &intent_value(&i_aborted)).await.unwrap();
+        }
+        assert_eq!(hm.resolve(&i_aborted).await, Ok(HomeOutcome::Aborted(DirEpoch(5))));
+        assert_eq!(dc1_etcd.get(&keys.move_key(i_aborted.unit)).await.unwrap(), None);
+
+        // Aborted import must still be visible to `keys_elsewhere` so `Adopt` drops it on restore.
+        let elsewhere = keys_elsewhere(dc1_etcd.as_ref(), &keys, DcId(1)).await.unwrap();
+        assert!(
+            elsewhere.contains(&LeftKey { key: k_aborted, dc: DcId(2), epoch: DirEpoch(5) }),
+            "aborted move must leave a LeftKey note for Adopt: {elsewhere:?}"
+        );
+
+        // Restoring G1 as G3 must activate `k_done` at epoch 5.
+        let mut c = FakeCluster::default();
+        c.voters.insert(G2, vec![NodeId(2)]);
+        c.voters.insert(G3, vec![NodeId(3)]);
+        c.snapshots.insert(G1, LogIndex(40));
+        c.statuses.extend([2, 3].map(|n| (NodeId(n), vec![])));
+        lock(&c.leader).insert(G3, NodeId(3));
+        let m = Mover { cluster: c, map: dc1_etcd.clone(), keys, dc: DcId(1), step_timeout: Duration::ZERO };
+        super::restore(&m, &v, G1, &gone(1), &mut Refused::default(), 99).await.unwrap();
+        let steps = m.cluster.steps();
+        assert!(
+            steps.contains(&Admin::Activate { group: G3, unit: MoveUnit::Key(k_done), epoch: 5 }),
+            "restore must activate key whose move into DC 1 completed before snapshot: {steps:?}"
+        );
+        assert!(
+            !steps.contains(&Admin::Activate { group: G3, unit: MoveUnit::Key(k_aborted), epoch: 5 }),
+            "restore must not activate key whose move was aborted: {steps:?}"
+        );
+    }
 }

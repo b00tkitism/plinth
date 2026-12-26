@@ -1553,4 +1553,109 @@ mod tests {
         assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(DirEpoch(5))))]);
         assert_eq!(m.src.steps(), vec![Admin::Freeze { group: D, unit: U, epoch: 4 }, Admin::Unfreeze { group: D, unit: U, epoch: 5 }]);
     }
+
+    /// Both committed (`release`) and aborted (`undone`) key home moves must
+    /// finish instead of wedging when the restored source group holds the key
+    /// as an `Inactive` import from a snapshot taken before it activated the
+    /// key.
+    #[tokio::test]
+    async fn a_home_move_finishes_or_aborts_when_restored_source_holds_an_inactive_import() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct InactiveKeyCluster {
+            inner: FakeCluster,
+            inactive: AtomicBool,
+        }
+
+        impl Cluster for InactiveKeyCluster {
+            async fn step_on(&self, node: NodeId, admin: Admin) -> Result<(), String> {
+                if admin == (Admin::FreezeStray { group: C, unit: U, epoch: 4 }) && self.inactive.load(Ordering::SeqCst) {
+                    return Err("Invalid(\"an imported key cannot be frozen\")".into());
+                }
+                if admin == (Admin::DropImport { group: C, unit: U, epoch: 4 }) {
+                    self.inactive.store(false, Ordering::SeqCst);
+                }
+                self.inner.step_on(node, admin).await
+            }
+            async fn export_on(&self, node: NodeId, step: Admin, key: String) -> Result<ObjectRef, String> {
+                self.inner.export_on(node, step, key).await
+            }
+            async fn restore_base_on(&self, node: NodeId, from: GroupId, to: GroupId, replaces: Option<GroupId>) -> Result<crate::proto::SnapEnd, String> {
+                self.inner.restore_base_on(node, from, to, replaces).await
+            }
+            async fn free_group_on(&self, node: NodeId, ask: crate::proto::FreeId) -> Result<GroupId, String> {
+                self.inner.free_group_on(node, ask).await
+            }
+            async fn status_of(&self, node: NodeId) -> Result<Vec<plinth_core::control::GroupStatus>, String> {
+                self.inner.status_of(node).await
+            }
+            fn voters(&self, group: GroupId) -> Vec<NodeId> {
+                self.inner.voters(group)
+            }
+            fn restored_as(&self, group: GroupId) -> GroupId {
+                self.inner.restored_as(group)
+            }
+            fn nodes(&self) -> Vec<NodeId> {
+                self.inner.nodes()
+            }
+        }
+
+        // 1. Committed move (`release`): restored source `C` holds `KEY` as `Inactive`.
+        let mut src_inner = fake(A, 1);
+        src_inner.restored.insert(A, C);
+        src_inner.voters.insert(C, vec![NodeId(5)]);
+        lock(&src_inner.leader).insert(C, NodeId(5));
+        let scratch = std::env::temp_dir().join(format!("plinth-home-src-inactive-commit-{}", std::process::id()));
+        let hm = HomeMover {
+            src: InactiveKeyCluster { inner: src_inner, inactive: AtomicBool::new(true) },
+            dst: InactiveKeyCluster { inner: fake(B, 2), inactive: AtomicBool::new(false) },
+            src_dc: DcId(1),
+            dst_dc: DcId(2),
+            intents: MemCoord::new(),
+            arrivals: MemCoord::new(),
+            keys: EtcdKeys::default(),
+            dir: MemDirectory::new(DcId(1)),
+            src_store: Arc::new(MemStore::new(DcId(1))),
+            dst_store: Arc::new(MemStore::new(DcId(2))),
+            scratch: scratch.to_string_lossy().to_string(),
+            reader: FAKE,
+            step_timeout: Duration::ZERO,
+        };
+        hm.intents.seed(&hm.keys.map_key(KEY.vshard()), &plinth_directory::keys::map_value(C, MapEpoch(2)));
+        hm.arrivals.seed(&hm.keys.map_key(KEY.vshard()), &plinth_directory::keys::map_value(B, MapEpoch(1)));
+        let intent = MoveIntent { unit: U, from: A, to: B, epoch: 3, dcs: Some((DcId(1), DcId(2))), dir: hm.dir.name().into(), object: None };
+        for etcd in [&hm.intents, &hm.arrivals] {
+            etcd.put(&hm.keys.move_key(U), &intent_value(&intent)).await.unwrap();
+        }
+        hm.dir.set(KEY, Home { dc: DcId(2), epoch: DirEpoch(4), moving: true });
+        assert_eq!(hm.recover().await, vec![(U, Ok(Outcome::Moved(DirEpoch(4))))]);
+        assert_eq!(
+            hm.src.inner.steps(),
+            vec![
+                Admin::DropImport { group: C, unit: U, epoch: 4 },
+                Admin::FreezeStray { group: C, unit: U, epoch: 4 },
+                Admin::Release { group: C, unit: U, home: DcId(2), epoch: 4 },
+            ]
+        );
+        for etcd in [&hm.intents, &hm.arrivals] {
+            assert_eq!(etcd.get(&hm.keys.move_key(U)).await.unwrap(), None);
+        }
+
+        // 2. Aborted move (`undone`): restored source `C` holds `KEY` as `Inactive`.
+        let mut m = mover("src-inactive-abort");
+        m.src.restored.insert(A, C);
+        m.src.voters.insert(C, vec![NodeId(5)]);
+        lock(&m.src.leader).insert(C, NodeId(5));
+        m.intents.put(&m.keys.map_key(KEY.vshard()), &plinth_directory::keys::map_value(C, MapEpoch(2))).await.unwrap();
+        m.src.says.push((
+            Admin::Unfreeze { group: C, unit: U, epoch: 4 },
+            "Invalid(\"unfreeze to epoch 4 needs a frozen or active key at a lower epoch; found Some((Inactive, 2))\")".into(),
+        ));
+        crashed(&m, 1, 4).await;
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(DirEpoch(4))))]);
+        assert!(m.src.steps().contains(&Admin::Activate { group: C, unit: U, epoch: 4 }), "{:?}", m.src.steps());
+        assert!(m.dst.steps().contains(&Admin::DropImport { group: B, unit: U, epoch: 4 }), "{:?}", m.dst.steps());
+        assert!(!m.dir.home(KEY).await.unwrap().moving);
+        assert_eq!(recorded(&m).await, [false, false]);
+    }
 }

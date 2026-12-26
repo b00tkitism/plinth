@@ -5971,4 +5971,82 @@ mod tests {
         let base30 = Path::new(&data2).join(local_path(g, Kind::Base, LogIndex(30)));
         assert!(plinth_state::snapfile::verify(&mut std::fs::File::open(&base30).unwrap()).is_ok());
     }
+
+    /// `merge_chain` must only return `FetchFailed::Missing` for an empty or
+    /// incomplete chain (missing whole start or gap). Local OS I/O errors
+    /// (such as `EISDIR`/`ENOSPC`/`EMFILE`) and non-gap snapshot corruption
+    /// must return `FetchFailed::Failed` so `store_base` retries instead of
+    /// silently rolling back to an older snapshot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn merge_chain_does_not_classify_io_errors_or_corruption_as_missing() {
+        let (_d, data) = data("mergechain-err").await;
+        let s = Arc::new(MemStore::new(DcId(1)));
+        let g = GroupId(1);
+        let mut st = KvState::new(g, DcId(1), &plinth_core::config::Tune::default());
+        st.apply(LogIndex(4), 1, LogTime(4), &[], &mut plinth_state::Effects::default());
+        let snap4 = empty_snapshot(&mut st);
+        st.apply(LogIndex(5), 1, LogTime(5), &[], &mut plinth_state::Effects::default());
+        let snap5 = empty_snapshot(&mut st);
+        st.apply(LogIndex(6), 1, LogTime(6), &[], &mut plinth_state::Effects::default());
+        let mut corrupt6 = empty_snapshot(&mut st);
+        let mid = corrupt6.len() / 2;
+        corrupt6[mid] ^= 0x10;
+
+        s.insert(&object_key(g, Kind::Snap, LogIndex(4)), snap4);
+        s.insert(&object_key(g, Kind::Snap, LogIndex(5)), snap5);
+        s.insert(&object_key(g, Kind::Snap, LogIndex(6)), corrupt6);
+
+        // Local OS I/O error: `out` is a directory, so `File::create` fails with `EISDIR`.
+        let out_dir = Path::new(&data).join("out-is-dir");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let io_err = merge_chain(s.as_ref(), &data, g, LogIndex(5), &out_dir).await.unwrap_err();
+        assert!(matches!(io_err, FetchFailed::Failed(_)), "OS I/O error must not be FetchFailed::Missing: {io_err:?}");
+
+        // Non-gap corruption (valid S3 object CRC, corrupt snapshot record).
+        let out_file = Path::new(&data).join("out.snap");
+        let corrupt_err = merge_chain(s.as_ref(), &data, g, LogIndex(6), &out_file).await.unwrap_err();
+        assert!(matches!(corrupt_err, FetchFailed::Failed(_)), "non-gap corruption must not be FetchFailed::Missing: {corrupt_err:?}");
+    }
+
+    /// When a newer whole snapshot (`since == 0`) follows an older base or
+    /// older whole snapshot with a gapped delta in between (e.g. a keeper
+    /// skipped a damaged delta before the node became leader and wrote a new
+    /// whole snapshot), `merge_group` must start from `chain_start_file`
+    /// instead of failing on the superseded gap.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn merge_group_starts_from_newest_whole_snapshot_after_gapped_older_chain() {
+        let g = GroupId(1);
+        let mut st = KvState::new(g, DcId(1), &plinth_core::config::Tune::default());
+        st.apply(LogIndex(10), 1, LogTime(10), &[], &mut plinth_state::Effects::default());
+        let whole10 = empty_snapshot(&mut st);
+        st.apply(LogIndex(15), 1, LogTime(15), &[], &mut plinth_state::Effects::default());
+        let _skipped15 = empty_snapshot(&mut st);
+        st.apply(LogIndex(17), 1, LogTime(17), &[], &mut plinth_state::Effects::default());
+        let delta17 = empty_snapshot(&mut st);
+        st.apply(LogIndex(20), 1, LogTime(20), &[], &mut plinth_state::Effects::default());
+        st.snapshot_whole();
+        let whole20 = empty_snapshot(&mut st);
+        st.apply(LogIndex(25), 1, LogTime(25), &[], &mut plinth_state::Effects::default());
+        let delta25 = empty_snapshot(&mut st);
+
+        // Case A: older `10.base` + gapped `17.snap` + newer whole `20.snap` + `25.snap`.
+        let (_d1, data1) = data("merge-gap-base").await;
+        put(&data1, &local_path(g, Kind::Base, LogIndex(10)), &whole10);
+        put(&data1, &local_path(g, Kind::Snap, LogIndex(17)), &delta17);
+        put(&data1, &local_path(g, Kind::Snap, LogIndex(20)), &whole20);
+        put(&data1, &local_path(g, Kind::Snap, LogIndex(25)), &delta25);
+        assert_eq!(merge_group(&data1, g, LogIndex(25), 2, 0, false), Ok(Some(LogIndex(25))));
+        let base25 = Path::new(&data1).join(local_path(g, Kind::Base, LogIndex(25)));
+        assert!(plinth_state::snapfile::verify(&mut std::fs::File::open(&base25).unwrap()).is_ok());
+
+        // Case B: no `.base` yet; older whole `10.snap` + gapped `17.snap` + newer whole `20.snap` + `25.snap`.
+        let (_d2, data2) = data("merge-gap-snap").await;
+        put(&data2, &local_path(g, Kind::Snap, LogIndex(10)), &whole10);
+        put(&data2, &local_path(g, Kind::Snap, LogIndex(17)), &delta17);
+        put(&data2, &local_path(g, Kind::Snap, LogIndex(20)), &whole20);
+        put(&data2, &local_path(g, Kind::Snap, LogIndex(25)), &delta25);
+        assert_eq!(merge_group(&data2, g, LogIndex(25), 2, 0, false), Ok(Some(LogIndex(25))));
+        let base25b = Path::new(&data2).join(local_path(g, Kind::Base, LogIndex(25)));
+        assert!(plinth_state::snapfile::verify(&mut std::fs::File::open(&base25b).unwrap()).is_ok());
+    }
 }

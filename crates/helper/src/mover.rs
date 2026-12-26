@@ -1287,4 +1287,36 @@ mod tests {
         assert!(why.contains(&format!("{prefix}d-")), "missing delta prefix: {why}");
         assert!(!why.contains(&format!("as {prefix}b and {prefix}d")), "must not name non-existent bare keys: {why}");
     }
+
+    /// A committed vshard move whose source group was restored from a snapshot
+    /// holding the vshard as an `Inactive` import must not wedge in `hand_over`
+    /// (sending `DropImport` on `"only a frozen vshard is released"`) or in
+    /// `serve_restored` (treating `"cannot be frozen"` as the source having no
+    /// usable copy).
+    #[tokio::test]
+    async fn a_vshard_move_finishes_when_restored_source_holds_an_inactive_import() {
+        // 1. `hand_over`: target `B` has the vshard, restored source `C` holds an `Inactive` import.
+        let mut m = restored(A);
+        m.cluster.says.push((release(C, 6), "Invalid(\"only a frozen vshard is released\")".into()));
+        crashed_at(&m, (B.0, 6)).await;
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Moved(MapEpoch(6))))]);
+        assert!(m.cluster.steps().contains(&Admin::DropImport { group: C, unit: U, epoch: 6 }), "{:?}", m.cluster.steps());
+        assert_eq!(m.map.get(&m.keys.move_key(U)).await.unwrap(), None);
+
+        // 2. `serve_restored`: target `B` restored as `D` without the import,
+        // and source `A` restored as `C` holding an `Inactive` import.
+        let mut m = restored(A);
+        let d = GroupId(4);
+        m.cluster.restored.insert(B, d);
+        m.cluster.voters.insert(B, vec![]);
+        m.cluster.voters.insert(d, vec![NodeId(6)]);
+        lock(&m.cluster.leader).insert(d, NodeId(6));
+        m.cluster.says.push((Admin::FreezeStray { group: d, unit: U, epoch: 5 }, "Invalid(\"unknown vshard\")".into()));
+        m.cluster.says.push((unfreeze(d, 7), "Invalid(\"unfreeze to epoch 7 needs a frozen or active unit at a lower epoch; found None\")".into()));
+        m.cluster.says.push((Admin::Freeze { group: C, unit: U, epoch: 7 }, "Invalid(\"an imported vshard cannot be frozen\")".into()));
+        crashed_at(&m, (B.0, 6)).await;
+        let err = m.recover().await.remove(0).1.unwrap_err();
+        assert!(err.starts_with("ALARM") && err.contains("in no group"), "{err}");
+        assert_eq!(m.map.get(&m.keys.move_key(U)).await.unwrap(), None);
+    }
 }
