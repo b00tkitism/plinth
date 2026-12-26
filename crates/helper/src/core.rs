@@ -3057,4 +3057,370 @@ mod tests {
         assert_eq!(cleanup, vec![Action::Cleanup { group: g, base: LogIndex(50) }]);
         assert_eq!(c.uploads_in_flight(), 0);
     }
+
+    /// A queue-full refusal or failed upload of a `Warm` segment on `backup_s3`
+    /// must never strand `backup_warm_pending` and permanently wedge future
+    /// `Snapshot`/`Base` uploads or `Action::Cleanup` when the engine stops
+    /// retrying (e.g. non-learner group `!wants_copy_elsewhere`). Likewise, a
+    /// failed `Side(10)` must not release `Snapshot(10)` without its side part,
+    /// yet must not wedge later `Snapshot(20)`/`Base(20)`/`Action::Cleanup(20)`.
+    #[test]
+    fn refused_or_failed_backup_warm_never_wedges_future_snapshots_or_cleanup() {
+        let split = |actions: Vec<Action>| -> (Option<UploadJob>, Option<UploadJob>) {
+            let mut home = None;
+            let mut backup = None;
+            for a in actions {
+                let Action::Upload(j) = a else { continue };
+                if j.store == 0 {
+                    home = Some(j);
+                } else if j.store == 1 {
+                    backup = Some(j);
+                }
+            }
+            (home, backup)
+        };
+        let g = GroupId(1);
+
+        // Case A: queue-full refusal of Warm(10) on backup_s3.
+        let mut c = Core::new(vec![DcId(1), DcId(2)], 4); // share = 2 per store
+        c.handle(CoreEvent::EngineUp);
+        let mut filler_backups = Vec::new();
+        for i in 1..=2 {
+            let (h, b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+                group: GroupId(99),
+                object: Uploaded::Warm { index: LogIndex(i) },
+                path: local_path(GroupId(99), Kind::Warm, LogIndex(i)),
+                sum: Some((10, i as u32)),
+            })));
+            c.handle(CoreEvent::UploadDone { job: h.expect("filler home"), result: Ok((10, i as u32)) });
+            filler_backups.push(b.expect("filler backup"));
+        }
+        // Backup queue is full (2/2); Warm(10) of group 1 is queued on home and refused on backup.
+        let acts = c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Warm { index: LogIndex(10) },
+            path: local_path(g, Kind::Warm, LogIndex(10)),
+            sum: Some((10, 10)),
+        }));
+        assert!(acts.iter().any(|a| matches!(a, Action::Log(_))), "expected queue-full refusal log: {acts:?}");
+        let (warm10_home, warm10_backup) = split(acts);
+        assert!(warm10_backup.is_none(), "backup must refuse Warm(10) when queue is full");
+        c.handle(CoreEvent::UploadDone { job: warm10_home.expect("warm10 home"), result: Ok((10, 10)) });
+        // Drain backup fillers; engine drops Warm(10) (!wants_copy_elsewhere) and never retries it.
+        for b in filler_backups {
+            c.handle(CoreEvent::UploadDone { job: b, result: Ok((10, 1)) });
+        }
+        // Later Side(20), Snapshot(20), and Base(20) must proceed on backup and trigger Cleanup(20).
+        let (s20_h, s20_b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Side { index: LogIndex(20), time: LogTime(200) },
+            path: local_path(g, Kind::Sec, LogIndex(20)),
+            sum: Some((20, 2)),
+        })));
+        c.handle(CoreEvent::UploadDone { job: s20_h.expect("side20 home"), result: Ok((20, 2)) });
+        c.handle(CoreEvent::UploadDone { job: s20_b.expect("side20 backup"), result: Ok((20, 2)) });
+        let (snap20_h, snap20_b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Snapshot { index: LogIndex(20) },
+            path: local_path(g, Kind::Snap, LogIndex(20)),
+            sum: Some((30, 3)),
+        })));
+        let snap20_b = snap20_b.expect("refused Warm(10) must not wedge Snapshot(20) on backup");
+        c.handle(CoreEvent::UploadDone { job: snap20_h.expect("snap20 home"), result: Ok((30, 3)) });
+        c.handle(CoreEvent::UploadDone { job: snap20_b, result: Ok((30, 3)) });
+        let (base20_h, base20_b) = split(c.handle(CoreEvent::MergeDone { group: g, result: Ok(Some(LogIndex(20))) }));
+        let base20_b = base20_b.expect("refused Warm(10) must not wedge Base(20) on backup");
+        assert!(c.handle(CoreEvent::UploadDone { job: base20_h.expect("base20 home"), result: Ok((40, 4)) }).is_empty());
+        assert_eq!(c.handle(CoreEvent::UploadDone { job: base20_b, result: Ok((40, 4)) }), vec![Action::Cleanup { group: g, base: LogIndex(20) }]);
+        assert_eq!(c.uploads_in_flight(), 0);
+
+        // Case B: failed Warm(10) on backup_s3 when engine never retries it.
+        let mut c = core();
+        let (w10_h, w10_b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Warm { index: LogIndex(10) },
+            path: local_path(g, Kind::Warm, LogIndex(10)),
+            sum: Some((10, 10)),
+        })));
+        c.handle(CoreEvent::UploadDone { job: w10_h.expect("warm10 home"), result: Ok((10, 10)) });
+        c.handle(CoreEvent::UploadDone { job: w10_b.expect("warm10 backup"), result: Err("missing".into()) });
+        let (s20_h, s20_b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Side { index: LogIndex(20), time: LogTime(200) },
+            path: local_path(g, Kind::Sec, LogIndex(20)),
+            sum: Some((20, 2)),
+        })));
+        c.handle(CoreEvent::UploadDone { job: s20_h.expect("side20 home"), result: Ok((20, 2)) });
+        c.handle(CoreEvent::UploadDone { job: s20_b.expect("side20 backup"), result: Ok((20, 2)) });
+        let (snap20_h, snap20_b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Snapshot { index: LogIndex(20) },
+            path: local_path(g, Kind::Snap, LogIndex(20)),
+            sum: Some((30, 3)),
+        })));
+        let snap20_b = snap20_b.expect("failed Warm(10) must not permanently wedge Snapshot(20) on backup");
+        c.handle(CoreEvent::UploadDone { job: snap20_h.expect("snap20 home"), result: Ok((30, 3)) });
+        c.handle(CoreEvent::UploadDone { job: snap20_b, result: Ok((30, 3)) });
+        let (base20_h, base20_b) = split(c.handle(CoreEvent::MergeDone { group: g, result: Ok(Some(LogIndex(20))) }));
+        let base20_b = base20_b.expect("failed Warm(10) must not permanently wedge Base(20) on backup");
+        assert!(c.handle(CoreEvent::UploadDone { job: base20_h.expect("base20 home"), result: Ok((40, 4)) }).is_empty());
+        assert_eq!(c.handle(CoreEvent::UploadDone { job: base20_b, result: Ok((40, 4)) }), vec![Action::Cleanup { group: g, base: LogIndex(20) }]);
+        assert_eq!(c.uploads_in_flight(), 0);
+
+        // Case C: failed Side(10) must not release Snapshot(10) without Side(10),
+        // yet later Side(20)/Snapshot(20)/Base(20)/Cleanup(20) succeed cleanly.
+        let mut c = core();
+        let (s10_h, s10_b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Side { index: LogIndex(10), time: LogTime(100) },
+            path: local_path(g, Kind::Sec, LogIndex(10)),
+            sum: Some((20, 1)),
+        })));
+        c.handle(CoreEvent::UploadDone { job: s10_h.expect("side10 home"), result: Ok((20, 1)) });
+        let (snap10_h, snap10_b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Snapshot { index: LogIndex(10) },
+            path: local_path(g, Kind::Snap, LogIndex(10)),
+            sum: Some((30, 1)),
+        })));
+        assert!(snap10_b.is_none());
+        c.handle(CoreEvent::UploadDone { job: snap10_h.expect("snap10 home"), result: Ok((30, 1)) });
+        let after_fail = c.handle(CoreEvent::UploadDone { job: s10_b.expect("side10 backup"), result: Err("damaged".into()) });
+        assert!(
+            !after_fail.iter().any(|a| matches!(a, Action::Upload(j) if j.store == 1)),
+            "failed Side(10) must never release Snapshot(10) to backup: {after_fail:?}"
+        );
+        let (s20_h, s20_b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Side { index: LogIndex(20), time: LogTime(200) },
+            path: local_path(g, Kind::Sec, LogIndex(20)),
+            sum: Some((20, 2)),
+        })));
+        c.handle(CoreEvent::UploadDone { job: s20_h.expect("side20 home"), result: Ok((20, 2)) });
+        c.handle(CoreEvent::UploadDone { job: s20_b.expect("side20 backup"), result: Ok((20, 2)) });
+        let (snap20_h, snap20_b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Snapshot { index: LogIndex(20) },
+            path: local_path(g, Kind::Snap, LogIndex(20)),
+            sum: Some((30, 2)),
+        })));
+        c.handle(CoreEvent::UploadDone { job: snap20_h.expect("snap20 home"), result: Ok((30, 2)) });
+        c.handle(CoreEvent::UploadDone { job: snap20_b.expect("snap20 backup"), result: Ok((30, 2)) });
+        let (base20_h, base20_b) = split(c.handle(CoreEvent::MergeDone { group: g, result: Ok(Some(LogIndex(20))) }));
+        assert!(c.handle(CoreEvent::UploadDone { job: base20_h.expect("base20 home"), result: Ok((40, 2)) }).is_empty());
+        assert_eq!(c.handle(CoreEvent::UploadDone { job: base20_b.expect("base20 backup"), result: Ok((40, 2)) }), vec![Action::Cleanup { group: g, base: LogIndex(20) }]);
+        assert_eq!(c.uploads_in_flight(), 0);
+    }
+
+    /// During a prolonged backup stall, held backup snapshots must stay bounded
+    /// by `store_queue_max()` (refusing overflow rather than growing unboundedly),
+    /// superseded held bases for a group must coalesce to the newest base, and
+    /// releasing held uploads must respect `store_queue_max()`.
+    #[test]
+    fn backup_held_bounds_snapshots_and_coalesces_superseded_bases() {
+        let mut c = Core::new(vec![DcId(1), DcId(2)], 6); // share = 3 per store
+        c.handle(CoreEvent::EngineUp);
+        let g = GroupId(1);
+        let split = |actions: Vec<Action>| -> (Option<UploadJob>, Option<UploadJob>) {
+            let mut home = None;
+            let mut backup = None;
+            for a in actions {
+                let Action::Upload(j) = a else { continue };
+                if j.store == 0 {
+                    home = Some(j);
+                } else if j.store == 1 {
+                    backup = Some(j);
+                }
+            }
+            (home, backup)
+        };
+
+        let (warm_h, warm_b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Warm { index: LogIndex(1) },
+            path: local_path(g, Kind::Warm, LogIndex(1)),
+            sum: Some((10, 1)),
+        })));
+        c.handle(CoreEvent::UploadDone { job: warm_h.expect("warm home"), result: Ok((10, 1)) });
+        let warm_b = warm_b.expect("warm backup");
+
+        // Send 10 snapshots while Warm(1) is stuck on backup: backup hold queue must cap at share (3).
+        let mut refused_logs = 0usize;
+        for i in 2..=11u64 {
+            let acts = c.handle(CoreEvent::Engine(FromEngine::Upload {
+                group: g,
+                object: Uploaded::Snapshot { index: LogIndex(i) },
+                path: local_path(g, Kind::Snap, LogIndex(i)),
+                sum: Some((30, i as u32)),
+            }));
+            if acts.iter().any(|a| matches!(a, Action::Log(_))) {
+                refused_logs += 1;
+            }
+            let (h, b) = split(acts);
+            assert!(b.is_none(), "Snapshot({i}) must wait for Warm(1)");
+            c.handle(CoreEvent::UploadDone { job: h.expect("snap home"), result: Ok((30, i as u32)) });
+        }
+        assert_eq!(refused_logs, 7, "snapshots beyond share (3) must be refused while held");
+
+        // Merge 6 successive bases while Warm(1) is stuck: superseded bases must coalesce to Base(60).
+        for idx in [10u64, 20, 30, 40, 50, 60] {
+            let (h, b) = split(c.handle(CoreEvent::MergeDone { group: g, result: Ok(Some(LogIndex(idx))) }));
+            assert!(b.is_none(), "Base({idx}) must wait for Warm(1)");
+            c.handle(CoreEvent::UploadDone { job: h.expect("base home"), result: Ok((40, idx as u32)) });
+        }
+
+        // Complete Warm(1) on backup and drain every released backup upload.
+        let mut pending: VecDeque<UploadJob> = VecDeque::new();
+        let mut released_snaps = Vec::new();
+        let mut released_bases = Vec::new();
+        let mut cleanups = Vec::new();
+        let collect = |acts: Vec<Action>,
+                       in_flight: usize,
+                       pending: &mut VecDeque<UploadJob>,
+                       released_snaps: &mut Vec<LogIndex>,
+                       released_bases: &mut Vec<LogIndex>,
+                       cleanups: &mut Vec<LogIndex>| {
+            assert!(in_flight <= 3, "backup release must respect store_queue_max (3), got {in_flight}");
+            for a in acts {
+                match a {
+                    Action::Upload(j) if j.store == 1 => {
+                        match j.what {
+                            UploadWhat::Engine(Uploaded::Snapshot { index }) => released_snaps.push(index),
+                            UploadWhat::Base(index) => released_bases.push(index),
+                            other => panic!("unexpected backup upload: {other:?}"),
+                        }
+                        pending.push_back(j);
+                    }
+                    Action::Cleanup { base, .. } => cleanups.push(base),
+                    _ => {}
+                }
+            }
+        };
+        let acts = c.handle(CoreEvent::UploadDone { job: warm_b, result: Ok((10, 1)) });
+        collect(acts, c.uploads_in_flight(), &mut pending, &mut released_snaps, &mut released_bases, &mut cleanups);
+        while let Some(job) = pending.pop_front() {
+            let acts = c.handle(CoreEvent::UploadDone { job, result: Ok((40, 1)) });
+            collect(acts, c.uploads_in_flight(), &mut pending, &mut released_snaps, &mut released_bases, &mut cleanups);
+        }
+        assert_eq!(released_snaps.len(), 3, "only share (3) held snapshots should have been kept: {released_snaps:?}");
+        assert_eq!(released_bases, vec![LogIndex(60)], "superseded held bases must coalesce to the newest base");
+        assert_eq!(cleanups, vec![LogIndex(60)]);
+        assert_eq!(c.uploads_in_flight(), 0);
+    }
+
+    /// Completing a newer `Base(100)` on `backup_s3` must never clear pending or
+    /// missing tracking for an older `Side(50)` in a way that lets a subsequent
+    /// engine retry upload `Snapshot(50)` to `backup_s3` without `Side(50)`.
+    #[test]
+    fn backup_base_completion_never_unblocks_retried_snapshot_with_missing_side() {
+        let split = |actions: Vec<Action>| -> (Option<UploadJob>, Option<UploadJob>) {
+            let mut home = None;
+            let mut backup = None;
+            for a in actions {
+                let Action::Upload(j) = a else { continue };
+                if j.store == 0 {
+                    home = Some(j);
+                } else if j.store == 1 {
+                    backup = Some(j);
+                }
+            }
+            (home, backup)
+        };
+        let g = GroupId(1);
+
+        // Case A: Side(50) is still in flight on backup when Base(100) succeeds on backup.
+        let mut c = core();
+        let (s50_h, s50_b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Side { index: LogIndex(50), time: LogTime(500) },
+            path: local_path(g, Kind::Sec, LogIndex(50)),
+            sum: Some((20, 50)),
+        })));
+        c.handle(CoreEvent::UploadDone { job: s50_h.expect("side50 home"), result: Ok((20, 50)) });
+        let s50_b = s50_b.expect("side50 backup");
+        let (snap50_h, snap50_b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Snapshot { index: LogIndex(50) },
+            path: local_path(g, Kind::Snap, LogIndex(50)),
+            sum: Some((30, 50)),
+        })));
+        assert!(snap50_b.is_none());
+        c.handle(CoreEvent::UploadDone { job: snap50_h.expect("snap50 home"), result: Ok((30, 50)) });
+        // Side(100) and Base(100) succeed on both stores.
+        let (s100_h, s100_b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Side { index: LogIndex(100), time: LogTime(1000) },
+            path: local_path(g, Kind::Sec, LogIndex(100)),
+            sum: Some((20, 100)),
+        })));
+        c.handle(CoreEvent::UploadDone { job: s100_h.expect("side100 home"), result: Ok((20, 100)) });
+        c.handle(CoreEvent::UploadDone { job: s100_b.expect("side100 backup"), result: Ok((20, 100)) });
+        let (b100_h, b100_b) = split(c.handle(CoreEvent::MergeDone { group: g, result: Ok(Some(LogIndex(100))) }));
+        c.handle(CoreEvent::UploadDone { job: b100_h.expect("base100 home"), result: Ok((40, 100)) });
+        c.handle(CoreEvent::UploadDone { job: b100_b.expect("base100 backup"), result: Ok((40, 100)) });
+        // Engine retries Snapshot(50) while Side(50) has still not reached backup.
+        let (_, snap50_b_retry) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Snapshot { index: LogIndex(50) },
+            path: local_path(g, Kind::Snap, LogIndex(50)),
+            sum: Some((30, 50)),
+        })));
+        assert!(snap50_b_retry.is_none(), "Base(100) must not allow retried Snapshot(50) onto backup while Side(50) is pending");
+        // Completing Side(50) releases the held Snapshot(50).
+        let after_s50 = c.handle(CoreEvent::UploadDone { job: s50_b, result: Ok((20, 50)) });
+        assert!(
+            after_s50.iter().any(|a| matches!(a, Action::Upload(j) if j.store == 1 && j.what == UploadWhat::Engine(Uploaded::Snapshot { index: LogIndex(50) }))),
+            "Snapshot(50) should release once Side(50) succeeds: {after_s50:?}"
+        );
+
+        // Case B: Side(50) failed on backup before Base(100) succeeded on backup.
+        let mut c = core();
+        let (s50_h, s50_b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Side { index: LogIndex(50), time: LogTime(500) },
+            path: local_path(g, Kind::Sec, LogIndex(50)),
+            sum: Some((20, 50)),
+        })));
+        c.handle(CoreEvent::UploadDone { job: s50_h.expect("side50 home"), result: Ok((20, 50)) });
+        c.handle(CoreEvent::UploadDone { job: s50_b.expect("side50 backup"), result: Err("damaged".into()) });
+        let (s100_h, s100_b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Side { index: LogIndex(100), time: LogTime(1000) },
+            path: local_path(g, Kind::Sec, LogIndex(100)),
+            sum: Some((20, 100)),
+        })));
+        c.handle(CoreEvent::UploadDone { job: s100_h.expect("side100 home"), result: Ok((20, 100)) });
+        c.handle(CoreEvent::UploadDone { job: s100_b.expect("side100 backup"), result: Ok((20, 100)) });
+        let (b100_h, b100_b) = split(c.handle(CoreEvent::MergeDone { group: g, result: Ok(Some(LogIndex(100))) }));
+        c.handle(CoreEvent::UploadDone { job: b100_h.expect("base100 home"), result: Ok((40, 100)) });
+        c.handle(CoreEvent::UploadDone { job: b100_b.expect("base100 backup"), result: Ok((40, 100)) });
+        let (snap50_h, snap50_b_retry) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Snapshot { index: LogIndex(50) },
+            path: local_path(g, Kind::Snap, LogIndex(50)),
+            sum: Some((30, 50)),
+        })));
+        assert!(snap50_b_retry.is_none(), "Base(100) must not allow retried Snapshot(50) onto backup after Side(50) failed");
+        if let Some(h) = snap50_h {
+            c.handle(CoreEvent::UploadDone { job: h, result: Ok((30, 50)) });
+        }
+        // Once Side(50) is retried and succeeds on backup, a subsequent Snapshot(50) retry succeeds.
+        let (s50_h2, s50_b2) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Side { index: LogIndex(50), time: LogTime(500) },
+            path: local_path(g, Kind::Sec, LogIndex(50)),
+            sum: Some((20, 50)),
+        })));
+        if let Some(h) = s50_h2 {
+            c.handle(CoreEvent::UploadDone { job: h, result: Ok((20, 50)) });
+        }
+        c.handle(CoreEvent::UploadDone { job: s50_b2.expect("side50 retry"), result: Ok((20, 50)) });
+        let (_, snap50_b_ok) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Snapshot { index: LogIndex(50) },
+            path: local_path(g, Kind::Snap, LogIndex(50)),
+            sum: Some((30, 50)),
+        })));
+        assert!(snap50_b_ok.is_some(), "Snapshot(50) should upload once Side(50) succeeds on backup");
+    }
 }

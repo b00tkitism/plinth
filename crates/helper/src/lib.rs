@@ -2064,4 +2064,82 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// On helper restart, the startup upload sweep must also sweep non-home
+    /// (`backup_s3`) stores (uploading `Warm` and `Side` before `Snapshot`) so
+    /// non-learner groups whose engine already dropped `Warm`/`Side` after
+    /// `home_s3` verification still deliver prerequisites to `backup_s3`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn startup_sweep_uploads_backup_warm_and_side_before_snapshot() {
+        use crate::files::{local_path, object_key, side_key, Kind};
+        use plinth_core::{DcId, LogIndex, LogTime};
+
+        let dir = std::env::temp_dir().join(format!("plinth-backup-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.to_string_lossy().into_owned();
+        files::reset_tmp(&data).await.unwrap();
+
+        let g = GroupId(1);
+        let seg = files::sealed(b"warm45");
+        let mut st = plinth_state::State::<plinth_kvtest::Kv>::new(g, DcId(1), &plinth_core::config::Tune::default());
+        st.apply(LogIndex(50), 1, LogTime(100), &[], &mut plinth_state::Effects::default());
+        st.snapshot_begin().unwrap();
+        let mut snap = Vec::new();
+        while let Some(chunk) = st.snapshot_next(1 << 20) {
+            snap.extend_from_slice(&chunk);
+        }
+        let (side_idx, side_time) = st.side_begin();
+        assert_eq!((side_idx, side_time), (LogIndex(50), LogTime(100)));
+        let mut side = Vec::new();
+        while let Some(chunk) = st.side_next(1 << 20) {
+            side.extend_from_slice(&chunk);
+        }
+
+        let write_rel = |rel: &str, bytes: &[u8]| {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, bytes).unwrap();
+        };
+        write_rel(&local_path(g, Kind::Warm, LogIndex(45)), &seg);
+        write_rel(&local_path(g, Kind::Sec, LogIndex(50)), &side);
+        write_rel(&local_path(g, Kind::Snap, LogIndex(50)), &snap);
+
+        let home = Arc::new(store::MemStore::new(DcId(1)));
+        let backup = Arc::new(store::MemStore::new(DcId(2)));
+        let warm_key = object_key(g, Kind::Warm, LogIndex(45));
+        let sec_key = side_key(g, LogIndex(50), LogTime(100));
+        let snap_key = object_key(g, Kind::Snap, LogIndex(50));
+        // Home already verified Warm(45) and Side(50) before restart; backup lacks all three.
+        home.insert(&warm_key, seg.clone());
+        home.insert(&sec_key, side.clone());
+
+        let mut cfg = test_config();
+        cfg.data_dir = data;
+        cfg.upload.retry_min_ms = 1;
+        cfg.upload.retry_max_ms = 5;
+        let slots = Arc::new(vec![Semaphore::new(2), Semaphore::new(2)]);
+        let (_statuses, statuses) = watch::channel(Vec::new());
+        let (events_tx, _events_rx) = mpsc::channel(16);
+        spawn_background::<plinth_kvtest::Kv, _>(
+            &cfg,
+            &[home.clone(), backup.clone()],
+            slots,
+            statuses,
+            jobs::KeptLists::default(),
+            jobs::LeftGroups::new(KEEPERS),
+            events_tx,
+        );
+
+        let began = std::time::Instant::now();
+        while began.elapsed() < Duration::from_secs(2) {
+            if backup.get(&warm_key).is_some() && backup.get(&sec_key).is_some() && backup.get(&snap_key).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(backup.get(&warm_key), Some(seg), "backup startup sweep must upload Warm(45)");
+        assert_eq!(backup.get(&sec_key), Some(side), "backup startup sweep must upload Side(50)");
+        assert_eq!(backup.get(&snap_key), Some(snap), "backup startup sweep must upload Snapshot(50)");
+    }
 }

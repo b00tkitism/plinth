@@ -3461,6 +3461,73 @@ mod tests {
         assert!(empty.keys().is_empty());
     }
 
+    /// If `archive` removes a local warm segment during retry backoff after
+    /// another path already uploaded it to all stores, the retry checks
+    /// `store.head(key)` and verifies instead of failing. If the store lacks
+    /// the verified object (or for `PutRule::Rewrite`), the retry still fails.
+    #[tokio::test]
+    async fn retry_upload_verifies_via_head_when_archived_during_backoff() {
+        let (_d, data) = data("uparchived-retry").await;
+        let (seg, newest) = (sealed(b"seg"), sealed(b"newest"));
+        let expect = (seg.len() as u64, crc32c::crc32c(&seg));
+        let g = GroupId(1);
+        let rel = local_path(g, Kind::Warm, LogIndex(1));
+        let key = object_key(g, Kind::Warm, LogIndex(1));
+        let j = UploadJob {
+            group: g,
+            what: UploadWhat::Engine(Uploaded::Warm { index: LogIndex(1) }),
+            path: rel.clone(),
+            expect: Some(expect),
+            key: key.clone(),
+            store: 0,
+            of_move: false,
+        };
+        put(&data, &rel, &seg);
+        put(&data, &local_path(g, Kind::Warm, LogIndex(2)), &newest);
+
+        let store = Arc::new(MemStore::new(DcId(1)));
+        *lock(&store.fail_puts) = 1;
+        let slow = Backoff { min: Duration::from_millis(100), max: Duration::from_millis(100) };
+        let archived = async {
+            while *lock(&store.fail_puts) > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            store.insert(&key, seg.clone());
+            assert_eq!(archive(std::slice::from_ref(&store), &data, Duration::ZERO, &BTreeMap::new()).await, Ok(vec![rel.clone()]));
+        };
+        let (res, ()) = tokio::join!(upload(store.as_ref(), &data, &j, slow, &SLOTS[0]), archived);
+        assert_eq!(res, Ok(expect), "archived segment already verified in store must succeed on retry");
+
+        // Without a matching copy in the store, removal during backoff still fails.
+        put(&data, &rel, &seg);
+        let empty = Arc::new(MemStore::new(DcId(1)));
+        *lock(&empty.fail_puts) = 1;
+        let removed = async {
+            while *lock(&empty.fail_puts) > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            std::fs::remove_file(Path::new(&data).join(&rel)).unwrap();
+        };
+        let (res_missing, ()) = tokio::join!(upload(empty.as_ref(), &data, &j, slow, &SLOTS[0]), removed);
+        assert!(res_missing.is_err(), "removed file missing in store must still fail: {res_missing:?}");
+
+        // `PutRule::Rewrite` must never trust `store.head(key)` on retry because
+        // damaged objects still carry matching length and CRC metadata.
+        put(&data, &rel, &seg);
+        let damaged = Arc::new(MemStore::new(DcId(1)));
+        damaged.insert(&key, seg.clone());
+        damaged.damage(&key);
+        *lock(&damaged.fail_puts) = 1;
+        let removed_rw = async {
+            while *lock(&damaged.fail_puts) > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            std::fs::remove_file(Path::new(&data).join(&rel)).unwrap();
+        };
+        let (res_rw, ()) = tokio::join!(upload_file(damaged.as_ref(), &data, &rel, &key, Some(expect), PutRule::Rewrite, slow, (&SLOTS[0]).into()), removed_rw);
+        assert!(res_rw.is_err(), "PutRule::Rewrite must not treat damaged object's HEAD as verified: {res_rw:?}");
+    }
+
     #[tokio::test]
     async fn upload_trusts_the_head_metadata() {
         let (_d, data) = data("upcorrupt").await;
