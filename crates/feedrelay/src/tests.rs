@@ -2578,3 +2578,132 @@ fn non_look_tail_chunk_with_newer_parked_consumer_does_not_set_tail_ends() {
         assert_eq!(chunks(&got[&2]), [records_to(G1, &[20], 20, false)]);
     }
 }
+
+/// A moving chunk for a superseded `Lane::Tail` ask must not leave
+/// `tail_ends = true` at the old position or leave newer parked consumers
+/// stuck in `PartState::Parked`: otherwise a brand-new consumer whose cache
+/// read stops on budget at the old position gets a false `at_end: true`, and
+/// a parked consumer whose wait expires gets empty `at_end: true` at the old
+/// position even after the newer record was already cached and delivered.
+#[test]
+fn superseded_moving_tail_chunk_clears_stale_tail_ends_and_wakes_parked() {
+    let sized_record = |g: GroupId, to: u64, size: usize, at_end: bool| {
+        let buf = plinth_core::feed::FeedBytes::new(vec![7; size]);
+        let mut records = FeedRecords::new();
+        records.push(&buf, 0..size, p(g, to));
+        FeedChunk { group: g, records, next: p(g, to), at_end }
+    };
+
+    for moving_at_end in [true, false] {
+        let mut r = relay(&[(G1, None), (G2, None)]);
+        // Step 1: cache a 600-byte record r10 from p(G1, 5) to p(G1, 10).
+        let r10 = sized_record(G1, 10, 600, true);
+        let out = asks(&mut r, 0, 1, &[p(G1, 5)], 0);
+        let got = drive(&mut r, 0, out, &mut |o| match o {
+            Out::Info { ask, groups, .. } => Some(In::Info { ask: *ask, result: Ok((groups.iter().map(|g| info_of(*g)).collect(), vec![])) }),
+            Out::Read { ask, lane: Lane::Back, .. } => Some(In::Read { ask: *ask, result: Ok((vec![r10.clone()], vec![], vec![])) }),
+            _ => None,
+        });
+        assert_eq!(got.len(), 1);
+        assert_eq!(chunks(&got[0].1), std::slice::from_ref(&r10));
+
+        // Step 2: Conn 1 follows p(G1, 10); confirming the initial look sets
+        // G1.tail_ends = true and sends long-poll ask1 on Lane::Tail(0).
+        let mut ask1 = None;
+        let out = asks(&mut r, 1, 1, &[p(G1, 10)], 5_000);
+        let got = drive(&mut r, 1, out, &mut |o| match o {
+            Out::Read { ask, lane: Lane::Tail(0), wait_ms: 0, .. } => {
+                Some(In::Read { ask: *ask, result: Ok((vec![end(G1, p(G1, 10))], vec![], vec![])) })
+            }
+            Out::Read { ask, lane: Lane::Tail(0), wait_ms, .. } if *wait_ms > 0 => {
+                ask1 = Some(*ask);
+                None
+            }
+            _ => None,
+        });
+        assert!(got.is_empty(), "conn 1 waits at confirmed end: {got:?}");
+        let ask1 = ask1.expect("long-poll tail ask1 for G1@10");
+
+        // Step 3: While ask1 is in flight, Conn 2 parks at p(G1, 10) with
+        // wait_ms = 50 (PartState::Parked because G1.tail_ends == true), and
+        // Conn 3 starts following G2@5 on the same leader, superseding ask1
+        // with ask2 ([G1@10, G2@5]) on Lane::Tail(0).
+        assert_eq!(asks(&mut r, 2, 2, &[p(G1, 10)], 50), vec![], "conn 2 parks behind confirmed tail_ends");
+        let mut ask2 = None;
+        let out = asks(&mut r, 3, 3, &[p(G2, 5)], 5_000);
+        let got = drive(&mut r, 3, out, &mut |o| match o {
+            Out::Info { ask, groups, .. } => Some(In::Info { ask: *ask, result: Ok((groups.iter().map(|g| info_of(*g)).collect(), vec![])) }),
+            Out::Read { ask, lane: Lane::Back, .. } => Some(In::Read { ask: *ask, result: Ok((vec![end(G2, p(G2, 5))], vec![], vec![])) }),
+            Out::Read { ask, lane: Lane::Tail(0), from, .. } if from.len() == 2 => {
+                ask2 = Some(*ask);
+                None
+            }
+            _ => None,
+        });
+        assert!(got.is_empty(), "conn 3 waits at G2@5: {got:?}");
+        let ask2 = ask2.expect("tail ask2 for [G1@10, G2@5] superseding ask1");
+        assert_ne!(ask2, ask1);
+
+        // Step 4: Superseded ask1's moving reply arrives with 600-byte r20.
+        let r20 = sized_record(G1, 20, 600, moving_at_end);
+        let mut out = Vec::new();
+        r.handle(In::Read { ask: ask1, result: Ok((vec![r20.clone()], vec![], vec![])) }, 4, &mut out);
+        let got: BTreeMap<u64, Answer> = out
+            .into_iter()
+            .filter_map(|o| match o {
+                Out::Answer { conn, answer, .. } => Some((conn, answer)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(chunks(&got[&1]), std::slice::from_ref(&r20), "conn 1 receives r20 (moving_at_end={moving_at_end})");
+
+        // Impact A: Brand-new Conn 4 starting strictly after Conn 1 received
+        // r20 reads from p(G1, 5) with max_bytes = 700 (budget stops between
+        // 600-byte r10 and 600-byte r20). It must get r10 with at_end: false.
+        let mut out4 = Vec::new();
+        r.handle(In::Ask { conn: 4, id: 1, from: vec![at(p(G1, 5))], wait_ms: 0, max_bytes: 700 }, 5, &mut out4);
+        let ans4 = out4
+            .into_iter()
+            .find_map(|o| match o {
+                Out::Answer { conn: 4, answer, .. } => Some(answer),
+                _ => None,
+            })
+            .expect("conn 4 answered from cache");
+        assert_eq!(
+            chunks(&ans4),
+            [sized_record(G1, 10, 600, false)],
+            "new consumer cut on budget at p(G1, 10) must not get false at_end: true (moving_at_end={moving_at_end})",
+        );
+
+        // Impact B: Conn 2 (parked at p(G1, 10) when r20 arrived) must not
+        // time out on Tick with stale empty at_end: true at p(G1, 10); once
+        // active ask2 replies, Conn 2 receives r20.
+        if let Some(ans2) = got.get(&2) {
+            assert_eq!(
+                chunks(ans2),
+                [sized_record(G1, 20, 600, false)],
+                "woken conn 2 gets r20 with at_end: false (moving_at_end={moving_at_end})",
+            );
+        } else {
+            let out_tick = tick(&mut r, 60);
+            assert!(
+                !out_tick.iter().any(|o| matches!(o, Out::Answer { conn: 2, .. })),
+                "parked conn 2 must not time out with stale at_end: true at p(G1, 10) (moving_at_end={moving_at_end}): {out_tick:?}",
+            );
+            let mut out2 = Vec::new();
+            r.handle(
+                In::Read { ask: ask2, result: Ok((vec![r20.clone(), end(G2, p(G2, 5))], vec![], vec![])) },
+                61,
+                &mut out2,
+            );
+            let ans2 = out2
+                .into_iter()
+                .find_map(|o| match o {
+                    Out::Answer { conn: 2, answer, .. } => Some(answer),
+                    _ => None,
+                })
+                .expect("active ask2 wakes pending conn 2 with r20");
+            assert_eq!(chunks(&ans2), std::slice::from_ref(&r20));
+        }
+    }
+}
