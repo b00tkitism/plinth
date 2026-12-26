@@ -1676,7 +1676,7 @@ impl<E: NodeEngine> Group<E> {
             }
         }
         self.follower_tick(env, sink);
-        if !env.fenced {
+        if !env.fenced && env.routing.known() {
             self.trim_if_safe(env, sink);
             self.ask_who_loads_alone(sink);
         }
@@ -2055,7 +2055,7 @@ impl<E: NodeEngine> Group<E> {
         let from_leader = |term: u64, raw: &Raw| to_raft(self.id, from) == self.leader_id && term == raw.raft.term;
         match msg {
             PeerMsg::ReadAsk { group, ctx } => match self.leader.as_mut() {
-                Some(l) if !env.fenced && reads_here(raw.raft.prs(), self.id, self.me.dc(), from) => l.on_ask(from, ctx, raw, sink),
+                Some(l) if !env.fenced && env.routing.known() && reads_here(raw.raft.prs(), self.id, self.me.dc(), from) => l.on_ask(from, ctx, raw, sink),
                 _ => sink.peer.push((from, PeerMsg::ReadRefused { group, ctx, hint })),
             },
             PeerMsg::MemberAsk { ctx, .. } => {

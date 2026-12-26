@@ -1262,7 +1262,7 @@ impl<E: NodeEngine> Leader<E> {
     /// `Locate` for its vshards held here, and the drain questions to its
     /// groups.
     pub fn dc_found(&mut self, dc: DcId, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        if self.phase != Phase::Serving {
+        if self.phase != Phase::Serving || env.fenced || !env.routing.known() {
             return;
         }
         if self.outbox.route_found(dc) {
@@ -1276,6 +1276,9 @@ impl<E: NodeEngine> Leader<E> {
     /// vshards of `dc` held here are asked for now, if any (a leader still
     /// loading holds none).
     pub fn locate_turn(&mut self, dc: DcId, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if self.phase != Phase::Serving || env.fenced || !env.routing.known() {
+            return;
+        }
         self.locate_in(Some(dc), env, sink);
     }
 
@@ -2206,7 +2209,7 @@ impl<E: NodeEngine> Leader<E> {
         if self.follow.is_none() {
             self.pump(env, sink);
             self.evict_some();
-            if self.state.slice_behind() && self.phase == Phase::Serving && !env.fenced {
+            if self.state.slice_behind() && self.phase == Phase::Serving && !env.fenced && env.routing.known() {
                 self.slices(raw, env, sink);
             }
         }
@@ -3074,6 +3077,13 @@ impl<E: NodeEngine> Leader<E> {
         self.strays_seen = true;
         self.strays.clear();
         let old = self.state.feed_history().restored();
+        if old.is_empty() && env.routing.known() {
+            for (v, status, here) in self.state.vshards() {
+                if status == UnitStatus::Inactive && env.routing.owner_entry(v).is_some_and(|o| o.group != self.group && o.epoch.0 > here) {
+                    self.strays.push(v);
+                }
+            }
+        }
         if old.is_empty() {
             return;
         }
@@ -3081,7 +3091,7 @@ impl<E: NodeEngine> Leader<E> {
         let mut steps = Vec::new();
         for (v, status, here) in self.state.vshards() {
             let (served, named) = (status == UnitStatus::Active, env.routing.group_of(v));
-            if old.iter().any(|r| Some(r.group) == named) {
+            if named.is_some_and(|g| old.iter().any(|r| r.group == g) || (g != self.group && env.routing.successor(g) == self.group)) {
                 self.map_behind |= served;
                 continue;
             }
@@ -3247,7 +3257,7 @@ impl<E: NodeEngine> Leader<E> {
 
     /// Send outbox entries the windows allow.
     fn pump(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        if self.phase != Phase::Serving || !self.outbox.has_ready() {
+        if self.phase != Phase::Serving || env.fenced || !env.routing.known() || !self.outbox.has_ready() {
             return;
         }
         for (stream, entries) in self.outbox.pump(&self.state, sink.now) {
@@ -3341,6 +3351,9 @@ impl<E: NodeEngine> Leader<E> {
             if trim_due && self.phase == Phase::Replaying && self.next_apply > self.ready_at && self.old_streams() {
                 self.adopt_streams(raw, env, sink);
             }
+            return;
+        }
+        if !env.routing.known() {
             return;
         }
         self.tell_gate(raw, env, sink.now);

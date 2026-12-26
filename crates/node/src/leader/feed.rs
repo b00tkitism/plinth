@@ -611,6 +611,14 @@ impl<E: NodeEngine> Leader<E> {
                 }
             }
             // Not on disk yet, or missing.
+            None if l.ask == Ask::From => {
+                let next = self.feed_newest(l.pos);
+                if next.group == l.pos.group {
+                    self.feed_leave(&l, next, env, sink)
+                } else {
+                    Some(self.feed_moved(l, next, false))
+                }
+            }
             None => {
                 let next = self.feed_newest(l.pos);
                 Some(self.feed_moved(l, next, false))

@@ -20,6 +20,11 @@ impl<G> Groups<G> {
         Self { list: Vec::new(), index: FastMap::default() }
     }
 
+    /// True if no group is here.
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
     /// True if `id` is here.
     pub fn contains_key(&self, id: &GroupId) -> bool {
         self.index.contains_key(id)

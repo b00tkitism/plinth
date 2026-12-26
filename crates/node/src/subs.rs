@@ -263,6 +263,7 @@ impl<P: Clone> Subs<P> {
             if let Ok(at) = sub.groups.binary_search(&group) {
                 sub.groups.remove(at);
             }
+            sub.started.retain(|g| *g != group);
             sub.ended.push((group, hint));
             if !sub.listed {
                 sub.listed = true;

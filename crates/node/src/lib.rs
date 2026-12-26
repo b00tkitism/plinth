@@ -1314,9 +1314,9 @@ impl<E: NodeEngine> Node<E> {
         for id in rebuild {
             self.spare_work.queue_rebuild(id);
         }
-        // Every leader took the restores learned so far (unless fenced,
-        // when none ticked).
-        if !self.fenced {
+        // Every leader took the restores learned so far (unless fenced or
+        // before the first map while groups exist here, when none ticked).
+        if !self.fenced && (self.routing.known() || self.groups.is_empty()) {
             self.routing.trim_restores();
         }
         self.dirty.insert_all();
@@ -1768,9 +1768,11 @@ impl<E: NodeEngine> Node<E> {
                     }
                 }
             }
-            // Fenced: no delivery is taken (the source sends it again), and
-            // no stream or drain message is acted on.
-            PeerMsg::Deliveries { stream, .. } if self.fenced => sink.peer.push((from, PeerMsg::NotHere { stream })),
+            // Fenced, or before this DC's first map (a restored 1-voter group
+            // may still be here until the helper sends `DropGroup` + `Map`):
+            // no delivery is taken (the source sends it again), and no stream
+            // or drain message is acted on.
+            PeerMsg::Deliveries { stream, .. } if self.fenced || !self.routing.known() => sink.peer.push((from, PeerMsg::NotHere { stream })),
             PeerMsg::Ack { .. }
             | PeerMsg::NotHere { .. }
             | PeerMsg::Restored { .. }
@@ -1778,7 +1780,8 @@ impl<E: NodeEngine> Node<E> {
             | PeerMsg::Paused { .. }
             | PeerMsg::DrainQuery { .. }
             | PeerMsg::Drained { .. }
-            | PeerMsg::Locate { .. }
+                if self.fenced || !self.routing.known() => {}
+            PeerMsg::Locate { .. }
             | PeerMsg::Located { .. }
             | PeerMsg::Forward { .. }
                 if self.fenced => {}
@@ -1996,7 +1999,7 @@ impl<E: NodeEngine> Node<E> {
     /// Hand a delivery-control message to local group `id` (nothing if this
     /// node does not have it: the sender retries on its timer).
     fn group_peer_msg(&mut self, id: GroupId, from: NodeId, msg: PeerFrame<E>, sink: &mut Sink<E>) {
-        if !self.groups.contains_key(&id) {
+        if !self.routing.known() || !self.groups.contains_key(&id) {
             return;
         }
         self.dirty.insert(id);
@@ -2059,6 +2062,7 @@ impl<E: NodeEngine> Node<E> {
     fn control(&mut self, msg: ToEngine, sink: &mut Sink<E>) {
         match msg {
             ToEngine::Map { dc, epoch, entries } => {
+                let first = dc == self.cfg.dc && !self.routing.known();
                 match self.routing.set_map(dc, epoch, &entries) {
                     Ok(newer) => self.tell_newer(newer, sink),
                     Err(e) => {
@@ -2069,6 +2073,8 @@ impl<E: NodeEngine> Node<E> {
                 self.map_changed(dc);
                 if dc == self.cfg.dc && self.fenced {
                     self.end_fence(sink);
+                } else if first && !self.groups.is_empty() {
+                    self.dirty.insert_all();
                 }
             }
             // The only frame that holds off the self-fence: a helper cut off
