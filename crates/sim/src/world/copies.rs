@@ -333,9 +333,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let old = self.groups.get(&g).cloned().unwrap_or_default();
         if old.iter().collect::<BTreeSet<_>>() != voters.iter().collect() {
             self.note(format!("group {} moved from nodes {:?} to {:?}", g.0, one_based(&old), one_based(&voters)));
-            // What a dead one held, the others and the new one hold.
-            let planner = &self.planner;
-            self.behind.retain(|(h, n), _| *h != g || voters.contains(n) || !planner.is_dead(*n));
+            // What a removed voter held, the others and the new one hold.
+            self.behind.retain(|(h, n), _| *h != g || voters.contains(n));
             self.voters_changed(g, voters);
         }
     }

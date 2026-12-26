@@ -819,7 +819,7 @@ pub struct World<M, E: SimEngine> {
     power_losses: Vec<Vec<u64>>,
     /// Voters that lost power and have not caught up with a leader since
     /// (`RaftView::guarded`): when they lost it.
-    behind: BTreeMap<(GroupId, usize), Vec<u64>>,
+    pub(crate) behind: BTreeMap<(GroupId, usize), Vec<u64>>,
     /// Power losses of two voters of a group, the second while the first
     /// was `behind`: when each was.
     double_losses: BTreeMap<GroupId, Vec<(u64, u64)>>,
@@ -1579,7 +1579,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let Some((g, path)) = logs.get(rng.gen_range(0..logs.len().max(1))) else { return };
         if let Some(what) = self.nodes[i].disk.damage(path, &mut rng) {
             self.note(format!("node {} file {path} damaged: {what}", i + 1));
-            self.behind.entry((*g, i)).or_default().push(self.now);
+            if self.groups.get(g).is_some_and(|v| v.contains(&i)) {
+                self.behind.entry((*g, i)).or_default().push(self.now);
+            }
         }
     }
 

@@ -2278,6 +2278,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             MemberStage::Remove => {
                 let admin = Admin::ChangeMembers { group: g, voters: self.node_ids(&without), learners: self.replica_ids(g) };
                 if self.member_step(admin, full.clone()) {
+                    self.behind.retain(|(h, n), _| *h != g || without.contains(n));
                     self.groups.insert(g, without);
                     self.broadcast_members(g);
                     self.note(format!("group {} runs without node {}", g.0, victim + 1));
@@ -2309,6 +2310,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 // seed 5357 waited forever on the other two).
                 let admin = Admin::ChangeMembers { group: g, voters: self.node_ids(&full), learners: self.replica_ids(g) };
                 if self.member_step(admin, full.clone()) {
+                    self.behind.retain(|(h, n), _| *h != g || full.contains(n));
                     self.groups.insert(g, full);
                     self.broadcast_members(g);
                     self.note(format!("group {} has node {} back", g.0, victim + 1));
@@ -2508,6 +2510,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// its DC hears `DropGroup { from, to }`, and `to` gets `node` as its voter.
     fn restore_fence(&mut self, from: GroupId, to: GroupId, node: usize) {
         let dc = self.group_dc.get(&from).copied().unwrap_or(DcId(1));
+        self.behind.retain(|(g, _), _| *g != from);
         self.groups.insert(from, Vec::new());
         self.restored.insert(from, to);
         self.broadcast_members(from);
