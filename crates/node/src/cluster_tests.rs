@@ -3053,15 +3053,15 @@ fn a_front_door_that_follows_the_group_forwards_to_its_raft_leader() {
     w.nodes[0].peer_msg(origin, fwd(0), &mut sink);
     assert_eq!(sink.peer, vec![(nid(3), fwd(1))], "to the leader its Raft names, not NotHere to the origin");
     // Sent back by that leader (it lost the lead, the door did not hear
-    // yet): the Raft leader is the sender, so the routing target is used,
-    // and when that is the node itself the origin hears NotHere.
+    // yet): the Raft leader is the sender, so it skips itself and the
+    // sender and forwards to the remaining member; past `FORWARD_HOPS_MAX`
+    // the origin hears NotHere.
     let mut sink = crate::sink::Sink::new(w.now, 0, 1 << 40);
     w.nodes[0].peer_msg(nid(3), fwd(1), &mut sink);
+    assert_eq!(sink.peer, vec![(nid(2), fwd(2))], "skips itself and the sender, forwards to the remaining member");
+    let mut sink = crate::sink::Sink::new(w.now, 0, 1 << 40);
+    w.nodes[0].peer_msg(nid(3), fwd(plinth_core::peer::FORWARD_HOPS_MAX), &mut sink);
     assert_eq!(sink.peer, vec![(origin, PeerMsg::NotHere { stream })]);
-    w.nodes[0].routing.rotate_from(g, nid(1));
-    let mut sink = crate::sink::Sink::new(w.now, 0, 1 << 40);
-    w.nodes[0].peer_msg(nid(3), fwd(1), &mut sink);
-    assert_eq!(sink.peer, vec![(nid(2), fwd(2))], "the routing target, the next member");
 }
 
 /// A front door that was removed from the group: its Raft names the leader

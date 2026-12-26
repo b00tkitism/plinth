@@ -1973,14 +1973,19 @@ impl<E: NodeEngine> Node<E> {
         // routing target may be this node itself (a resend timeout moves it
         // past the leader, round to the first member), and nothing it
         // forwards would move it.
-        let usable = |to: &NodeId| here && *to != self.cfg.node && *to != from && hops < FORWARD_HOPS_MAX;
-        let raft_leader = self.groups.get(&group).filter(|g| g.is_member()).and_then(|g| g.leads().err().flatten()).filter(usable);
-        // Nobody tells a node outside the group that its target died: a link
-        // that is down does.
-        if let Some(down) = self.routing.target(group).filter(|to| raft_leader.is_none() && self.peers.is_down(*to)) {
-            self.routing.rotate_from(group, down);
-        }
-        let next = raft_leader.or_else(|| self.routing.target(group).filter(usable));
+        let me = self.cfg.node;
+        let usable = |to: NodeId| here && to != me && to != from && hops < FORWARD_HOPS_MAX;
+        let raft_leader = self.groups.get(&group).filter(|g| g.is_member()).and_then(|g| g.leads().err().flatten()).filter(|&to| usable(to));
+        // Nobody tells a node outside the group that its target died or lacks
+        // a leader: skip down/unusable members and rotate across all members
+        // per forward so retries reach a healthy leader.
+        let next = raft_leader.or_else(|| {
+            if !here || hops >= FORWARD_HOPS_MAX {
+                return None;
+            }
+            let peers = &self.peers;
+            self.routing.forward_target(group, usable, |to| peers.is_down(to))
+        });
         match (next, &frame) {
             (Some(to), _) => sink.peer.push((to, PeerMsg::Forward { origin, addr, hops: hops + 1, frame: Box::new(frame) })),
             (None, PeerMsg::Deliveries { stream, .. }) => sink.peer.push((origin, self.not_here(*stream))),

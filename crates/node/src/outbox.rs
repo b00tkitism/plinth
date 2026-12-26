@@ -1093,6 +1093,10 @@ pub struct InStream<I> {
     pub skips: VecDeque<u64>,
     /// A delivery of this stream waits for a disk read.
     reading: bool,
+    /// Sequence of the delivery popped from `queue` for `Prep::NeedRead`
+    /// while its disk read is in flight (none for `Prep::Load`, whose
+    /// entry stays at the front of `queue`).
+    reading_seq: Option<u64>,
     /// Marks last acknowledged.
     acked: u64,
     /// The source's recorded acknowledgement mark, from its latest frame:
@@ -1267,6 +1271,7 @@ impl<I: Item> Inbound<I> {
                     queue: VecDeque::new(),
                     skips: VecDeque::new(),
                     reading: false,
+                    reading_seq: None,
                     acked: 0,
                     src_acked: 0,
                     held: false,
@@ -1301,6 +1306,7 @@ impl<I: Item> Inbound<I> {
                 s.src_acked = 0;
                 clear_queue(s);
                 s.stale_read |= s.reading;
+                s.reading_seq = None;
                 s.counts.rebases = s.counts.rebases.saturating_add(1);
                 let base = rebase_to(bases, current, acked);
                 acts.push(InAction::Rebase { stream, epoch, base });
@@ -1317,6 +1323,7 @@ impl<I: Item> Inbound<I> {
             s.raising = true;
             clear_queue(s);
             s.stale_read |= s.reading;
+            s.reading_seq = None;
             s.counts.raises = s.counts.raises.saturating_add(1);
             acts.push(InAction::Raise { stream, applied: acked });
             return;
@@ -1332,7 +1339,7 @@ impl<I: Item> Inbound<I> {
             return;
         }
         let queued = s.queue.back().map(|e| e.seq.0).max(s.skips.back().copied());
-        let held = queued.unwrap_or(applied.max(s.proposed));
+        let held = queued.unwrap_or(applied.max(s.proposed).max(s.reading_seq.unwrap_or(0)));
         let room = INBOUND_QUEUE_MAX.saturating_sub(s.queue.len() + s.skips.len());
         let mut take = Take { expected: held + 1, applied, room, kept: 0, duplicate: false, gap: false, stop: false };
         if skipped.is_empty() {
@@ -1517,12 +1524,14 @@ impl<I: Item> Inbound<I> {
             }
             Prep::NeedRead(reads, cont) => {
                 s.reading = true;
+                s.reading_seq = Some(seq.0);
                 acts.push(InAction::Read { stream, seq, reads, cont });
                 false
             }
             Prep::Load(key, entry) => {
                 s.queue.push_front(entry);
                 s.reading = true;
+                s.reading_seq = None;
                 acts.push(InAction::Load { stream, key });
                 false
             }
@@ -1537,6 +1546,7 @@ impl<I: Item> Inbound<I> {
         let Some(i) = self.index.get(&stream).copied() else { return };
         let Some((_, s)) = self.streams.get_mut(i) else { return };
         s.reading = false;
+        s.reading_seq = None;
         // A rebase or raise while the unit loaded cleared the queue with
         // the entry that waited (back at its front): nothing stale is left
         // for a later read to drop.
@@ -1552,6 +1562,13 @@ impl<I: Item> Inbound<I> {
     fn propose_run<T: DeliveryTarget<Item = I>>(s: &mut InStream<I>, stream: StreamKey, cmd: T::Cmd, acts: &mut Vec<InAction<T>>) {
         let mut run = Some(cmd);
         while let Some(e) = s.queue.pop_front() {
+            let last = run.as_ref().and_then(LogCmd::delivery).map_or(0, |d| d.last.0);
+            if e.seq.0 <= last {
+                continue;
+            }
+            while s.skips.front().is_some_and(|k| *k <= last) {
+                s.skips.pop_front();
+            }
             // A skipped sequence before it: the run ends there.
             if s.skips.front().is_some_and(|k| *k < e.seq.0) {
                 s.queue.push_front(e);
@@ -1583,6 +1600,7 @@ impl<I: Item> Inbound<I> {
         let Some(i) = self.index.get(&stream).copied() else { return };
         let Some((_, s)) = self.streams.get_mut(i) else { return };
         s.reading = false;
+        s.reading_seq = None;
         if std::mem::take(&mut s.stale_read) {
             // An entry of the epoch before a rebase: dropped.
             Self::drain(s, stream, applied, hold, &mut self.held, target, acts);
@@ -1608,6 +1626,7 @@ impl<I: Item> Inbound<I> {
         if epoch >= s.rebasing {
             s.rebasing = 0;
             s.src_acked = 0;
+            s.reading_seq = None;
             clear_queue(s);
             s.proposed = applied.0;
             settled(s, applied.0);
@@ -1631,6 +1650,7 @@ impl<I: Item> Inbound<I> {
         if !std::mem::take(&mut s.raising) {
             return None;
         }
+        s.reading_seq = None;
         clear_queue(s);
         s.proposed = applied.0;
         settled(s, applied.0);
@@ -1677,6 +1697,7 @@ impl<I: Item> Inbound<I> {
     pub fn read_failed(&mut self, stream: StreamKey, applied: StreamSeq) -> Option<NodeId> {
         let s = self.get_mut(stream)?;
         s.reading = false;
+        s.reading_seq = None;
         s.stale_read = false;
         clear_queue(s);
         s.proposed = applied.0;
@@ -3169,6 +3190,7 @@ mod tests {
                     queue: VecDeque::new(),
                     skips: VecDeque::new(),
                     reading: false,
+                    reading_seq: None,
                     acked: 0,
                     src_acked: 0,
                     held: false,

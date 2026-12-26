@@ -50,6 +50,10 @@ pub(crate) struct Routing {
     /// holds whether it comes before or after the members do, and across a
     /// change of members; used while it is a member.
     guess: FastMap<GroupId, NodeId>,
+    /// Next member of a group a front door probes when forwarding without a
+    /// Raft leader hint: rotated per forward so retries reach every member
+    /// without disturbing `guess` (used by local outbox traffic).
+    forward_guess: FastMap<GroupId, NodeId>,
     /// 1-voter groups restored as another group (`Admin::DropGroup`), with
     /// that group: streams with them go to it (`StreamEpoch::Retarget`).
     restored: FastMap<GroupId, GroupId>,
@@ -97,6 +101,7 @@ impl Routing {
             map: None,
             members: FastMap::default(),
             guess: FastMap::default(),
+            forward_guess: FastMap::default(),
             restored: FastMap::default(),
             by_successor: FastMap::default(),
             remote_restores: VecDeque::new(),
@@ -590,6 +595,7 @@ impl Routing {
         if voters.is_empty() {
             self.members.remove(&group);
             self.guess.remove(&group);
+            self.forward_guess.remove(&group);
         } else {
             self.members.insert(group, voters);
         }
@@ -599,6 +605,7 @@ impl Routing {
     /// members may not be named yet: a restarted member).
     pub fn set_leader(&mut self, group: GroupId, leader: NodeId) {
         self.guess.insert(group, leader);
+        self.forward_guess.remove(&group);
     }
 
     /// The voters of `group` as the helper names them.
@@ -633,6 +640,33 @@ impl Routing {
         if let Some((at, members)) = self.members.get(&group).and_then(|m| Some((m.iter().position(|n| *n == node)?, m))) {
             self.guess.insert(group, members[(at + 1) % members.len()]);
         }
+    }
+
+    /// Pick the next member of `group` to forward a cross-DC frame to when
+    /// no Raft leader is known: starts at the forward cursor (or `target`),
+    /// prefers a `usable` member whose link is not `is_down`, else any
+    /// `usable` member, and advances the cursor past the chosen member so
+    /// repeated forwards probe every member without disturbing `guess`.
+    pub fn forward_target(&mut self, group: GroupId, usable: impl Fn(NodeId) -> bool, is_down: impl Fn(NodeId) -> bool) -> Option<NodeId> {
+        let fallback = self.target(group);
+        let members = self.members.get(&group)?;
+        if members.is_empty() {
+            return None;
+        }
+        let start_node = self.forward_guess.get(&group).copied().filter(|n| members.contains(n)).or(fallback);
+        let start = start_node.and_then(|n| members.iter().position(|m| *m == n)).unwrap_or(0);
+        let len = members.len();
+        let pick = |allow_down: bool| {
+            (0..len).find_map(|i| {
+                let idx = (start + i) % len;
+                let node = members[idx];
+                (usable(node) && (allow_down || !is_down(node))).then_some((idx, node))
+            })
+        };
+        let (idx, node) = pick(false).or_else(|| pick(true))?;
+        let next_guess = members[(idx + 1) % len];
+        self.forward_guess.insert(group, next_guess);
+        Some(node)
     }
 }
 

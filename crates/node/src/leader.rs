@@ -4691,6 +4691,9 @@ impl<E: NodeEngine> Leader<E> {
             if let Some(res) = self.writer.set_durable(LogIndex(mark), lane, &mut self.state, sink) {
                 self.write_result(res, raw, env, sink);
             }
+            if told.is_none() && self.writer.waits_quorum(lane) {
+                env.wait_for_syncfs(self.group);
+            }
             went_on |= !self.writer.waits_quorum(lane);
         }
         if went_on {
