@@ -2531,6 +2531,81 @@ pub(crate) mod tests {
         assert!(saw_one && saw_three, "expected both 1-voter and 3-voter initial engines");
     }
 
+    /// With `Extra::grows`:
+    /// - `World::sync_on_commit` (`always_synced`) must stay `true` when every
+    ///   engine syncs on commit (pinned `Some(true)` or 3-voter random draw
+    ///   `true`) and `!sync_changes`, so `double_loss_allowed` does not excuse
+    ///   a lost commit on a synced run.
+    /// - Under random sync (`sync_on_commit: None`), initial 3-voter engines
+    ///   must follow the `Voters::THREE` draw (matching `drive_growth`), while
+    ///   initial 1-voter engines keep `sync_on_commit = true`.
+    #[test]
+    fn grows_sync_mode_tracks_three_voter_draw_and_keeps_always_synced() {
+        let mut w = crate::kv::world(SimConfig {
+            seed: 1,
+            dcs: 1,
+            nodes: 4,
+            sync_on_commit: Some(true),
+            extra: Extra { copies: true, grows: true, ..Extra::default() },
+            ..SimConfig::default()
+        });
+        assert!(w.sync_on_commit, "grows with sync_on_commit=true must keep World::sync_on_commit=true");
+        assert!(w.nodes.iter().all(|n| n.config.sync_on_commit));
+        let g = *w.groups.keys().next().unwrap();
+        w.set_group_voters(g, vec![0, 1, 2]);
+        w.unguarded.insert(g);
+        w.now = 60_000 * MS;
+        w.note_power_loss(0);
+        w.now = 61_000 * MS;
+        w.note_power_loss(1);
+        assert!(!w.double_loss_allowed(g, 60_000 * MS), "grows with sync_on_commit=true must not excuse a lost commit");
+
+        let w_chg = crate::kv::world(SimConfig {
+            seed: 1,
+            dcs: 1,
+            nodes: 4,
+            sync_on_commit: Some(true),
+            extra: Extra { copies: true, grows: true, sync_changes: true, ..Extra::default() },
+            ..SimConfig::default()
+        });
+        assert!(!w_chg.sync_on_commit, "sync_changes must still clear World::sync_on_commit");
+
+        let mut saw_synced_three = false;
+        let mut saw_periodic_three = false;
+        let mut saw_periodic_one = false;
+        for seed in 1..=100 {
+            let three_sync = draw_sync(&SimConfig { seed, voters: Voters::THREE, ..SimConfig::default() });
+            let w = crate::kv::world(SimConfig {
+                seed,
+                dcs: 1,
+                nodes: 4,
+                sync_on_commit: None,
+                extra: Extra { copies: true, grows: true, ..Extra::default() },
+                ..SimConfig::default()
+            });
+            assert_eq!(w.sync_on_commit, three_sync, "seed {seed}: World::sync_on_commit must match 3-voter draw");
+            for (i, slot) in w.nodes.iter().enumerate() {
+                if slot.config.voters == Voters::ONE {
+                    assert!(slot.config.sync_on_commit, "seed {seed} node {i}: 1-voter engine must sync on commit");
+                    if !three_sync {
+                        saw_periodic_one = true;
+                    }
+                } else {
+                    assert_eq!(slot.config.sync_on_commit, three_sync, "seed {seed} node {i}: initial 3-voter engine must follow 3-voter draw");
+                    if three_sync {
+                        saw_synced_three = true;
+                    } else {
+                        saw_periodic_three = true;
+                    }
+                }
+            }
+            if saw_synced_three && saw_periodic_three && saw_periodic_one {
+                break;
+            }
+        }
+        assert!(saw_synced_three && saw_periodic_three && saw_periodic_one, "expected both synced and periodic 3-voter draws");
+    }
+
     /// (Seed 91404567: the first voter was back for 5 s, but cut off from
     /// every leader, when the second lost power.)
     #[test]

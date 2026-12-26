@@ -856,4 +856,45 @@ mod tests {
         assert_eq!(w.feeds[0].records_read(), 1);
         assert_eq!(w.feeds[0].last(G), Some(mark));
     }
+
+    /// Under `--copies --grows --sync on`, once a group has grown to 3 voters
+    /// and is not restored, a spurious feed rewind must be flagged as a
+    /// violation; a rescued group (`restored`) and a periodic-sync run stay
+    /// excused.
+    #[test]
+    fn grows_synced_three_voter_group_flags_spurious_feed_rewind() {
+        let mk_world = |sync| {
+            let mut w = World::<Shown, KvSim>::new(
+                SimConfig {
+                    dcs: 1,
+                    nodes: 4,
+                    groups: 1,
+                    sync_on_commit: Some(sync),
+                    extra: crate::world::Extra { copies: true, grows: true, ..crate::world::Extra::default() },
+                    ..SimConfig::default()
+                },
+                Box::new(|_, _| leader(1, 0, 1)),
+            );
+            w.set_group_voters(G, vec![0, 1, 2]);
+            w.feeds.push(FeedReader::new(1, 0, std::iter::once(G)));
+            w
+        };
+        let to = FeedPos { group: G, seg: LogIndex(1), offset: 10, last: FeedMark { index: LogIndex(10), term: 1 } };
+
+        // Synced grown 3-voter group: spurious rewind is a violation.
+        let mut synced = mk_world(true);
+        synced.feed_rewound(0, G, FeedRewound { group: G, to });
+        assert_eq!(synced.feeds[0].violations.len(), 1, "expected rewind violation on synced grown 3-voter group");
+
+        // Rescued group: rewind is still excused.
+        let mut rescued = mk_world(true);
+        rescued.restored.insert(G, GroupId(G.0 + 1));
+        rescued.feed_rewound(0, G, FeedRewound { group: G, to });
+        assert!(rescued.feeds[0].violations.is_empty(), "{:?}", rescued.feeds[0].violations);
+
+        // Periodic-sync grown 3-voter group: rewind is still excused.
+        let mut periodic = mk_world(false);
+        periodic.feed_rewound(0, G, FeedRewound { group: G, to });
+        assert!(periodic.feeds[0].violations.is_empty(), "{:?}", periodic.feeds[0].violations);
+    }
 }
