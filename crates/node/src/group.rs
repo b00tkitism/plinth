@@ -4754,4 +4754,146 @@ mod tests {
         settle(&mut rs);
         assert_eq!(rs[0].state, StateRole::Leader, "candidate should win once lost_tail_longer is cleared");
     }
+
+    /// In periodic-sync mode, `LogEvent::SyncWanted` fires on `Output::Write`
+    /// before a mandatory per-segment `Step::Sync` (new-term `HardState`, vote
+    /// change, snapshot, `is_alone()`). If `Node::start_syncfs` fires while
+    /// `fdatasync` is still in flight, it clears `sync_noted` and snapshots
+    /// stale `persisted`; when `Persisted(n)` later arrives with no subsequent
+    /// `set_commit`/`set_applied` write, `Group` must re-note syncfs so
+    /// `durable` advances instead of staying permanently stale.
+    #[test]
+    fn periodic_sync_updates_durable_after_mandatory_segment_sync_races_with_syncfs() {
+        use crate::cluster_tests::{activate, ask, send, World};
+        use crate::testkit::{created_cluster_on, nid, GROUP};
+        use plinth_core::io::Listener;
+        use plinth_kvtest::{key, KvItem, KvReply};
+
+        let setup = |key_id: u64| {
+            let (mut w, helpers) = created_cluster_on(World::with_config(3, |c| EngineConfig {
+                sync_on_commit: false,
+                periodic_sync_ms: 10,
+                ..c
+            }));
+            assert!(w.run_until(10_000, |w| w.leader().is_some_and(|l| w.serving(l))), "{}", w.describe());
+            let l = w.leader().expect("leader");
+            let (f1, f2) = ((l + 1) % 3, (l + 2) % 3);
+            let k = key(key_id);
+            activate(&mut w, helpers[l], k);
+            let client = w.connect_test(l, Listener::Client);
+            assert!(matches!(ask(&mut w, client, 1, send(k, 1)), KvReply::Done { .. }));
+            let old_term = w.nodes[l].group_status(GROUP).expect("leader status").term;
+            let target = w.nodes[l].group_status(GROUP).expect("leader status").commit.0;
+            assert!(
+                w.run_until(2_000, |w| {
+                    (0..3).all(|i| {
+                        w.nodes[i].groups.get(&GROUP).is_some_and(|g| {
+                            g.raft().is_some_and(|r| {
+                                let p = r.raft_log.persisted;
+                                p >= target
+                                    && r.raft_log.last_index() == p
+                                    && r.raft_log.committed == p
+                                    && g.raft_applied == p
+                                    && g.durable == (p, old_term)
+                            })
+                        })
+                    })
+                }),
+                "initial durable did not settle: {}",
+                w.describe()
+            );
+            let settled = w.nodes[f2].groups.get(&GROUP).and_then(|g| g.raft()).expect("f2 raft").raft_log.persisted;
+            (w, f1, f2, old_term, settled)
+        };
+
+        // Part A: follower receiving an uncommitted new-term MsgAppend
+        // (`hs.term` change queues mandatory `Step::Sync`, `commit` unchanged
+        // so neither `set_commit` nor `set_applied` writes after `Persisted`).
+        {
+            let (mut w, f1, f2, old_term, target) = setup(21);
+            let new_term = old_term + 1;
+            w.cut = Some(f2);
+            w.hold_syncs = Some((f2, "log/"));
+            w.log_syncs.clear();
+
+            let peer = w.connect_test(f2, Listener::Peer);
+            w.send_test(peer, &to_bytes(&PeerMsg::<KvItem>::Hello { node: nid(f1 as u64 + 1), addr: String::new() }));
+            let append = RaftMessage {
+                msg_type: MessageType::MsgAppend.into(),
+                from: to_raft(GROUP, nid(f1 as u64 + 1)),
+                to: to_raft(GROUP, nid(f2 as u64 + 1)),
+                term: new_term,
+                index: target,
+                log_term: old_term,
+                commit: target,
+                entries: vec![Entry { index: target + 1, term: new_term, ..Entry::default() }],
+                ..RaftMessage::default()
+            };
+            w.send_test(peer, &to_bytes(&PeerMsg::<KvItem>::Raft { group: GROUP, msg: append.encode_to_vec() }));
+            assert!(
+                w.run_until(500, |w| !w.held_syncs.is_empty() && w.log_syncs.iter().any(|s| s.0 == f2 && s.2 == 0)),
+                "Part A: expected start_syncfs to race with f2 mandatory Step::Sync: held={} syncs={:?}",
+                w.held_syncs.len(),
+                w.log_syncs
+            );
+            assert!(
+                w.nodes[f2].groups.get(&GROUP).and_then(|g| g.raft()).is_some_and(|r| r.raft_log.last_index() == target + 1 && r.raft_log.persisted == target),
+                "Part A: expected new-term entry still behind held Step::Sync"
+            );
+
+            w.land_held_syncs();
+            let updated = w.run_until(500, |w| w.nodes[f2].groups.get(&GROUP).is_some_and(|g| g.durable == (target + 1, new_term)));
+            assert!(
+                updated,
+                "Part A: durable stayed stale {:?} after new-term Step::Sync raced with start_syncfs",
+                w.nodes[f2].groups.get(&GROUP).map(|g| g.durable)
+            );
+        }
+
+        // Part B: follower installing a conflicting MsgSnapshot at
+        // `index == raft_applied` with a higher term (`write_snapshot` queues
+        // mandatory `Step::Sync`, `index > raft_applied` is false and `commit`
+        // is already `index`, so neither `set_commit` nor `set_applied` runs).
+        {
+            let (mut w, f1, f2, old_term, target) = setup(22);
+            let new_term = old_term + 1;
+            let cs = w.nodes[f2].groups.get(&GROUP).and_then(|g| g.raft()).expect("f2 raft").prs().conf().to_conf_state();
+            assert_eq!(w.nodes[f2].groups.get(&GROUP).expect("f2 group").raft_applied, target);
+
+            w.cut = Some(f2);
+            w.hold_syncs = Some((f2, "log/"));
+            w.log_syncs.clear();
+
+            let mut snap = raft::eraftpb::Snapshot::default();
+            let meta = snap.mut_metadata();
+            (meta.index, meta.term) = (target, new_term);
+            meta.set_conf_state(cs);
+            snap.data = plinth_log::encode_marker(&SnapshotMarker { index: LogIndex(target), term: new_term });
+            let msg = RaftMessage {
+                msg_type: MessageType::MsgSnapshot.into(),
+                from: to_raft(GROUP, nid(f1 as u64 + 1)),
+                to: to_raft(GROUP, nid(f2 as u64 + 1)),
+                term: new_term,
+                snapshot: Some(snap),
+                ..RaftMessage::default()
+            };
+            let peer = w.connect_test(f2, Listener::Peer);
+            w.send_test(peer, &to_bytes(&PeerMsg::<KvItem>::Hello { node: nid(f1 as u64 + 1), addr: String::new() }));
+            w.send_test(peer, &to_bytes(&PeerMsg::<KvItem>::Raft { group: GROUP, msg: msg.encode_to_vec() }));
+            assert!(
+                w.run_until(500, |w| !w.held_syncs.is_empty() && w.log_syncs.iter().any(|s| s.0 == f2 && s.2 == 0)),
+                "Part B: expected start_syncfs to race with f2 snapshot Step::Sync: held={} syncs={:?}",
+                w.held_syncs.len(),
+                w.log_syncs
+            );
+
+            w.land_held_syncs();
+            let updated = w.run_until(500, |w| w.nodes[f2].groups.get(&GROUP).is_some_and(|g| g.durable == (target, new_term)));
+            assert!(
+                updated,
+                "Part B: durable stayed stale {:?} after snapshot Step::Sync raced with start_syncfs",
+                w.nodes[f2].groups.get(&GROUP).map(|g| g.durable)
+            );
+        }
+    }
 }

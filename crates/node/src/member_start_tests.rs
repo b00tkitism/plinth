@@ -1253,6 +1253,237 @@ fn uncut_removed_member_does_not_lead_while_cut_log_members_lack_named() {
     assert!(run_storing(&mut w, &helpers, 60_000, leads_on), "{}", w.describe());
 }
 
+/// A cut-log member must not treat arbitrary subsets of
+/// `voters ∪ lost_tail_removed` as "no newer than the cut log":
+/// - Trigger A (3-voter node reuse `[A, B, C] -> [A, B, D] -> [A, C, D]`):
+///   `named = [A, C, D]` mixes `C` (in `lost_tail_removed`) with `D` (in
+///   `voters`) while excluding `B`; cut `A` must neither campaign nor vote for
+///   uncut `B` even past `lost_tail_alone_ms`.
+/// - Trigger B (voter shrink `[0, 1, 2, 3, 4] -> [A, B]`): `named = [A, B]`
+///   is a strict subset of the old 5-voter config; cut removed voters must
+///   neither campaign nor vote for each other even past `lost_tail_alone_ms`.
+#[test]
+fn cut_log_does_not_split_brain_on_reused_voter_or_shrink() {
+    let cfg_short = |i: usize| {
+        let mut c = config(i as u64 + 1);
+        c.tune.lost_tail_alone_ms = 2_000;
+        c
+    };
+
+    // Trigger A: 3-voter node reuse [l, b, c] -> [l, b, d] -> [l, c, d].
+    {
+        let (mut w, mut helpers) = created_cluster_on(World::with_config(4, |mut c| {
+            c.tune.lost_tail_alone_ms = 2_000;
+            c
+        }));
+        helpers.push(connect_helper(&mut w, 3));
+        let k = key(12);
+        let (l, client) = first_write(&mut w, &helpers, k);
+        let (b, c, d) = ((l + 1) % 3, (l + 2) % 3, 3);
+        done(&mut w, helpers[d], &Admin::JoinGroup { group: GROUP });
+        done(&mut w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters: ids(&[l, b, d]), learners: vec![] });
+        for i in 2..=10 {
+            assert!(matches!(ask(&mut w, client, i, send(k, i)), KvReply::Done { .. }));
+        }
+        for i in [b, d] {
+            catch_up(&mut w, i, l);
+        }
+        let end_l = log_end(&w, l);
+
+        // Partition b (stays uncut at [l, b, d]) and swap b -> c.
+        w.cut = Some(b);
+        done(&mut w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters: ids(&[l, c, d]), learners: vec![] });
+        for i in 11..=20 {
+            assert!(matches!(ask(&mut w, client, i, send(k, i)), KvReply::Done { .. }));
+        }
+        for i in [c, d] {
+            catch_up(&mut w, i, l);
+        }
+        let acked = committed(&w, l);
+
+        // Isolate [c, d] so only cut `l` (at [l, b, d] with lost_tail_removed=[c])
+        // and uncut `b` (at [l, b, d]) can communicate, while etcd names [l, c, d].
+        (w.cut, w.frozen) = (Some(c), Some(d));
+        w.disks[l].files.get_mut(&end_l.0).expect("the log")[end_l.1 + 9] ^= 0x10;
+        w.restart(l, cfg_short(l));
+        helpers[l] = connect_helper(&mut w, l);
+        w.control(helpers[l], &ToEngine::Members { dc: DcId(1), group: GROUP, voters: ids(&[l, c, d]) });
+        assert!(w.run_until(2_000, |w| runs(w, l)), "cut l did not start: {}", w.describe());
+        let c_raft = crate::raft_id::to_raft(GROUP, nid(c as u64 + 1));
+        assert!(
+            w.nodes[l].groups.get(&GROUP).and_then(|g| g.raft()).is_some_and(|r| r.lost_tail && r.store().is_cut() && r.lost_tail_removed == vec![c_raft]),
+            "expected cut l with lost_tail_removed=[c]: {}",
+            w.describe()
+        );
+        assert!(
+            !w.run_until(8_000, |w| role(w, l) == Some(Role::Leader) || role(w, b) == Some(Role::Leader)),
+            "Trigger A split-brain on reused voter: {}",
+            w.describe()
+        );
+
+        // Reconnect [c, d]: live config [l, c, d] must elect and heal l.
+        w.thaw();
+        (w.cut, w.frozen) = (None, None);
+        for i in [c, d] {
+            w.control(helpers[i], &ToEngine::Members { dc: DcId(1), group: GROUP, voters: ids(&[l, c, d]) });
+        }
+        let healed = |w: &mut World| [c, d].into_iter().any(|i| role(w, i) == Some(Role::Leader)) && committed(w, l) >= acked;
+        assert!(run_storing(&mut w, &helpers, 30_000, healed), "Trigger A did not heal l: {}", w.describe());
+    }
+
+    // Trigger B: voter shrink [0, 1, 2, 3, 4] -> [l, keep].
+    {
+        let (mut w, mut helpers) = created_cluster_on(World::with_config(5, |mut c| {
+            c.tune.lost_tail_alone_ms = 2_000;
+            c
+        }));
+        helpers.extend([3, 4].map(|i| connect_helper(&mut w, i)));
+        let k = key(13);
+        let (l, client) = first_write(&mut w, &helpers, k);
+        for i in [3, 4] {
+            done(&mut w, helpers[i], &Admin::JoinGroup { group: GROUP });
+        }
+        done(&mut w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters: ids(&[0, 1, 2, 3, 4]), learners: vec![] });
+        for i in 2..=5 {
+            assert!(matches!(ask(&mut w, client, i, send(k, i)), KvReply::Done { .. }));
+        }
+        for i in 0..5 {
+            catch_up(&mut w, i, l);
+        }
+        let keep = (l + 1) % 3;
+        let dropped: Vec<usize> = (0..5).filter(|&i| i != l && i != keep).collect();
+        let ends: Vec<(usize, (String, usize))> = dropped.iter().map(|&i| (i, log_end(&w, i))).collect();
+        for i in 6..=15 {
+            assert!(matches!(ask(&mut w, client, i, send(k, i)), KvReply::Done { .. }));
+        }
+        for i in 0..5 {
+            catch_up(&mut w, i, l);
+        }
+        done(&mut w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters: ids(&[l, keep]), learners: vec![] });
+
+        // Isolate live voters [l, keep]; corrupt the 3 removed voters back to
+        // the 5-voter config and tell them etcd names [l, keep].
+        (w.cut, w.frozen) = (Some(l), Some(keep));
+        for (i, (path, end)) in ends {
+            w.disks[i].files.get_mut(&path).expect("the log")[end + 9] ^= 0x10;
+            w.restart(i, cfg_short(i));
+            helpers[i] = connect_helper(&mut w, i);
+            w.control(helpers[i], &ToEngine::Members { dc: DcId(1), group: GROUP, voters: ids(&[l, keep]) });
+        }
+        assert!(
+            !w.run_until(8_000, |w| dropped.iter().any(|&i| role(w, i) == Some(Role::Leader))),
+            "Trigger B split-brain after voter shrink: {}",
+            w.describe()
+        );
+    }
+}
+
+/// A cut-log member holding an uncommitted, unapplied `AddNode(D)` entry in
+/// its log tail must not have `Group::tick` inject `D` into
+/// `raft.lost_tail_removed` before `may_lack_voters` / `may_not_vote_for` run:
+/// doing so makes the cut member treat `named = [l, a, D]` as already known
+/// and split-brain in its old applied config `[l, a, c]` past
+/// `lost_tail_alone_ms`.
+#[test]
+fn cut_log_with_unapplied_add_node_does_not_split_brain() {
+    let cfg_short = |i: usize| {
+        let mut c = config(i as u64 + 1);
+        c.tune.lost_tail_alone_ms = 2_000;
+        c
+    };
+    let (mut w, mut helpers) = created_cluster_on(World::with_config(3, |mut c| {
+        c.tune.lost_tail_alone_ms = 2_000;
+        c
+    }));
+    let k = key(14);
+    let (l, _client) = first_write(&mut w, &helpers, k);
+    let (a, c_node) = ((l + 1) % 3, (l + 2) % 3);
+    catch_up(&mut w, a, l);
+    catch_up(&mut w, c_node, l);
+
+    // Pause leader `l` and isolate `c_node` while delivering an uncommitted
+    // joint ConfChangeV2 adding node 4 (index 3) + a follow-up entry to `a`.
+    (w.frozen, w.cut) = (Some(l), Some(c_node));
+    let (term, last, last_term, commit, cur_conf) = {
+        let r = w.nodes[a].groups.get(&GROUP).and_then(|g| g.raft()).expect("a runs");
+        let last = r.raft_log.last_index();
+        (r.term, last, r.raft_log.term(last).expect("last term"), r.raft_log.committed, r.prs().conf().to_conf_state())
+    };
+    let cc = crate::group::member_change(GROUP, &cur_conf, &ids(&[l, a, 3]), &[]);
+    let conf_entry = Entry {
+        index: last + 1,
+        term,
+        entry_type: raft::eraftpb::EntryType::EntryConfChangeV2.into(),
+        data: cc.encode_to_vec().into(),
+        ..Entry::default()
+    };
+    let (from, to) = (crate::raft_id::to_raft(GROUP, nid(l as u64 + 1)), crate::raft_id::to_raft(GROUP, nid(a as u64 + 1)));
+    let peer = w.connect_test(a, Listener::Peer);
+    w.send_test(peer, &to_bytes(&PeerMsg::Hello { node: nid(l as u64 + 1), addr: String::new() }));
+    let append1 = RaftMessage {
+        msg_type: MessageType::MsgAppend.into(),
+        from,
+        to,
+        term,
+        index: last,
+        log_term: last_term,
+        commit,
+        entries: vec![conf_entry],
+        ..RaftMessage::default()
+    };
+    w.send_test(peer, &to_bytes(&PeerMsg::Raft { group: GROUP, msg: append1.encode_to_vec() }));
+    assert!(
+        w.run_until(2_000, |w| w.nodes[a].groups.get(&GROUP).and_then(|g| g.raft()).is_some_and(|r| r.raft_log.persisted > last)),
+        "conf entry did not persist on a: {}",
+        w.describe()
+    );
+    let end_after_conf = log_end(&w, a);
+
+    let append2 = RaftMessage {
+        msg_type: MessageType::MsgAppend.into(),
+        from,
+        to,
+        term,
+        index: last + 1,
+        log_term: term,
+        commit,
+        entries: vec![Entry { index: last + 2, term, data: vec![0xaa; 64].into(), ..Entry::default() }],
+        ..RaftMessage::default()
+    };
+    w.send_test(peer, &to_bytes(&PeerMsg::Raft { group: GROUP, msg: append2.encode_to_vec() }));
+    assert!(
+        w.run_until(2_000, |w| w.nodes[a].groups.get(&GROUP).and_then(|g| g.raft()).is_some_and(|r| r.raft_log.persisted >= last + 2)),
+        "tail entry did not persist on a: {}",
+        w.describe()
+    );
+
+    // Cut `a`'s log right after the uncommitted ConfChangeV2, reconnect uncut
+    // `c_node` (keeping `l` frozen), and deliver etcd's `named = [l, a, 3]`.
+    w.disks[a].files.get_mut(&end_after_conf.0).expect("the log")[end_after_conf.1 + 9] ^= 0x10;
+    w.cut = None;
+    w.restart(a, cfg_short(a));
+    helpers[a] = connect_helper(&mut w, a);
+    w.control(helpers[a], &ToEngine::Members { dc: DcId(1), group: GROUP, voters: ids(&[l, a, 3]) });
+    assert!(w.run_until(2_000, |w| runs(w, a)), "cut a did not start: {}", w.describe());
+    assert!(
+        w.nodes[a].groups.get(&GROUP).and_then(|g| g.raft()).is_some_and(|r| {
+            r.lost_tail && r.store().is_cut() && r.raft_log.last_index() == last + 1 && r.raft_log.committed == commit
+        }),
+        "expected cut a with uncommitted AddNode at last_index: {}",
+        w.describe()
+    );
+
+    assert!(
+        !w.run_until(8_000, |w| role(w, a) == Some(Role::Leader) || role(w, c_node) == Some(Role::Leader)),
+        "cut-log member with unapplied AddNode split-brained with removed voter: {}",
+        w.describe()
+    );
+    assert!(
+        w.nodes[a].groups.get(&GROUP).and_then(|g| g.raft()).is_some_and(|r| r.lost_tail_removed.is_empty()),
+        "blocked campaign must not pollute raft.lost_tail_removed"
+    );
+}
+
 /// Nodes 1-3 with `n` writes on every one of them: the leader, a client of
 /// it and the key.
 fn with_writes(sync_on_commit: bool, n: u64) -> (World, Vec<u64>, usize, u64, Key) {

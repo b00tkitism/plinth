@@ -8166,4 +8166,66 @@ mod tests {
         assert!(matches!(leader.held_back, HeldBack::Idle), "fenced Held spill_done must reset held_back to Idle");
         assert!(!leader.requeue_now, "fenced Held spill_done must not set requeue_now");
     }
+
+    /// `Leader::repair` and `Leader::repair_pass` must not execute `Pace::Pass`
+    /// engine repairs while `Leader::unsettled()` is true (e.g. a restored
+    /// group whose map is still behind or whose stray vshards have not been
+    /// frozen yet), and must run them once the group settles.
+    #[test]
+    fn repair_pass_does_not_run_while_unsettled() {
+        type Timed = plinth_kvtest::KvProbe<true, { plinth_kvtest::DUE }>;
+        let g = GroupId::in_dc(DcId(1), 2).unwrap();
+        let mut te = TestEnv::new(Tune::default());
+        let now = Mono(1_000_000_000);
+        let mut sink = Sink::<Timed>::new(now, 1_000, 1);
+        let mut raw = test_raw(g);
+        let term = raw.raft.term;
+        let mut leader = Leader::<Timed>::new(g, term, 1, &te.env_of(), discard_log(), &mut sink);
+        let k = key(42);
+        let unit = MoveUnit::VShard(k.vshard());
+        leader.state.apply(
+            LogIndex(2),
+            term,
+            LogTime(1_000),
+            &[
+                KvCmd::Core(CoreCmd::Move(MoveCmd::Activate { unit, epoch: 1 })),
+                KvCmd::Put { key: k, value: 1, if_version: None },
+            ],
+            &mut Effects::default(),
+        );
+
+        for (map_behind, stray_served) in [(true, false), (false, true)] {
+            leader.map_behind = map_behind;
+            leader.stray_served = stray_served;
+            leader.next_repair = now;
+            assert!(leader.unsettled());
+            sink.out.clear();
+            {
+                let mut env = te.env_of();
+                leader.repair(&mut raw, &mut env, &mut sink);
+                leader.repair_pass(&mut raw, &mut env, &mut sink);
+            }
+            assert_eq!(leader.repairs, 0, "Pace::Pass repair started while unsettled (map_behind={map_behind}, stray_served={stray_served})");
+            assert!(
+                !sink.out.iter().any(|o| matches!(o, Output::Open { path, .. } if path == plinth_kvtest::PROBE_PATH)),
+                "Pace::Pass repair issued disk read while unsettled (map_behind={map_behind}, stray_served={stray_served})"
+            );
+            assert_eq!(leader.next_repair, now, "unsettled repair must not advance next_repair");
+        }
+
+        // Once settled, `repair` runs `repair_pass` immediately and starts the probe read.
+        leader.map_behind = false;
+        leader.stray_served = false;
+        assert!(!leader.unsettled());
+        sink.out.clear();
+        {
+            let mut env = te.env_of();
+            leader.repair(&mut raw, &mut env, &mut sink);
+        }
+        assert_eq!(leader.repairs, 1, "Pace::Pass repair should run once settled");
+        assert!(
+            sink.out.iter().any(|o| matches!(o, Output::Open { path, .. } if path == plinth_kvtest::PROBE_PATH)),
+            "settled repair should issue probe read"
+        );
+    }
 }
