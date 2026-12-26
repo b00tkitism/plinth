@@ -1751,4 +1751,194 @@ mod tests {
         assert!(!m.dir.home(KEY).await.unwrap().moving);
         assert_eq!(recorded(&m).await, [false, false]);
     }
+
+    /// Once a committed home move has recorded `arrived/<key>` at a higher
+    /// epoch in the target DC's etcd, a lingering `moves/<key>` record (before
+    /// `forget` deletes it) must not make `keys_elsewhere` emit a `LeftKey`
+    /// that would delete the newly-imported key on target restore when
+    /// `unit.epoch() < intent.epoch`. Nor may `moves/<key>` downgrade a newer
+    /// `left/<key>` note (e.g. written by `note_abandoned_import` before
+    /// `forget`).
+    #[tokio::test]
+    async fn keys_elsewhere_skips_arrived_move_and_does_not_downgrade_left_note() {
+        // 1. Committed move paused after `note_arrived` (and before `forget`):
+        // `arrived/<key>` at epoch 4 supersedes the lingering `moves/<key>` at
+        // epoch 3, so `keys_elsewhere` must not emit a `LeftKey` for it.
+        let m = mover("arrived-elsewhere");
+        let release = Admin::Release { group: A, unit: U, home: DcId(2), epoch: 4 };
+        lock(&m.src.refuse).push(release);
+        crashed(&m, 2, 4).await;
+        assert!(m.recover().await[0].1.is_err());
+        assert_eq!(arrived_keys(&m.arrivals, &m.keys).await, Ok(vec![(KEY, DirEpoch(4))]));
+        assert!(m.arrivals.get(&m.keys.move_key(U)).await.unwrap().is_some());
+        assert_eq!(
+            keys_elsewhere(&m.arrivals, &m.keys, DcId(2)).await,
+            Ok(vec![]),
+            "arrived/<key> at epoch 4 must keep lingering moves/<key> out of keys_elsewhere"
+        );
+
+        // 2. An older `arrived/<key>` at `<= intent.epoch` does not suppress an
+        // in-flight incoming move's `LeftKey`.
+        let etcd = MemCoord::new();
+        let keys = EtcdKeys::default();
+        etcd.put(&keys.move_key(U), "from=1;to=9;epoch=3;fromdc=1;todc=2;dir=app").await.unwrap();
+        etcd.put(&arrived_key(&keys, KEY), &arrived_value(DirEpoch(3))).await.unwrap();
+        let began = LeftKey { key: KEY, dc: DcId(1), epoch: DirEpoch(3) };
+        assert_eq!(keys_elsewhere(&etcd, &keys, DcId(2)).await, Ok(vec![began]));
+
+        // 3. A newer `left/<key>` at `> intent.epoch` (e.g. written by
+        // `note_abandoned_import` before `forget`) must not be downgraded to
+        // `intent.epoch`.
+        let aborted = LeftKey { key: KEY, dc: DcId(1), epoch: DirEpoch(4) };
+        etcd.put(&keys.left_key(KEY), &left_value(&aborted)).await.unwrap();
+        assert_eq!(keys_elsewhere(&etcd, &keys, DcId(2)).await, Ok(vec![aborted]));
+    }
+
+    /// `HomeMover::prepare` must verify both `intents` and `arrivals` still
+    /// hold this move's intent before sending `Admin::Import`: if an aborted
+    /// move was superseded (e.g. by a move to a third DC) or etcd refuses the
+    /// intent CAS, `prepare` must abort without importing an orphaned `Inactive`
+    /// key into the target group.
+    #[tokio::test]
+    async fn prepare_aborts_before_import_when_move_intent_is_gone_or_changed() {
+        struct SharedDir(Arc<MemDirectory>);
+
+        impl Directory for SharedDir {
+            async fn home(&self, key: Key) -> Result<Home, plinth_directory::DirError> {
+                self.0.home(key).await
+            }
+            async fn cas_home(&self, key: Key, expected: (DcId, DirEpoch), new: (DcId, DirEpoch)) -> Result<bool, plinth_directory::DirError> {
+                self.0.cas_home(key, expected, new).await
+            }
+            async fn set_moving(&self, key: Key, moving: bool) -> Result<(), plinth_directory::DirError> {
+                self.0.set_moving(key, moving).await
+            }
+        }
+
+        struct RaceHook {
+            intents: Option<Arc<MemCoord>>,
+            arrivals: Option<Arc<MemCoord>>,
+            dir: Arc<MemDirectory>,
+            move_key: String,
+        }
+
+        struct ExportRaceCluster {
+            inner: FakeCluster,
+            hook: Option<RaceHook>,
+        }
+
+        impl Cluster for ExportRaceCluster {
+            async fn step_on(&self, node: NodeId, admin: Admin) -> Result<(), String> {
+                self.inner.step_on(node, admin).await
+            }
+            async fn export_on(&self, node: NodeId, step: Admin, key: String) -> Result<ObjectRef, String> {
+                let obj = self.inner.export_on(node, step, key).await?;
+                if let Some(h) = &self.hook {
+                    if let Some(intents) = &h.intents {
+                        intents.delete(&h.move_key).await.unwrap();
+                    }
+                    if let Some(arrivals) = &h.arrivals {
+                        arrivals.delete(&h.move_key).await.unwrap();
+                    }
+                    h.dir.set(KEY, Home { dc: DcId(3), epoch: DirEpoch(5), moving: false });
+                }
+                Ok(obj)
+            }
+            async fn restore_base_on(&self, node: NodeId, from: GroupId, to: GroupId, replaces: Option<GroupId>) -> Result<crate::proto::SnapEnd, String> {
+                self.inner.restore_base_on(node, from, to, replaces).await
+            }
+            async fn free_group_on(&self, node: NodeId, ask: crate::proto::FreeId) -> Result<GroupId, String> {
+                self.inner.free_group_on(node, ask).await
+            }
+            async fn status_of(&self, node: NodeId) -> Result<Vec<plinth_core::control::GroupStatus>, String> {
+                self.inner.status_of(node).await
+            }
+            fn voters(&self, group: GroupId) -> Vec<NodeId> {
+                self.inner.voters(group)
+            }
+            fn restored_as(&self, group: GroupId) -> GroupId {
+                self.inner.restored_as(group)
+            }
+            fn nodes(&self) -> Vec<NodeId> {
+                self.inner.nodes()
+            }
+        }
+
+        // 1. Slow mover aborted and superseded by a move to DC 3 while exporting:
+        // neither a missing source intent nor a missing target intent may reach
+        // `Admin::Import`.
+        for (name, drop_intents) in [("intents-gone", true), ("arrivals-gone", false)] {
+            let keys = EtcdKeys::default();
+            let intents = Arc::new(MemCoord::new());
+            let arrivals = Arc::new(MemCoord::new());
+            let dir = Arc::new(MemDirectory::new(DcId(1)));
+            intents.seed(&keys.map_key(KEY.vshard()), &plinth_directory::keys::map_value(A, MapEpoch(1)));
+            arrivals.seed(&keys.map_key(KEY.vshard()), &plinth_directory::keys::map_value(B, MapEpoch(1)));
+            dir.set(KEY, Home { dc: DcId(1), epoch: DirEpoch(3), moving: false });
+            let hook = RaceHook {
+                intents: drop_intents.then(|| intents.clone()),
+                arrivals: Some(arrivals.clone()),
+                dir: dir.clone(),
+                move_key: keys.move_key(U),
+            };
+            let scratch = std::env::temp_dir().join(format!("plinth-home-prepare-{name}-{}", std::process::id()));
+            let hm = HomeMover {
+                src: ExportRaceCluster { inner: fake(A, 1), hook: Some(hook) },
+                dst: ExportRaceCluster { inner: fake(B, 2), hook: None },
+                src_dc: DcId(1),
+                dst_dc: DcId(2),
+                intents,
+                arrivals,
+                keys,
+                dir: SharedDir(dir),
+                src_store: Arc::new(MemStore::new(DcId(1))),
+                dst_store: Arc::new(MemStore::new(DcId(2))),
+                scratch: scratch.to_string_lossy().to_string(),
+                reader: FAKE,
+                step_timeout: Duration::ZERO,
+            };
+            let o = export_object(&export_key(B, U, 4));
+            hm.dst_store.insert(&o.key, EXPORT_BYTES.to_vec());
+            let err = hm.move_key(KEY, A, B).await.unwrap_err();
+            assert!(err.contains("stale"), "{name}: {err}");
+            assert!(
+                hm.dst.inner.steps().is_empty(),
+                "{name}: stale mover must not Import into target: {:?}",
+                hm.dst.inner.steps()
+            );
+            assert_eq!(left_keys(&hm.arrivals, &hm.keys).await, Ok(vec![]), "{name}");
+            assert_eq!(hm.intents.get(&hm.keys.move_key(U)).await.unwrap(), None, "{name}");
+            assert_eq!(hm.arrivals.get(&hm.keys.move_key(U)).await.unwrap(), None, "{name}");
+        }
+
+        // 2. An etcd CAS error on `intents` before `Admin::Import` aborts cleanly
+        // without importing or recording a spurious `left/<key>` note.
+        let m = mover("prepare-intents-cas-err");
+        let o = export_object(&export_key(B, U, 4));
+        m.dst_store.insert(&o.key, EXPORT_BYTES.to_vec());
+        m.intents.fail_cas_after(1);
+        assert_eq!(m.move_key(KEY, A, B).await, Ok(Outcome::Aborted(DirEpoch(4))));
+        assert!(
+            !m.dst.steps().iter().any(|s| matches!(s, Admin::Import { .. })),
+            "intents CAS error before Import must abort without importing: {:?}",
+            m.dst.steps()
+        );
+        assert_eq!(left_keys(&m.arrivals, &m.keys).await, Ok(vec![]));
+        assert_eq!(recorded(&m).await, [false, false]);
+
+        // 3. An etcd CAS error on `arrivals` before `Admin::Import` also aborts
+        // cleanly without importing and forgets both move records.
+        let m = mover("prepare-arrivals-cas-err");
+        let o = export_object(&export_key(B, U, 4));
+        m.dst_store.insert(&o.key, EXPORT_BYTES.to_vec());
+        m.arrivals.fail_cas_after(1);
+        assert_eq!(m.move_key(KEY, A, B).await, Ok(Outcome::Aborted(DirEpoch(4))));
+        assert!(
+            !m.dst.steps().iter().any(|s| matches!(s, Admin::Import { .. })),
+            "arrivals CAS error before Import must abort without importing: {:?}",
+            m.dst.steps()
+        );
+        assert_eq!(left_keys(&m.arrivals, &m.keys).await, Ok(vec![]));
+        assert_eq!(recorded(&m).await, [false, false]);
+    }
 }
