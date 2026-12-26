@@ -1074,3 +1074,91 @@ fn a_torn_mark_at_sector_boundary_never_exposes_old_record_after_mark() {
         }
     }
 }
+
+/// After a group that started as one voter (`Record::Synced` in segment 1)
+/// grows to multiple voters and segment 1 is later cut at damage (dropping
+/// later segments), `RaftLog::cut` must not leave segment 1 — still carrying
+/// `Record::Synced` — as the sole segment on disk. Otherwise a second fault
+/// in segment 1 hiding `Boot(BOOT_CUT)` flips `was_only_copy` back to true
+/// and bricks restarts with `LogEvent::Fatal` (sim grow seed 821605127).
+#[test]
+fn a_cut_grown_segment_survives_second_damage_covering_the_cut_mark() {
+    // Sub-case 1: entries survive before the first cut (`last >= seg`).
+    let (mut disk, name, _) = long_writes(true);
+    let mut log = reopen_long(&mut disk);
+    let mut out = Vec::new();
+    log.set_conf_state(LogIndex(16), ConfState { voters: vec![1, 2], ..ConfState::default() }, &mut out);
+    drive(&mut log, &mut disk, out);
+    let grown = disk.files[&name].len();
+    for i in 17..=20 {
+        persist(&mut log, &mut disk, i, vec![entry(i, 1, 600)], Some(hard(1, 1, i)));
+    }
+    settle(&mut disk);
+    assert_eq!(disk.segment_names().len(), 2);
+
+    // First fault: damage near the tail of segment 1 (> 4096 bytes) so `cut`
+    // drops segment 2 and writes `Boot(BOOT_CUT)` inside segment 1.
+    let mut cut1 = disk.crashed_copy();
+    cut1.files.get_mut(&name).unwrap()[grown - 100] ^= 0x10;
+    settle(&mut cut1);
+    let mut log1 = reopen_long(&mut cut1);
+    assert!(log1.is_cut());
+    log1.close(&mut Vec::new());
+    settle(&mut cut1);
+
+    // Second fault (a): unreadable 4 KiB block covering the cut mark in seg 1.
+    let cut_end = cut1.files[&name].iter().rposition(|b| *b != 0).unwrap() as u64;
+    let block = (cut_end / 4096) * 4096;
+    assert!(block >= 4096, "cut mark should lie past block 0 (got {cut_end})");
+    let mut unread = cut1.crashed_copy();
+    unread.unreadable = Some((name.clone(), block..block + 4096));
+    let mut log2 = RaftLog::new(GROUP, &tune(1 << 20), true);
+    log2.set_boot(1);
+    let mut out = Vec::new();
+    log2.start(Mono(1), &mut out);
+    let ev = drive(&mut log2, &mut unread, out);
+    assert!(recovered(&ev) && !fatal(&ev), "unreadable cut mark must not brick: {ev:?}");
+    assert!(log2.is_cut());
+
+    // Second fault (b): zeroing an earlier sector in seg 1 after `Record::Synced(0)`
+    // (still hiding `Boot(BOOT_CUT)` in seg 1) must also recover cleanly.
+    let mut zeroed = cut1.crashed_copy();
+    zeroed.files.get_mut(&name).unwrap()[1536..2048].fill(0);
+    settle(&mut zeroed);
+    let mut log3 = RaftLog::new(GROUP, &tune(1 << 20), true);
+    log3.set_boot(1);
+    let mut out = Vec::new();
+    log3.start(Mono(1), &mut out);
+    let ev3 = drive(&mut log3, &mut zeroed, out);
+    assert!(recovered(&ev3) && !fatal(&ev3), "zeroed earlier sector must not brick: {ev3:?}");
+    assert!(log3.is_cut());
+
+    // Sub-case 2: first fault cuts segment 1 right after its initial header
+    // (after `Synced(0)` and `Boot`, before entry 1, so `last == 0 < seg 1`).
+    let first_entry = record::decode_all(&disk.files[&name])
+        .unwrap()
+        .iter()
+        .find(|(_, r)| matches!(r, Record::Entries { .. }))
+        .unwrap()
+        .0;
+    let mut cut_zero = disk.crashed_copy();
+    cut_zero.files.get_mut(&name).unwrap()[first_entry + record::HEADER_LEN] ^= 0x10;
+    settle(&mut cut_zero);
+    let mut log4 = reopen_long(&mut cut_zero);
+    assert!(log4.is_cut());
+    assert_eq!(log4.last_index().unwrap(), 0);
+    log4.close(&mut Vec::new());
+    settle(&mut cut_zero);
+    // Corrupting the cut mark's `Boot(BOOT_CUT)` at the end of seg 1 must still
+    // not flip `was_only_copy` back to true because `Synced(0)` was removed from seg 1.
+    let end = cut_zero.files[&name].iter().rposition(|b| *b != 0).unwrap();
+    cut_zero.files.get_mut(&name).unwrap()[end] ^= 0x10;
+    settle(&mut cut_zero);
+    let mut log5 = RaftLog::new(GROUP, &tune(1 << 20), true);
+    log5.set_boot(1);
+    let mut out = Vec::new();
+    log5.start(Mono(1), &mut out);
+    let ev5 = drive(&mut log5, &mut cut_zero, out);
+    assert!(recovered(&ev5) && !fatal(&ev5), "zero-entry cut seg 1 must not retain Synced(0): {ev5:?}");
+    assert!(log5.is_cut());
+}
