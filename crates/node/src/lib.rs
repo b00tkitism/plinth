@@ -5129,4 +5129,92 @@ mod tests {
         assert!(frames(&out, helper2).is_empty(), "valid RestoreGroup from set-aside group waits for TakeOver");
         assert!(n2.takeover.is_some());
     }
+
+    /// Cross-DC `Forward` when no Raft leader is known must rotate across all
+    /// members on non-member front doors (without disturbing local `routing.target`),
+    /// skip `self`, `from`, and down peers in one step, and forward every
+    /// `forwarded_to` frame kind (`Deliveries`, `DrainQuery`, `Standby`, `MemberAsk`).
+    #[test]
+    fn front_door_and_member_without_leader_rotate_across_all_members() {
+        let g8 = GroupId::in_dc(DcId(1), 8).unwrap();
+        let g77 = GroupId::in_dc(DcId(7), 77).unwrap();
+        let origin = far(DcId(7), 70);
+        let stream = StreamKey { src_dc: DcId(7), src_group: g77, dst_dc: DcId(1), dst_group: g8 };
+        let deliveries = || PeerMsg::Deliveries {
+            stream,
+            acked: StreamSeq(0),
+            epoch: 0,
+            bases: Vec::new(),
+            entries: Vec::new(),
+            skipped: Vec::new(),
+            restores: Vec::new(),
+        };
+        let drain_q = || PeerMsg::DrainQuery { group: g8, unit: MoveUnit::VShard(VShardId(4)), asker: g77, ctx: 1 };
+        let standby = || PeerMsg::Standby { group: g8 };
+        let member_ask = || PeerMsg::MemberAsk { group: g8, ctx: 1 };
+        let fwd = |hops, frame| PeerMsg::Forward { origin, addr: "far:70".into(), hops, frame: Box::new(frame) };
+
+        // 1. Non-member front door (node 4) with all 3 members [1, 2, 3] up:
+        // repeated forwards probe every member round-robin instead of pinning to members[0],
+        // while leaving `routing.target(g8)` untouched for local traffic.
+        let mut door = Node::new(config(4), 1);
+        let mut s = sink();
+        door.control(ToEngine::Members { dc: DcId(1), group: g8, voters: vec![nid(1), nid(2), nid(3)] }, &mut s);
+        door.routing.set_leader(g8, nid(1));
+        let mut got = Vec::new();
+        for frame in [deliveries(), drain_q(), standby(), member_ask()] {
+            s.peer.clear();
+            door.peer_msg(origin, fwd(0, frame), &mut s);
+            assert_eq!(s.peer.len(), 1, "expected single forwarded frame: {:?}", s.peer);
+            assert!(matches!(&s.peer[0].1, PeerMsg::Forward { hops: 1, .. }));
+            got.push(s.peer[0].0);
+        }
+        assert_eq!(got, vec![nid(1), nid(2), nid(3), nid(1)], "non-member front door must probe all members");
+        assert_eq!(door.routing.target(g8), Some(nid(1)), "forwarding must not disturb local routing.target");
+
+        // 2. Member without a Raft leader (node 1) whose `routing.target(g8)` is itself:
+        // skips self (and `from`) instead of rejecting with NotHere / dropping.
+        let mut m1 = Node::new(config(1), 1);
+        s.peer.clear();
+        m1.control(ToEngine::Members { dc: DcId(1), group: g8, voters: vec![nid(1), nid(2), nid(3)] }, &mut s);
+        assert_eq!(m1.routing.target(g8), Some(nid(1)));
+        let mut hop1 = Vec::new();
+        for frame in [deliveries(), drain_q(), standby(), member_ask()] {
+            s.peer.clear();
+            m1.peer_msg(origin, fwd(0, frame), &mut s);
+            assert_eq!(s.peer.len(), 1, "member without leader must forward past self: {:?}", s.peer);
+            assert!(matches!(&s.peer[0].1, PeerMsg::Forward { hops: 1, .. }));
+            hop1.push(s.peer[0].0);
+        }
+        assert_eq!(hop1, vec![nid(2), nid(3), nid(2), nid(3)], "member skips self and alternates across peers");
+
+        // Received at hop 1 from member 2: skips both self (1) and `from` (2) -> forwards to 3.
+        s.peer.clear();
+        m1.peer_msg(nid(2), fwd(1, deliveries()), &mut s);
+        assert_eq!(s.peer, vec![(nid(3), fwd(2, deliveries()))], "must skip self and sender to reach member 3");
+
+        // 3. Down target followed by `from` on a front door: skips BOTH in one call.
+        let mut door2 = Node::new(config(4), 1);
+        let mut s2 = sink();
+        door2.control(ToEngine::Members { dc: DcId(1), group: g8, voters: vec![nid(1), nid(2), nid(3)] }, &mut s2);
+        door2.control(ToEngine::PeerAddr { node: nid(1), addr: "h:1".into() }, &mut s2);
+        s2.peer.push((nid(1), standby()));
+        door2.flush(&mut s2);
+        let tok = s2
+            .out
+            .iter()
+            .find_map(|o| if let Output::Connect { token, .. } = o { Some(*token) } else { None })
+            .expect("connect to nid(1)");
+        run(&mut door2, Input::ConnectFailed { token: tok });
+        assert!(door2.peers.is_down(nid(1)));
+
+        s2.peer.clear();
+        door2.peer_msg(nid(2), fwd(1, deliveries()), &mut s2);
+        assert_eq!(s2.peer, vec![(nid(3), fwd(2, deliveries()))], "must skip down nid(1) and sender nid(2) to reach nid(3)");
+
+        // Respects FORWARD_HOPS_MAX.
+        s2.peer.clear();
+        door2.peer_msg(nid(2), fwd(FORWARD_HOPS_MAX, deliveries()), &mut s2);
+        assert_eq!(s2.peer, vec![(origin, PeerMsg::NotHere { stream })]);
+    }
 }

@@ -7775,4 +7775,134 @@ mod tests {
             );
         }
     }
+
+    /// On a periodic-sync leader (`sync_on_commit = false`), `WriteKind::Side`
+    /// and `WriteKind::Export` enter `Stage::Quorum` directly from `Output::Sync`
+    /// without going through `Stage::SyncFs`. While such a file job remains in
+    /// `Stage::Quorum`, `Leader::writer_syncfs` must register the group via
+    /// `env.wait_for_syncfs(self.group)` so `Node::syncfs_done` wakes it
+    /// immediately instead of stalling until the next Raft tick.
+    #[test]
+    fn writer_syncfs_waits_for_syncfs_while_leader_file_job_waits_quorum() {
+        let g = GroupId::in_dc(DcId(1), 1).unwrap();
+        let mut te = TestEnv::new(Tune::default());
+        te.cfg.sync_on_commit = false;
+        te.periodic.set(crate::tests::nid(1), true);
+        let now = Mono(1_000_000_000);
+        let mut sink = Sink::new(now, 1_000, 1);
+        let mut raw = test_raw(g);
+        let term = raw.raft.term;
+        let mut leader = Leader::<Kv>::new(g, term, 1, &te.env(), discard_log(), &mut sink);
+        leader.gate();
+
+        let unit = MoveUnit::VShard(VShardId(0));
+        leader.state.apply(
+            LogIndex(5),
+            term,
+            LogTime(1_000),
+            &[KvCmd::Core(CoreCmd::Move(MoveCmd::Activate { unit, epoch: 1 }))],
+            &mut Effects::default(),
+        );
+
+        let mut next_fd = 1u64;
+        let mut drive_io = |l: &mut Leader<Kv>, raw: &mut Raw, te: &mut TestEnv, sink: &mut Sink<Kv>| {
+            loop {
+                let outs = std::mem::take(&mut sink.out);
+                let mut progressed = false;
+                for out in outs {
+                    let input = match out {
+                        Output::Remove { token, .. } | Output::Rename { token, .. } | Output::SyncDir { token, .. } => {
+                            Input::Done { token, result: Ok(()) }
+                        }
+                        Output::Open { token, .. } => {
+                            let fd = FileId(next_fd);
+                            next_fd += 1;
+                            Input::Opened { token, result: Ok((fd, 0)) }
+                        }
+                        Output::Write { token, .. } => Input::Written { token, result: Ok(()) },
+                        Output::Sync { token, .. } => Input::Synced { token, result: Ok(()) },
+                        _ => continue,
+                    };
+                    let mut env = te.env();
+                    l.on_io(input, raw, &mut env, sink);
+                    progressed = true;
+                }
+                if !progressed {
+                    break;
+                }
+            }
+        };
+
+        // 1. `WriteKind::Side` covering index 5 stalls in `Stage::Quorum` while own durable is 0.
+        let (side_idx, side_time) = leader.state.side_begin();
+        assert_eq!(side_idx, LogIndex(5));
+        leader.writer.push_side(side_idx, side_time);
+        {
+            let mut env = te.env();
+            leader.kick_writer(&mut raw, &mut env, &mut sink);
+        }
+        drive_io(&mut leader, &mut raw, &mut te, &mut sink);
+        assert!(leader.writer.waits_quorum(WriteLane::File), "Side job must park in Stage::Quorum");
+        assert!(!leader.writer.waits_syncfs(WriteLane::File), "Side job does not use Stage::SyncFs");
+
+        te.syncfs.waiting.clear();
+        te.sync_wanted = false;
+        {
+            let mut env = te.env();
+            leader.writer_syncfs(&mut raw, (0, term), &mut env, &mut sink);
+        }
+        assert!(leader.writer.waits_quorum(WriteLane::File));
+        assert_eq!(te.syncfs.waiting, vec![g], "writer_syncfs must register group for syncfs_done wakeup while Side waits quorum");
+        assert!(te.sync_wanted, "writer_syncfs must arm sync_wanted while Side waits quorum");
+
+        // Once own syncfs lands at index 5, `writer_syncfs` releases Side without re-arming syncfs.
+        te.syncfs.waiting.clear();
+        te.sync_wanted = false;
+        sink.out.clear();
+        {
+            let mut env = te.env();
+            leader.writer_syncfs(&mut raw, (5, term), &mut env, &mut sink);
+        }
+        assert!(!leader.writer.waits_quorum(WriteLane::File), "Side must leave Stage::Quorum once quorum reaches 5");
+        assert!(sink.out.iter().any(|o| matches!(o, Output::Rename { .. })), "released Side must rename into place");
+        assert!(te.syncfs.waiting.is_empty(), "released Side must not leave group in syncfs.waiting");
+        assert!(!te.sync_wanted, "released Side must not re-arm sync_wanted");
+        drive_io(&mut leader, &mut raw, &mut te, &mut sink);
+
+        // 2. `WriteKind::Export` covering index 6 stalls in `Stage::Quorum` while own durable is 5.
+        leader.state.apply(LogIndex(6), term, LogTime(2_000), &[], &mut Effects::default());
+        leader.state.export_base_begin(unit).expect("export base");
+        let export_admin = Admin::ExportLive { group: g, unit, epoch: 1, base: None };
+        leader.writer.push_export(unit, export_admin, files::export_path::<Kv>(unit), LogIndex(6));
+        {
+            let mut env = te.env();
+            leader.kick_writer(&mut raw, &mut env, &mut sink);
+        }
+        drive_io(&mut leader, &mut raw, &mut te, &mut sink);
+        assert!(leader.writer.waits_quorum(WriteLane::File), "Export job must park in Stage::Quorum");
+        assert!(!leader.writer.waits_syncfs(WriteLane::File), "Export job does not use Stage::SyncFs");
+
+        te.syncfs.waiting.clear();
+        te.sync_wanted = false;
+        {
+            let mut env = te.env();
+            leader.writer_syncfs(&mut raw, (5, term), &mut env, &mut sink);
+        }
+        assert!(leader.writer.waits_quorum(WriteLane::File));
+        assert_eq!(te.syncfs.waiting, vec![g], "writer_syncfs must register group for syncfs_done wakeup while Export waits quorum");
+        assert!(te.sync_wanted, "writer_syncfs must arm sync_wanted while Export waits quorum");
+
+        // Once own syncfs lands at index 6, `writer_syncfs` releases Export without re-arming syncfs.
+        te.syncfs.waiting.clear();
+        te.sync_wanted = false;
+        sink.out.clear();
+        {
+            let mut env = te.env();
+            leader.writer_syncfs(&mut raw, (6, term), &mut env, &mut sink);
+        }
+        assert!(!leader.writer.waits_quorum(WriteLane::File), "Export must leave Stage::Quorum once quorum reaches 6");
+        assert!(sink.out.iter().any(|o| matches!(o, Output::Rename { .. })), "released Export must rename into place");
+        assert!(te.syncfs.waiting.is_empty(), "released Export must not leave group in syncfs.waiting");
+        assert!(!te.sync_wanted, "released Export must not re-arm sync_wanted");
+    }
 }

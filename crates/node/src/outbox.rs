@@ -3643,4 +3643,155 @@ mod tests {
             "Skip after rebase carried stale acked"
         );
     }
+
+    /// While an entry popped for `Prep::NeedRead` is in flight with an empty
+    /// queue, `Inbound::on_deliveries` must remember that in-flight sequence so
+    /// pipelined next frames are not dropped as gaps with a spurious `Resume`,
+    /// retransmissions do not queue a duplicate `seq`, and `propose_run` never
+    /// passes a duplicate `seq <= span.last` into `T::deliver_cmd`.
+    #[test]
+    fn inbound_need_read_tracks_inflight_seq_without_gap_or_duplicate_run() {
+        struct StrictRunDst(Dst);
+        impl DeliveryTarget for StrictRunDst {
+            type Cont = u32;
+            type Item = KvItem;
+            type Cmd = Command;
+            fn applied(&self, s: StreamKey) -> StreamSeq {
+                self.0.applied(s)
+            }
+            fn epoch(&self, s: StreamKey) -> SourceEpoch {
+                self.0.epoch(s)
+            }
+            fn deliver_cmd(_: StreamKey, entry: DeliveryEntry, _: StreamSeq, run: &mut Option<Command>) -> Result<(), DeliveryEntry> {
+                match run {
+                    Some(KvCmd::Deliver { seq, .. }) => {
+                        assert!(
+                            entry.seq.0 > seq.0,
+                            "propose_run passed duplicate/non-increasing seq {} onto run ending at {}",
+                            entry.seq.0,
+                            seq.0
+                        );
+                        *seq = entry.seq;
+                        Ok(())
+                    }
+                    _ => Err(entry),
+                }
+            }
+            fn prepare(&self, stream: StreamKey, e: DeliveryEntry) -> Prep<StrictRunDst> {
+                match self.0.prepare(stream, e) {
+                    Prep::Command(c) => Prep::Command(c),
+                    Prep::NeedRead(r, cont) => Prep::NeedRead(r, cont),
+                    Prep::Duplicate => Prep::Duplicate,
+                    Prep::Gap => Prep::Gap,
+                    Prep::NotHere => Prep::NotHere,
+                    Prep::Later => Prep::Later,
+                    Prep::Load(k, e) => Prep::Load(k, e),
+                }
+            }
+        }
+
+        // 1. Pipelined Frame 2 arrives while Frame 1's single entry (seq 64)
+        // is in flight on `Prep::NeedRead` with an empty queue.
+        let mut i = Inbound::new();
+        let d = StrictRunDst(Dst::new(63));
+        d.0.script.borrow_mut().push(Prep::NeedRead(vec![], 1));
+        let mut acts: Vec<InAction<StrictRunDst>> = Vec::new();
+        i.on_deliveries(SK, StreamSeq(63), 0, &[], vec![refund(64)], Vec::new(), NodeId(7), &d, &mut acts);
+        assert!(matches!(acts[..], [InAction::Read { seq: StreamSeq(64), .. }]));
+        assert!(i.get(SK).is_some_and(|s| s.queue.is_empty()));
+
+        acts.clear();
+        i.on_deliveries(SK, StreamSeq(63), 0, &[], vec![credit(65), credit(66)], Vec::new(), NodeId(7), &d, &mut acts);
+        assert!(acts.is_empty(), "pipelined frame behind in-flight NeedRead must not trigger Resume (got {} actions)", acts.len());
+        let queued: Vec<u64> = i.get(SK).unwrap().queue.iter().map(|e| e.seq.0).collect();
+        assert_eq!(queued, vec![65, 66]);
+
+        // 2. Retransmission of [64, 65] while 64 is in flight with empty queue
+        // must not queue a duplicate 64, and resolving 64 coalesces [64, 65] cleanly.
+        let mut j = Inbound::new();
+        let d2 = StrictRunDst(Dst::new(63));
+        d2.0.script.borrow_mut().push(Prep::NeedRead(vec![], 1));
+        let mut acts: Vec<InAction<StrictRunDst>> = Vec::new();
+        j.on_deliveries(SK, StreamSeq(63), 0, &[], vec![refund(64)], Vec::new(), NodeId(7), &d2, &mut acts);
+        assert!(matches!(acts[..], [InAction::Read { seq: StreamSeq(64), .. }]));
+
+        acts.clear();
+        j.on_deliveries(SK, StreamSeq(63), 0, &[], vec![refund(64), credit(65)], Vec::new(), NodeId(7), &d2, &mut acts);
+        assert!(acts.is_empty(), "retransmit of in-flight NeedRead seq must not emit Ack/Resume (got {} actions)", acts.len());
+        let queued: Vec<u64> = j.get(SK).unwrap().queue.iter().map(|e| e.seq.0).collect();
+        assert_eq!(queued, vec![65], "in-flight NeedRead seq 64 must not be duplicated in queue");
+
+        let cmd64 = KvCmd::Deliver {
+            stream: SK,
+            seq: StreamSeq(64),
+            key: key(9),
+            item: KvItem::Refund { amount: 64 },
+            unblocks: false,
+            acked: StreamSeq(0),
+            unresolved: false,
+            back: None,
+        };
+        acts.clear();
+        j.resolved(SK, StreamSeq(64), Prep::Command(cmd64.clone()), &d2, &mut acts);
+        let proposed_seqs: Vec<u64> = acts
+            .iter()
+            .filter_map(|a| match a {
+                InAction::Propose { seq, .. } => Some(seq.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(proposed_seqs, vec![65]);
+
+        // 3. Defense in depth: even if a duplicate seq 64 is present at the
+        // front of `s.queue`, `propose_run` skips it before calling `deliver_cmd`.
+        let mut k = Inbound::new();
+        let d3 = StrictRunDst(Dst::new(63));
+        d3.0.script.borrow_mut().push(Prep::NeedRead(vec![], 1));
+        let mut acts: Vec<InAction<StrictRunDst>> = Vec::new();
+        k.on_deliveries(SK, StreamSeq(63), 0, &[], vec![refund(64)], Vec::new(), NodeId(7), &d3, &mut acts);
+        {
+            let s = k.get_mut(SK).unwrap();
+            s.queue.push_back(refund(64));
+            s.queue.push_back(credit(65));
+        }
+        acts.clear();
+        k.resolved(SK, StreamSeq(64), Prep::Command(cmd64), &d3, &mut acts);
+        let proposed_seqs: Vec<u64> = acts
+            .iter()
+            .filter_map(|a| match a {
+                InAction::Propose { seq, .. } => Some(seq.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(proposed_seqs, vec![65]);
+
+        // 4. `read_failed` and `Rebase` clear the in-flight read sequence so
+        // subsequent frames starting at or below the old seq are accepted.
+        let mut m = Inbound::new();
+        let dm = Dst::new(63);
+        dm.script.borrow_mut().push(Prep::NeedRead(vec![], 1));
+        let mut acts = Vec::new();
+        m.on_deliveries(SK, StreamSeq(63), 0, &[], vec![refund(64)], Vec::new(), NodeId(7), &dm, &mut acts);
+        assert!(m.read_failed(SK, StreamSeq(63)).is_some());
+        acts.clear();
+        m.on_deliveries(SK, StreamSeq(63), 0, &[], vec![credit(64)], Vec::new(), NodeId(7), &dm, &mut acts);
+        assert_eq!(proposed(&acts), vec![64], "after read_failed, seq 64 must be accepted again");
+
+        let mut r = Inbound::new();
+        let dr = Dst::new(63);
+        dr.script.borrow_mut().push(Prep::NeedRead(vec![], 1));
+        let mut acts = Vec::new();
+        r.on_deliveries(SK, StreamSeq(63), 0, &[], vec![refund(64)], Vec::new(), NodeId(7), &dr, &mut acts);
+        acts.clear();
+        r.on_deliveries(SK, StreamSeq(10), 2, &[(2, StreamSeq(10))], vec![credit(11)], Vec::new(), NodeId(7), &dr, &mut acts);
+        assert_eq!(rebases(&acts), vec![(2, Some(10))]);
+        *dr.epoch.borrow_mut() = 2;
+        *dr.applied.borrow_mut() = 10;
+        assert_eq!(r.rebased(SK, 2, StreamSeq(10)), Some(NodeId(7)));
+        acts.clear();
+        r.on_deliveries(SK, StreamSeq(10), 2, &[], vec![credit(11)], Vec::new(), NodeId(7), &dr, &mut acts);
+        assert_eq!(r.get(SK).unwrap().queue.iter().map(|e| e.seq.0).collect::<Vec<_>>(), vec![11], "after rebase to 10, seq 11 must not be shadowed by stale reading seq 64");
+        r.resolved(SK, StreamSeq(64), Prep::Duplicate, &dr, &mut acts);
+        assert_eq!(proposed(&acts), vec![11], "stale read completion drains queued epoch-2 entry");
+    }
 }
