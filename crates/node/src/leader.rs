@@ -6340,4 +6340,163 @@ mod tests {
             proposed.waiters
         );
     }
+
+    #[test]
+    fn leader_tick_requests_snapshot_for_peer_pending_request_snapshot() {
+        let g = GroupId::in_dc(DcId(1), 1).unwrap();
+        let mut te = TestEnv::new(Tune::default());
+        te.routing.set_map(DcId(1), MapEpoch(1), &[(VShardId(0), g, MapEpoch(1))]).unwrap();
+        let mut sink = Sink::new(Mono(1_000_000_000), 1_000, 1);
+        let mut raw = test_raw(g);
+        let peer = to_raft(g, crate::tests::nid(2));
+        let mut cs = raw.raft.prs().conf().to_conf_state();
+        cs.voters.push(peer);
+        raw.raft.lower_conf(&cs).expect("add peer");
+        raw.raft.mut_prs().get_mut(peer).expect("peer pr").pending_request_snapshot = 10;
+
+        // Idle leader whose applied index (5) lags the peer's requested snapshot (10).
+        let mut leader = Leader::<Kv>::new(g, raw.raft.term, 2, &te.env(), discard_log(), &mut sink);
+        leader.phase = Phase::Serving;
+        leader.last_snapshot_at = sink.now;
+        leader.state.apply(LogIndex(5), raw.raft.term, LogTime(1_000), &[], &mut Effects::default());
+        assert_eq!(leader.snapshot_past, None);
+
+        {
+            let mut env = te.env();
+            leader.tick(&mut raw, false, &mut env, &mut sink);
+        }
+        assert_eq!(leader.snapshot_past, Some(10), "tick must schedule snapshot_soon for peer pending_request_snapshot");
+        assert!(!leader.pending.is_empty(), "fill_past must propose an empty batch to advance an idle leader toward 10");
+
+        // Once applied reaches 10 (past ready_at), tick must arm the snapshot
+        // immediately even though snapshot_interval_ms has not elapsed.
+        for _ in leader.pending.drain() {}
+        leader.state.apply(LogIndex(10), raw.raft.term, LogTime(2_000), &[], &mut Effects::default());
+        {
+            let mut env = te.env();
+            leader.tick(&mut raw, false, &mut env, &mut sink);
+        }
+        assert!(leader.snapshot_wanted || leader.writer.has_snapshot(), "tick must trigger snapshot once applied >= pending_request_snapshot");
+
+        // After this leader finishes writing a snapshot at 10, a subsequent tick
+        // must not re-arm snapshot_past and loop extra snapshots while awaiting trim.
+        leader.snapshot_wanted = false;
+        leader.snapshot_written(LogIndex(10), sink.now);
+        assert_eq!(leader.snapshot_past, None);
+        {
+            let mut env = te.env();
+            leader.tick(&mut raw, false, &mut env, &mut sink);
+        }
+        assert_eq!(leader.snapshot_past, None, "must not re-arm snapshot_past after leader already wrote a snapshot >= req");
+        assert!(leader.pending.is_empty(), "must not propose extra empty batches after writing snapshot >= req");
+    }
+
+    #[test]
+    fn maybe_snapshot_respects_retry_backoff_when_evicting_cache_full() {
+        let g = GroupId::in_dc(DcId(1), 1).unwrap();
+        let mut te = TestEnv::new(Tune::default());
+        let t0 = Mono(1_000_000_000);
+        let mut sink = Sink::new(t0, 1_000, 1);
+        let raw = test_raw(g);
+        let mut leader = Leader::<plinth_kvtest::KvCache>::new(g, 1, 0, &te.env_of(), discard_log(), &mut sink);
+        leader.phase = Phase::Serving;
+        leader.last_snapshot_at = t0;
+        leader.set_units_budget(1);
+
+        let k = key(1);
+        let mut fx = Effects::default();
+        leader.state.apply(
+            LogIndex(1),
+            1,
+            LogTime(1_000),
+            &[
+                KvCmd::Core(CoreCmd::Move(MoveCmd::Activate { unit: MoveUnit::VShard(k.vshard()), epoch: 1 })),
+                KvCmd::Put { key: k, value: 10, if_version: None },
+            ],
+            &mut fx,
+        );
+        assert!(leader.state.sh.units.over_budget(), "dirty unit must push evicting cache over budget");
+
+        // Simulate a failed snapshot write setting retry backoff.
+        leader.snapshot_retry = Some((t0.plus_ms(SNAPSHOT_RETRY_MS), SNAPSHOT_RETRY_MS));
+        sink.now = t0.plus_ms(50);
+        {
+            let env = te.env_of();
+            leader.maybe_snapshot(&raw, &env, &mut sink);
+        }
+        assert!(
+            !leader.snapshot_wanted,
+            "maybe_snapshot must respect snapshot_retry backoff even when evicting cache is over budget"
+        );
+
+        // Once the retry deadline passes, maybe_snapshot must retry.
+        sink.now = t0.plus_ms(SNAPSHOT_RETRY_MS);
+        {
+            let env = te.env_of();
+            leader.maybe_snapshot(&raw, &env, &mut sink);
+        }
+        assert!(leader.snapshot_wanted, "maybe_snapshot must retry once snapshot_retry deadline passes");
+    }
+
+    #[test]
+    fn duplicate_client_ref_does_not_steal_retry_unit_waiter() {
+        let g = GroupId::in_dc(DcId(1), 1).unwrap();
+        let mut te = TestEnv::new(Tune::default());
+        let mut sink = Sink::new(Mono(1_000_000_000), 1_000, 1);
+        let mut raw = test_raw(g);
+        let mut leader = Leader::<plinth_kvtest::KvCache>::new(g, 1, 1, &te.env_of(), discard_log(), &mut sink);
+        leader.phase = Phase::Serving;
+        sink.out.clear();
+
+        let (k1, k2) = (key(1), key(2));
+        let mut init = vec![
+            KvCmd::Core(CoreCmd::Move(MoveCmd::Activate { unit: MoveUnit::VShard(k1.vshard()), epoch: 1 })),
+            KvCmd::Put { key: k1, value: 10, if_version: None },
+        ];
+        if k2.vshard() != k1.vshard() {
+            init.push(KvCmd::Core(CoreCmd::Move(MoveCmd::Activate { unit: MoveUnit::VShard(k2.vshard()), epoch: 1 })));
+        }
+        let mut fx = Effects::default();
+        leader.state.apply(LogIndex(1), 1, LogTime(1_000), &init, &mut fx);
+        leader.state.snapshot_whole();
+        leader.state.snapshot_begin().unwrap();
+        let mut snap_bytes = Vec::new();
+        while let Some(chunk) = leader.state.snapshot_next(4_096) {
+            snap_bytes.extend_from_slice(&chunk);
+        }
+        leader.state.snapshot_done(LogIndex(1));
+        leader.state.sh.units.evict_all_clean();
+        // Keep k2 in RAM (dirty) while k1 stays evicted.
+        leader.state.apply(LogIndex(2), 1, LogTime(2_000), &[KvCmd::Put { key: k2, value: 30, if_version: None }], &mut fx);
+        assert!(matches!(leader.state.sh.units.locate(plinth_state::store::bkey(k1)), plinth_state::cache::Locate::Read(_)));
+        assert!(matches!(leader.state.sh.units.locate(plinth_state::store::bkey(k2)), plinth_state::cache::Locate::Ram));
+
+        let c = ClientRef { conn: plinth_core::io::ConnId(1), id: 7 };
+        let req1 = KvRequest::Put { key: k1, value: 20, if_version: Some(1) };
+        let req2 = KvRequest::Put { key: k2, value: 40, if_version: None };
+        leader.pending.push(3, Pending { term: 1, waiters: vec![Waiter::Client(c, Mono(0))], at: Mono(0), committed: Some(Mono(0)), bytes: 1, batch: None });
+        {
+            let mut env = te.env_of();
+            leader.settle(3, 1, Some(vec![KvReply::Conflict { version: 1 }]), vec![(0, req1)], &mut raw, &mut env, &mut sink);
+            leader.client_write(c, req2, &mut raw, &mut env, &mut sink);
+        }
+        let fresh = leader.pending.oldest().expect("in-RAM write must be proposed immediately");
+        assert!(
+            matches!(fresh.waiters.as_slice(), [Waiter::Client(who, _)] if *who == c),
+            "concurrent write reusing ClientRef must keep Waiter::Client instead of stealing retry, got {:?}",
+            fresh.waiters
+        );
+        for _ in leader.pending.drain() {}
+
+        let dirs = BTreeMap::new();
+        let mut files = BTreeMap::new();
+        files.insert(files::snap_path(g, LogIndex(1)), snap_bytes);
+        drive_disk_io(&mut leader, &dirs, &files, &mut raw, &mut te, &mut sink);
+        let retried = leader.pending.oldest().expect("waiting conflict retry must be proposed once k1 loads");
+        assert!(
+            matches!(retried.waiters.as_slice(), [Waiter::Retry(who, _)] if *who == c),
+            "waiting conflict retry must still run as Waiter::Retry, got {:?}",
+            retried.waiters
+        );
+    }
 }

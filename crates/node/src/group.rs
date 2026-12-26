@@ -4023,4 +4023,141 @@ mod tests {
             assert_eq!(raw.raft.state, StateRole::Leader);
         }
     }
+
+    /// A conflicting `MsgSnapshot` at `meta.index == base == committed` is
+    /// accepted by `Raft::restore` even though `lost_commit_at` does not lower
+    /// `committed`: `one_ready` must drop any active follower copy so it
+    /// rebuilds from the restored snapshot instead of applying later entries
+    /// onto divergent state.
+    #[test]
+    fn conflicting_snapshot_at_compacted_base_drops_follower_copy() {
+        use crate::cluster_tests::{activate, ask, send};
+        use crate::follower_tests::set_followers_of;
+        use crate::testkit::{serving_cluster_with, GROUP};
+        use plinth_core::config::{FollowerApply, Tune};
+        use plinth_core::io::Listener;
+        use plinth_kvtest::{key, Kv, KvReply};
+
+        let (mut w, helpers, l) = serving_cluster_with::<Kv>(Tune::default());
+        let k = key(11);
+        activate(&mut w, helpers[l], k);
+        let client = w.connect_test(l, Listener::Client);
+        assert!(matches!(ask(&mut w, client, 1, send(k, 1)), KvReply::Done { .. }));
+        assert_eq!(set_followers_of(&mut w, helpers[l], GROUP, FollowerApply::Full), Ok(()));
+        let f = (l + 1) % 3;
+        let ready = w.run_until(5_000, |w| {
+            w.nodes[f].groups.get(&GROUP).is_some_and(|g| {
+                let Store::Running(raw) = &g.store else { return false };
+                let committed = raw.raft.raft_log.committed;
+                g.waiting.is_empty()
+                    && !raw.has_ready()
+                    && committed > 0
+                    && raw.raft.raft_log.last_index() == committed
+                    && g.follower.as_ref().is_some_and(|fl| fl.fresh(w.now, 1_000_000_000) && fl.next_apply() == committed + 1)
+            })
+        });
+        assert!(ready, "follower copy did not catch up");
+
+        let f_id = to_raft(GROUP, w.nodes[f].cfg.node);
+        let l_id = to_raft(GROUP, w.nodes[l].cfg.node);
+        let (base, new_term, cs) = {
+            let g = w.nodes[f].groups.get_mut(&GROUP).expect("follower group");
+            let Store::Running(raw) = &mut g.store else { panic!("not running") };
+            let base = raw.raft.raft_log.committed;
+            let base_term = raw.raft.raft_log.term(base).expect("base term");
+            let new_term = raw.raft.term + 1;
+            let cs = raw.raft.prs().conf().to_conf_state();
+            let mut out = Vec::new();
+            raw.mut_store().owe_trim(LogIndex(base + 1), SnapshotMarker { index: LogIndex(base), term: base_term });
+            raw.mut_store().trim_owed(&mut out);
+            assert_eq!(raw.raft.raft_log.first_index(), base + 1);
+            assert_eq!(raw.raft.raft_log.committed, base);
+            assert_eq!(raw.raft.raft_log.term(base).ok(), Some(base_term));
+            (base, new_term, cs)
+        };
+
+        let mut snap = raft::eraftpb::Snapshot::default();
+        let meta = snap.mut_metadata();
+        (meta.index, meta.term) = (base, new_term);
+        meta.set_conf_state(cs);
+        snap.data = plinth_log::encode_marker(&SnapshotMarker { index: LogIndex(base), term: new_term });
+        let msg = RaftMessage {
+            msg_type: MessageType::MsgSnapshot.into(),
+            from: l_id,
+            to: f_id,
+            term: new_term,
+            snapshot: Some(snap),
+            ..Default::default()
+        };
+        let mut s = crate::sink::Sink::new(w.now, 0, 1);
+        let g = w.nodes[f].groups.get_mut(&GROUP).expect("follower group");
+        g.on_raft_message(msg, &mut s);
+        g.one_ready(&mut s);
+        let Store::Running(raw) = &g.store else { panic!("not running") };
+        assert_eq!(raw.raft.raft_log.term(base).ok(), Some(new_term), "raft must accept conflicting snapshot at base == committed");
+        assert!(g.follower.is_none(), "conflicting snapshot at base == committed must drop active follower copy");
+        assert!(g.copy_to_end.is_some(), "dropped follower copy must be queued in copy_to_end for abandon");
+    }
+
+    /// A follower copy that applies `SetFollowers(Off)` before reaching
+    /// `Phase::Serving` (e.g. after a step-down before applying `Off`, or a
+    /// dropped one-shot `PeerMsg::Follow { Off }`) must not stay alive forever
+    /// once the leader serves with `Off` and stops sending `PeerMsg::Follow`.
+    #[test]
+    fn follower_drops_when_set_followers_off_applied_before_serving() {
+        use crate::cluster_tests::{activate, ask, send};
+        use crate::follower_tests::set_followers_of;
+        use crate::testkit::{serving_cluster_with, GROUP};
+        use plinth_core::config::{FollowerApply, Tune};
+        use plinth_core::io::Listener;
+        use plinth_core::peer::PeerMsg;
+        use plinth_kvtest::{key, Kv, KvItem, KvReply};
+        use plinth_wire::to_bytes;
+
+        let (mut w, helpers, l) = serving_cluster_with::<Kv>(Tune::default());
+        let k = key(12);
+        activate(&mut w, helpers[l], k);
+        let client = w.connect_test(l, Listener::Client);
+        assert!(matches!(ask(&mut w, client, 1, send(k, 1)), KvReply::Done { .. }));
+        assert_eq!(set_followers_of(&mut w, helpers[l], GROUP, FollowerApply::Full), Ok(()));
+        let f = (l + 1) % 3;
+        assert!(w.run_until(5_000, |w| w.nodes[f].groups.get(&GROUP).is_some_and(|g| g.follower.is_some())));
+        assert_eq!(set_followers_of(&mut w, helpers[l], GROUP, FollowerApply::Off), Ok(()));
+        assert!(w.run_until(5_000, |w| w.nodes[f].groups.get(&GROUP).is_some_and(|g| g.follower.is_none() && g.follow_mode == FollowerApply::Off)));
+
+        // Case 1: follower rebuilt with stale `follow_mode = Full` (e.g. old
+        // leader stepped down before applying Off) while leader serves Off.
+        {
+            let g = w.nodes[f].groups.get_mut(&GROUP).expect("follower group");
+            g.follow_mode = FollowerApply::Full;
+            g.follower_wanted = true;
+        }
+        assert!(
+            w.run_until(5_000, |w| w.nodes[f].groups.get(&GROUP).is_some_and(|g| !g.follower_wanted && g.follower.is_some())),
+            "stale follow_mode did not build follower copy"
+        );
+        assert!(
+            w.run_until(5_000, |w| w.nodes[f].groups.get(&GROUP).is_some_and(|g| g.follower.is_none() && g.follow_mode == FollowerApply::Off)),
+            "follower copy applying SetFollowers(Off) before Serving must be dropped"
+        );
+
+        // Case 2: follower received Follow(Full) before one-shot Follow(Off)
+        // was lost while replaying; once the leader stops sending Follow, the
+        // copy must drop instead of lingering forever.
+        let Store::Running(raw) = &w.nodes[l].groups.get(&GROUP).expect("leader").store else { panic!("leader not running") };
+        let term = raw.raft.term;
+        let leader_node = w.nodes[l].cfg.node;
+        let peer = w.connect_test(f, Listener::Peer);
+        w.send_test(peer, &to_bytes(&PeerMsg::<KvItem>::Hello { node: leader_node, addr: w.addrs[l].clone() }));
+        w.quiesce();
+        w.send_test(peer, &to_bytes(&PeerMsg::<KvItem>::Follow { group: GROUP, term, mode: FollowerApply::Full, durable: 0 }));
+        assert!(
+            w.run_until(5_000, |w| w.nodes[f].groups.get(&GROUP).is_some_and(|g| g.follower.is_some())),
+            "Follow(Full) did not build follower copy"
+        );
+        assert!(
+            w.run_until(5_000, |w| w.nodes[f].groups.get(&GROUP).is_some_and(|g| g.follower.is_none() && g.follow_mode == FollowerApply::Off)),
+            "follower copy with Off applied before Serving must drop once leader stops sending Follow"
+        );
+    }
 }
