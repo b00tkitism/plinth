@@ -939,7 +939,7 @@ mod tests {
         w.nodes[n0].machine = None;
         w.nodes[n1].machine = Some(leader(2, 40, 1));
         w.check_leader_completeness(n1);
-        assert!(w.committed.get(&G).is_none());
+        assert!(!w.committed.contains_key(&G));
 
         // No blind spot while `committed[G]` is `None`: uncommitted index 51 is caught.
         w.feed_chunk(0, G, chunk(G, 51, 1));
@@ -967,7 +967,7 @@ mod tests {
         // still accepts 50 and rejects 51.
         const G2: GroupId = GroupId((1 << GroupId::DC_SHIFT) | 99);
         w.note_rescue(G, G2, n1, LogIndex(41));
-        assert!(w.committed.get(&G).is_none());
+        assert!(!w.committed.contains_key(&G));
         w.feed_chunk(0, G, chunk(G, 50, 1));
         assert!(w.feeds[0].violations.is_empty(), "{:?}", w.feeds[0].violations);
         w.feed_chunk(0, G, chunk(G, 51, 1));
