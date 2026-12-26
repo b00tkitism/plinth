@@ -733,6 +733,9 @@ pub struct World<M, E: SimEngine> {
     pub(crate) maps: BTreeMap<DcId, BTreeMap<VShardId, (GroupId, MapEpoch)>>,
     /// group -> voter node indexes (all in the group's DC).
     pub(crate) groups: BTreeMap<GroupId, Vec<usize>>,
+    /// Voters removed from `World::groups` that have not since been seen
+    /// non-voting, mapped to the highest `(term, commit)` known at removal.
+    removed_voters: BTreeMap<(GroupId, usize), (u64, u64)>,
     /// The feed readers (`SimConfig::feed`): one, or `relay::READERS`
     /// through the relay.
     pub(crate) feeds: Vec<feed::FeedReader<E::Final>>,
@@ -933,6 +936,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             oldest_base: BTreeMap::new(),
             maps: BTreeMap::new(),
             groups,
+            removed_voters: BTreeMap::new(),
             feeds: Vec::new(),
             feed_drain_since: None,
             relay: None,
@@ -2123,6 +2127,9 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         {
             let Some(m) = self.nodes[i].machine.as_ref() else { return };
             for (g, v) in m.debug_raft() {
+                if !v.voter {
+                    self.removed_voters.remove(&(g, i));
+                }
                 if v.unguarded > 0 {
                     self.unguarded.insert(g);
                 }
@@ -2186,36 +2193,80 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
     }
 
-    /// The groups node `i` votes in: every group whose world membership lists
-    /// `i`, plus any un-restored group whose current live leader already
-    /// includes `i` as a voter (promoted before `World::groups` recorded it).
-    fn votes_in(&self, i: usize) -> BTreeSet<GroupId> {
-        let id = self.node_id(i);
-        let meant = self.groups.iter().filter(|(_, voters)| voters.contains(&i)).map(|(g, _)| *g);
-        let own = self.nodes[i]
-            .machine
-            .iter()
-            .flat_map(|m| m.debug_raft())
-            .filter(|(_, v)| v.voter)
-            .map(|(g, _)| g)
-            .filter(|g| !self.restored.contains_key(g) && self.current_leader_voters(*g).is_some_and(|v| v.contains(&id)));
-        own.chain(meant).collect()
-    }
-
-    /// Voters of `g` according to the highest-term live leader among
-    /// `World::groups[&g]`, if any.
-    fn current_leader_voters(&self, g: GroupId) -> Option<Vec<NodeId>> {
-        let voters = self.groups.get(&g)?;
-        let leader = voters
+    /// Record `g`'s voters in `World::groups`, remembering any dropped voters
+    /// with the highest `(term, commit)` known for `g` so a partitioned
+    /// removed voter still reporting `voter: true` is distinguished from a
+    /// newly promoted voter.
+    pub(crate) fn set_group_voters(&mut self, g: GroupId, voters: Vec<usize>) -> Vec<usize> {
+        let pos = voters
             .iter()
             .filter_map(|&n| {
                 let m = self.nodes[n].machine.as_ref()?;
-                let term = m.debug_raft().into_iter().find_map(|(h, v)| (h == g && v.leader).then_some(v.term))?;
-                Some((term, m))
+                m.debug_raft().into_iter().find_map(|(h, v)| (h == g).then_some((v.term, v.commit)))
             })
-            .max_by_key(|(term, _)| *term)?
-            .1;
-        Some(leader.debug_voters(g))
+            .chain(self.committed.get(&g).map(|c| (c.leader_term, c.index)))
+            .max()
+            .unwrap_or((0, 0));
+        let old = self.groups.insert(g, voters.clone()).unwrap_or_default();
+        for &n in &old {
+            if !voters.contains(&n) {
+                self.removed_voters.insert((g, n), pos);
+            }
+        }
+        for &n in &voters {
+            self.removed_voters.remove(&(g, n));
+        }
+        old
+    }
+
+    /// The groups node `i` votes in: every group whose world membership lists
+    /// `i`, plus any un-restored group whose Raft state on `i` already reports
+    /// `i` as a voter (promoted before `World::groups` recorded it), excluding
+    /// voters already removed from `g`.
+    fn votes_in(&self, i: usize) -> BTreeSet<GroupId> {
+        let mut groups: BTreeSet<GroupId> = self.groups.iter().filter(|(_, voters)| voters.contains(&i)).map(|(g, _)| *g).collect();
+        if let Some(m) = self.nodes[i].machine.as_ref() {
+            for (g, v) in m.debug_raft() {
+                if v.voter && !groups.contains(&g) && !self.restored.contains_key(&g) && self.promoted_voter(g, i, v) {
+                    groups.insert(g);
+                }
+            }
+        }
+        groups
+    }
+
+    /// Whether node `i` (absent from `World::groups[&g]`, reporting
+    /// `view.voter == true`) is a newly promoted voter rather than a stale
+    /// voter already removed from `g`.
+    fn promoted_voter(&self, g: GroupId, i: usize, view: RaftView) -> bool {
+        let Some(voters) = self.groups.get(&g).filter(|v| !v.is_empty()) else {
+            return false;
+        };
+        let id = self.node_id(i);
+        if let Some(&(rem_term, rem_commit)) = self.removed_voters.get(&(g, i)) {
+            let confirmed_by_peer = voters.iter().any(|&n| {
+                self.nodes[n].machine.as_ref().is_some_and(|m| {
+                    m.debug_raft().into_iter().any(|(h, rv)| h == g && (rv.term, rv.commit) >= (rem_term, rem_commit))
+                        && m.debug_voters(g).contains(&id)
+                })
+            });
+            let past_removal = rem_commit > 0 && view.term >= rem_term && view.commit > rem_commit;
+            if !confirmed_by_peer && !past_removal {
+                return false;
+            }
+        }
+        let excluded_by_leader = voters
+            .iter()
+            .filter_map(|&n| {
+                let m = self.nodes[n].machine.as_ref()?;
+                let rv = m.debug_raft().into_iter().find_map(|(h, v)| (h == g && v.leader).then_some(v))?;
+                Some((rv, m.debug_voters(g)))
+            })
+            .max_by_key(|(rv, _)| (rv.term, rv.commit))
+            .is_some_and(|(rv, v)| {
+                !v.is_empty() && !v.contains(&id) && rv.term >= view.term && rv.commit >= view.commit
+            });
+        !excluded_by_leader
     }
 
     /// Two of `g`'s voters lost power, the second before the first had

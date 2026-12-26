@@ -307,14 +307,16 @@ impl LogState {
     }
 
     /// Take back what was committed above `index` (`RaftLog::lower_floors`):
-    /// the commit index, the applied floor, the configuration changes, and
-    /// an owed trim whose snapshot holds the lost entries.
+    /// the commit index, the applied floor, the configuration changes, an
+    /// owed trim whose snapshot holds the lost entries, and a snapshot marker
+    /// above `index`.
     pub fn lower(&mut self, index: u64) {
         self.hard.commit = self.hard.commit.min(index);
         self.applied = self.applied.min(index);
         let keep = self.confs.partition_point(|(i, _)| *i <= index);
         self.confs.truncate(keep.max(1));
         self.owed.take_if(|(_, marker)| marker.index.0 > index);
+        self.marker.take_if(|m| m.index.0 > index);
     }
 
     /// The configuration in effect at `index`.

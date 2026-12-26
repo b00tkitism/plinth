@@ -82,6 +82,9 @@ impl Storage for RaftLog {
         if marker.index.0 == 0 || marker.index.0 < request_index {
             return unavailable();
         }
+        if self.state.term_of(marker.index.0) != Ok(marker.term) {
+            return unavailable();
+        }
         let Some(conf) = self.state.conf_at(marker.index.0) else { return unavailable() };
         let conf = conf_for(conf, &self.state.latest_conf(), to);
         let meta = SnapshotMetadata { conf_state: Some(conf), index: marker.index.0, term: marker.term };

@@ -1709,7 +1709,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// `g` has these voters now: every engine is told, and the unfinished
     /// steps its leader is asked for are asked of them.
     pub(crate) fn voters_changed(&mut self, g: GroupId, voters: Vec<usize>) {
-        let old = self.groups.insert(g, voters.clone()).unwrap_or_default();
+        let old = self.set_group_voters(g, voters.clone());
         for t in self.tasks.iter_mut().filter(|t| !t.done && !t.every_node && t.nodes == old && t.admin.group() == g) {
             t.nodes.clone_from(&voters);
         }
@@ -2279,7 +2279,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 let admin = Admin::ChangeMembers { group: g, voters: self.node_ids(&without), learners: self.replica_ids(g) };
                 if self.member_step(admin, full.clone()) {
                     self.behind.retain(|(h, n), _| *h != g || without.contains(n));
-                    self.groups.insert(g, without);
+                    self.set_group_voters(g, without);
                     self.broadcast_members(g);
                     self.note(format!("group {} runs without node {}", g.0, victim + 1));
                     let until = self.now + self.rng.gen_range(2_000..8_000) * MS;
@@ -2311,7 +2311,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 let admin = Admin::ChangeMembers { group: g, voters: self.node_ids(&full), learners: self.replica_ids(g) };
                 if self.member_step(admin, full.clone()) {
                     self.behind.retain(|(h, n), _| *h != g || full.contains(n));
-                    self.groups.insert(g, full);
+                    self.set_group_voters(g, full);
                     self.broadcast_members(g);
                     self.note(format!("group {} has node {} back", g.0, victim + 1));
                     self.set_member_stage(MemberStage::Remove);

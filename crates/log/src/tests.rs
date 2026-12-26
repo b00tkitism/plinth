@@ -955,6 +955,9 @@ fn snapshot_without_marker_is_temporarily_unavailable() {
     let mut out = Vec::new();
     log.bootstrap(1, voters(&[1]), &mut out);
     drive(&mut log, &mut disk, out);
+    // Marker above `last_index` has no matching entry in the log yet.
+    assert_eq!(log.snapshot(3, 2), unavailable);
+    fill(&mut log, &mut disk, 1, 3, 1, 100);
     assert!(log.snapshot(3, 2).is_ok());
     // A follower asked for a newer one than we have.
     assert_eq!(log.snapshot(4, 2), unavailable);
