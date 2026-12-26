@@ -92,15 +92,24 @@ fn swap_back(epoch: DirEpoch) -> DirEpoch {
 
 /// The keys a group of DC `dc`, whose etcd `map` is, must not serve from an
 /// older snapshot: those noted as gone, and those whose move here is not over,
-/// which their old home still has. What a key came with, or anything later,
-/// is at that epoch already and stays.
+/// which their old home still has. Once a move into `dc` has recorded
+/// `arrived/<key>` at a higher epoch (before the source releases the key), its
+/// lingering `moves/<key>` record must not emit a `LeftKey` (which would drop
+/// an `Inactive` import whose unit epoch is still below `intent.epoch`), nor
+/// downgrade a newer `left/<key>` note (e.g. written by an abort before
+/// `forget`).
 pub async fn keys_elsewhere<K: Coord>(map: &K, keys: &EtcdKeys, dc: DcId) -> Result<Vec<LeftKey>, CoordError> {
     let mut away: BTreeMap<Key, LeftKey> = left_keys(map, keys).await?.into_iter().map(|l| (l.key, l)).collect();
+    let arrived: BTreeMap<Key, DirEpoch> = arrived_keys(map, keys).await?.into_iter().collect();
     let moves = map.get_prefix(keys.moves_prefix()).await?;
     for i in moves.iter().filter_map(|(k, v)| keys.parse_intent(k, v)) {
         if let (MoveUnit::Key(key), Some((from, to))) = (i.unit, i.dcs) {
-            if to == dc {
-                away.insert(key, LeftKey { key, dc: from, epoch: DirEpoch(i.epoch) });
+            let began = DirEpoch(i.epoch);
+            if to == dc
+                && arrived.get(&key).is_none_or(|&e| e <= began)
+                && away.get(&key).is_none_or(|l| l.epoch < began)
+            {
+                away.insert(key, LeftKey { key, dc: from, epoch: began });
             }
         }
     }
@@ -290,8 +299,18 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
         self.copy(&exported, &object, false).await?;
         self.copy_blocks(unit, &object).await?;
         let before = intent_value(intent);
-        intent.object = Some(object.clone());
-        let _ = self.intents.cas(&self.keys.move_key(unit), Some(before.as_str()), &intent_value(intent)).await;
+        let mut updated = intent.clone();
+        updated.object = Some(object.clone());
+        let after = intent_value(&updated);
+        let written = self.intents.cas(&self.keys.move_key(unit), Some(before.as_str()), &after).await;
+        if !written.map_err(|e| format!("etcd did not take the move's record: {e}"))? {
+            return Err("the move's record is gone or was changed".into());
+        }
+        let arrived = self.arrivals.cas(&self.keys.move_key(unit), Some(before.as_str()), &after).await;
+        if !arrived.map_err(|e| format!("target etcd did not take the move's record: {e}"))? {
+            return Err("the move's record in the target DC is gone or was changed".into());
+        }
+        intent.object = updated.object;
         cluster::step(&self.dst, intent.to, &Admin::Import { group: intent.to, unit, object }, self.deadline()).await
     }
 
