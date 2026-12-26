@@ -1769,8 +1769,9 @@ impl<E: NodeEngine> Node<E> {
             warn!(self.log, "undecodable raft message"; "from" => from.0, "group" => group.0);
             return;
         };
+        let named = self.routing.members(group);
         if let Some(g) = self.groups.get_mut(&group) {
-            g.on_raft_message(m, sink);
+            g.on_raft_message(m, named, sink);
             self.dirty.insert(group);
         }
     }

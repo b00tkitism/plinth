@@ -1496,9 +1496,12 @@ impl<E: NodeEngine> Group<E> {
     // ----- inputs from the node -----------------------------------------
 
     /// A Raft message from a peer.
-    pub fn on_raft_message(&mut self, msg: RaftMessage, sink: &mut Sink<E>) {
+    pub fn on_raft_message(&mut self, msg: RaftMessage, named: &[NodeId], sink: &mut Sink<E>) {
         let votes = matches!(msg.get_msg_type(), MessageType::MsgRequestVote | MessageType::MsgRequestPreVote);
         if self.leaving || (votes && (msg.log_term, msg.index) < self.past.last) {
+            return;
+        }
+        if votes && matches!(&self.store, Store::Running(raw) if may_not_vote_for(raw, self.id, self.me, from_raft(self.id, msg.from), named)) {
             return;
         }
         if self.vote_fence_ticks > 0 && plain_vote(&msg) {
@@ -1534,7 +1537,10 @@ impl<E: NodeEngine> Group<E> {
             self.lower_lost_commit(at, sink);
         }
         if let Store::Running(raw) = &mut self.store {
-            let hand_on = removed_and_ahead(&raw.raft, &msg) && !lacks(raw, self.past) && !persist_waits(raw, &self.waiting);
+            let hand_on = removed_and_ahead(&raw.raft, &msg)
+                && !lacks(raw, self.past)
+                && !may_lack_voters(raw, self.id, self.me, named)
+                && !persist_waits(raw, &self.waiting);
             let heartbeat = (msg.get_msg_type() == MessageType::MsgHeartbeat).then_some((msg.from, msg.term));
             if msg.get_msg_type() == MessageType::MsgHeartbeatResponse {
                 self.probes.step_answer(raw, msg, sink.now, self.tune.election_ms);
@@ -1679,7 +1685,7 @@ impl<E: NodeEngine> Group<E> {
         if !snapshot_waits(&self.waiting) {
             if campaigns
                 && (lacks(raw, self.past)
-                    || may_lack_voters(raw, self.id, env.routing.members(self.id))
+                    || may_lack_voters(raw, self.id, self.me, env.routing.members(self.id))
                     || waits_for_clock
                     || persist_waits(raw, &self.waiting))
             {
@@ -1820,7 +1826,11 @@ impl<E: NodeEngine> Group<E> {
         } else if sink.now >= self.leave_ask_at {
             let ctx = sink.next_id();
             if let (Some(_), Store::Running(raw)) = (self.leave_ask, &mut self.store) {
-                if alone_ahead(&raw.raft) && !lacks(raw, self.past) && !persist_waits(raw, &self.waiting) {
+                if alone_ahead(&raw.raft)
+                    && !lacks(raw, self.past)
+                    && !may_lack_voters(raw, self.id, self.me, env.routing.members(self.id))
+                    && !persist_waits(raw, &self.waiting)
+                {
                     let _ = raw.campaign();
                 }
             }
@@ -3252,22 +3262,57 @@ fn added_voters(entries: &[Entry]) -> impl Iterator<Item = u64> + '_ {
     changes.filter(|c| c.get_change_type() == ConfChangeType::AddNode).map(|c| c.node_id)
 }
 
-/// The log was cut at damage, and what it lost may have added voters: it says
-/// that this member is the only one (a rescued group), or `named`, the voters
-/// in etcd, has one that it does not know, or is not here yet. With the votes
-/// of all that the log names, others that forgot as much, this member would
-/// lead beside the voters there are now (sim seed 731605751). It does not
-/// campaign while the lost-tail guard waits for them, nor while it defers to a
-/// longer log. (Etcd may still name a voter that the newest change removed: a
-/// campaign asks that one too, `raft.lost_tail_removed`.)
-fn may_lack_voters(raw: &Raw, group: GroupId, named: &[NodeId]) -> bool {
+/// The log was cut at damage, and what it lost may have added or removed
+/// voters: `named`, the voters in etcd, already excludes `me`, or this
+/// member's log says it is the only voter (a rescued group), or `named` has
+/// one that it does not know or is not here yet. With the votes of all that
+/// the log names, others that forgot as much, this member would lead beside
+/// the voters there are now (sim seeds 731605751, 828500349). A cut-log
+/// member excluded from `named` never campaigns even past
+/// `lost_tail_alone_ms`; a member in `named` does not campaign while the
+/// lost-tail guard waits for the missing voters, nor while it defers to a
+/// longer log. (Etcd may still name a voter that the newest change removed:
+/// a campaign asks that one too, `raft.lost_tail_removed`.)
+fn may_lack_voters(raw: &Raw, group: GroupId, me: NodeId, named: &[NodeId]) -> bool {
     let (r, log) = (&raw.raft, &raw.raft.raft_log);
+    if !(r.lost_tail && raw.store().is_cut()) {
+        return false;
+    }
+    if !named.is_empty() && !named.contains(&me) {
+        return true;
+    }
     let waits = !r.lost_tail_may_vote || (log.last_term(), log.last_index()) < r.lost_tail_longer;
-    if !(r.lost_tail && waits && raw.store().is_cut()) {
+    if !waits {
         return false;
     }
     let known = |id: u64| r.prs().conf().voters().contains(id) || r.lost_tail_removed.contains(&id);
     raw.store().is_alone() || named.is_empty() || named.iter().any(|n| !known(to_raft(group, *n)))
+}
+
+/// Symmetric vote guard for a member whose log was cut at damage: even when
+/// cut-log members do not campaign, an uncut removed voter still holding the
+/// pre-cut configuration can campaign and win with their votes beside the new
+/// voters (`named`, sim seed 828500349).
+/// - When `named` is not known yet (`named.is_empty()`), allow guarded weak
+///   votes so a 2-voter group or `removed_and_ahead` hand-on can still recover
+///   while `may_lack_voters` keeps the cut node from campaigning.
+/// - If `named` already excludes `me`, this cut-log node was removed and must
+///   not grant votes while cut.
+/// - If `named` excludes `cand` and `cand` is an old voter in our cut log
+///   (`known(cand)`), `cand` was removed and is refused; if `cand` is in
+///   `named` (even when `me`'s cut log rolled back to learner) or not in our
+///   cut log (a newly added voter or an empty cut log), guarded weak votes
+///   stay allowed.
+fn may_not_vote_for(raw: &Raw, group: GroupId, me: NodeId, cand: NodeId, named: &[NodeId]) -> bool {
+    let r = &raw.raft;
+    if !(r.lost_tail && raw.store().is_cut()) || named.is_empty() {
+        return false;
+    }
+    if !named.contains(&me) {
+        return true;
+    }
+    let known = |id: u64| r.prs().conf().voters().contains(id) || r.lost_tail_removed.contains(&id);
+    !named.contains(&cand) && known(to_raft(group, cand))
 }
 
 /// The next tick makes this member campaign, if raft lets it.
@@ -4029,7 +4074,7 @@ mod tests {
         };
         let mut s = crate::sink::Sink::new(Mono(0), 0, 1);
         let g = w.nodes[f].groups.get_mut(&GROUP).expect("follower group");
-        g.on_raft_message(probe, &mut s);
+        g.on_raft_message(probe, &[], &mut s);
         let Store::Running(raw) = &mut g.store else { panic!("not running") };
         assert_eq!(raw.raft.raft_log.committed, committed_before, "rejected probe must not lower committed");
         assert_eq!(raw.raft.raft_log.applied, applied_before, "rejected probe must not lower applied");
@@ -4089,7 +4134,7 @@ mod tests {
         };
         let number = {
             let g = w.nodes[f].groups.get_mut(&GROUP).expect("follower group");
-            g.on_raft_message(append, &mut s);
+            g.on_raft_message(append, &[], &mut s);
             g.one_ready(&mut s);
             let Store::Running(raw) = &g.store else { panic!("not running") };
             assert_eq!(raw.raft.raft_log.last_index(), last + 1);
@@ -4112,7 +4157,7 @@ mod tests {
                 term,
                 ..Default::default()
             };
-            g.on_raft_message(timeout_now, &mut s);
+            g.on_raft_message(timeout_now, &[], &mut s);
             let Store::Running(raw) = &g.store else { panic!("not running") };
             assert_eq!(raw.raft.state, StateRole::Follower, "must wait for persist before electing");
 
@@ -4193,7 +4238,7 @@ mod tests {
         };
         let mut s = crate::sink::Sink::new(w.now, 0, 1);
         let g = w.nodes[f].groups.get_mut(&GROUP).expect("follower group");
-        g.on_raft_message(msg, &mut s);
+        g.on_raft_message(msg, &[], &mut s);
         g.one_ready(&mut s);
         let Store::Running(raw) = &g.store else { panic!("not running") };
         assert_eq!(raw.raft.raft_log.term(base).ok(), Some(new_term), "raft must accept conflicting snapshot at base == committed");
@@ -4376,7 +4421,7 @@ mod tests {
             let mut s = Sink::new(w.now, 0, 1);
             let (mut env, groups) = w.nodes[f].env();
             let g = groups.get_mut(&GROUP).expect("follower group");
-            g.on_raft_message(append, &mut s);
+            g.on_raft_message(append, &[], &mut s);
             g.one_ready(&mut s);
             let (number, held_msgs) = g.waiting.back().map(|(n, w)| (*n, w.msgs.len())).expect("in-flight persist");
             assert!(held_msgs > 0, "expected held Raft messages awaiting persist");

@@ -3127,7 +3127,7 @@ fn a_removed_member_ahead_of_a_candidate_campaigns() {
             log_term: log.last_term(),
             ..RaftMessage::default()
         };
-        g.on_raft_message(vote, &mut crate::sink::Sink::new(w.now, 0, 1 << 40));
+        g.on_raft_message(vote, &[], &mut crate::sink::Sink::new(w.now, 0, 1 << 40));
         g.raft().expect("raft runs").state
     };
     assert_eq!(asked(0), raft::StateRole::Follower);

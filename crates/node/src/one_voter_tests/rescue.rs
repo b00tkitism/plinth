@@ -342,7 +342,7 @@ fn comes_back_whole(c: &mut Lone, cfg: EngineConfig, n: usize) {
     let mut told = raft::eraftpb::Message { from: nid(4).0, to: me, term, ..Default::default() };
     told.set_msg_type(raft::eraftpb::MessageType::MsgTimeoutNow);
     let now = c.w.now;
-    c.w.nodes[LAST].groups.get_mut(&G3).unwrap().on_raft_message(told, &mut crate::sink::Sink::new(now, 0, 1 << 40));
+    c.w.nodes[LAST].groups.get_mut(&G3).unwrap().on_raft_message(told, &[], &mut crate::sink::Sink::new(now, 0, 1 << 40));
     assert!(!c.run_until(3_000, |w, _| serves(w, LAST, G3)), "it leads alone: {}", c.w.describe());
     c.w.dead.remove(&3);
     let cfg = c.w.nodes[3].cfg.clone();
