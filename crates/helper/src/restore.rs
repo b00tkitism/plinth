@@ -3177,4 +3177,61 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    /// A backup store holding a newer orphaned delta (missing its chain
+    /// predecessor) or a newer snapshot whose required side part is missing in
+    /// every store must not wedge `store_base`: it falls back to the newest
+    /// complete snapshot index (e.g. the home store's chain) without leaving
+    /// an orphan base in the home store, while still refusing to silently roll
+    /// back past a damaged object.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn store_base_falls_back_from_incomplete_backup_chain_or_missing_side_part() {
+        let d = std::env::temp_dir().join(format!("plinth-restore-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let data = d.to_string_lossy().to_string();
+        crate::files::reset_tmp(&data).await.unwrap();
+        let (home, backup) = (Arc::new(MemStore::new(DcId(1))), Arc::new(MemStore::new(DcId(2))));
+        let stores = vec![home.clone(), backup.clone()];
+        let (etcd, keys) = (MemCoord::new(), EtcdKeys::default());
+        let claim = || Claim { etcd: &etcd, keys: &keys, node: NodeId(3) };
+        let now = unix_ms().unwrap();
+        let mut st = plinth_state::State::<plinth_kvtest::Kv>::new(G1, DcId(1), &plinth_core::config::Tune::default());
+        let mut snap = |at: u64| {
+            st.apply(LogIndex(at), at / 2, LogTime(now), &[], &mut plinth_state::Effects::default());
+            st.snapshot_begin().unwrap();
+            std::iter::from_fn(|| st.snapshot_next(1 << 20)).flatten().collect::<Vec<u8>>()
+        };
+        let (base4, snap5, snap6) = (snap(4), snap(5), snap(6));
+        let key = |g, kind, i| object_key(g, kind, LogIndex(i));
+
+        // Home holds a complete chain through 5 with its side part; backup has
+        // only an orphaned delta at 6 (missing 4 and 5).
+        home.insert(&key(G1, Kind::Base, 4), base4.clone());
+        home.insert(&key(G1, Kind::Snap, 5), snap5.clone());
+        home.insert(&side_key(G1, LogIndex(5), LogTime(now)), b"side5".to_vec());
+        backup.insert(&key(G1, Kind::Snap, 6), snap6);
+        assert_eq!(store_base(&stores, &data, (G1, G3), None, &[], claim()).await, Ok((LogIndex(5), 2)));
+        assert!(home.get(&key(G3, Kind::Base, 5)).is_some());
+        assert_eq!(home.get(&side_key(G3, LogIndex(5), LogTime(now))), Some(b"side5".to_vec()));
+
+        // Variant B: backup has the complete chain through 6, but no store has
+        // 6's required side part (`!side_is_over`). Restore falls back to 5
+        // without storing an orphan base at 6.
+        backup.insert(&key(G1, Kind::Base, 4), base4);
+        backup.insert(&key(G1, Kind::Snap, 5), snap5);
+        assert_eq!(store_base(&stores, &data, (G1, dc1(4)), None, &[], claim()).await, Ok((LogIndex(5), 2)));
+        assert!(home.get(&key(dc1(4), Kind::Base, 5)).is_some());
+        assert!(home.get(&key(dc1(4), Kind::Base, 6)).is_none(), "must not leave an orphan base at 6");
+        assert_eq!(home.get(&side_key(dc1(4), LogIndex(5), LogTime(now))), Some(b"side5".to_vec()));
+
+        // A damaged newer snapshot must still fail hard rather than silently
+        // rolling back to an older index.
+        backup.insert(&side_key(G1, LogIndex(6), LogTime(now)), b"side6".to_vec());
+        backup.damage(&key(G1, Kind::Snap, 6));
+        let e = store_base(&stores, &data, (G1, dc1(5)), None, &[], claim()).await.unwrap_err();
+        assert!(e.contains(&key(G1, Kind::Snap, 6)), "{e}");
+
+        assert_eq!(std::fs::read_dir(d.join(crate::files::TMP_DIR)).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

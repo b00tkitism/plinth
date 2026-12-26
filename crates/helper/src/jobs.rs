@@ -5908,4 +5908,52 @@ mod tests {
         let mut k2 = Keeper::new(HOUR);
         assert_eq!(k2.fetch_missing(&s2, &dir2, (g, Kind::Warm), String::new(), |i| i < LogIndex(3)).await, Ok(0));
     }
+
+    /// When `bases` is empty and a non-whole delta (`since != 0`) precedes a
+    /// whole delta (`since == 0`) — e.g. after `prune_snapshots` deleted
+    /// `10.base` while `snap_floor = Some(20)` kept `20.snap`, or a keeper
+    /// skipped a damaged base — both `drain_keys` and `merge_group` must start
+    /// from `chain_start` (`30.snap`) instead of `deltas[0]` (`20.snap`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn drain_keys_and_merge_group_start_from_chain_start_when_non_whole_delta_precedes_whole_delta() {
+        let (_d, data1) = data("chainstart").await;
+        let g = GroupId(1);
+        let mut st = KvState::new(g, DcId(1), &plinth_core::config::Tune::default());
+        st.apply(LogIndex(10), 1, LogTime(10), &[], &mut plinth_state::Effects::default());
+        let base10 = empty_snapshot(&mut st);
+        st.apply(LogIndex(20), 1, LogTime(20), &[], &mut plinth_state::Effects::default());
+        let delta20 = empty_snapshot(&mut st);
+        st.apply(LogIndex(30), 1, LogTime(30), &[], &mut plinth_state::Effects::default());
+        st.snapshot_whole();
+        let whole30 = empty_snapshot(&mut st);
+        st.apply(LogIndex(40), 1, LogTime(40), &[], &mut plinth_state::Effects::default());
+        let delta40 = empty_snapshot(&mut st);
+
+        // Path A: `prune_snapshots` with `snap_floor = Some(20)` removes
+        // `10.base` and leaves `20.snap (since=10)` before `30.snap (since=0)`.
+        put(&data1, &local_path(g, Kind::Base, LogIndex(10)), &base10);
+        put(&data1, &local_path(g, Kind::Snap, LogIndex(20)), &delta20);
+        put(&data1, &local_path(g, Kind::Snap, LogIndex(30)), &whole30);
+        assert_eq!(prune_snapshots(&data1, g, LogIndex(31), Some(LogIndex(20))), Ok(vec![local_path(g, Kind::Base, LogIndex(10))]));
+
+        let f = [FileId { group: g, gen: LogIndex(7), crc: 1, len: 100 }];
+        assert_eq!(drain_keys::<plinth_kvtest::Kv>(&data1, g, (&f, None, 10)), Ok(vec![]));
+
+        // With a following delta `40.snap`, both `drain_keys` and `merge_group`
+        // start from `30.snap` and produce a valid merged `40.base`.
+        put(&data1, &local_path(g, Kind::Snap, LogIndex(40)), &delta40);
+        assert_eq!(drain_keys::<plinth_kvtest::Kv>(&data1, g, (&f, None, 10)), Ok(vec![]));
+        assert_eq!(merge_group(&data1, g, LogIndex(40), 2, 0, false), Ok(Some(LogIndex(40))));
+        let base40 = Path::new(&data1).join(local_path(g, Kind::Base, LogIndex(40)));
+        assert!(plinth_state::snapfile::verify(&mut std::fs::File::open(&base40).unwrap()).is_ok());
+
+        // Single whole delta `30.snap` preceded by non-whole `20.snap` (no
+        // following delta yet) also merges cleanly when `merge_after = 1`.
+        let (_d2, data2) = data("chainstart-single").await;
+        put(&data2, &local_path(g, Kind::Snap, LogIndex(20)), &delta20);
+        put(&data2, &local_path(g, Kind::Snap, LogIndex(30)), &whole30);
+        assert_eq!(merge_group(&data2, g, LogIndex(30), 1, 0, false), Ok(Some(LogIndex(30))));
+        let base30 = Path::new(&data2).join(local_path(g, Kind::Base, LogIndex(30)));
+        assert!(plinth_state::snapfile::verify(&mut std::fs::File::open(&base30).unwrap()).is_ok());
+    }
 }

@@ -1488,4 +1488,63 @@ mod tests {
         m.intents.put(&rkey, &restore_value(&rec)).await.unwrap();
         assert_eq!(frozen_for(&m.intents, &m.keys, &view, C, U).await, Ok(FrozenFor::Unknown));
     }
+
+    /// After `Release`, the source DC's vshard may move from `from` (`A`) to
+    /// another group (`D`), carrying `vs.away[KEY] = DC2`. When the target is
+    /// also lost without `KEY`, `let_go` must query the current vshard owner
+    /// (`D`) and must not treat `CoreError::Moved` as `STILL_HERE` (which
+    /// would silently swap the directory back to DC1 and blackhole `KEY`).
+    #[tokio::test]
+    async fn let_go_queries_current_vshard_owner_and_does_not_treat_moved_as_still_here() {
+        const D: GroupId = GroupId(12);
+        let setup_lost_target = |name: &str| {
+            let mut m = mover(name);
+            m.dst.restored.insert(B, C);
+            m.dst.voters.insert(B, vec![]);
+            m.dst.voters.insert(C, vec![NodeId(5)]);
+            lock(&m.dst.leader).insert(C, NodeId(5));
+            m.dst.says.push((CAME, "WrongDc".into()));
+            m.dst.says.push((Admin::Activate { group: C, unit: U, epoch: 4 }, "Invalid(\"activate needs an imported key and a higher epoch\")".into()));
+            m
+        };
+        let gone = LeftKey { key: KEY, dc: DcId(2), epoch: DirEpoch(4) };
+
+        // 1. Source vshard moved A -> D after Release: A answers `Moved`, D
+        // answers `WrongDc`. Both copies are gone -> ALARM, not silent abort.
+        let mut m = setup_lost_target("letgo-moved-owner");
+        m.intents.put(&m.keys.map_key(KEY.vshard()), &plinth_directory::keys::map_value(D, MapEpoch(7))).await.unwrap();
+        m.src.voters.insert(D, vec![NodeId(6)]);
+        lock(&m.src.leader).insert(D, NodeId(6));
+        m.src.says.push((FREEZE, format!("{:?}", CoreError::Moved { epoch: MapEpoch(7) })));
+        m.src.says.push((Admin::Freeze { group: D, unit: U, epoch: 4 }, format!("{:?}", CoreError::WrongDc)));
+        crashed(&m, 2, 4).await;
+        m.intents.put(&m.keys.left_key(KEY), &left_value(&gone)).await.unwrap();
+        let why = m.recover().await.remove(0).1.unwrap_err();
+        assert!(why.starts_with("ALARM") && why.contains("in no group"), "{why}");
+        assert_eq!(m.dir.home(KEY).await.unwrap(), Home { dc: DcId(2), epoch: DirEpoch(4), moving: false });
+        assert_eq!(left_keys(&m.intents, &m.keys).await, Ok(vec![gone]));
+
+        // 2. Transient `Moved` from the current owner (vshard mid-move) must
+        // fail for retry instead of treating `Moved` as `STILL_HERE`.
+        let mut m = setup_lost_target("letgo-transient-moved");
+        m.src.says.push((FREEZE, format!("{:?}", CoreError::Moved { epoch: MapEpoch(7) })));
+        crashed(&m, 2, 4).await;
+        m.intents.put(&m.keys.left_key(KEY), &left_value(&gone)).await.unwrap();
+        let why = m.recover().await.remove(0).1.unwrap_err();
+        assert!(why.contains("Moved {"), "{why}");
+        assert_eq!(m.dir.home(KEY).await.unwrap(), Home { dc: DcId(2), epoch: DirEpoch(4), moving: true });
+        assert_eq!(left_keys(&m.intents, &m.keys).await, Ok(vec![gone]));
+        assert_eq!(recorded(&m).await, [true, true]);
+
+        // 3. Source vshard moved A -> D while D still holds the key active:
+        // both `let_go` and `undone` must target D, not A.
+        let mut m = setup_lost_target("letgo-moved-active");
+        m.intents.put(&m.keys.map_key(KEY.vshard()), &plinth_directory::keys::map_value(D, MapEpoch(7))).await.unwrap();
+        m.src.voters.insert(D, vec![NodeId(6)]);
+        lock(&m.src.leader).insert(D, NodeId(6));
+        m.src.says.push((FREEZE, format!("{:?}", CoreError::Moved { epoch: MapEpoch(7) })));
+        crashed(&m, 2, 4).await;
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(DirEpoch(5))))]);
+        assert_eq!(m.src.steps(), vec![Admin::Freeze { group: D, unit: U, epoch: 4 }, Admin::Unfreeze { group: D, unit: U, epoch: 5 }]);
+    }
 }
