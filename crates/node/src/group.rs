@@ -4176,4 +4176,264 @@ mod tests {
             "follower copy with Off applied before Serving must drop once leader stops sending Follow"
         );
     }
+
+    #[test]
+    fn retired_group_guards_recovered_persisted_and_may_follow() {
+        use crate::follower_tests::set_followers_of;
+        use crate::testkit::{serving_cluster_with, GROUP};
+        use plinth_core::config::{FollowerApply, Tune};
+        use plinth_core::control::FromEngine;
+        use plinth_core::io::Output;
+        use plinth_kvtest::Kv;
+
+        // Sub-case A: CreateGroup retired while Store::Recovering must not
+        // bootstrap, start Raft, or reply Ok(()) when recovery finishes.
+        let (mut w, _helpers, l) = serving_cluster_with::<Kv>(Tune::default());
+        let g_new = GroupId(GROUP.0 + 77);
+        let me = w.nodes[0].cfg.node;
+        let create_admin = Admin::CreateGroup { group: g_new, voters: vec![me], learners: Vec::new() };
+        {
+            let mut s = Sink::new(w.now, 0, 1);
+            let (mut env, _) = w.nodes[0].env();
+            let mut g = Group::<Kv>::create(g_new, conf_state(g_new, &[me], &[]), create_admin.clone(), &env, 1, raft_logger(), &mut s);
+            let list_token = s
+                .out
+                .iter()
+                .find_map(|o| if let Output::List { token, .. } = o { Some(*token) } else { None })
+                .expect("recovery must emit Output::List");
+            s.out.clear();
+            s.helper.clear();
+
+            g.retire(&mut env, &mut s);
+            s.out.clear();
+            g.on_log_input(Input::Listed { token: list_token, result: Ok(Vec::new()) }, &mut env, &mut s);
+
+            assert!(s.out.is_empty(), "retired group must not write log on recovered: {:?}", s.out);
+            assert!(!g.is_running(), "retired group must not start Raft on recovered");
+            assert!(!matches!(g.store, Store::Bootstrapping(..)), "retired group must not enter Bootstrapping");
+            assert!(
+                !s.helper.iter().any(|m| matches!(m, FromEngine::AdminDone { result: Ok(()), .. })),
+                "retired CreateGroup must not reply Ok(()): {:?}",
+                s.helper
+            );
+            assert!(
+                s.helper.iter().any(|m| matches!(m, FromEngine::AdminDone { result: Err(_), .. })),
+                "retired CreateGroup must reply Err: {:?}",
+                s.helper
+            );
+        }
+
+        // Sub-case B: CreateGroup retired while Store::Bootstrapping must not
+        // start Raft or reply Ok(()) when bootstrap persist finishes.
+        {
+            let mut s = Sink::new(w.now, 0, 1);
+            let (mut env, _) = w.nodes[0].env();
+            let mut g = Group::<Kv>::create(g_new, conf_state(g_new, &[me], &[]), create_admin, &env, 1, raft_logger(), &mut s);
+            let list_token = s
+                .out
+                .iter()
+                .find_map(|o| if let Output::List { token, .. } = o { Some(*token) } else { None })
+                .expect("recovery must emit Output::List");
+            g.on_log_input(Input::Listed { token: list_token, result: Ok(Vec::new()) }, &mut env, &mut s);
+            assert!(matches!(g.store, Store::Bootstrapping(..)), "expected Bootstrapping after empty recovery");
+            s.out.clear();
+            s.helper.clear();
+
+            g.retire(&mut env, &mut s);
+            g.persisted(0, &mut env, &mut s);
+            assert!(!g.is_running(), "retired bootstrapping group must not start Raft on persisted");
+            assert!(
+                !s.helper.iter().any(|m| matches!(m, FromEngine::AdminDone { result: Ok(()), .. })),
+                "retired bootstrapping CreateGroup must not reply Ok(()): {:?}",
+                s.helper
+            );
+            assert!(
+                s.helper.iter().any(|m| matches!(m, FromEngine::AdminDone { result: Err(_), .. })),
+                "retired bootstrapping CreateGroup must reply Err: {:?}",
+                s.helper
+            );
+        }
+
+        // Sub-case C: retired or NotMember running group with an in-flight
+        // persist must not emit held Raft messages when persisted() arrives.
+        let f1 = (l + 1) % 3;
+        let f2 = (l + 2) % 3;
+        for f in [f1, f2] {
+            let settled = w.run_until(2_000, |w| {
+                w.nodes[f].groups.get(&GROUP).is_some_and(|g| {
+                    let Store::Running(raw) = &g.store else { return false };
+                    g.waiting.is_empty() && !raw.has_ready() && raw.raft.raft_log.persisted == raw.raft.raft_log.last_index()
+                })
+            });
+            assert!(settled, "follower {f} did not settle");
+        }
+        let l_id = to_raft(GROUP, w.nodes[l].cfg.node);
+        for (f, via_retire) in [(f1, true), (f2, false)] {
+            let f_id = to_raft(GROUP, w.nodes[f].cfg.node);
+            let (term, last, log_term) = {
+                let g = w.nodes[f].groups.get(&GROUP).expect("follower group");
+                let Store::Running(raw) = &g.store else { panic!("not running") };
+                let last = raw.raft.raft_log.last_index();
+                (raw.raft.term, last, raw.raft.raft_log.term(last).expect("last term"))
+            };
+            let append = RaftMessage {
+                msg_type: MessageType::MsgAppend.into(),
+                from: l_id,
+                to: f_id,
+                term,
+                index: last,
+                log_term,
+                commit: last,
+                entries: vec![Entry { index: last + 1, term, ..Default::default() }],
+                ..Default::default()
+            };
+            let mut s = Sink::new(w.now, 0, 1);
+            let (mut env, groups) = w.nodes[f].env();
+            let g = groups.get_mut(&GROUP).expect("follower group");
+            g.on_raft_message(append, &mut s);
+            g.one_ready(&mut s);
+            let (number, held_msgs) = g.waiting.back().map(|(n, w)| (*n, w.msgs.len())).expect("in-flight persist");
+            assert!(held_msgs > 0, "expected held Raft messages awaiting persist");
+            if via_retire {
+                g.retire(&mut env, &mut s);
+            } else {
+                let Store::Running(raw) = &mut g.store else { panic!("not running") };
+                raw.raft.election_elapsed = raw.raft.election_timeout();
+                assert!(g.answered_no_member(), "expected NotMember to mark group leaving");
+            }
+            s.raft.clear();
+            g.persisted(number, &mut env, &mut s);
+            assert!(s.raft.is_empty(), "leaving group (retire={via_retire}) must not emit held Raft messages on persisted: {:?}", s.raft);
+        }
+
+        // Sub-case D: retire() on a leader with FollowerApply::Full must not
+        // spawn a new Leader::follower or list snapshots for it.
+        let (mut w2, helpers2, l2) = serving_cluster_with::<Kv>(Tune::default());
+        assert_eq!(set_followers_of(&mut w2, helpers2[l2], GROUP, FollowerApply::Full), Ok(()));
+        let ready = w2.run_until(5_000, |w| {
+            w.nodes[l2]
+                .groups
+                .get(&GROUP)
+                .and_then(|g| g.leader.as_ref())
+                .is_some_and(|ld| ld.followers_setting() == FollowerApply::Full)
+        });
+        assert!(ready, "leader did not apply FollowerApply::Full");
+        let mut s = Sink::new(w2.now, 0, 1);
+        let (mut env, groups) = w2.nodes[l2].env();
+        let g = groups.get_mut(&GROUP).expect("leader group");
+        g.retire(&mut env, &mut s);
+        assert!(g.follower.is_none(), "retire() must not spawn Leader::follower");
+        assert!(!g.may_follow(&env), "may_follow() must return false when leaving");
+        assert!(
+            !s.out.iter().any(|o| matches!(o, Output::List { .. })),
+            "retire() must not emit Output::List for a new follower copy: {:?}",
+            s.out
+        );
+    }
+
+    #[test]
+    fn read_lease_invalidated_across_conf_change_and_inflight_rounds() {
+        use crate::cluster_tests::{history, leased_cluster};
+        use crate::testkit::GROUP;
+        use plinth_core::control::ToEngine;
+
+        // Part 1: proposing ChangeMembers immediately clears the lease and
+        // blocks lease-based reads while the conf change is pending.
+        {
+            let (mut w, _helpers, a, _client, key) = leased_cluster();
+            let b = (a + 1) % 3;
+            let voters = vec![w.nodes[a].cfg.node, w.nodes[b].cfg.node];
+            let now = w.now;
+            let before = w.nodes[a].groups.get_mut(&GROUP).and_then(|g| g.leader_mut()).expect("leader").lease_until();
+            assert!(before > now, "leader should hold a read lease before ChangeMembers");
+
+            let mut s = Sink::new(now, 0, 1);
+            let (mut env, groups) = w.nodes[a].env();
+            let g = groups.get_mut(&GROUP).expect("leader group");
+            g.admin(Admin::ChangeMembers { group: GROUP, voters, learners: Vec::new() }, &mut env, &mut s);
+            assert!(g.raft().expect("raft").has_pending_conf(), "conf change must be pending");
+            assert_eq!(g.leader_mut().expect("leader").lease_until(), Mono(0), "proposing ChangeMembers must clear lease_until");
+
+            let mut rs = Sink::new(now, 0, 1);
+            g.client_request(ClientRef { conn: plinth_core::io::ConnId(99), id: 1 }, history(key), &mut env, &mut rs);
+            assert!(rs.replies.is_empty(), "read while conf change is pending must not be answered from old lease");
+        }
+
+        // Part 2: applying ChangeMembers clears the old-quorum lease, and an
+        // in-flight ReadIndex round started before the change cannot renew the
+        // lease once it completes after apply_conf; a fresh round after does.
+        {
+            let (mut w, helpers, a, _client, key) = leased_cluster();
+            let b = (a + 1) % 3;
+            let voters = vec![w.nodes[a].cfg.node, w.nodes[b].cfg.node];
+            let before = w.nodes[a].groups.get_mut(&GROUP).and_then(|g| g.leader_mut()).expect("leader").lease_until();
+            assert!(before > w.now, "leader should hold a read lease before ChangeMembers");
+
+            // Start an in-flight ReadIndex round R1 before ChangeMembers (using
+            // `now = before` so it does not hit the active lease), drop its
+            // outbound heartbeats, and detach it from raft's read_only queue so
+            // periodic heartbeats cannot complete R1 before apply_conf.
+            let r1_ctx = {
+                let mut s = Sink::new(before, 0, 1);
+                let (mut env, groups) = w.nodes[a].env();
+                let g = groups.get_mut(&GROUP).expect("leader group");
+                g.client_request(ClientRef { conn: plinth_core::io::ConnId(99), id: 2 }, history(key), &mut env, &mut s);
+                let Store::Running(raw) = &mut g.store else { panic!("not running") };
+                g.leader.as_mut().expect("leader").start_round(raw, &mut s);
+                let mut ctx = None;
+                raw.raft.msgs.retain(|m| {
+                    if m.get_msg_type() == MessageType::MsgHeartbeat && !m.context.is_empty() {
+                        ctx = Some(m.context.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                let ctx = ctx.expect("ReadIndex must emit MsgHeartbeat with context");
+                raw.raft.read_only.advance(&ctx, &raft_logger());
+                ctx
+            };
+
+            w.control(helpers[a], &ToEngine::Admin(Admin::ChangeMembers { group: GROUP, voters, learners: Vec::new() }));
+            let applied = w.run_until(5_000, |w| {
+                w.nodes[a]
+                    .groups
+                    .get(&GROUP)
+                    .and_then(|g| g.raft())
+                    .is_some_and(|r| r.prs().conf().voters().ids().iter().count() == 2 && !r.has_pending_conf())
+            });
+            assert!(applied, "ChangeMembers did not apply: {}", w.describe());
+
+            let now = w.now;
+            let (mut env, groups) = w.nodes[a].env();
+            let g = groups.get_mut(&GROUP).expect("leader group");
+            assert_eq!(g.leader_mut().expect("leader").lease_until(), Mono(0), "applying voter change must invalidate old-quorum lease");
+            assert_eq!(g.leader_mut().expect("leader").rounds_out(), 1, "pre-change ReadIndex round R1 should still be pending");
+
+            // Complete pre-change round R1 after apply_conf: must NOT renew lease.
+            let mut s = Sink::new(now, 0, 1);
+            let Store::Running(raw) = &mut g.store else { panic!("not running") };
+            let committed = raw.raft.raft_log.committed;
+            g.leader.as_mut().expect("leader").on_read_state(ReadState { index: committed, request_ctx: r1_ctx }, raw, &mut env, &mut s);
+            assert_eq!(g.leader_mut().expect("leader").lease_until(), Mono(0), "pre-change ReadIndex round must not renew lease after conf change");
+
+            // A fresh ReadIndex round started under the new voter set DOES renew the lease.
+            let mut s2 = Sink::new(now, 0, 100);
+            g.client_request(ClientRef { conn: plinth_core::io::ConnId(99), id: 3 }, history(key), &mut env, &mut s2);
+            let Store::Running(raw) = &mut g.store else { panic!("not running") };
+            let leader = g.leader.as_mut().expect("leader");
+            leader.start_round(raw, &mut s2);
+            let r2_ctx = raw
+                .raft
+                .msgs
+                .iter()
+                .rev()
+                .find(|m| m.get_msg_type() == MessageType::MsgHeartbeat && !m.context.is_empty())
+                .expect("fresh ReadIndex heartbeat")
+                .context
+                .clone();
+            leader.on_read_state(ReadState { index: committed, request_ctx: r2_ctx }, raw, &mut env, &mut s2);
+            assert!(leader.lease_until() > now, "fresh ReadIndex round after conf change must renew lease");
+        }
+    }
 }

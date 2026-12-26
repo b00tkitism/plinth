@@ -6510,4 +6510,288 @@ mod tests {
             retried.waiters
         );
     }
+
+    #[test]
+    fn snapshot_list_emfile_sheds_and_retries_and_follower_breaks_without_fatal() {
+        let g = GroupId::in_dc(DcId(1), 1).unwrap();
+        let emfile = IoError::Os(24);
+        let enfile = IoError::Os(23);
+
+        // Leader: transient EMFILE on Output::List sheds FdCache, retries on
+        // next tick, and succeeds without calling sink.fail.
+        {
+            let mut te = TestEnv::new(Tune::default());
+            let mut sink = Sink::new(Mono(1_000_000_000), 1_000, 1);
+            let mut raw = test_raw(g);
+            let mut leader = Leader::<Kv>::new(g, 1, 1, &te.env(), discard_log(), &mut sink);
+            let token = sink
+                .out
+                .iter()
+                .find_map(|o| if let Output::List { token, .. } = o { Some(*token) } else { None })
+                .expect("initial Output::List");
+            let idle = te.disk.fds.opened("idle/a", FileId(77), false, &mut sink.out);
+            te.disk.fds.unpin(idle, &mut sink.out);
+            sink.out.clear();
+
+            {
+                let mut env = te.env();
+                assert!(leader.on_io(Input::Listed { token, result: Err(emfile.clone()) }, &mut raw, &mut env, &mut sink));
+            }
+            assert!(sink.fatal.is_none(), "transient EMFILE on snapshot list must not fail fatally: {:?}", sink.fatal);
+            assert!(sink.out.contains(&Output::CloseFile { file: FileId(77) }), "must shed idle cached FD on EMFILE: {:?}", sink.out);
+            assert_eq!(te.disk.fds.take_counts().fd_limit, 1);
+
+            sink.out.clear();
+            {
+                let mut env = te.env();
+                leader.tick(&mut raw, false, &mut env, &mut sink);
+            }
+            let retry_tok = sink
+                .out
+                .iter()
+                .find_map(|o| if let Output::List { token, .. } = o { Some(*token) } else { None })
+                .expect("tick must retry Output::List after EMFILE");
+            {
+                let mut env = te.env();
+                assert!(leader.on_io(Input::Listed { token: retry_tok, result: Ok(Vec::new()) }, &mut raw, &mut env, &mut sink));
+            }
+            assert!(sink.fatal.is_none(), "recovered snapshot list must not fail: {:?}", sink.fatal);
+            assert_ne!(leader.phase, Phase::Loading, "leader must finish loading after retry succeeds");
+        }
+
+        // Leader: persistent EMFILE exhausts FD_RETRIES_MAX and then fails fatally.
+        {
+            let mut te = TestEnv::new(Tune::default());
+            let mut sink = Sink::new(Mono(1_000_000_000), 1_000, 1);
+            let mut raw = test_raw(g);
+            let mut leader = Leader::<Kv>::new(g, 1, 1, &te.env(), discard_log(), &mut sink);
+            let mut token = sink
+                .out
+                .iter()
+                .find_map(|o| if let Output::List { token, .. } = o { Some(*token) } else { None })
+                .expect("initial Output::List");
+            for attempt in 0..files::FD_RETRIES_MAX {
+                sink.out.clear();
+                let mut env = te.env();
+                assert!(leader.on_io(Input::Listed { token, result: Err(emfile.clone()) }, &mut raw, &mut env, &mut sink));
+                assert!(sink.fatal.is_none(), "attempt {attempt} must retry before exhausting FD_RETRIES_MAX");
+                sink.out.clear();
+                leader.tick(&mut raw, false, &mut env, &mut sink);
+                token = sink
+                    .out
+                    .iter()
+                    .find_map(|o| if let Output::List { token, .. } = o { Some(*token) } else { None })
+                    .expect("tick must emit retried Output::List");
+            }
+            {
+                let mut env = te.env();
+                assert!(leader.on_io(Input::Listed { token, result: Err(emfile.clone()) }, &mut raw, &mut env, &mut sink));
+            }
+            assert!(sink.fatal.is_some(), "leader must fail fatally after exhausting FD_RETRIES_MAX");
+        }
+
+        // Follower copy: ENFILE sheds & retries on follower_tick without fatal,
+        // and non-transient IO errors (or exhausted retries) only mark the copy broken.
+        {
+            let mut te = TestEnv::new(Tune::default());
+            let mut sink = Sink::new(Mono(1_000_000_000), 1_000, 1);
+            let mut raw = test_raw(g);
+            let mut follower = Leader::<Kv>::follower(g, 0, FollowerApply::Full, &te.env(), discard_log(), &mut sink);
+            let token = sink
+                .out
+                .iter()
+                .find_map(|o| if let Output::List { token, .. } = o { Some(*token) } else { None })
+                .expect("follower Output::List");
+            let idle = te.disk.fds.opened("idle/b", FileId(88), false, &mut sink.out);
+            te.disk.fds.unpin(idle, &mut sink.out);
+            sink.out.clear();
+
+            {
+                let mut env = te.env();
+                assert!(follower.on_io(Input::Listed { token, result: Err(enfile) }, &mut raw, &mut env, &mut sink));
+            }
+            assert!(sink.fatal.is_none(), "follower ENFILE on list must not fail fatally: {:?}", sink.fatal);
+            assert!(follower.take_broken().is_none(), "transient ENFILE must retry before breaking follower copy");
+            assert!(sink.out.contains(&Output::CloseFile { file: FileId(88) }), "follower list ENFILE must shed FdCache");
+
+            sink.out.clear();
+            {
+                let mut env = te.env();
+                follower.follower_tick(None, &mut raw, &mut env, &mut sink);
+            }
+            let retry_tok = sink
+                .out
+                .iter()
+                .find_map(|o| if let Output::List { token, .. } = o { Some(*token) } else { None })
+                .expect("follower_tick must retry Output::List after ENFILE");
+            {
+                let mut env = te.env();
+                assert!(follower.on_io(Input::Listed { token: retry_tok, result: Err(IoError::Os(5)) }, &mut raw, &mut env, &mut sink));
+            }
+            assert!(sink.fatal.is_none(), "optional follower copy list failure must never call sink.fail: {:?}", sink.fatal);
+            assert!(follower.take_broken().is_some(), "failed follower copy list must set broken");
+        }
+    }
+
+    #[test]
+    fn snapshot_feed_and_side_open_emfile_sheds_and_retries() {
+        let g = GroupId::in_dc(DcId(1), 1).unwrap();
+        let emfile = IoError::Os(24);
+        let enfile = IoError::Os(23);
+
+        // Part 1: on_side_opened (EMFILE) and LoadStep::Feeding (ENFILE) both
+        // shed FdCache and retry on next tick without refusing the chain or
+        // marking stores late.
+        {
+            let mut te = TestEnv::new(Tune::default());
+            let mut sink = Sink::new(Mono(1_000_000_000), 1_000, 1);
+            let mut raw = test_raw(g);
+            let mut leader = Leader::<Kv>::new(g, 1, 1, &te.env(), discard_log(), &mut sink);
+            let list_tok = sink
+                .out
+                .iter()
+                .find_map(|o| if let Output::List { token, .. } = o { Some(*token) } else { None })
+                .expect("initial Output::List");
+            sink.out.clear();
+            sink.helper.clear();
+
+            {
+                let mut env = te.env();
+                assert!(leader.on_io(
+                    Input::Listed { token: list_tok, result: Ok(vec!["00000000000000000001.base".into()]) },
+                    &mut raw,
+                    &mut env,
+                    &mut sink,
+                ));
+            }
+            let fetch_req = sink
+                .helper
+                .iter()
+                .find_map(|m| if let FromEngine::Fetch { request, .. } = m { Some(*request) } else { None })
+                .expect("missing local side part must emit Fetch");
+            sink.out.clear();
+            {
+                let mut env = te.env();
+                assert!(leader.on_fetched(fetch_req, Ok("tmp/side.sec".into()), None, &mut raw, &mut env, &mut sink));
+            }
+            let side_tok = sink
+                .out
+                .iter()
+                .find_map(|o| if let Output::Open { token, path, .. } = o { (path == "tmp/side.sec").then_some(*token) } else { None })
+                .expect("on_side_fetched must emit Output::Open");
+            let idle1 = te.disk.fds.opened("idle/side", FileId(71), false, &mut sink.out);
+            te.disk.fds.unpin(idle1, &mut sink.out);
+            sink.out.clear();
+
+            // EMFILE on OpeningSide must shed FdCache and retry opening the same side file.
+            {
+                let mut env = te.env();
+                assert!(leader.on_io(Input::Opened { token: side_tok, result: Err(emfile.clone()) }, &mut raw, &mut env, &mut sink));
+            }
+            assert!(sink.out.contains(&Output::CloseFile { file: FileId(71) }), "on_side_opened EMFILE must shed FdCache");
+            assert!(!leader.stores_fail(sink.now), "transient EMFILE on side open must not mark stores failed");
+
+            sink.out.clear();
+            {
+                let mut env = te.env();
+                leader.tick(&mut raw, false, &mut env, &mut sink);
+            }
+            let side_tok2 = sink
+                .out
+                .iter()
+                .find_map(|o| if let Output::Open { token, path, .. } = o { (path == "tmp/side.sec").then_some(*token) } else { None })
+                .expect("tick must retry opening the fetched side file");
+            sink.out.clear();
+
+            // Side open succeeds (empty) -> LoadStep::Feeding opens the local base file.
+            {
+                let mut env = te.env();
+                assert!(leader.on_io(Input::Opened { token: side_tok2, result: Ok((FileId(50), 0)) }, &mut raw, &mut env, &mut sink));
+            }
+            let base_path = files::base_path(g, LogIndex(1));
+            let base_tok = sink
+                .out
+                .iter()
+                .find_map(|o| if let Output::Open { token, path, .. } = o { (*path == base_path).then_some(*token) } else { None })
+                .expect("FileFeed must emit Output::Open for local base");
+            let idle2 = te.disk.fds.opened("idle/base", FileId(72), false, &mut sink.out);
+            te.disk.fds.unpin(idle2, &mut sink.out);
+            sink.out.clear();
+
+            // ENFILE on LoadStep::Feeding open must shed FdCache and retry instead of refusing local chain.
+            {
+                let mut env = te.env();
+                assert!(leader.on_io(Input::Opened { token: base_tok, result: Err(enfile) }, &mut raw, &mut env, &mut sink));
+            }
+            assert!(sink.fatal.is_none(), "transient ENFILE in snapshot FileFeed must not fail fatally: {:?}", sink.fatal);
+            assert_eq!(leader.refused_chain(), LogIndex(0), "healthy local snapshot chain must not be refused on transient ENFILE");
+            assert!(sink.out.contains(&Output::CloseFile { file: FileId(72) }), "FileFeed ENFILE must shed FdCache");
+
+            sink.out.clear();
+            {
+                let mut env = te.env();
+                leader.tick(&mut raw, false, &mut env, &mut sink);
+            }
+            assert!(
+                sink.out.iter().any(|o| matches!(o, Output::Open { path, .. } if *path == base_path)),
+                "tick must retry opening the snapshot base file: {:?}",
+                sink.out
+            );
+        }
+
+        // Part 2: StageStep::Feeding (Admin::Import) sheds FdCache and retries
+        // on transient EMFILE instead of failing the import admin step.
+        {
+            let mut te = TestEnv::new(Tune::default());
+            let mut sink = Sink::new(Mono(1_000_000_000), 1_000, 1);
+            let mut raw = test_raw(g);
+            let mut leader = Leader::<Kv>::new(g, 1, 1, &te.env(), discard_log(), &mut sink);
+            leader.phase = Phase::Serving;
+            sink.out.clear();
+            sink.helper.clear();
+
+            let unit = MoveUnit::VShard(VShardId(1));
+            let object = ObjectRef { key: "exp".into(), len: 10, crc: 1 };
+            let admin = Admin::Import { group: g, unit, object: object.clone() };
+            leader.start_staging(unit, object, AfterStage::Propose(admin), &mut sink);
+            let fetch_req = sink
+                .helper
+                .iter()
+                .find_map(|m| if let FromEngine::Fetch { request, .. } = m { Some(*request) } else { None })
+                .expect("start_staging must emit Fetch");
+            sink.out.clear();
+            sink.helper.clear();
+
+            {
+                let mut env = te.env();
+                assert!(leader.on_fetched(fetch_req, Ok("tmp/exp".into()), None, &mut raw, &mut env, &mut sink));
+            }
+            let imp_tok = sink
+                .out
+                .iter()
+                .find_map(|o| if let Output::Open { token, path, .. } = o { (path == "tmp/exp").then_some(*token) } else { None })
+                .expect("StageStep::Feeding must emit Output::Open");
+            let idle3 = te.disk.fds.opened("idle/imp", FileId(73), false, &mut sink.out);
+            te.disk.fds.unpin(idle3, &mut sink.out);
+            sink.out.clear();
+
+            {
+                let mut env = te.env();
+                assert!(leader.on_io(Input::Opened { token: imp_tok, result: Err(emfile) }, &mut raw, &mut env, &mut sink));
+            }
+            assert!(sink.helper.is_empty(), "transient EMFILE on StageStep::Feeding must not fail Admin::Import: {:?}", sink.helper);
+            assert!(sink.out.contains(&Output::CloseFile { file: FileId(73) }), "StageStep::Feeding EMFILE must shed FdCache");
+
+            sink.out.clear();
+            {
+                let mut env = te.env();
+                leader.tick(&mut raw, false, &mut env, &mut sink);
+            }
+            assert!(
+                sink.out.iter().any(|o| matches!(o, Output::Open { path, .. } if path == "tmp/exp")),
+                "tick must retry opening the staged import file: {:?}",
+                sink.out
+            );
+        }
+    }
 }
