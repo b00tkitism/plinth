@@ -571,6 +571,16 @@ impl<U: Unit> Units<U> {
         m.cow_bytes = 0;
         self.snap_taken.clear();
         m.snap_pending = std::mem::take(&mut m.dirty);
+        if U::EVICT != Evict::Off && self.snap_since == LogIndex(0) && !m.unmarked {
+            // A whole snapshot (`snap_since == 0`) merges `snap_pending` with
+            // out-of-RAM units (`whole_begin`). Clean units loaded back into
+            // RAM (`put_loaded`) leave `cache.out` without a dirty mark, so
+            // include every resident unit here even when `mark_all_dirty` was
+            // not called again (e.g. retrying after `snapshot_abort`).
+            for b in self.map.keys() {
+                m.snap_pending.insert(bkey(*b));
+            }
+        }
         self.snap_vshards = m.snap_pending.vshards_desc();
         self.snap_batch.clear();
         m.snap_pending.len()
