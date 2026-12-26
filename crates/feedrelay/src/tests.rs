@@ -2707,3 +2707,496 @@ fn superseded_moving_tail_chunk_clears_stale_tail_ends_and_wakes_parked() {
         }
     }
 }
+
+/// A delayed `FeedInfo` reply from a deposed leader (or a lower-term
+/// `FeedInfo` from the current node) must not overwrite a newer leader's
+/// `FeedInfo`, regress `leader`, or cause false `FeedRewound` answers.
+#[test]
+fn stale_info_reply_does_not_overwrite_newer_leader_or_rewind_committed_pos() {
+    const N3: NodeId = NodeId(3);
+    let pos_at = |index: u64, term: u64| FeedPos {
+        group: G1,
+        seg: LogIndex(index),
+        offset: 10,
+        last: FeedMark { index: LogIndex(index), term },
+    };
+    let info_t5 = FeedInfo {
+        group: G1,
+        term: 5,
+        applied: LogIndex(100),
+        stored: LogIndex(80),
+        terms: vec![(LogIndex(1), 5)],
+        restored: vec![],
+    };
+    let info_t6 = FeedInfo {
+        group: G1,
+        term: 6,
+        applied: LogIndex(120),
+        stored: LogIndex(80),
+        terms: vec![(LogIndex(1), 5), (LogIndex(98), 6)],
+        restored: vec![],
+    };
+
+    // Case A: delayed `FeedInfo` from deposed leader N1 arrives after N2 took
+    // over in term 6 via `not_leader` on `Lane::Tail`.
+    {
+        let mut r = Relay::new(Config::default());
+        r.handle(In::Groups(vec![GroupView { group: G1, voters: vec![N1, N2, N3], restored_as: None }]), 0, &mut Vec::new());
+
+        // Establish N1 in term 5 and park conn 1 on a tail ask to N1.
+        let p90 = pos_at(90, 5);
+        let out = asks(&mut r, 0, 1, &[p90], 5_000);
+        let mut tail_ask = None;
+        let got = drive(&mut r, 0, out, &mut |o| match o {
+            Out::Info { ask, node: N1, .. } => Some(In::Info { ask: *ask, result: Ok((vec![info_t5.clone()], vec![])) }),
+            Out::Read { ask, node: N1, lane: Lane::Back, .. } => Some(In::Read { ask: *ask, result: Ok((vec![end(G1, p90)], vec![], vec![])) }),
+            Out::Read { ask, node: N1, lane: Lane::Tail(0), .. } => {
+                tail_ask = Some(*ask);
+                None
+            }
+            other => panic!("unexpected output establishing N1: {other:?}"),
+        });
+        assert!(got.is_empty());
+        let tail_ask = tail_ask.expect("tail ask on N1");
+
+        // At INFO_REFRESH_MS, conn 2 triggers an info refresh to N1; keep it in flight.
+        let p91 = pos_at(91, 5);
+        let out = asks(&mut r, INFO_REFRESH_MS, 2, &[p91], 0);
+        let stale_info_ask = out
+            .iter()
+            .find_map(|o| match o {
+                Out::Info { ask, node: N1, groups } if groups == &[G1] => Some(*ask),
+                _ => None,
+            })
+            .expect("refresh info ask to N1");
+
+        // N1 steps down on the tail connection, redirecting G1 to N2 (term 6).
+        let mut out = Vec::new();
+        r.handle(In::Read { ask: tail_ask, result: Ok((vec![], vec![(G1, Some(N2))], vec![])) }, INFO_REFRESH_MS + 1, &mut out);
+        let got = drive(&mut r, INFO_REFRESH_MS + 1, out, &mut |o| match o {
+            Out::Info { ask, node: N2, .. } => Some(In::Info { ask: *ask, result: Ok((vec![info_t6.clone()], vec![])) }),
+            Out::Read { ask, node: N2, lane: Lane::Back, from, .. } => {
+                Some(In::Read { ask: *ask, result: Ok((from.iter().map(|f| end(f.pos.group, f.pos)).collect(), vec![], vec![])) })
+            }
+            Out::Read { node: N2, lane: Lane::Tail(0), .. } => None,
+            other => panic!("unexpected output moving to N2: {other:?}"),
+        });
+        assert!(got.iter().any(|(c, _)| *c == 2), "conn 2 answered via N2: {got:?}");
+
+        // Delayed term-5 FeedInfo arrives from deposed N1.
+        let resets_before = r.stats().resets;
+        let mut out = Vec::new();
+        r.handle(In::Info { ask: stale_info_ask, result: Ok((vec![info_t5.clone()], vec![])) }, INFO_REFRESH_MS + 2, &mut out);
+        assert_eq!(r.stats().resets, resets_before, "stale info must not reset N2");
+
+        // A consumer holding a committed term-6 position must be routed to N2,
+        // never falsely rewound under N1's stale term-5 history.
+        let p99 = pos_at(99, 6);
+        let out = asks(&mut r, INFO_REFRESH_MS + 3, 3, &[p99], 0);
+        assert_eq!(r.stats().rewound, 0, "must not falsely rewind term-6 pos: {out:?}");
+        assert!(
+            out.iter().any(|o| matches!(o, Out::Read { node: N2, lane: Lane::Back, .. })),
+            "term-6 pos must be asked of N2: {out:?}",
+        );
+    }
+
+    // Case B: a lower-term FeedInfo on an in-flight refresh from the same node
+    // must not downgrade the installed term-6 info or wedge info_at.
+    {
+        let mut r = Relay::new(Config::default());
+        r.handle(In::Groups(vec![GroupView { group: G1, voters: vec![N1, N2], restored_as: None }]), 0, &mut Vec::new());
+
+        let p90 = pos_at(90, 5);
+        let out = asks(&mut r, 0, 1, &[p90], 0);
+        let got = drive(&mut r, 0, out, &mut |o| match o {
+            Out::Info { ask, node: N1, .. } => Some(In::Info { ask: *ask, result: Ok((vec![info_t6.clone()], vec![])) }),
+            Out::Read { ask, node: N1, lane: Lane::Back, .. } => Some(In::Read { ask: *ask, result: Ok((vec![end(G1, p90)], vec![], vec![])) }),
+            Out::Read { node: N1, lane: Lane::Tail(0), .. } => None,
+            other => panic!("unexpected output: {other:?}"),
+        });
+        assert_eq!(got.len(), 1);
+
+        let p91 = pos_at(91, 5);
+        let out = asks(&mut r, INFO_REFRESH_MS, 2, &[p91], 0);
+        let refresh_ask = out
+            .iter()
+            .find_map(|o| match o {
+                Out::Info { ask, node: N1, groups } if groups == &[G1] => Some(*ask),
+                _ => None,
+            })
+            .expect("refresh info ask to N1");
+        let mut out = Vec::new();
+        r.handle(In::Info { ask: refresh_ask, result: Ok((vec![info_t5], vec![])) }, INFO_REFRESH_MS + 1, &mut out);
+
+        let p99 = pos_at(99, 6);
+        let out = asks(&mut r, INFO_REFRESH_MS + 2, 3, &[p99], 0);
+        assert_eq!(r.stats().rewound, 0, "lower-term info must not downgrade and rewind term-6 pos: {out:?}");
+        assert!(!out.iter().any(|o| matches!(o, Out::Answer { .. })), "must not answer rewound: {out:?}");
+
+        // After backoff, info_at must not be wedged: a fresh info ask goes out.
+        let out = tick(&mut r, INFO_REFRESH_MS + 1 + BACKOFF_MIN_MS);
+        assert!(
+            out.iter().any(|o| matches!(o, Out::Info { node: N1, groups, .. } if groups == &[G1])),
+            "info_at must be cleared so refresh retries after backoff: {out:?}",
+        );
+    }
+}
+
+/// A delayed `not_leader` entry in `In::Info` from a deposed leader must not
+/// reset the new leader's state, enter backoff, or rotate `leader` away.
+#[test]
+fn stale_info_not_leader_does_not_reset_new_leader_or_rotate_away() {
+    const N3: NodeId = NodeId(3);
+    let pos_at = |index: u64, term: u64| FeedPos {
+        group: G1,
+        seg: LogIndex(index),
+        offset: 10,
+        last: FeedMark { index: LogIndex(index), term },
+    };
+    let info_t5 = FeedInfo {
+        group: G1,
+        term: 5,
+        applied: LogIndex(100),
+        stored: LogIndex(80),
+        terms: vec![(LogIndex(1), 5)],
+        restored: vec![],
+    };
+    let info_t6 = FeedInfo {
+        group: G1,
+        term: 6,
+        applied: LogIndex(120),
+        stored: LogIndex(80),
+        terms: vec![(LogIndex(1), 5), (LogIndex(98), 6)],
+        restored: vec![],
+    };
+
+    let mut r = Relay::new(Config::default());
+    r.handle(In::Groups(vec![GroupView { group: G1, voters: vec![N1, N2, N3], restored_as: None }]), 0, &mut Vec::new());
+
+    let p90 = pos_at(90, 5);
+    let out = asks(&mut r, 0, 1, &[p90], 5_000);
+    let mut tail_ask = None;
+    let got = drive(&mut r, 0, out, &mut |o| match o {
+        Out::Info { ask, node: N1, .. } => Some(In::Info { ask: *ask, result: Ok((vec![info_t5.clone()], vec![])) }),
+        Out::Read { ask, node: N1, lane: Lane::Back, .. } => Some(In::Read { ask: *ask, result: Ok((vec![end(G1, p90)], vec![], vec![])) }),
+        Out::Read { ask, node: N1, lane: Lane::Tail(0), .. } => {
+            tail_ask = Some(*ask);
+            None
+        }
+        other => panic!("unexpected output establishing N1: {other:?}"),
+    });
+    assert!(got.is_empty());
+    let tail_ask = tail_ask.expect("tail ask on N1");
+
+    // Trigger an info refresh to N1 and keep it in flight.
+    let p91 = pos_at(91, 5);
+    let out = asks(&mut r, INFO_REFRESH_MS, 2, &[p91], 0);
+    let stale_info_ask = out
+        .iter()
+        .find_map(|o| match o {
+            Out::Info { ask, node: N1, groups } if groups == &[G1] => Some(*ask),
+            _ => None,
+        })
+        .expect("refresh info ask to N1");
+
+    // N1 steps down on the tail lane, handing G1 to N2.
+    let mut out = Vec::new();
+    r.handle(In::Read { ask: tail_ask, result: Ok((vec![], vec![(G1, Some(N2))], vec![])) }, INFO_REFRESH_MS + 1, &mut out);
+    let got = drive(&mut r, INFO_REFRESH_MS + 1, out, &mut |o| match o {
+        Out::Info { ask, node: N2, .. } => Some(In::Info { ask: *ask, result: Ok((vec![info_t6.clone()], vec![])) }),
+        Out::Read { ask, node: N2, lane: Lane::Back, from, .. } => {
+            Some(In::Read { ask: *ask, result: Ok((from.iter().map(|f| end(f.pos.group, f.pos)).collect(), vec![], vec![])) })
+        }
+        Out::Read { node: N2, lane: Lane::Tail(0), .. } => None,
+        other => panic!("unexpected output moving to N2: {other:?}"),
+    });
+    assert!(got.iter().any(|(c, _)| *c == 2));
+
+    // Delayed not_leader (with no hint) arrives on N1's old info ask.
+    let (resets_before, failures_before) = (r.stats().resets, r.stats().failures);
+    let mut out = Vec::new();
+    r.handle(In::Info { ask: stale_info_ask, result: Ok((vec![], vec![(G1, None)])) }, INFO_REFRESH_MS + 2, &mut out);
+    assert_eq!((r.stats().resets, r.stats().failures), (resets_before, failures_before), "stale info not_leader must not reset or back off N2");
+
+    // G1 must stay on N2 with N2's info intact and no backoff.
+    let p99 = pos_at(99, 6);
+    let out = asks(&mut r, INFO_REFRESH_MS + 3, 3, &[p99], 0);
+    assert!(
+        out.iter().any(|o| matches!(o, Out::Read { node: N2, lane: Lane::Back, .. })),
+        "G1 must stay on N2 without backoff or rotation to N3: {out:?}",
+    );
+}
+
+/// A delayed `not_leader` entry in `In::Read` from before a group reset must
+/// be dropped by `current` (`grp.epoch == asked.epoch`), rather than wiping
+/// the new leader's cache/info, entering backoff, or redirecting `leader`.
+#[test]
+fn stale_read_not_leader_is_ignored_after_group_reset() {
+    const N3: NodeId = NodeId(3);
+
+    // Case A: delayed `not_leader: [(G1, None)]` from N1 after N2 took over.
+    {
+        let mut r = Relay::new(Config::default());
+        r.handle(In::Groups(vec![GroupView { group: G1, voters: vec![N1, N2, N3], restored_as: None }]), 0, &mut Vec::new());
+
+        // Conn 1 parks at p(G1, 10) on N1 (tail_ask in epoch 0).
+        let out = asks(&mut r, 0, 1, &[p(G1, 10)], 5_000);
+        let mut tail_ask = None;
+        let got = drive(&mut r, 0, out, &mut |o| match o {
+            Out::Info { ask, node: N1, .. } => Some(In::Info { ask: *ask, result: Ok((vec![info_of(G1)], vec![])) }),
+            Out::Read { ask, node: N1, lane: Lane::Back, .. } => Some(In::Read { ask: *ask, result: Ok((vec![end(G1, p(G1, 10))], vec![], vec![])) }),
+            Out::Read { ask, node: N1, lane: Lane::Tail(0), .. } => {
+                tail_ask = Some(*ask);
+                None
+            }
+            other => panic!("unexpected output: {other:?}"),
+        });
+        assert!(got.is_empty());
+        let tail_ask = tail_ask.expect("tail ask on N1");
+
+        // Conn 2 sends a Back read to N1 in epoch 0; hold it in flight.
+        let out = asks(&mut r, 1, 2, &[p(G1, 5)], 0);
+        let back_ask = out
+            .iter()
+            .find_map(|o| match o {
+                Out::Read { ask, node: N1, lane: Lane::Back, .. } => Some(*ask),
+                _ => None,
+            })
+            .expect("back ask on N1");
+
+        // back_ask returns not_leader -> N2; relay moves to N2, fetches info,
+        // caches p(G1, 5) -> p(G1, 10), and answers conn 2.
+        let mut out = Vec::new();
+        r.handle(In::Read { ask: back_ask, result: Ok((vec![], vec![(G1, Some(N2))], vec![])) }, 2, &mut out);
+        let mut l2 = Lead { ends: vec![10], written: 10, ..Lead::default() };
+        let got = drive(&mut r, 2, out, &mut |o| match o {
+            Out::Info { node: N2, .. } | Out::Read { node: N2, .. } => l2.answer(o),
+            other => panic!("expected only N2 asks after failover: {other:?}"),
+        });
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, 2);
+
+        // Delayed tail_ask from N1 (epoch 0) arrives with not_leader (None).
+        let (resets_before, failures_before, cache_before) = (r.stats().resets, r.stats().failures, r.stats().cache);
+        let mut out = Vec::new();
+        r.handle(In::Read { ask: tail_ask, result: Ok((vec![], vec![(G1, None)], vec![])) }, 3, &mut out);
+        assert_eq!((r.stats().resets, r.stats().failures), (resets_before, failures_before), "stale read not_leader must be dropped");
+
+        // N2's cache still serves p(G1, 5) without upstream asks.
+        let out = asks(&mut r, 4, 3, &[p(G1, 5)], 0);
+        assert_eq!(r.stats().cache, cache_before + 1, "N2 cache must stay intact: {out:?}");
+        assert!(out.iter().any(|o| matches!(o, Out::Answer { conn: 3, .. })), "conn 3 served from N2 cache: {out:?}");
+
+        // Uncached position goes straight to N2 (not backed off, not rotated to N3).
+        let out = asks(&mut r, 5, 4, &[p(G1, 7)], 0);
+        assert!(
+            out.iter().any(|o| matches!(o, Out::Read { node: N2, lane: Lane::Back, .. })),
+            "G1 must stay on N2 without backoff or rotation to N3: {out:?}",
+        );
+    }
+
+    // Case B: delayed `not_leader: [(G1, Some(N2))]` from N1 after G1 already
+    // moved N1 -> N2 -> N3 must not redirect G1 backwards to deposed N2.
+    {
+        let mut r = Relay::new(Config::default());
+        r.handle(In::Groups(vec![GroupView { group: G1, voters: vec![N1, N2, N3], restored_as: None }]), 0, &mut Vec::new());
+
+        let out = asks(&mut r, 0, 1, &[p(G1, 10)], 5_000);
+        let mut tail_ask = None;
+        let got = drive(&mut r, 0, out, &mut |o| match o {
+            Out::Info { ask, node: N1, .. } => Some(In::Info { ask: *ask, result: Ok((vec![info_of(G1)], vec![])) }),
+            Out::Read { ask, node: N1, lane: Lane::Back, .. } => Some(In::Read { ask: *ask, result: Ok((vec![end(G1, p(G1, 10))], vec![], vec![])) }),
+            Out::Read { ask, node: N1, lane: Lane::Tail(0), .. } => {
+                tail_ask = Some(*ask);
+                None
+            }
+            other => panic!("unexpected output: {other:?}"),
+        });
+        assert!(got.is_empty());
+        let tail_ask = tail_ask.expect("tail ask on N1");
+
+        let out = asks(&mut r, 1, 2, &[p(G1, 5)], 0);
+        let back_ask = out
+            .iter()
+            .find_map(|o| match o {
+                Out::Read { ask, node: N1, lane: Lane::Back, .. } => Some(*ask),
+                _ => None,
+            })
+            .expect("back ask on N1");
+
+        // N1 hints N2, N2 hints N3, N3 leads G1.
+        let mut out = Vec::new();
+        r.handle(In::Read { ask: back_ask, result: Ok((vec![], vec![(G1, Some(N2))], vec![])) }, 2, &mut out);
+        let mut l3 = Lead { ends: vec![10], written: 10, ..Lead::default() };
+        let got = drive(&mut r, 2, out, &mut |o| match o {
+            Out::Info { ask, node: N2, .. } => Some(In::Info { ask: *ask, result: Ok((vec![], vec![(G1, Some(N3))])) }),
+            Out::Info { node: N3, .. } | Out::Read { node: N3, .. } => l3.answer(o),
+            other => panic!("unexpected output moving to N3: {other:?}"),
+        });
+        assert_eq!(got.len(), 1);
+
+        // Delayed tail_ask from N1 carrying stale hint Some(N2) arrives.
+        let resets_before = r.stats().resets;
+        let mut out = Vec::new();
+        r.handle(In::Read { ask: tail_ask, result: Ok((vec![], vec![(G1, Some(N2))], vec![])) }, 3, &mut out);
+        assert_eq!(r.stats().resets, resets_before, "stale hint must not reset N3");
+
+        let out = asks(&mut r, 4, 3, &[p(G1, 7)], 0);
+        assert!(
+            out.iter().any(|o| matches!(o, Out::Read { node: N3, lane: Lane::Back, .. })),
+            "G1 must remain on N3, not regress to N2: {out:?}",
+        );
+    }
+}
+
+/// Removing the current leader from `voters` in `In::Groups` must reset the
+/// group's `info`, `cache`, `info_at`, and `epoch` so stale cached records
+/// and in-flight replies from the removed voter cannot poison the new leader.
+#[test]
+fn set_groups_removing_leader_resets_stale_info_cache_and_epoch() {
+    const N3: NodeId = NodeId(3);
+    const N4: NodeId = NodeId(4);
+    let pos_at = |index: u64, term: u64| FeedPos {
+        group: G1,
+        seg: LogIndex(5),
+        offset: index,
+        last: FeedMark { index: LogIndex(index), term },
+    };
+    let rec = |to: u64, term: u64, byte: u8| {
+        let buf = plinth_core::feed::FeedBytes::new(vec![byte]);
+        let mut records = FeedRecords::new();
+        let next = pos_at(to, term);
+        records.push(&buf, 0..1, next);
+        FeedChunk { group: G1, records, next, at_end: false }
+    };
+    let info_t5 = FeedInfo {
+        group: G1,
+        term: 5,
+        applied: LogIndex(100),
+        stored: LogIndex(0),
+        terms: vec![(LogIndex(1), 5)],
+        restored: vec![],
+    };
+    let info_t6 = FeedInfo {
+        group: G1,
+        term: 6,
+        applied: LogIndex(120),
+        stored: LogIndex(0),
+        terms: vec![(LogIndex(1), 5), (LogIndex(8), 6)],
+        restored: vec![],
+    };
+
+    let mut r = Relay::new(Config::default());
+    r.handle(In::Groups(vec![GroupView { group: G1, voters: vec![N1, N2, N3], restored_as: None }]), 0, &mut Vec::new());
+
+    // N1 (term 5) populates G1's info and caches a term-5 record for pos 5 -> 10.
+    let p5 = pos_at(5, 5);
+    let r_old = rec(10, 5, 1);
+    let out = asks(&mut r, 0, 1, &[p5], 0);
+    let got = drive(&mut r, 0, out, &mut |o| match o {
+        Out::Info { ask, node: N1, .. } => Some(In::Info { ask: *ask, result: Ok((vec![info_t5.clone()], vec![])) }),
+        Out::Read { ask, node: N1, lane: Lane::Back, .. } => Some(In::Read { ask: *ask, result: Ok((vec![r_old.clone()], vec![], vec![])) }),
+        other => panic!("unexpected output: {other:?}"),
+    });
+    assert_eq!(chunks(&got[0].1), std::slice::from_ref(&r_old));
+
+    // Start a second read to N1 (at pos 6) and keep it in flight.
+    let p6 = pos_at(6, 5);
+    let out = asks(&mut r, 1, 2, &[p6], 5_000);
+    let n1_in_flight = out
+        .iter()
+        .find_map(|o| match o {
+            Out::Read { ask, node: N1, lane: Lane::Back, .. } => Some(*ask),
+            _ => None,
+        })
+        .expect("in-flight back ask to N1");
+
+    // N1 is removed from voters; [N2, N3, N4] take over.
+    let mut out = Vec::new();
+    r.handle(In::Groups(vec![GroupView { group: G1, voters: vec![N2, N3, N4], restored_as: None }]), 2, &mut out);
+    // Conn 2 was waiting on N1; after reset it triggers a fresh FeedInfo ask to N2.
+    let n2_info_ask = out
+        .iter()
+        .find_map(|o| match o {
+            Out::Info { ask, node: N2, groups } if groups == &[G1] => Some(*ask),
+            _ => None,
+        })
+        .expect("removing N1 must reset G1 and ask N2 for FeedInfo");
+
+    // The in-flight Read reply from removed N1 must be dropped (epoch bumped).
+    let (resets_before, failures_before) = (r.stats().resets, r.stats().failures);
+    let mut out = Vec::new();
+    r.handle(In::Read { ask: n1_in_flight, result: Ok((vec![], vec![(G1, None)], vec![])) }, 3, &mut out);
+    assert_eq!((r.stats().resets, r.stats().failures), (resets_before, failures_before), "in-flight reply from removed voter must be dropped");
+
+    // Conn 3 asking p5 must NOT be served N1's stale cached record; it must wait
+    // for N2's FeedInfo and read N2's term-6 record instead.
+    let out = asks(&mut r, 4, 3, &[p5], 0);
+    assert!(!out.iter().any(|o| matches!(o, Out::Answer { conn: 3, .. })), "stale cache from removed N1 must be cleared: {out:?}");
+
+    // N2 supplies term-6 info and its authoritative term-6 record for p5.
+    let r_new = rec(10, 6, 2);
+    let mut out = Vec::new();
+    r.handle(In::Info { ask: n2_info_ask, result: Ok((vec![info_t6], vec![])) }, 5, &mut out);
+    let got = drive(&mut r, 5, out, &mut |o| match o {
+        Out::Read { ask, node: N2, lane: Lane::Back, from, .. } => {
+            let cs = from.iter().map(|f| if f.pos == p5 { r_new.clone() } else { end(f.pos.group, f.pos) }).collect();
+            Some(In::Read { ask: *ask, result: Ok((cs, vec![], vec![])) })
+        }
+        Out::Read { node: N2, lane: Lane::Tail(0), .. } => None,
+        other => panic!("unexpected output on N2: {other:?}"),
+    });
+    let ans3 = got.iter().find(|(c, _)| *c == 3).expect("conn 3 answered from N2");
+    assert_eq!(chunks(&ans3.1), std::slice::from_ref(&r_new));
+
+    // A consumer at a committed term-6 position is served by N2, not rewound by N1's old info.
+    let p9 = pos_at(9, 6);
+    let out = asks(&mut r, 6, 4, &[p9], 0);
+    assert_eq!(r.stats().rewound, 0, "must not rewind under removed N1's info: {out:?}");
+    assert!(out.iter().any(|o| matches!(o, Out::Read { node: N2, lane: Lane::Back, .. })), "asked of N2: {out:?}");
+}
+
+/// After a drained leader is removed from `voters` in `In::Groups`, shutting
+/// down that removed node (`In::NodeLost`) must not reset the healthy group
+/// now led by another voter, enter backoff, or rotate `leader` away.
+#[test]
+fn node_lost_on_removed_voter_does_not_reset_new_leader() {
+    const N3: NodeId = NodeId(3);
+    const N4: NodeId = NodeId(4);
+
+    let mut r = Relay::new(Config::default());
+    r.handle(In::Groups(vec![GroupView { group: G1, voters: vec![N1, N2, N3], restored_as: None }]), 0, &mut Vec::new());
+
+    // N1 leads G1 and answers a quiet position at its end.
+    let mut l = Lead { ends: vec![10], written: 10, ..Lead::default() };
+    let out = asks(&mut r, 0, 1, &[p(G1, 10)], 0);
+    let got = drive(&mut r, 0, out, &mut |o| match o {
+        Out::Info { node: N1, .. } | Out::Read { node: N1, .. } => l.answer(o),
+        other => panic!("unexpected output on N1: {other:?}"),
+    });
+    assert_eq!(got.len(), 1);
+
+    // Drain removes N1; [N2, N3, N4] are the new voters.
+    let mut out = Vec::new();
+    r.handle(In::Groups(vec![GroupView { group: G1, voters: vec![N2, N3, N4], restored_as: None }]), 1, &mut out);
+
+    // Quiet consumer reads from N2 (empty at_end reply).
+    out.extend(asks(&mut r, 2, 2, &[p(G1, 10)], 0));
+    let got = drive(&mut r, 2, out, &mut |o| match o {
+        Out::Info { node: N2, .. } | Out::Read { node: N2, .. } => l.answer(o),
+        other => panic!("unexpected output on N2: {other:?}"),
+    });
+    assert_eq!(got.len(), 1);
+
+    // Drained N1 shuts down: healthy N2-led G1 must be untouched.
+    let (resets_before, failures_before) = (r.stats().resets, r.stats().failures);
+    let mut out = Vec::new();
+    r.handle(In::NodeLost { node: N1 }, 3, &mut out);
+    assert_eq!((r.stats().resets, r.stats().failures), (resets_before, failures_before), "NodeLost on removed voter must not reset N2-led group");
+
+    let out = asks(&mut r, 4, 3, &[p(G1, 5)], 0);
+    assert!(
+        out.iter().any(|o| matches!(o, Out::Read { node: N2, lane: Lane::Back, .. })),
+        "G1 must stay on N2 without backoff or rotation to N3: {out:?}",
+    );
+}
