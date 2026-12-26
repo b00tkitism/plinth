@@ -1403,7 +1403,9 @@ impl<M: Machine + StatsSource> Executor<M> {
             self.flush_sends()?;
             self.release_closing()?;
             self.wait()?;
-            self.closing.clear();
+            if !self.closing.is_empty() && self.ring.submission().is_empty() {
+                self.closing.clear();
+            }
             self.reap()?;
         }
     }
@@ -1655,7 +1657,7 @@ impl<M: Machine + StatsSource> Executor<M> {
     /// (a closed connection or a shed read handle used to stay open in the
     /// kernel until the wait returned). They wait only for the entries
     /// that may name them to be submitted: once nothing is left unsubmitted,
-    /// they close; otherwise after the wait, as before.
+    /// they close; otherwise once a later submit empties the submission queue.
     fn release_closing(&mut self) -> io::Result<()> {
         if self.closing.is_empty() {
             return Ok(());
