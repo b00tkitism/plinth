@@ -820,6 +820,20 @@ impl<E: NodeEngine> Node<E> {
             };
             found.insert(GroupId(id));
         }
+        // Drops that arrived before `log/` was listed wait in `self.dropping`.
+        // Mark any matching group found on disk as dropped instead of
+        // restarting it; answer the rest as done now.
+        let pending_drops: Vec<GroupId> = self.dropping.keys().copied().collect();
+        for id in pending_drops {
+            if found.remove(&id) {
+                warn!(self.log, "group restored as another: dropped before restart"; "group" => id.0);
+                self.mark_dropped(id, sink);
+            } else if !self.drops.values().any(|(g, _)| *g == id) {
+                for admin in self.dropping.remove(&id).unwrap_or_default() {
+                    sink.admin_done(admin, Ok(()));
+                }
+            }
+        }
         for id in found {
             let (seed, log) = (self.seed, self.log.clone());
             let (env, groups) = self.env();
@@ -1319,9 +1333,12 @@ impl<E: NodeEngine> Node<E> {
         for id in rebuild {
             self.spare_work.queue_rebuild(id);
         }
-        // Every leader took the restores learned so far (unless fenced or
-        // before the first map while groups exist here, when none ticked).
-        if !self.fenced && (self.routing.known() || self.groups.is_empty()) {
+        // Every serving leader took the restores learned so far (unless
+        // fenced, before the first map while groups exist here, or while a
+        // leader here has not reached `Phase::Serving` and skipped
+        // `retarget_tick`).
+        let leaders_ready = self.groups.values().all(|g| (g.leads().is_err() && g.leader_side().is_none()) || g.serves());
+        if !self.fenced && (self.routing.known() || self.groups.is_empty()) && leaders_ready {
             self.routing.trim_restores();
         }
         self.dirty.insert_all();
@@ -1826,6 +1843,9 @@ impl<E: NodeEngine> Node<E> {
                 if let PeerMsg::Ack { restores, .. } | PeerMsg::Restored { restores, .. } = &msg {
                     self.learn_restores(stream.dst_dc, restores);
                 }
+                if let PeerMsg::Ack { owners, .. } = &msg {
+                    self.routing.confirm_remote_owners(stream.dst_dc, owners);
+                }
                 self.group_peer_msg(stream.src_group, from, msg, sink);
             }
             // A front door: answered from this DC's own map; nothing is
@@ -1842,12 +1862,14 @@ impl<E: NodeEngine> Node<E> {
             PeerMsg::Located { asker, dc, ref owners, ref restores } => {
                 // Restores first: an owner may be a group that replaced
                 // one this process still names.
-                self.learn_restores(dc, restores);
+                let restored = self.learn_restores(dc, restores);
+                let confirmed = self.routing.confirm_remote_owners(dc, owners);
                 let answered = !owners.is_empty();
                 if answered {
                     self.routing.learned.located(dc, from);
                 }
-                if self.routing.learned.learn(dc, owners) {
+                let learned = self.routing.learned.learn(dc, owners);
+                if learned || confirmed || (restored && answered) {
                     for (id, g) in self.groups.iter_mut() {
                         if let Some(l) = g.leader_mut() {
                             l.map_moved();
@@ -1989,14 +2011,16 @@ impl<E: NodeEngine> Node<E> {
     /// Note restores of another DC `dc` that a node of it named; a new one
     /// wakes every leader here, which retargets its streams with it
     /// (`Leader::check_restores`) at its next step.
-    fn learn_restores(&mut self, dc: DcId, restores: &[Restore]) {
+    fn learn_restores(&mut self, dc: DcId, restores: &[Restore]) -> bool {
         if !restores.is_empty() && self.routing.learn_restores(dc, restores) {
             for (id, g) in self.groups.iter_mut() {
                 if g.leader_mut().is_some() {
                     self.dirty.insert(*id);
                 }
             }
+            return true;
         }
+        false
     }
 
     /// Hand a delivery-control message to local group `id` (nothing if this
@@ -2416,6 +2440,13 @@ impl<E: NodeEngine> Node<E> {
     /// the step is done. The files stay: for a group restored on this engine
     /// (`TakeOver`), or for an operator.
     fn drop_group(&mut self, group: GroupId, admin: Admin, sink: &mut Sink<E>) {
+        if self.list_seq.is_some() {
+            // The groups on disk are not known yet (`listed_groups`): hold
+            // this drop until `Input::Listed` arrives so a group on disk is
+            // marked dropped instead of restarted live.
+            self.dropping.entry(group).or_default().push(admin);
+            return;
+        }
         if self.groups.contains_key(&group) {
             warn!(self.log, "group restored as another: dropped here"; "group" => group.0);
             let (mut env, groups) = self.env();

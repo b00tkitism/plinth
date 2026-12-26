@@ -64,6 +64,23 @@ pub(crate) struct Routing {
     /// own come from its replicated state and are never dropped.
     remote_restores: VecDeque<GroupId>,
     remote_restores_max: usize,
+    /// Remote groups whose restore pair was evicted by `trim_restores`:
+    /// `dest_group` returns `None` for any learned owner resolving to one of
+    /// them until a fresh restore/locate brings the pair back, so a follower
+    /// or loading leader that never ran `check_restores` on the evicted pair
+    /// cannot open a colliding stream to the new group.
+    evicted_targets: FastSet<GroupId>,
+    remote_evicted_max: usize,
+    /// DCs whose `evicted_targets` reached `remote_evicted_max`: `dest_group`
+    /// returns only groups freshly confirmed in `confirmed_remote`.
+    evicted_dcs: FastSet<DcId>,
+    dcs_max: usize,
+    evicted_all_dcs: bool,
+    /// Groups freshly confirmed in confirm-only mode (FIFO-capped at
+    /// `remote_restores_max`).
+    confirmed_remote: FastMap<GroupId, u64>,
+    confirmed_order: VecDeque<(GroupId, u64)>,
+    confirmed_seq: u64,
     /// Bumped by every new entry of `restored`: leaders look for streams to
     /// retarget when it changes.
     restored_gen: u64,
@@ -84,6 +101,14 @@ impl Routing {
             by_successor: FastMap::default(),
             remote_restores: VecDeque::new(),
             remote_restores_max: caps.leaders.max(1),
+            evicted_targets: FastSet::default(),
+            remote_evicted_max: caps.owners.max(caps.leaders).max(1),
+            evicted_dcs: FastSet::default(),
+            dcs_max: caps.dcs.max(1),
+            evicted_all_dcs: false,
+            confirmed_remote: FastMap::default(),
+            confirmed_order: VecDeque::new(),
+            confirmed_seq: 0,
             restored_gen: 0,
             learned: Learned::new(caps),
         }
@@ -261,10 +286,12 @@ impl Routing {
 
     /// Note `restores` of another DC `dc` (named by a node of `dc`, which
     /// holds the record): only groups of `dc` itself are taken. Returns
-    /// true if one was new. Nothing is dropped here: the table may pass its
-    /// cap until `trim_restores`, once every leader has seen the new pairs.
+    /// true if one was new or unblocked a previously evicted target. Nothing
+    /// is dropped here: the table may pass its cap until `trim_restores`,
+    /// once every serving leader has seen the new pairs.
     pub fn learn_restores(&mut self, dc: DcId, restores: &[Restore]) -> bool {
         let before = self.restored_gen;
+        let mut unblocked = false;
         for r in restores {
             if dc == self.my_dc || !r.from.is_in(dc) || !r.to.is_in(dc) {
                 continue;
@@ -274,22 +301,115 @@ impl Routing {
             }
             self.set_restored(r.from, r.to);
         }
-        self.restored_gen != before
+        for r in restores {
+            if dc == self.my_dc || !r.from.is_in(dc) || !r.to.is_in(dc) {
+                continue;
+            }
+            let dest = self.successor(r.from);
+            unblocked |= self.unblock_target(dest);
+        }
+        self.restored_gen != before || unblocked
     }
 
-    /// Drop the other DCs' restores heard of first, down to the cap. Called
-    /// once every leader has taken the pairs learned so far
-    /// (`Leader::check_restores`, at the tick): a pair dropped before that
-    /// could leave a stream that names the restored group never retargeted,
-    /// while entries for its vshards go to the new group on a new stream
-    /// that the new group's adopted mark takes as duplicates. A dropped pair
-    /// is named again by the next frame that needs it.
+    #[inline]
+    fn dc_needs_confirm(&self, dc: DcId) -> bool {
+        self.evicted_all_dcs || (!self.evicted_dcs.is_empty() && self.evicted_dcs.contains(&dc))
+    }
+
+    #[inline]
+    fn remote_blocked(&self, dc: DcId, dest: GroupId) -> bool {
+        if self.dc_needs_confirm(dc) {
+            !self.confirmed_remote.contains_key(&dest)
+        } else {
+            !self.evicted_targets.is_empty() && self.evicted_targets.contains(&dest)
+        }
+    }
+
+    fn mark_evicted(&mut self, target: GroupId) {
+        self.confirmed_remote.remove(&target);
+        let Some(dc) = target.dc() else { return };
+        if dc == self.my_dc || self.dc_needs_confirm(dc) {
+            return;
+        }
+        if self.evicted_targets.len() >= self.remote_evicted_max && !self.evicted_targets.contains(&target) {
+            self.evicted_targets.retain(|g| g.dc() != Some(dc));
+            if self.evicted_dcs.len() >= self.dcs_max {
+                self.evicted_all_dcs = true;
+                self.evicted_dcs.clear();
+                self.evicted_targets.clear();
+            } else {
+                self.evicted_dcs.insert(dc);
+            }
+            return;
+        }
+        self.evicted_targets.insert(target);
+    }
+
+    fn confirm_group(&mut self, g: GroupId) -> bool {
+        if self.confirmed_remote.contains_key(&g) {
+            return false;
+        }
+        self.confirmed_seq = self.confirmed_seq.wrapping_add(1);
+        let seq = self.confirmed_seq;
+        self.confirmed_remote.insert(g, seq);
+        self.confirmed_order.push_back((g, seq));
+        while self.confirmed_remote.len() > self.remote_restores_max {
+            let Some((old, old_seq)) = self.confirmed_order.pop_front() else { break };
+            if self.confirmed_remote.get(&old) == Some(&old_seq) {
+                self.confirmed_remote.remove(&old);
+            }
+        }
+        if self.confirmed_order.len() > self.remote_restores_max.saturating_mul(4) {
+            self.confirmed_order.retain(|(k, s)| self.confirmed_remote.get(k) == Some(s));
+        }
+        true
+    }
+
+    fn unblock_target(&mut self, target: GroupId) -> bool {
+        let Some(dc) = target.dc() else { return false };
+        if dc == self.my_dc {
+            return false;
+        }
+        if self.dc_needs_confirm(dc) {
+            return self.confirm_group(target);
+        }
+        self.evicted_targets.remove(&target)
+    }
+
+    /// Record remote owners just confirmed by `dc` alongside their restores:
+    /// in confirm-only mode, allows `dest_group` to return their groups
+    /// again. Returns true if any group newly became usable.
+    pub fn confirm_remote_owners(&mut self, dc: DcId, owners: &[Owner]) -> bool {
+        if dc == self.my_dc || !self.dc_needs_confirm(dc) {
+            return false;
+        }
+        let mut changed = false;
+        for o in owners {
+            let dest = if self.restored.is_empty() { o.group } else { self.successor(o.group) };
+            if dest.is_in(dc) {
+                changed |= self.confirm_group(dest);
+            }
+        }
+        changed
+    }
+
+    /// Drop the other DCs' restores heard of first, down to the cap. Any
+    /// evicted target is hidden from `dest_group` until a fresh restore or
+    /// `Located` brings the pair back, so a follower or loading leader that
+    /// has not run `Leader::check_restores` on the evicted pair cannot open
+    /// a colliding stream to the new group from a cached `Learned::owners`
+    /// entry.
     pub fn trim_restores(&mut self) {
         let mut changed = false;
         while self.remote_restores.len() > self.remote_restores_max {
             if let Some(old) = self.remote_restores.pop_front() {
-                if self.restored.remove(&old).is_some() {
+                let end = self.successor(old);
+                if let Some(direct) = self.restored.remove(&old) {
                     changed = true;
+                    self.mark_evicted(direct);
+                    if end != direct {
+                        self.mark_evicted(end);
+                    }
                 }
             }
         }
@@ -309,14 +429,20 @@ impl Routing {
     /// The group an outbox entry for `vshard` of `dc` goes to: in this DC
     /// the map's owner, or the group that owner was restored as (the map
     /// names the new group only after the restore's last step); in another
-    /// DC the learned owner (`None` until a front door named it).
+    /// DC the learned owner (`None` until a front door named it, or if a
+    /// restore into it was evicted by `trim_restores`).
     #[inline]
     pub fn dest_group(&self, dc: DcId, vshard: VShardId) -> Option<GroupId> {
         if dc != self.my_dc {
             // A learned owner restored as another group (`learn_restores`)
-            // is served by its successor.
+            // is served by its successor, unless a restore into it was
+            // evicted by `trim_restores` and has not been learned again.
             let g = self.learned.owner(dc, vshard)?;
-            return Some(if self.restored.is_empty() { g } else { self.successor(g) });
+            let dest = if self.restored.is_empty() { g } else { self.successor(g) };
+            if self.remote_blocked(dc, dest) {
+                return None;
+            }
+            return Some(dest);
         }
         let g = self.group_of(vshard)?;
         Some(if self.restored.is_empty() { g } else { self.successor(g) })

@@ -446,8 +446,9 @@ impl Peers {
     }
 
     /// Record a peer's address, or this process's own (`my_addr`). A changed
-    /// address takes effect on the next connect; an open link is closed so
-    /// that happens soon.
+    /// address takes effect on the next connect; an open link is closed and
+    /// detached at once, and an in-flight connect to the old address is
+    /// cancelled so waiting or new traffic connects to the new address.
     pub fn set_addr(&mut self, node: NodeId, addr: String, sink: &mut IoSink) {
         if node == self.me {
             self.my_server = Some(server_of(&addr).to_string());
@@ -459,8 +460,21 @@ impl Peers {
             return;
         }
         link.addr = Some(addr);
-        if let State::Up(conn) = link.state {
-            sink.close(conn);
+        link.backoff_ms = BACKOFF_MIN_MS;
+        link.retry_at = sink.now;
+        link.failed_connects = 0;
+        match link.state {
+            State::Up(conn) => {
+                link.state = State::Idle;
+                link.held = Held::default();
+                self.by_conn.remove(&conn);
+                sink.close(conn);
+            }
+            State::Connecting(seq) => {
+                link.state = State::Idle;
+                self.by_token.remove(&seq);
+            }
+            State::Idle => {}
         }
         if link.state == State::Idle && link.has_pending() {
             self.connect(node, sink);
