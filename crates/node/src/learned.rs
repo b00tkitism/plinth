@@ -642,4 +642,39 @@ mod tests {
         l.located(dc, NodeId(1));
         assert_eq!(l.locate(dc, ms(at)), ask(1, false), "answered: the next goes at once");
     }
+
+    /// Fresh front doors arriving via `set_doors` (`ToEngine::Dc`) must clear
+    /// a stale `locating` wait on dead/replaced or re-addressed doors so
+    /// `dc_found` immediately sends `Locate` with fresh backoff, while an
+    /// identical unchanged door list preserves the existing backoff.
+    #[test]
+    fn set_doors_clears_locating_when_doors_change_so_new_doors_are_tried_at_once() {
+        let mut l = Learned::new(Caps::of(1));
+        let dc = DcId(3);
+        let ms = |n: u64| Mono(n * 1_000_000);
+        l.set_doors(dc, vec![(NodeId(1), "a1".into()), (NodeId(2), "a2".into())]);
+        assert_eq!(l.locate(dc, ms(0)), LocateNow::Ask { door: NodeId(1), rediscover: false });
+        assert_eq!(l.locate(dc, ms(LOCATE_RETRY_MS)), LocateNow::Ask { door: NodeId(2), rediscover: false });
+        let t = LOCATE_RETRY_MS + 2 * LOCATE_RETRY_MS;
+        assert_eq!(l.locate(dc, ms(t)), LocateNow::Ask { door: NodeId(1), rediscover: true });
+        assert!(l.locate_waits(dc, ms(t + 10)), "waiting on dead door 1");
+
+        // Re-delivering the exact same unchanged doors keeps the backoff.
+        l.set_doors(dc, vec![(NodeId(1), "a1".into()), (NodeId(2), "a2".into())]);
+        assert!(l.locate_waits(dc, ms(t + 10)), "unchanged doors must preserve backoff");
+
+        // Fresh doors arrive 10 ms later: locating wait and backoff reset immediately.
+        l.set_doors(dc, vec![(NodeId(3), "a3".into()), (NodeId(4), "a4".into())]);
+        assert!(!l.locate_waits(dc, ms(t + 10)), "fresh doors must clear stale locate wait");
+        assert_eq!(l.locate(dc, ms(t + 10)), LocateNow::Ask { door: NodeId(3), rediscover: false }, "new door must be asked at once");
+        assert_eq!(l.locate(dc, ms(t + 10 + LOCATE_RETRY_MS - 1)), LocateNow::Wait, "fresh backoff starts from LOCATE_RETRY_MS");
+        let t2 = t + 10 + LOCATE_RETRY_MS;
+        assert_eq!(l.locate(dc, ms(t2)), LocateNow::Ask { door: NodeId(4), rediscover: false });
+
+        // Same door NodeId at a new address also clears the stale locate wait.
+        assert!(l.locate_waits(dc, ms(t2 + 1)));
+        l.set_doors(dc, vec![(NodeId(4), "a4-new".into())]);
+        assert!(!l.locate_waits(dc, ms(t2 + 1)), "changed door address must clear locate wait");
+        assert_eq!(l.locate(dc, ms(t2 + 1)), LocateNow::Ask { door: NodeId(4), rediscover: false });
+    }
 }

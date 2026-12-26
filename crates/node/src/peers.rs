@@ -1652,4 +1652,108 @@ mod tests {
         assert!(p.is_up(NodeId(2)));
         assert_eq!(sends(&s.out).len(), 2, "hello+beat and queued frame");
     }
+
+    /// After `remove` (`ToEngine::PeerGone`) drops a departed same-DC peer,
+    /// subsequent Raft/peer sends must not re-create an `addr: None` link or
+    /// leak pending bytes; a returning peer named via `set_addr` works again.
+    /// An unknown same-DC peer that never gets `set_addr` is also evicted by
+    /// `close_idle` once its startup grace window passes.
+    #[test]
+    fn gone_same_dc_peer_does_not_recreate_addr_none_link_or_leak_queue() {
+        let mut p = Peers::new(own(1), "me:1".into(), 8, PEER_PENDING_MAX, 60_000);
+        let mut s = IoSink::new(Mono(0), 0, 0);
+        p.set_addr(own(3), "n3:1".into(), &mut s);
+        assert!(p.send(own(3), &hello(), &mut s));
+        let t = connect_token(&s.out);
+        p.on_connected(t.seq, ConnId(5), &beat(), &mut s);
+
+        // Peer leaves etcd (`ToEngine::PeerGone`).
+        s.out.clear();
+        p.remove(own(3), &mut s);
+        assert_eq!(p.pending_bytes(), 0);
+        assert!(p.describe().is_empty());
+
+        // Continued Raft/peer traffic while the peer is still in Raft membership
+        // must drop instead of re-creating an `addr: None` link and leaking up
+        // to 16 MiB.
+        let big = PeerMsg::Raft { group: GroupId(1), msg: vec![0; 1 << 20] };
+        let vote = raft(MessageType::MsgRequestVote, 0);
+        assert!(!p.send(own(3), &big, &mut s), "removed same-DC peer must not re-create an addr: None queue");
+        assert!(!p.send_raft(own(3), GroupId(1), &vote, &mut s), "removed same-DC peer must drop Raft frames");
+        assert!(!p.hold_raft(own(3), GroupId(1), &raft(MessageType::MsgAppend, 1), &mut s), "removed same-DC peer must drop held frames");
+        assert_eq!(p.pending_bytes(), 0);
+        assert!(p.describe().is_empty(), "must not re-create link entry: {:?}", p.describe());
+
+        // If the peer later returns in etcd (`ToEngine::PeerAddr`), it connects again.
+        s.out.clear();
+        p.set_addr(own(3), "n3:2".into(), &mut s);
+        assert!(p.send(own(3), &hello(), &mut s), "peer returning via set_addr must work again");
+        assert_eq!(connect_token(&s.out).tag, tag::CONNECT);
+
+        // Startup dead voter (never received `PeerAddr` or `PeerGone`): queues
+        // briefly before `PeerAddr`, then is evicted by `close_idle` and stays dropped.
+        let mut p2 = Peers::new(own(1), "me:1".into(), 8, PEER_PENDING_MAX, 60_000);
+        let mut s = IoSink::new(Mono(0), 0, 100);
+        assert!(p2.send(own(4), &big, &mut s), "fresh same-DC peer queues during startup grace window");
+        assert!(p2.pending_bytes() >= 1 << 20);
+        let mut s = IoSink::new(Mono(1_000 * 1_000_000), 0, 110);
+        p2.tick(&mut s);
+        assert!(s.out.is_empty());
+        p2.close_idle(&mut s);
+        assert!(p2.pending_bytes() >= 1 << 20, "still inside startup grace window");
+        let mut s = IoSink::new(Mono(10_000 * 1_000_000), 0, 120);
+        p2.close_idle(&mut s);
+        assert_eq!(p2.pending_bytes(), 0, "stale addr: None link must be evicted");
+        assert!(p2.describe().is_empty());
+        assert!(!p2.send(own(4), &big, &mut s), "evicted unknown same-DC peer must not re-leak");
+        assert_eq!(p2.pending_bytes(), 0);
+    }
+
+    /// `Peers::on_closed` must clear `link.held` so pre-disconnect held
+    /// `MsgAppend` and `Follow` frames are never sent onto a reconnected link
+    /// after newer queued frames.
+    #[test]
+    fn on_closed_clears_held_frames_before_reconnect() {
+        let mut p = Peers::new(NodeId(1), "me:1".into(), 8, PEER_PENDING_MAX, 60_000);
+        up(&mut p);
+        let a1 = RaftMessage { msg_type: MessageType::MsgAppend as i32, to: 2, from: 1, term: 3, index: 10, ..Default::default() };
+        let a2 = RaftMessage { msg_type: MessageType::MsgAppend as i32, to: 2, from: 1, term: 3, index: 11, ..Default::default() };
+        let a3 = RaftMessage { msg_type: MessageType::MsgAppend as i32, to: 2, from: 1, term: 3, index: 12, ..Default::default() };
+        let f1 = PeerMsg::Follow { group: GroupId(1), term: 3, mode: plinth_core::config::FollowerApply::Full, durable: 10 };
+        let f2 = PeerMsg::Follow { group: GroupId(1), term: 3, mode: plinth_core::config::FollowerApply::Full, durable: u64::MAX };
+
+        // Hold older frames while ConnId(5) is up.
+        let mut s = IoSink::new(Mono(5), 0, 20);
+        assert!(p.hold_raft(NodeId(2), GroupId(1), &a1, &mut s));
+        assert!(p.hold(NodeId(2), &f1, &mut s));
+        assert!(s.out.is_empty(), "held while up");
+
+        // Link closes before the replica flush timer fires.
+        assert_eq!(p.on_closed(ConnId(5), Mono(6)), Some(NodeId(2)));
+
+        // Newer frames arrive while down and queue in link.{control,bulk}.
+        let mut s = IoSink::new(Mono(7), 0, 30);
+        assert!(p.hold_raft(NodeId(2), GroupId(1), &a2, &mut s));
+        assert!(p.hold(NodeId(2), &f2, &mut s));
+
+        // Fast reconnect before flush_held flushes the newer queued frames.
+        let mut s = IoSink::new(Mono(8), 0, 40);
+        p.runs(NodeId(2), &mut s);
+        let t = connect_token(&s.out);
+        let mut s = IoSink::new(Mono(9), 0, 50);
+        assert_eq!(p.on_connected(t.seq, ConnId(6), &beat(), &mut s), Some(NodeId(2)));
+        let connected_frames: Vec<(bool, PeerMsg)> = sends(&s.out).into_iter().flat_map(|(bulk, f)| f.into_iter().map(move |m| (bulk, m))).collect();
+        assert!(connected_frames.contains(&(false, f2)));
+        assert!(connected_frames.contains(&(true, as_frame(&a2))));
+
+        // Neither flush_held_to, flush_held, nor a subsequent bulk send may
+        // emit the stale pre-disconnect held frames (a1, f1) onto ConnId(6).
+        let mut s = IoSink::new(Mono(10), 0, 60);
+        p.flush_held_to(NodeId(2), &mut s);
+        assert!(s.out.is_empty(), "stale held frames leaked via flush_held_to: {:?}", sends(&s.out));
+        p.flush_held(&mut s);
+        assert!(s.out.is_empty(), "stale held frames leaked via flush_held: {:?}", sends(&s.out));
+        assert!(p.send_raft(NodeId(2), GroupId(1), &a3, &mut s));
+        assert_eq!(sends(&s.out), vec![(true, vec![as_frame(&a3)])], "only a3 must be sent, never stale a1");
+    }
 }

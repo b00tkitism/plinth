@@ -4753,4 +4753,240 @@ mod tests {
         assert!(!n.groups.contains_key(&g1));
         assert!(!n.is_dropping(g1));
     }
+
+    /// `Node::end_fence` must not clear `fenced` or resend uploads when
+    /// `keep_alive` rejects the timestamp because the engine just woke from a
+    /// stall or has not yet completed a normal tick (`ticks < fresh_from_tick`).
+    /// Instead it stays fenced and closes the stale helper connection; a fresh
+    /// helper connection after a normal tick ends the fence and stays open.
+    #[test]
+    fn end_fence_rejects_map_during_stall_or_unfresh_tick() {
+        let ms = |n: u64| Mono(n * 1_000_000);
+        let step = |n: &mut Node, at_ms: u64, input: Input| {
+            let mut out = Vec::new();
+            n.handle(ms(at_ms), at_ms, input, &mut out);
+            out
+        };
+        let send_ctrl = |n: &mut Node, at_ms: u64, conn: ConnId, msg: &ToEngine| {
+            let mut data = Vec::new();
+            frame_into(&to_bytes(msg), &mut data);
+            step(n, at_ms, Input::Received { conn, data })
+        };
+        let map = ToEngine::Map { dc: DcId(1), epoch: MapEpoch(1), entries: vec![(VShardId(0), GroupId(1), MapEpoch(1))] };
+
+        let mut cfg = config(1);
+        cfg.voters = Voters::ONE;
+        let mut n = Node::new(cfg, 1);
+        step(&mut n, 0, Input::Start);
+
+        let c1 = ConnId(10);
+        step(&mut n, 0, Input::Accepted { conn: c1, listener: Listener::Control });
+        send_ctrl(&mut n, 0, c1, &ToEngine::KeepAlive { silence_ms: 2_000 });
+        send_ctrl(&mut n, 0, c1, &map);
+
+        // Track an unverified warm upload so we can verify end_fence does not
+        // emit FromEngine::Upload while rejecting a stale Map.
+        let mut s = sink();
+        s.helper.push(FromEngine::Upload {
+            group: GroupId(1),
+            object: Uploaded::Warm { index: LogIndex(1) },
+            path: "warm/1/00000000000000000001.seg".into(),
+            sum: Some((1, 1)),
+        });
+        n.flush(&mut s);
+
+        // Normal ticks (<= silence_ms / 2 = 1_000 ms apart) advance past the
+        // 2_000 ms silence bound without stalling, fencing the engine.
+        for t in [500, 1_000, 1_500, 2_000, 2_100] {
+            let seq = n.tick_seq.expect("tick armed");
+            step(&mut n, t, Input::Timer { token: Token { tag: tag::TIMER, group: 0, seq } });
+        }
+        assert!(n.fenced, "engine must be fenced past silence bound");
+        assert_eq!(n.conns.control(), None, "old helper connection closed on fence");
+
+        // Path A: helper reconnects on c2, then the engine stalls for > 1_000 ms
+        // before draining c2's Map. end_fence must stay fenced, emit no Upload,
+        // and close c2.
+        let c2 = ConnId(11);
+        step(&mut n, 2_200, Input::Accepted { conn: c2, listener: Listener::Control });
+        let out_a = send_ctrl(&mut n, 4_700, c2, &map);
+        assert!(n.fenced, "stalled Map must not end fence");
+        assert!(out_a.contains(&Output::Close { conn: c2 }), "stalled helper conn must be closed: {out_a:?}");
+        assert!(!frames(&out_a, c2).iter().any(|m| matches!(m, FromEngine::Upload { .. })), "must not emit Upload on stalled Map");
+
+        // Path B: the stalled periodic tick runs at 4_700 ms and sets
+        // fresh_from_tick = ticks + 1. A Map arriving in the same unfresh tick
+        // must also stay fenced, emit no Upload, and close c3.
+        let seq = n.tick_seq.expect("tick armed");
+        step(&mut n, 4_700, Input::Timer { token: Token { tag: tag::TIMER, group: 0, seq } });
+        assert!(n.ticks < n.fresh_from_tick, "stall tick must require one normal tick");
+        let c3 = ConnId(12);
+        step(&mut n, 4_705, Input::Accepted { conn: c3, listener: Listener::Control });
+        let out_b = send_ctrl(&mut n, 4_705, c3, &map);
+        assert!(n.fenced, "unfresh-tick Map must not end fence");
+        assert!(out_b.contains(&Output::Close { conn: c3 }), "unfresh-tick helper conn must be closed: {out_b:?}");
+        assert!(!frames(&out_b, c3).iter().any(|m| matches!(m, FromEngine::Upload { .. })), "must not emit Upload on unfresh-tick Map");
+
+        // After one normal tick (ticks >= fresh_from_tick), a fresh helper
+        // connection's Map legitimately ends the fence, refreshes kept_alive,
+        // resends the pending upload, and stays unfenced on subsequent inputs.
+        let seq = n.tick_seq.expect("tick armed");
+        step(&mut n, 4_730, Input::Timer { token: Token { tag: tag::TIMER, group: 0, seq } });
+        assert!(n.ticks >= n.fresh_from_tick);
+        let c4 = ConnId(13);
+        step(&mut n, 4_735, Input::Accepted { conn: c4, listener: Listener::Control });
+        let out_ok = send_ctrl(&mut n, 4_735, c4, &map);
+        assert!(!n.fenced, "fresh Map after normal tick must end fence");
+        assert_eq!(n.kept_alive, ms(4_735));
+        assert!(frames(&out_ok, c4).iter().any(|m| matches!(m, FromEngine::Upload { .. })), "fresh Map must resend pending Upload");
+        let out_next = step(&mut n, 4_740, nop());
+        assert!(!n.fenced, "engine must stay unfenced after fresh Map");
+        assert!(!out_next.contains(&Output::Close { conn: c4 }), "healthy helper conn must stay open");
+    }
+
+    /// While a `TakeOver` for `G2` (from `G1`) is in flight, `CreateGroup` and
+    /// `JoinGroup` for `G2` must be refused, and `DropGroup` for `G2` must wait
+    /// for `TakeOver` instead of replying `Ok(())` early. When `TakeOver` ends:
+    /// - `Taken::Upto`: `G2` must not start live; `log/<G2>.dropped` is created
+    ///   and synced before `DropGroup` replies `Ok(())`.
+    /// - `Taken::Nothing`: `G2` must not start live; `DropGroup` replies `Ok(())`.
+    /// - `Taken::Failed`: `G2` must not start live; `DropGroup` replies `Err(_)`.
+    #[test]
+    fn drop_group_and_start_admins_respect_in_flight_takeover() {
+        let g = |n: u64| GroupId::in_dc(DcId(1), n).unwrap();
+        let (g1, g2, g3, g4, g5, g6, g7) = (g(1), g(2), g(3), g(4), g(5), g(6), g(7));
+        let mut n = Node::new(config(1), 1);
+        let start_out = run(&mut n, Input::Start);
+        let list_token = start_out
+            .iter()
+            .find_map(|o| match o {
+                Output::List { token, path } if path == "log" => Some(*token),
+                _ => None,
+            })
+            .expect("Start must list log/");
+        run(
+            &mut n,
+            Input::Listed {
+                token: list_token,
+                result: Ok(vec![g1.0.to_string(), format!("{}.dropped", g1.0)]),
+            },
+        );
+        assert!(n.set_aside.contains(&g1));
+
+        let helper = ConnId(10);
+        run(&mut n, Input::Accepted { conn: helper, listener: Listener::Control });
+        let send_ctrl = |n: &mut Node, msg: &ToEngine| {
+            let mut data = Vec::new();
+            frame_into(&to_bytes(msg), &mut data);
+            run(n, Input::Received { conn: helper, data })
+        };
+
+        // Start TakeOver from g1 -> g2.
+        let restore_g2 = Admin::RestoreGroup { group: g2, from: g1, index: LogIndex(8), term: 1 };
+        let out = send_ctrl(&mut n, &ToEngine::Admin(restore_g2.clone()));
+        assert!(frames(&out, helper).is_empty(), "RestoreGroup waits for TakeOver");
+        assert!(n.takeover.is_some());
+
+        // Concurrent CreateGroup and JoinGroup for g2 must be refused while TakeOver is in flight.
+        let create_g2 = Admin::CreateGroup { group: g2, voters: vec![nid(1), nid(2), nid(3)], learners: vec![] };
+        let create_out = send_ctrl(&mut n, &ToEngine::Admin(create_g2.clone()));
+        assert!(
+            matches!(frames(&create_out, helper).as_slice(), [FromEngine::AdminDone { admin, result: Err(_) }] if *admin == create_g2),
+            "CreateGroup must be refused while TakeOver targets g2: {:?}",
+            frames(&create_out, helper)
+        );
+        assert!(!n.groups.contains_key(&g2));
+
+        let join_g2 = Admin::JoinGroup { group: g2 };
+        let join_out = send_ctrl(&mut n, &ToEngine::Admin(join_g2.clone()));
+        assert!(
+            matches!(frames(&join_out, helper).as_slice(), [FromEngine::AdminDone { admin, result: Err(_) }] if *admin == join_g2),
+            "JoinGroup must be refused while TakeOver targets g2: {:?}",
+            frames(&join_out, helper)
+        );
+        assert!(!n.groups.contains_key(&g2));
+
+        // DropGroup for g2 during in-flight TakeOver must wait, not reply Ok(()) early.
+        let drop_g2 = Admin::DropGroup { group: g2, to: g3 };
+        let drop_out = send_ctrl(&mut n, &ToEngine::Admin(drop_g2.clone()));
+        assert!(
+            frames(&drop_out, helper).is_empty(),
+            "DropGroup must not reply Ok(()) while TakeOver for g2 is in flight: {:?}",
+            frames(&drop_out, helper)
+        );
+
+        // Taken::Upto: log/<g1> was renamed to log/<g2>. Must not start g2 live;
+        // must fail RestoreGroup and write+sync log/<g2>.dropped before DropGroup Ok(()).
+        let mut s = Sink::new(Mono(1_000_000), 1_000, n.seq);
+        n.taken(Some(Taken::Upto(LogIndex(10))), &mut s);
+        n.flush(&mut s);
+        n.seq = s.seq();
+        assert!(!n.groups.contains_key(&g2), "dropped group must never start live after Taken::Upto");
+        assert!(!n.set_aside.contains(&g1), "g1 was renamed to g2");
+        let msgs = frames(&s.out, helper);
+        assert!(
+            matches!(msgs.as_slice(), [FromEngine::AdminDone { admin, result: Err(_) }] if *admin == restore_g2),
+            "RestoreGroup must fail and DropGroup must wait for .dropped: {msgs:?}"
+        );
+        let marker = format!("log/{}.dropped", g2.0);
+        let open_token = s
+            .out
+            .iter()
+            .find_map(|o| match o {
+                Output::Open { token, path, create: true } if *path == marker => Some(*token),
+                _ => None,
+            })
+            .expect("Taken::Upto for a dropped target must create log/<g2>.dropped");
+        let opened_out = run(&mut n, Input::Opened { token: open_token, result: Ok((FileId(1), 0)) });
+        assert!(opened_out.contains(&Output::CloseFile { file: FileId(1) }));
+        assert!(frames(&opened_out, helper).is_empty(), "DropGroup waits for SyncDir");
+        let sync_token = opened_out
+            .iter()
+            .find_map(|o| match o {
+                Output::SyncDir { token, path } if path == "log" => Some(*token),
+                _ => None,
+            })
+            .expect("must sync log/ after creating .dropped");
+        let synced_out = run(&mut n, Input::Done { token: sync_token, result: Ok(()) });
+        assert_eq!(frames(&synced_out, helper), vec![FromEngine::AdminDone { admin: drop_g2, result: Ok(()) }]);
+        assert!(n.set_aside.contains(&g2));
+        assert!(!n.is_dropping(g2));
+
+        // Taken::Nothing: g2 is now in set_aside; start TakeOver g2 -> g4 and drop g4.
+        let restore_g4 = Admin::RestoreGroup { group: g4, from: g2, index: LogIndex(10), term: 1 };
+        send_ctrl(&mut n, &ToEngine::Admin(restore_g4.clone()));
+        assert!(n.takeover.is_some());
+        let drop_g4 = Admin::DropGroup { group: g4, to: g5 };
+        assert!(frames(&send_ctrl(&mut n, &ToEngine::Admin(drop_g4.clone())), helper).is_empty());
+        let mut s = Sink::new(Mono(2_000_000), 2_000, n.seq);
+        n.taken(Some(Taken::Nothing), &mut s);
+        n.flush(&mut s);
+        n.seq = s.seq();
+        assert!(!n.groups.contains_key(&g4), "dropped group must never start live after Taken::Nothing");
+        assert!(n.set_aside.contains(&g2), "g2 stays set aside on Taken::Nothing");
+        assert!(!n.set_aside.contains(&g4), "no log/<g4> exists on Taken::Nothing");
+        assert!(!s.out.iter().any(|o| matches!(o, Output::Open { .. })), "no .dropped needed on Taken::Nothing");
+        let msgs = frames(&s.out, helper);
+        assert_eq!(msgs.len(), 2, "{msgs:?}");
+        assert!(matches!(&msgs[0], FromEngine::AdminDone { admin, result: Err(_) } if *admin == restore_g4));
+        assert_eq!(msgs[1], FromEngine::AdminDone { admin: drop_g4, result: Ok(()) });
+        assert!(!n.is_dropping(g4));
+
+        // Taken::Failed: start TakeOver g2 -> g6 and drop g6.
+        let restore_g6 = Admin::RestoreGroup { group: g6, from: g2, index: LogIndex(10), term: 1 };
+        send_ctrl(&mut n, &ToEngine::Admin(restore_g6.clone()));
+        assert!(n.takeover.is_some());
+        let drop_g6 = Admin::DropGroup { group: g6, to: g7 };
+        assert!(frames(&send_ctrl(&mut n, &ToEngine::Admin(drop_g6.clone())), helper).is_empty());
+        let mut s = Sink::new(Mono(3_000_000), 3_000, n.seq);
+        n.taken(Some(Taken::Failed("io error".into())), &mut s);
+        n.flush(&mut s);
+        n.seq = s.seq();
+        assert!(!n.groups.contains_key(&g6));
+        let msgs = frames(&s.out, helper);
+        assert_eq!(msgs.len(), 2, "{msgs:?}");
+        assert!(matches!(&msgs[0], FromEngine::AdminDone { admin, result: Err(_) } if *admin == restore_g6));
+        assert!(matches!(&msgs[1], FromEngine::AdminDone { admin, result: Err(_) } if *admin == drop_g6));
+        assert!(!n.is_dropping(g6));
+    }
 }
