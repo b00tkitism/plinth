@@ -604,8 +604,8 @@ impl<I: Item> Outbox<I> {
                 if let Some(entries) = take_frame(s, entries, now) {
                     mark_ready(&mut self.ready, s, key);
                     frames.push((key, entries));
-                    recheck(&mut self.checks, s, key);
                 }
+                recheck(&mut self.checks, s, key);
                 continue;
             }
             let mut entries = match src.next(key, StreamSeq(s.next), want) {
@@ -623,7 +623,10 @@ impl<I: Item> Outbox<I> {
             if trimmed {
                 entries.truncate(fit);
             }
-            let Some(entries) = take_frame(s, entries, now) else { continue };
+            let Some(entries) = take_frame(s, entries, now) else {
+                recheck(&mut self.checks, s, key);
+                continue;
+            };
             if raw_full || trimmed {
                 mark_ready(&mut self.ready, s, key);
             }
@@ -680,6 +683,17 @@ impl<I: Item> Outbox<I> {
         mark_ready(&mut self.ready, s, stream);
         recheck(&mut self.checks, s, stream);
         Some(frame)
+    }
+
+    /// Drop an in-flight spilled-record read without sending (e.g. while
+    /// fenced): clears `reading` and marks the stream ready so the next
+    /// `pump` after the fence lifts reads it again.
+    pub fn cancel_spill_read(&mut self, stream: StreamKey) {
+        let Some(s) = self.streams.get_mut(&stream) else { return };
+        if s.reading {
+            s.reading = false;
+            mark_ready(&mut self.ready, s, stream);
+        }
     }
 
     /// The leader sent the latest frame of `stream` to `to` (`None`: no

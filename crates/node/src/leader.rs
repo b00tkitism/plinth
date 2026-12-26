@@ -2306,7 +2306,9 @@ impl<E: NodeEngine> Leader<E> {
 
     /// Act on what applying a batch produced (besides results).
     fn effects(&mut self, fx: &mut Effects<E>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        self.outbox.track_new(&fx.outbox, self.state.applied().0, |stream| self.state.outbox_acked(stream));
+        if self.phase == Phase::Serving {
+            self.outbox.track_new(&fx.outbox, self.state.applied().0, |stream| self.state.outbox_acked(stream));
+        }
         for mut f in fx.files.drain(..) {
             if let Some(tail) = f.tail.take() {
                 self.feed_tail_written(tail);
@@ -3533,6 +3535,18 @@ impl<E: NodeEngine> Leader<E> {
     /// keep held entries for the next `Requeue`.
     fn spill_done(&mut self, done: ReadDone<SpillFor, ()>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let ReadDone { purpose, reads, result, .. } = done;
+        if env.fenced {
+            if let Ok(data) = result {
+                for b in data {
+                    plinth_core::buf::recycle(b);
+                }
+            }
+            match purpose {
+                SpillFor::Stream(stream, _) => self.outbox.cancel_spill_read(stream),
+                SpillFor::Held(_) => self.held_back = HeldBack::Idle,
+            }
+            return;
+        }
         // Refused under load: that says nothing of the records.
         let refused = matches!(result, Err(ReadFail::Busy | ReadFail::Expired));
         let data = match result {
