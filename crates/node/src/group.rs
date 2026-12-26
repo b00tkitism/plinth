@@ -2707,8 +2707,7 @@ impl<E: NodeEngine> Group<E> {
         self.follower.as_ref().and_then(|f| f.quorum_mark(term))
     }
 
-    /// The leader side, if built (tests).
-    #[cfg(any(test, feature = "testkit"))]
+    /// The leader side, if built.
     pub(crate) fn leader_side(&self) -> Option<&Leader<E>> {
         self.leader.as_ref()
     }
