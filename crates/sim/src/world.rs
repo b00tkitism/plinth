@@ -846,9 +846,10 @@ pub struct World<M, E: SimEngine> {
 impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// A world ready to run `cfg` with machines from `factory`.
     pub fn new(mut cfg: SimConfig, factory: Factory<M>) -> Self {
-        if cfg.extra.copies {
-            // One copy gone for good and another damaged: the group waits
-            // this long, and by default longer than a run lasts.
+        if cfg.extra.copies || cfg.members {
+            // One copy gone for good or removed for a while and another
+            // damaged: the group waits this long, and by default longer than a
+            // run lasts.
             cfg.tune.lost_tail_alone_ms = cfg.tune.lost_tail_alone_ms.min(60_000);
         }
         if cfg.extra.grows {
@@ -1576,10 +1577,21 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     }
 
     /// Whether every member of `g` but node `i` holds all it ever did. A
-    /// group rescued on its last copy, or made for one voter: only with three
-    /// voters, as what it committed before may be on one node alone.
+    /// group rescued on its last copy, or made for one voter: only once at
+    /// least three voters are recorded and every surviving voter has applied a
+    /// three-voter configuration (else losing `i` loses the two-voter quorum
+    /// before the third voter's promotion reaches the survivors).
     fn others_whole(&self, g: GroupId, i: usize) -> bool {
-        let few = (self.cfg.extra.grows || self.restored.values().any(|to| *to == g)) && self.groups.get(&g).is_none_or(|v| v.len() < 3);
+        let grows = self.cfg.extra.grows || self.restored.values().any(|to| *to == g);
+        let applied_three = |v: &Vec<usize>| {
+            v.len() >= 3
+                && v.iter().filter(|&&n| n != i).all(|&n| {
+                    let knows_three = self.helpers[n].status.get(&g).and_then(|s| s.members.as_ref()).is_some_and(|m| m.voters.len() >= 3);
+                    let votes = self.nodes[n].machine.as_ref().is_some_and(|m| m.debug_raft().into_iter().any(|(h, r)| h == g && r.voter));
+                    knows_three && votes
+                })
+        };
+        let few = grows && self.groups.get(&g).is_none_or(|v| !applied_three(v));
         if self.restored.contains_key(&g) || few {
             return false;
         }
