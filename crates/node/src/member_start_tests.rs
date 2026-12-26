@@ -7,7 +7,7 @@
 
 use crate::cluster_tests::{activate, ask, history, history_len, send, World};
 use crate::testkit::*;
-use plinth_core::config::{EngineConfig, Tune};
+use plinth_core::config::{EngineConfig, Tune, Voters};
 use plinth_core::control::{Admin, AdminError, DiskSpace, FromEngine, GroupStatus, Role, ToEngine};
 use plinth_core::io::{Input, Listener, Machine as _, Output};
 use plinth_core::{DcId, GroupId, Key, LogIndex, MapEpoch, NodeId, VShardId, VSHARDS};
@@ -912,6 +912,345 @@ fn cut_log_voter_rolled_back_to_learner_still_votes_for_named_voter() {
 
     let healed = |w: &mut World| role(w, l) == Some(Role::Leader) && committed(w, learner) >= committed(w, l);
     assert!(w.run_until(10_000, healed), "cut-log voter rolled back to learner blocked named voter's election: {}", w.describe());
+}
+
+/// Even after `lost_tail_alone_ms` flips `lost_tail_may_vote = true`, a cut-log
+/// voter that is still in `named` must not campaign in its obsolete pre-cut
+/// configuration (either an old 3-voter config with an uncut removed peer or a
+/// 1-voter pre-growth prefix) when `named` already lists voters its cut log
+/// does not know.
+#[test]
+fn cut_log_named_voter_does_not_campaign_in_obsolete_config_after_guard_expires() {
+    // Trigger A: [0, 1, 2] -> [0, 1, 3] -> [0, 3, 4], `old` uncut at [0, 1, 2],
+    // `l` (in `named = [l, 3, 4]`) and `mid` cut back before `old`'s removal,
+    // [3, 4] partitioned, and `lost_tail_may_vote` expires on `l`.
+    {
+        let cfg = |i: usize| config(i as u64 + 1);
+        let (mut w, mut helpers) = created_cluster_on(World::with_config(5, |c| c));
+        helpers.extend([3, 4].map(|i| connect_helper(&mut w, i)));
+        let key = key(7);
+        let (l, client) = first_write(&mut w, &helpers, key);
+        let mid = (l + 1) % 3;
+        let old = (l + 2) % 3;
+        for i in 2..=60 {
+            assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+        }
+        for i in [mid, old] {
+            catch_up(&mut w, i, l);
+        }
+        let ends = [l, mid].map(|i| (i, log_end(&w, i)));
+        for i in [3, 4] {
+            done(&mut w, helpers[i], &Admin::JoinGroup { group: GROUP });
+        }
+        w.cut = Some(old);
+        let change = |w: &mut World, voters: &[usize]| {
+            done(w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters: ids(voters), learners: vec![] });
+        };
+        change(&mut w, &[l.min(mid), l.max(mid), 3]);
+        for i in 61..=65 {
+            assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+        }
+        catch_up(&mut w, mid, l);
+        let now = [l, 3, 4];
+        change(&mut w, &now);
+        for i in 66..=80 {
+            assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+        }
+        for i in [3, 4] {
+            catch_up(&mut w, i, l);
+        }
+        let acked = committed(&w, l);
+
+        (w.cut, w.frozen) = (Some(3), Some(4));
+        for (i, (path, end)) in ends {
+            w.disks[i].files.get_mut(&path).expect("the log")[end + 9] ^= 0x10;
+            w.restart(i, cfg(i));
+            helpers[i] = connect_helper(&mut w, i);
+            w.control(helpers[i], &ToEngine::Members { dc: DcId(1), group: GROUP, voters: ids(&now) });
+        }
+        assert!(w.run_until(5_000, |w| runs(w, l) && runs(w, mid)), "cut nodes did not recover: {}", w.describe());
+        for i in [l, mid] {
+            let r = w.nodes[i].groups.get_mut(&GROUP).and_then(|g| g.raft_mut()).expect("raft runs");
+            r.lost_tail_may_vote = true;
+        }
+        let leads = |w: &World, i: usize| role(w, i) == Some(Role::Leader);
+        assert!(
+            !w.run_until(10_000, |w| leads(w, l) || leads(w, mid) || leads(w, old)),
+            "cut-log named voter split-brained in obsolete [0, 1, 2] after lost_tail_may_vote: {}",
+            w.describe()
+        );
+        w.thaw();
+        (w.cut, w.frozen) = (None, None);
+        let leads_on = |w: &mut World| [3, 4].into_iter().any(|i| leads(w, i) && committed(w, i) > acked);
+        assert!(run_storing(&mut w, &helpers, 60_000, leads_on), "{}", w.describe());
+    }
+
+    // Trigger B: grown group [0] -> [0, 1] -> [0, 1, 2] (`named = [0, 1, 2]`).
+    // Node 0's log is cut back to its 1-voter prefix (`is_alone() == true`),
+    // [1, 2] are partitioned, and `lost_tail_may_vote` expires on node 0.
+    {
+        let mut w = World::with_config(3, |c| {
+            let voters = if c.node == nid(1) { Voters::ONE } else { Voters::THREE };
+            EngineConfig { voters, ..c }
+        });
+        let mut helpers: Vec<u64> = (0..3).map(|i| connect_helper(&mut w, i)).collect();
+        let key = key(8);
+        done(&mut w, helpers[0], &Admin::CreateGroup { group: GROUP, voters: ids(&[0]), learners: vec![] });
+        let (l, client) = first_write(&mut w, &helpers, key);
+        assert_eq!(l, 0);
+        for i in 2..=5 {
+            assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+        }
+        w.restart(0, config(1));
+        helpers[0] = connect_helper(&mut w, 0);
+        assert!(w.run_until(20_000, |w| w.leader() == Some(0) && w.serving(0)), "{}", w.describe());
+        let client = w.connect_test(0, Listener::Client);
+        let (path, end) = log_end(&w, 0);
+        assert!(matches!(ask(&mut w, client, 6, send(key, 6)), KvReply::Done { .. }));
+        for i in [1, 2] {
+            done(&mut w, helpers[i], &Admin::JoinGroup { group: GROUP });
+        }
+        done(&mut w, helpers[0], &Admin::ChangeMembers { group: GROUP, voters: ids(&[0, 1]), learners: vec![] });
+        done(&mut w, helpers[0], &Admin::ChangeMembers { group: GROUP, voters: ids(&[0, 1, 2]), learners: vec![] });
+        for i in 7..=12 {
+            assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+        }
+        for i in [1, 2] {
+            catch_up(&mut w, i, 0);
+        }
+        let acked = committed(&w, 0);
+
+        (w.cut, w.frozen) = (Some(1), Some(2));
+        w.disks[0].files.get_mut(&path).expect("the log")[end] ^= 0x10;
+        w.restart(0, config(1));
+        helpers[0] = connect_helper(&mut w, 0);
+        w.control(helpers[0], &ToEngine::Members { dc: DcId(1), group: GROUP, voters: ids(&[0, 1, 2]) });
+        assert!(w.run_until(5_000, |w| runs(w, 0)), "node 0 did not recover cut log: {}", w.describe());
+        {
+            let r = w.nodes[0].groups.get_mut(&GROUP).and_then(|g| g.raft_mut()).expect("raft runs");
+            assert!(r.lost_tail && r.store().is_cut() && r.store().is_alone(), "expected cut 1-voter prefix");
+            r.lost_tail_may_vote = true;
+        }
+        assert!(
+            !w.run_until(10_000, |w| role(w, 0) == Some(Role::Leader)),
+            "cut-log node 0 elected itself alone after lost_tail_may_vote while named=[0,1,2]: {}",
+            w.describe()
+        );
+        w.thaw();
+        (w.cut, w.frozen) = (None, None);
+        let leads_on = |w: &mut World| [1, 2].into_iter().any(|i| role(w, i) == Some(Role::Leader) && committed(w, i) > acked);
+        assert!(run_storing(&mut w, &helpers, 60_000, leads_on), "{}", w.describe());
+    }
+}
+
+/// If a planner crashes after `ChangeMembers` commits in Raft and before
+/// updating etcd, `named` stays stale. Cutting a current voter's log must not
+/// permanently deadlock elections when a live quorum is up (2/2 in [A] -> [A, B],
+/// or 2/3 in [A, B, C] -> [A, B, D]).
+#[test]
+fn stale_etcd_named_after_planner_crash_does_not_deadlock_cut_log_elections() {
+    // Helper: 2-voter group grown [0] -> [0, 1] with writes 1..=20, plus log
+    // positions after [0, 1] (at write 10) for both nodes.
+    let setup_two = || {
+        let mut w = World::with_config(2, |c| {
+            let voters = if c.node == nid(1) { Voters::ONE } else { Voters::THREE };
+            EngineConfig { voters, ..c }
+        });
+        let mut helpers: Vec<u64> = (0..2).map(|i| connect_helper(&mut w, i)).collect();
+        let key = key(9);
+        done(&mut w, helpers[0], &Admin::CreateGroup { group: GROUP, voters: ids(&[0]), learners: vec![] });
+        let (l, client) = first_write(&mut w, &helpers, key);
+        assert_eq!(l, 0);
+        for i in 2..=5 {
+            assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+        }
+        w.restart(0, config(1));
+        helpers[0] = connect_helper(&mut w, 0);
+        assert!(w.run_until(20_000, |w| w.leader() == Some(0) && w.serving(0)), "{}", w.describe());
+        let client = w.connect_test(0, Listener::Client);
+        done(&mut w, helpers[1], &Admin::JoinGroup { group: GROUP });
+        done(&mut w, helpers[0], &Admin::ChangeMembers { group: GROUP, voters: ids(&[0, 1]), learners: vec![] });
+        for i in 6..=10 {
+            assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+        }
+        catch_up(&mut w, 1, 0);
+        let ends = [0, 1].map(|i| log_end(&w, i));
+        for i in 11..=20 {
+            assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+        }
+        catch_up(&mut w, 1, 0);
+        let target = committed(&w, 0);
+        (w, helpers, ends, target)
+    };
+
+    // Trigger A1: [0] -> [0, 1], stale etcd `named = [0]`, node 0 cut after
+    // [0, 1], node 1 uncut & ahead. Node 1 must elect and heal node 0.
+    {
+        let (mut w, mut helpers, ends, target) = setup_two();
+        let (path, end) = &ends[0];
+        w.disks[0].files.get_mut(path).expect("the log")[end + 9] ^= 0x10;
+        w.restart(0, config(1));
+        helpers[0] = connect_helper(&mut w, 0);
+        for i in [0, 1] {
+            w.control(helpers[i], &ToEngine::Members { dc: DcId(1), group: GROUP, voters: ids(&[0]) });
+        }
+        let healed = |w: &mut World| role(w, 1) == Some(Role::Leader) && committed(w, 0) >= target;
+        assert!(w.run_until(10_000, healed), "Trigger A1 deadlocked with stale named=[0]: {}", w.describe());
+    }
+
+    // Trigger A2: [0] -> [0, 1], stale etcd `named = [0]`, node 1 cut (both
+    // after [0, 1] and empty at byte 5), node 0 restarts cleanly. Node 0 must
+    // elect and heal node 1.
+    for cut_empty in [false, true] {
+        let (mut w, mut helpers, ends, target) = setup_two();
+        let (path, end) = &ends[1];
+        let pos = if cut_empty { 5 } else { end + 9 };
+        w.disks[1].files.get_mut(path).expect("the log")[pos] ^= 0x10;
+        w.restart(1, config(2));
+        helpers[1] = connect_helper(&mut w, 1);
+        w.restart(0, config(1));
+        helpers[0] = connect_helper(&mut w, 0);
+        for i in [0, 1] {
+            w.control(helpers[i], &ToEngine::Members { dc: DcId(1), group: GROUP, voters: ids(&[0]) });
+        }
+        let healed = |w: &mut World| role(w, 0) == Some(Role::Leader) && committed(w, 1) >= target;
+        assert!(w.run_until(10_000, healed), "Trigger A2 (cut_empty={cut_empty}) deadlocked with stale named=[0]: {}", w.describe());
+    }
+
+    // Helper: 3-voter replacement [0, 1, 2] -> [l, b, d] with short
+    // `lost_tail_alone_ms`, stale etcd `named = [0, 1, 2]`, and `b` + `c` down.
+    let cfg_short = |i: usize| {
+        let mut c = config(i as u64 + 1);
+        c.tune.lost_tail_alone_ms = 2_000;
+        c
+    };
+    let setup_three = || {
+        let (mut w, mut helpers) = created_cluster_on(World::with_config(4, |mut c| {
+            c.tune.lost_tail_alone_ms = 2_000;
+            c
+        }));
+        helpers.push(connect_helper(&mut w, 3));
+        let key = key(10);
+        let (l, client) = first_write(&mut w, &helpers, key);
+        let (b, c, d) = ((l + 1) % 3, (l + 2) % 3, 3);
+        done(&mut w, helpers[d], &Admin::JoinGroup { group: GROUP });
+        done(&mut w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters: ids(&[l, b, d]), learners: vec![] });
+        for i in 2..=10 {
+            assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+        }
+        for i in [b, d] {
+            catch_up(&mut w, i, l);
+        }
+        let end_l = log_end(&w, l);
+        let end_d = log_end(&w, d);
+        for i in 11..=20 {
+            assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+        }
+        for i in [b, d] {
+            catch_up(&mut w, i, l);
+        }
+        let target = committed(&w, l);
+        (w.cut, w.frozen) = (Some(b), Some(c));
+        (w, helpers, l, d, end_l, end_d, target)
+    };
+
+    // Trigger B1: [A, B, C] -> [A, B, D], stale `named = [A, B, C]`, B down,
+    // A (`l`) cut after [A, B, D], D uncut & ahead. D must elect and heal A.
+    {
+        let (mut w, mut helpers, l, d, end_l, _, target) = setup_three();
+        w.disks[l].files.get_mut(&end_l.0).expect("the log")[end_l.1 + 9] ^= 0x10;
+        w.restart(l, cfg_short(l));
+        helpers[l] = connect_helper(&mut w, l);
+        for i in [l, d] {
+            w.control(helpers[i], &ToEngine::Members { dc: DcId(1), group: GROUP, voters: ids(&[0, 1, 2]) });
+        }
+        let healed = |w: &mut World| role(w, d) == Some(Role::Leader) && committed(w, l) >= target;
+        assert!(w.run_until(15_000, healed), "Trigger B1 deadlocked with stale named=[0,1,2]: {}", w.describe());
+    }
+
+    // Trigger B2: [A, B, C] -> [A, B, D], stale `named = [A, B, C]`, B down,
+    // D cut (after [A, B, D] or empty at byte 5), A (`l`) restarts cleanly.
+    // A must elect and heal D.
+    for cut_empty in [false, true] {
+        let (mut w, mut helpers, l, d, _, end_d, target) = setup_three();
+        let pos = if cut_empty { 5 } else { end_d.1 + 9 };
+        w.disks[d].files.get_mut(&end_d.0).expect("the log")[pos] ^= 0x10;
+        w.restart(d, cfg_short(d));
+        helpers[d] = connect_helper(&mut w, d);
+        w.restart(l, cfg_short(l));
+        helpers[l] = connect_helper(&mut w, l);
+        for i in [l, d] {
+            w.control(helpers[i], &ToEngine::Members { dc: DcId(1), group: GROUP, voters: ids(&[0, 1, 2]) });
+        }
+        let healed = |w: &mut World| role(w, l) == Some(Role::Leader) && committed(w, d) >= target;
+        assert!(w.run_until(15_000, healed), "Trigger B2 (cut_empty={cut_empty}) deadlocked with stale named=[0,1,2]: {}", w.describe());
+    }
+}
+
+/// If cut-log members restart while helpers/etcd are unreachable past
+/// `election_ms` (`named.is_empty()`), `may_not_vote_for` must still block
+/// their votes so an uncut removed voter cannot collect weak votes and win
+/// split-brain leadership.
+#[test]
+fn uncut_removed_member_does_not_lead_while_cut_log_members_lack_named() {
+    let cfg = |i: usize| config(i as u64 + 1);
+    let (mut w, mut helpers) = created_cluster_on(World::with_config(5, |c| c));
+    helpers.extend([3, 4].map(|i| connect_helper(&mut w, i)));
+    let key = key(11);
+    let (l, client) = first_write(&mut w, &helpers, key);
+    let mid = (l + 1) % 3;
+    let old = (l + 2) % 3;
+    for i in 2..=60 {
+        assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+    }
+    for i in [mid, old] {
+        catch_up(&mut w, i, l);
+    }
+    let ends = [l, mid].map(|i| (i, log_end(&w, i)));
+    for i in [3, 4] {
+        done(&mut w, helpers[i], &Admin::JoinGroup { group: GROUP });
+    }
+    w.cut = Some(old);
+    let change = |w: &mut World, voters: &[usize]| {
+        done(w, helpers[l], &Admin::ChangeMembers { group: GROUP, voters: ids(voters), learners: vec![] });
+    };
+    change(&mut w, &[l.min(mid), l.max(mid), 3]);
+    for i in 61..=65 {
+        assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+    }
+    catch_up(&mut w, mid, l);
+    let now = [l, 3, 4];
+    change(&mut w, &now);
+    for i in 66..=80 {
+        assert!(matches!(ask(&mut w, client, i, send(key, i)), KvReply::Done { .. }));
+    }
+    for i in [3, 4] {
+        catch_up(&mut w, i, l);
+    }
+    let acked = committed(&w, l);
+
+    // Take [3, 4] out of reach and reconnect uncut `old`; corrupt `l` and `mid`
+    // back before `old`'s removal and do NOT send `ToEngine::Members` yet
+    // (`named` stays empty past `election_ms`).
+    (w.cut, w.frozen) = (Some(3), Some(4));
+    for (i, (path, end)) in ends {
+        w.disks[i].files.get_mut(&path).expect("the log")[end + 9] ^= 0x10;
+        w.restart(i, cfg(i));
+        helpers[i] = connect_helper(&mut w, i);
+    }
+    let leads = |w: &World, i: usize| role(w, i) == Some(Role::Leader);
+    assert!(
+        !w.run_until(10_000, |w| leads(w, old) || leads(w, l) || leads(w, mid)),
+        "uncut removed voter won split-brain leadership while cut-log members had empty named: {}",
+        w.describe()
+    );
+    for i in [l, mid] {
+        w.control(helpers[i], &ToEngine::Members { dc: DcId(1), group: GROUP, voters: ids(&now) });
+    }
+    w.thaw();
+    (w.cut, w.frozen) = (None, None);
+    let leads_on = |w: &mut World| [3, 4].into_iter().any(|i| leads(w, i) && committed(w, i) > acked);
+    assert!(run_storing(&mut w, &helpers, 60_000, leads_on), "{}", w.describe());
 }
 
 /// Nodes 1-3 with `n` writes on every one of them: the leader, a client of

@@ -4567,4 +4567,176 @@ mod tests {
             assert!(leader.lease_until() > now, "fresh ReadIndex round after conf change must renew lease");
         }
     }
+
+    /// `RawNode::lower_commit` must also lower `prev_hs.commit`, so when a new
+    /// leader replaces a committed entry and re-commits at the same index,
+    /// `Ready::hs()` emits the new commit and `RaftLog` advances
+    /// `state.hard.commit` instead of staying stuck below `raft_log.committed`.
+    #[test]
+    fn lower_commit_lowers_prev_hs_so_recommit_at_same_index_emits_hs() {
+        use crate::cluster_tests::{activate, ask, send};
+        use crate::testkit::{serving_cluster_with, GROUP};
+        use plinth_core::io::Listener;
+        use plinth_kvtest::{key, Kv, KvReply};
+
+        // Part 1: direct RawNode::lower_commit check.
+        let store = raft::storage::MemStorage::new_with_conf_state(ConfState::from((vec![1, 2], vec![])));
+        let entries: Vec<Entry> = (1..=5).map(|index| Entry { index, term: 1, ..Default::default() }).collect();
+        store.wl().append(&entries).unwrap();
+        store.wl().mut_hard_state().commit = 5;
+        let cfg = raft_config(NodeId(1), GroupId(1), 7, &Tune::default(), 5);
+        let mut raw = RawNode::new(&cfg, store, &raft_logger()).unwrap();
+        raw.lower_commit(3);
+        raw.raft.raft_log.commit_to(5);
+        let rd = raw.ready();
+        assert_eq!(rd.hs().map(|h| h.commit), Some(5), "Ready::hs must emit commit when re-committing at the old index");
+
+        // Part 2: end-to-end Group::lower_lost_commit + replacing MsgAppend
+        // re-committing at the same index in the same term after a heartbeat
+        // already synced prev_hs.
+        let (mut w, helpers, l) = serving_cluster_with::<Kv>(Tune::default());
+        let k = key(13);
+        activate(&mut w, helpers[l], k);
+        let client = w.connect_test(l, Listener::Client);
+        assert!(matches!(ask(&mut w, client, 1, send(k, 1)), KvReply::Done { .. }));
+        let f = (l + 1) % 3;
+        let settled = w.run_until(5_000, |w| {
+            w.nodes[f].groups.get(&GROUP).is_some_and(|g| {
+                let Store::Running(raw) = &g.store else { return false };
+                g.waiting.is_empty()
+                    && !raw.has_ready()
+                    && raw.raft.raft_log.committed >= 2
+                    && raw.raft.raft_log.committed == raw.raft.raft_log.last_index()
+            })
+        });
+        assert!(settled, "follower did not settle");
+
+        let f_id = to_raft(GROUP, w.nodes[f].cfg.node);
+        let other_id = to_raft(GROUP, w.nodes[(f + 1) % 3].cfg.node);
+        let (term, committed, prev_term) = {
+            let g = w.nodes[f].groups.get(&GROUP).expect("follower group");
+            let Store::Running(raw) = &g.store else { panic!("not running") };
+            let c = raw.raft.raft_log.committed;
+            (raw.raft.term, c, raw.raft.raft_log.term(c - 1).expect("prev term"))
+        };
+        let new_term = term + 1;
+
+        let mut s = Sink::new(w.now, 0, 1);
+        let g = w.nodes[f].groups.get_mut(&GROUP).expect("follower group");
+        let hb = RaftMessage {
+            msg_type: MessageType::MsgHeartbeat.into(),
+            from: other_id,
+            to: f_id,
+            term: new_term,
+            commit: committed,
+            ..Default::default()
+        };
+        g.on_raft_message(hb, &[], &mut s);
+        g.one_ready(&mut s);
+
+        let append = RaftMessage {
+            msg_type: MessageType::MsgAppend.into(),
+            from: other_id,
+            to: f_id,
+            term: new_term,
+            index: committed - 1,
+            log_term: prev_term,
+            commit: committed,
+            entries: vec![Entry { index: committed, term: new_term, ..Default::default() }],
+            ..Default::default()
+        };
+        g.on_raft_message(append, &[], &mut s);
+        g.one_ready(&mut s);
+
+        let Store::Running(raw) = &g.store else { panic!("not running") };
+        assert_eq!(raw.raft.raft_log.committed, committed);
+        assert_eq!(
+            raw.store().initial_state().unwrap().hard_state.commit,
+            committed,
+            "RaftLog hard.commit must advance back to {committed} after lower_lost_commit + re-commit"
+        );
+        let read = raw.store().committed_in_ram(LogIndex(committed), LogIndex(committed + 1), usize::MAX);
+        assert_eq!(read.as_ref().map(Vec::len), Some(1), "re-committed entry at {committed} must be readable from committed_in_ram");
+        assert_eq!(read.unwrap()[0].term, new_term);
+    }
+
+    /// `Raft::poll` must not declare `VoteResult::Won` for a `lost_tail`
+    /// candidate whose log is behind `lost_tail_longer`, even when every voter
+    /// of its (possibly stale) configuration grants or a strong quorum of peers
+    /// unaware of the longer log grants.
+    #[test]
+    fn lost_tail_candidate_does_not_win_poll_while_deferring_to_longer_log() {
+        let make = |id: u64, last: u64| {
+            let store = raft::storage::MemStorage::new_with_conf_state(ConfState::from((vec![1, 2, 3], vec![])));
+            let entries: Vec<Entry> = (1..=last).map(|index| Entry { index, term: 1, ..Default::default() }).collect();
+            store.wl().append(&entries).unwrap();
+            let cfg = raft_config(NodeId(id), GroupId(1), 7, &Tune::default(), 0);
+            let mut r = raft::Raft::new(&cfg, store, &raft_logger()).unwrap();
+            r.become_follower(1, 0);
+            r
+        };
+        let settle = |rs: &mut [raft::Raft<raft::storage::MemStorage>]| loop {
+            let msgs: Vec<RaftMessage> = rs.iter_mut().flat_map(|r| std::mem::take(&mut r.msgs)).collect();
+            if msgs.is_empty() {
+                break;
+            }
+            for m in msgs {
+                if (1..=3).contains(&m.to) {
+                    let _ = rs[m.to as usize - 1].step(m);
+                }
+            }
+        };
+        let hup = |to: u64| RaftMessage { msg_type: MessageType::MsgHup.into(), to, ..Default::default() };
+
+        // Case A: stale config {1, 2, 3} where 1 and 2 lost tail before
+        // `lost_tail_may_vote` and learned non-voter 4 holds (term 1, index 6).
+        // All three voters of {1, 2, 3} grant (weak + weak + strong), yet 1
+        // must stay pending instead of winning via `tally_votes()`'s `all`.
+        let mut rs = vec![make(1, 5), make(2, 5), make(3, 5)];
+        rs[0].lost_tail = true;
+        rs[1].lost_tail = true;
+        for to in [1u64, 2] {
+            let ask = RaftMessage {
+                msg_type: MessageType::MsgRequestPreVote.into(),
+                from: 4,
+                to,
+                term: 2,
+                index: 6,
+                log_term: 1,
+                ..Default::default()
+            };
+            rs[to as usize - 1].step(ask).unwrap();
+        }
+        assert_eq!(rs[0].lost_tail_longer, (1, 6));
+        rs[0].step(hup(1)).unwrap();
+        settle(&mut rs);
+        assert_ne!(rs[0].state, StateRole::Leader, "lost_tail candidate won via all-voter weak tally despite lost_tail_longer");
+
+        // Case B: candidate 1 gave up waiting (`lost_tail_may_vote = true`) and
+        // knows peer 4 holds (1, 6), while intact peers 2 and 3 have not heard
+        // from 4 and grant strong votes: 1 must still defer while `lost_tail_longer` holds.
+        let mut rs = vec![make(1, 5), make(2, 5), make(3, 5)];
+        rs[0].lost_tail = true;
+        rs[0].lost_tail_may_vote = true;
+        let ask = RaftMessage {
+            msg_type: MessageType::MsgRequestPreVote.into(),
+            from: 4,
+            to: 1,
+            term: 2,
+            index: 6,
+            log_term: 1,
+            ..Default::default()
+        };
+        rs[0].step(ask).unwrap();
+        assert_eq!(rs[0].lost_tail_longer, (1, 6));
+        rs[0].step(hup(1)).unwrap();
+        settle(&mut rs);
+        assert_ne!(rs[0].state, StateRole::Leader, "lost_tail candidate won via strong peer votes despite lost_tail_longer");
+
+        // Once the node stops deferring (`lost_tail_longer = (0, 0)`), 1 can win.
+        rs[0].lost_tail_longer = (0, 0);
+        rs[0].step(hup(1)).unwrap();
+        settle(&mut rs);
+        assert_eq!(rs[0].state, StateRole::Leader, "candidate should win once lost_tail_longer is cleared");
+    }
 }
