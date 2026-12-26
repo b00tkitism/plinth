@@ -415,7 +415,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     /// read, were lost.
     fn feed_rewound(&mut self, reader: usize, g: GroupId, w: FeedRewound) {
         // A rescue may lose what the last copy had not got.
-        let three_synced = self.sync_on_commit && self.cfg.voters.get() == 3 && !self.restored.contains_key(&w.group);
+        let three_voters = self.cfg.voters.get() == 3 || self.groups.get(&w.group).is_some_and(|v| v.len() >= 3);
+        let three_synced = self.sync_on_commit && three_voters && !self.restored.contains_key(&w.group);
         let Some(r) = self.feeds.get_mut(reader) else { return };
         let epoch = r.rewind_epoch(w.group);
         let Some(f) = r.groups.get_mut(&g) else { return };

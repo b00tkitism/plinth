@@ -863,8 +863,13 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             cfg.voters = Voters::ONE;
         }
         let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed);
-        let (sync_on_commit, memory_mib) = (draw_sync(&cfg), cfg.memory_mib);
-        let always_synced = sync_on_commit && !cfg.extra.sync_changes && !cfg.extra.grows;
+        let sync_on_commit = if cfg.extra.grows {
+            draw_sync(&SimConfig { voters: Voters::THREE, ..cfg.clone() })
+        } else {
+            draw_sync(&cfg)
+        };
+        let memory_mib = cfg.memory_mib;
+        let always_synced = sync_on_commit && !cfg.extra.sync_changes;
         let (dcs, per_dc) = (cfg.dcs.max(1), cfg.nodes.max(1));
         let voting = per_dc * usize::from(dcs);
         let first = grow::first_servers(&cfg);
