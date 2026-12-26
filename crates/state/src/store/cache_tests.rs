@@ -1153,3 +1153,211 @@ fn index_only_adopt_base_shrinks_out_capacity() {
     assert_eq!(s.cache.out.len(), 0);
     assert_eq!(s.cache.out.capacity(), 0, "Cache::adopt must shrink empty cache.out (was {cap_before})");
 }
+
+/// A whole snapshot merge must fail (not silently finish and drop every
+/// remaining base key) when the base reaches `w.end` with partial or
+/// length-corrupted record bytes still buffered in `w.stream`.
+#[test]
+fn whole_snapshot_fails_when_base_ends_mid_record() {
+    use plinth_core::config::Tune;
+    use plinth_core::DcId;
+    use crate::tiny::{TinyCmd, TinyEngine};
+    use crate::{Effects, State};
+
+    fn run<const M: u8>() {
+        let mut s = State::<TinyEngine<M>>::new(HOME, DcId(1), &Tune::default());
+        s.sh.units.set_cache_budget(1);
+        let mut fx = Effects::default();
+        s.apply(LogIndex(10), 1, LogTime(100), &[TinyCmd::Other], &mut fx);
+        for id in 1..=10 {
+            s.sh.units.edit(bk(id), |u| u.n = id as u32);
+        }
+        s.snapshot_begin().unwrap();
+        let mut base = Vec::new();
+        while let Some(chunk) = s.snapshot_next(1 << 20) {
+            base.extend_from_slice(&chunk);
+        }
+        s.snapshot_done(LogIndex(10));
+        s.sh.units.evict_all_clean();
+        assert!(s.sh.units.map.is_empty(), "mode {M}");
+
+        // Locate the 3rd key record inside the base snapshot.
+        let mut off = 0usize;
+        let mut seen_keys = 0usize;
+        let mut third_key_off = None;
+        while off + 8 < base.len() {
+            let len = u32::from_le_bytes([base[off], base[off + 1], base[off + 2], base[off + 3]]) as usize;
+            if base[off + 8] == REC_KEY {
+                seen_keys += 1;
+                if seen_keys == 3 {
+                    third_key_off = Some(off);
+                    break;
+                }
+            }
+            off += 8 + len;
+        }
+        let third_key_off = third_key_off.expect("third key record in base");
+
+        // Part A: bitflip in record #3's length header raises its decoded
+        // length past `w.end` (while staying <= RECORD_MAX).
+        let mut bad_base = base.clone();
+        bad_base[third_key_off..third_key_off + 4].copy_from_slice(&1_000_000u32.to_le_bytes());
+        let mut disk = Disk::default();
+        disk.0.insert(SnapFileId { index: LogIndex(10), base: false }, bad_base);
+
+        s.apply(LogIndex(20), 1, LogTime(200), &[TinyCmd::Other], &mut fx);
+        s.snapshot_whole();
+        s.snapshot_begin().unwrap();
+        let mut failed = false;
+        for _ in 0..100 {
+            match s.snapshot_next(1 << 20) {
+                Some(chunk) if chunk.is_empty() => {
+                    if s.snapshot_failed().is_some() {
+                        failed = true;
+                        break;
+                    }
+                    let r = s.snapshot_read().expect("empty chunk must either fail or wait for a read");
+                    s.snapshot_feed(&r, disk.read(&r)).unwrap();
+                }
+                Some(_) => {}
+                None => panic!("mode {M}: whole snapshot silently succeeded despite corrupted base record length"),
+            }
+        }
+        assert!(failed, "mode {M}: expected whole snapshot to fail when base ends mid-record");
+        assert!(s.snapshot_read().is_none(), "mode {M}: failed snapshot must not wait on a read");
+        assert_eq!(s.snapshot_next(1 << 20), Some(Vec::new()), "mode {M}: failed snapshot must not finish");
+
+        // Part B: base `keys_end` offset cutting inside a record header (< 8 bytes left).
+        let (mut pages, filter) = crate::cache::index_file(&mut base.as_slice()).unwrap();
+        pages.end((third_key_off + 3) as u64);
+        let file = SnapFileId { index: LogIndex(10), base: true };
+        let mut u = units::<M>();
+        assert!(u.adopt_base(file, pages, filter));
+        u.mark_all_dirty();
+        u.snapshot_start(LogIndex(20));
+        u.file_writing(SnapFileId { index: LogIndex(20), base: false }, true);
+        u.whole_begin();
+        let err = loop {
+            match u.whole_take() {
+                Ok(WholeStep::Record(_, _)) => {}
+                Ok(WholeStep::Read) => {
+                    let r = u.whole_wants().unwrap();
+                    let slice = &base[r.offset as usize..(r.offset + u64::from(r.len)) as usize];
+                    u.whole_feed(&r, slice).unwrap();
+                }
+                Ok(WholeStep::Done) => panic!("mode {M}: whole_take silently finished on truncated base header"),
+                Err(e) => break e,
+            }
+        };
+        assert!(matches!(err, DecodeError::Invalid(_)), "mode {M}: unexpected error {err:?}");
+    }
+    run::<1>();
+    run::<2>();
+}
+
+/// Errors in `State::snapshot_feed` (empty base read, corrupt delta unit span,
+/// or missing unit in delta span) must clear `w.want` and mark the snapshot
+/// failed so the writer aborts instead of re-issuing the same read forever.
+#[test]
+fn snapshot_feed_error_clears_pending_read_and_fails_snapshot() {
+    use plinth_core::config::Tune;
+    use plinth_core::DcId;
+    use crate::tiny::{TinyCmd, TinyEngine};
+    use crate::{Effects, State};
+
+    fn setup<const M: u8>() -> (State<TinyEngine<M>>, Disk, SnapFileId, SnapFileId) {
+        let mut s = State::<TinyEngine<M>>::new(HOME, DcId(1), &Tune::default());
+        s.sh.units.set_cache_budget(1);
+        let mut fx = Effects::default();
+        let mut disk = Disk::default();
+
+        s.apply(LogIndex(10), 1, LogTime(100), &[TinyCmd::Other], &mut fx);
+        for id in 1..=5 {
+            s.sh.units.edit(bk(id), |u| u.n = id as u32);
+        }
+        s.snapshot_begin().unwrap();
+        let mut base = Vec::new();
+        while let Some(chunk) = s.snapshot_next(1 << 20) {
+            base.extend_from_slice(&chunk);
+        }
+        s.snapshot_done(LogIndex(10));
+        let base_id = SnapFileId { index: LogIndex(10), base: false };
+        disk.0.insert(base_id, base);
+
+        s.apply(LogIndex(20), 1, LogTime(200), &[TinyCmd::Other], &mut fx);
+        s.sh.units.edit(bk(1), |u| u.n = 99);
+        s.snapshot_begin().unwrap();
+        let mut delta = Vec::new();
+        while let Some(chunk) = s.snapshot_next(1 << 20) {
+            delta.extend_from_slice(&chunk);
+        }
+        s.snapshot_done(LogIndex(20));
+        let delta_id = SnapFileId { index: LogIndex(20), base: false };
+        disk.0.insert(delta_id, delta);
+
+        s.sh.units.evict_all_clean();
+        assert!(s.sh.units.map.is_empty(), "mode {M}");
+        assert_eq!(s.sh.units.cache_violations(), 0, "mode {M}");
+
+        s.apply(LogIndex(30), 1, LogTime(300), &[TinyCmd::Other], &mut fx);
+        s.snapshot_whole();
+        s.snapshot_begin().unwrap();
+        (s, disk, base_id, delta_id)
+    }
+
+    fn next_read<const M: u8>(s: &mut State<TinyEngine<M>>) -> SpanRead {
+        for _ in 0..100 {
+            let chunk = s.snapshot_next(1 << 20).expect("snapshot ended before requesting read");
+            if chunk.is_empty() {
+                return s.snapshot_read().expect("empty chunk without failure must wait on a read");
+            }
+        }
+        panic!("mode {M}: snapshot never paused for a read");
+    }
+
+    fn assert_failed_cleanly<const M: u8>(s: &mut State<TinyEngine<M>>, case: &str) {
+        assert!(s.snapshot_read().is_none(), "mode {M} ({case}): pending read must be cleared");
+        assert!(s.snapshot_failed().is_some(), "mode {M} ({case}): snapshot must be marked failed");
+        // Matches leader/units.rs: writer.resume calls snapshot_next, sees
+        // empty chunk + snapshot_failed, and whole_reads checks snapshot_read.
+        assert_eq!(s.snapshot_next(1 << 20), Some(Vec::new()), "mode {M} ({case}): snapshot_next must yield empty chunk");
+        assert!(s.snapshot_failed().is_some(), "mode {M} ({case}): snapshot must remain failed");
+        assert!(s.snapshot_read().is_none(), "mode {M} ({case}): snapshot_next must not re-arm snapshot_read");
+        s.snapshot_abort();
+        assert!(s.snapshot_failed().is_none(), "mode {M} ({case}): abort clears failure");
+        assert!(s.snapshot_read().is_none(), "mode {M} ({case}): abort clears read");
+    }
+
+    fn run<const M: u8>() {
+        // Case A: empty base read (base file shorter than its index).
+        let (mut s, _disk, base_id, _delta_id) = setup::<M>();
+        let r = next_read(&mut s);
+        assert_eq!(r.file, base_id, "mode {M}: first whole-snapshot read is the base");
+        assert!(s.snapshot_feed(&r, &[]).is_err(), "mode {M}: empty base read must error");
+        assert_failed_cleanly(&mut s, "empty base");
+
+        // Case B: corrupted delta unit span (bad CRC).
+        let (mut s, disk, base_id, delta_id) = setup::<M>();
+        let r_base = next_read(&mut s);
+        assert_eq!(r_base.file, base_id, "mode {M}");
+        s.snapshot_feed(&r_base, disk.read(&r_base)).unwrap();
+        let r_unit = next_read(&mut s);
+        assert_eq!(r_unit.file, delta_id, "mode {M}: evicted delta key must be read from delta file");
+        let mut corrupt = disk.read(&r_unit).to_vec();
+        *corrupt.last_mut().expect("non-empty delta span") ^= 0xff;
+        assert!(s.snapshot_feed(&r_unit, &corrupt).is_err(), "mode {M}: corrupt delta span must error");
+        assert_failed_cleanly(&mut s, "corrupt delta unit");
+
+        // Case C: missing unit in delta span (empty span -> Ok(None) -> Err).
+        let (mut s, disk, base_id, delta_id) = setup::<M>();
+        let r_base = next_read(&mut s);
+        assert_eq!(r_base.file, base_id, "mode {M}");
+        s.snapshot_feed(&r_base, disk.read(&r_base)).unwrap();
+        let r_unit = next_read(&mut s);
+        assert_eq!(r_unit.file, delta_id, "mode {M}");
+        assert!(s.snapshot_feed(&r_unit, &[]).is_err(), "mode {M}: missing delta unit must error");
+        assert_failed_cleanly(&mut s, "missing delta unit");
+    }
+    run::<1>();
+    run::<2>();
+}
