@@ -1545,6 +1545,158 @@ mod tests {
         assert!(s.keepalive().unwrap() && sock.nodelay().unwrap());
     }
 
+    /// Losing one upstream lane to a node emits `In::NodeLost { node }` for the
+    /// whole node, so `Links::lost` and `send_up` must drop every sibling lane
+    /// for that node (leaving other nodes untouched) so delayed idle-lane
+    /// timeouts cannot spuriously reset a healthy reconnected leader.
+    #[tokio::test]
+    async fn losing_one_lane_drops_all_sibling_lanes_for_that_node() {
+        let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (n1, n2) = (NodeId(1), NodeId(2));
+        let mut view = ClusterView::default();
+        view.clients.insert(n1, up.local_addr().unwrap().to_string());
+        let mut links = Links::default();
+        let (tx, _rx) = mpsc::channel::<Ev<KvCodec>>(16);
+
+        let info: Link = (n1, None);
+        let back: Link = (n1, Some(Lane::Back));
+        let slow: Link = (n1, Some(Lane::Slow));
+        let tail: Link = (n1, Some(Lane::Tail(0)));
+        let other: Link = (n2, Some(Lane::Back));
+
+        let (_cid_info, mut r_info) = links.open(info, vec![1]);
+        let (cid_back, _r_back) = links.open(back, vec![2]);
+        let (cid_slow, mut r_slow) = links.open(slow, vec![3]);
+        let (_cid_tail, mut r_tail) = links.open(tail, vec![4]);
+        let (_cid_other, _r_other) = links.open(other, vec![5]);
+
+        // Losing `Back` must drop every lane for `n1` while keeping `n2` open.
+        assert!(links.lost(&back, cid_back));
+        for l in [info, back, slow, tail] {
+            assert!(!links.open.contains_key(&l), "sibling lane {l:?} remained open after NodeLost");
+        }
+        assert!(links.open.contains_key(&other), "unrelated node link must stay open");
+        for (name, r) in [("info", &mut r_info), ("slow", &mut r_slow), ("tail", &mut r_tail)] {
+            assert!(r.try_recv().is_ok());
+            assert_eq!(r.try_recv(), Err(mpsc::error::TryRecvError::Disconnected), "{name} writer was not dropped");
+        }
+
+        // Reconnect `Back` on `n1`; a delayed timeout from the pre-loss `Slow`
+        // lane must NOT match `links.lost` or drop the healthy reconnected link.
+        assert!(send_up::<KvCodec>(back, 1, read_feed(), &view, &mut links, &tx).is_none());
+        let (_peer, _) = tokio::time::timeout(Duration::from_secs(2), up.accept()).await.expect("reconnected").unwrap();
+        assert!(!links.lost(&slow, cid_slow), "delayed sibling Ev::Lost must not trigger a second NodeLost");
+        assert!(links.open.contains_key(&back), "reconnected lane was dropped by delayed sibling loss");
+
+        // When `send_up` hits a dead lane on `n1`, it must also drop all sibling
+        // lanes of `n1` while keeping `n2` open.
+        let (_cid_info2, _r_info2) = links.open(info, vec![1]);
+        let (_cid_tail2, _r_tail2) = links.open(tail, vec![2]);
+        let (_cid_back2, r_back2) = links.open(back, vec![3]);
+        drop(r_back2);
+        let lost = send_up::<KvCodec>(back, 2, read_feed(), &view, &mut links, &tx);
+        assert!(matches!(lost, Some(In::NodeLost { node }) if node == n1));
+        for l in [info, back, tail] {
+            assert!(!links.open.contains_key(&l), "send_up NodeLost left sibling lane {l:?} open");
+        }
+        assert!(links.open.contains_key(&other), "unrelated node link must stay open after send_up NodeLost");
+    }
+
+    /// End-to-end check on `run`: when one upstream lane (`Back`) disconnects,
+    /// the relay must promptly close its sibling (`Info`) TCP socket to that
+    /// same engine rather than leaving it open until keepalive timeout.
+    #[tokio::test]
+    async fn shell_closes_sibling_upstream_sockets_when_one_lane_disconnects() {
+        use plinth_core::feed::{FeedChunk, FeedInfo, FeedRecords};
+        use plinth_directory::keys::GroupMembers;
+        use plinth_kvtest::{KvReply, KvRequest};
+
+        let g = GroupId(4);
+        let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut view = ClusterView::default();
+        view.groups.insert(g, GroupMembers { voters: vec![NodeId(1)], learners: vec![], restored: None });
+        view.clients.insert(NodeId(1), up.local_addr().unwrap().to_string());
+
+        let (drop_back_tx, drop_back_rx) = oneshot::channel::<()>();
+        let (info_closed_tx, info_closed_rx) = oneshot::channel::<()>();
+        let drop_back_rx = Arc::new(Mutex::new(Some(drop_back_rx)));
+        let info_closed_tx = Arc::new(Mutex::new(Some(info_closed_tx)));
+
+        let leader_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = up.accept().await else { return };
+                let drop_back_rx = drop_back_rx.clone();
+                let info_closed_tx = info_closed_tx.clone();
+                tokio::spawn(async move {
+                    let mut frames = FrameReader::new(plinth_core::limits::CLIENT_FRAME_MAX);
+                    let Some(first) = read_frame(&mut sock, &mut frames).await else { return };
+                    let ClientFrame::Request { id, request: KvRequest::Core(req) } = first else { return };
+                    match req {
+                        CoreRequest::FeedInfo { groups } => {
+                            let reply = KvReply::FeedInfo {
+                                infos: groups.iter().map(|g| FeedInfo { group: *g, term: 1, ..FeedInfo::default() }).collect(),
+                                not_leader: vec![],
+                            };
+                            if sock.write_all(&framed::<KvCodec>(&ClientFrame::Reply { id, reply })).await.is_err() {
+                                return;
+                            }
+                            // Keep this sibling Info socket open and notify when the relay closes it.
+                            while read_frame(&mut sock, &mut frames).await.is_some() {}
+                            if let Some(tx) = info_closed_tx.lock().await.take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                        CoreRequest::ReadFeed { from, .. } => {
+                            let reply = KvReply::Feed {
+                                chunks: from
+                                    .iter()
+                                    .map(|f| FeedChunk { group: f.pos.group, records: FeedRecords::new(), next: f.pos, at_end: true })
+                                    .collect(),
+                                not_leader: vec![],
+                                rewound: vec![],
+                            };
+                            if sock.write_all(&framed::<KvCodec>(&ClientFrame::Reply { id, reply })).await.is_err() {
+                                return;
+                            }
+                            // Wait for the test to trigger a single-lane disconnect on Back.
+                            if let Some(rx) = drop_back_rx.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        });
+
+        let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let dir = std::env::temp_dir().join(format!("feedrelay-sibling-{}", std::process::id()));
+        let cfg = ShellConfig { listen: listen.clone(), dc: DcId(1), relay: Config::default(), cache_dir: dir.clone(), files_max: 4 };
+        let (_view_tx, view_rx) = watch::channel(Arc::new(view));
+        let relay = tokio::spawn(run::<KvCodec, _>(cfg, view_rx, Arc::new(MemStore::new(DcId(1)))));
+
+        let mut consumer = loop {
+            match TcpStream::connect(&listen).await {
+                Ok(c) => break c,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        };
+        let mut frames = FrameReader::new(plinth_core::limits::CLIENT_FRAME_MAX);
+        consumer.write_all(&framed::<KvCodec>(&ClientFrame::Request { id: 1, request: read_feed() })).await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut consumer, &mut frames))
+            .await
+            .expect("feed answer");
+        assert!(is_feed_answer(&answer, 1), "{answer:?}");
+
+        // Close ONLY the Back socket; the relay must promptly close the sibling Info socket.
+        drop_back_tx.send(()).unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(2), info_closed_rx).await;
+        relay.abort();
+        leader_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(closed.is_ok(), "relay left sibling Info socket open after Back lane disconnected");
+    }
+
     /// Run the futures at once on this task, results in order.
     async fn futures_join<F: std::future::Future>(fs: impl Iterator<Item = F>) -> Vec<F::Output> {
         let mut set = Vec::new();

@@ -1162,3 +1162,245 @@ fn a_cut_grown_segment_survives_second_damage_covering_the_cut_mark() {
     assert!(recovered(&ev5) && !fatal(&ev5), "zero-entry cut seg 1 must not retain Synced(0): {ev5:?}");
     assert!(log5.is_cut());
 }
+
+/// Cutting a grown segment that still carries `Record::Synced` (`segment_says_so`)
+/// after a divergent overwrite lowered `state.last` below `seg.name` must NOT
+/// rewrite `seg` from offset 0: doing so erases the overwriting `Entries` record
+/// stored in `seg`, leaves stale `state.points` past `seg.written` (causing
+/// `LogEvent::Fatal` on disk read), and breaks `BEGIN` continuity with the
+/// preceding segment on the next restart.
+#[test]
+fn cut_of_grown_segment_with_divergent_overwrite_preserves_entries_and_points() {
+    // 1. Start as a 1-voter only-copy group and roll into a second segment
+    //    that still carries `Record::Synced(0)`.
+    let mut disk = FakeDisk::default();
+    let mut log = RaftLog::new(GROUP, &tune(SEGMENT), true);
+    log.set_boot(1);
+    log.set_only_copy();
+    let mut out = Vec::new();
+    log.start(Mono(1), &mut out);
+    assert!(recovered(&drive(&mut log, &mut disk, out)));
+    let mut out = Vec::new();
+    log.bootstrap(0, ConfState { voters: vec![1], ..ConfState::default() }, &mut out);
+    drive(&mut log, &mut disk, out);
+
+    let mut next = 1u64;
+    while disk.segment_names().len() < 2 {
+        let commit = next.saturating_sub(2);
+        persist(&mut log, &mut disk, next, vec![entry(next, 1, 60)], Some(hard(1, 1, commit)));
+        next += 1;
+    }
+    let seg2_idx = next - 1;
+    let overwritten = seg2_idx - 1;
+    assert!(overwritten >= 2, "expected multiple entries in seg 1 before rolling to {seg2_idx}");
+    let seg2_name = disk.segment_names().pop().unwrap();
+    log.close(&mut Vec::new());
+    settle(&mut disk);
+
+    // 2. Reopen as a 3-voter engine (no `set_only_copy`), grow to 2 voters
+    //    inside `seg2`, then apply a divergent overwrite at `overwritten < seg2_idx`
+    //    (written directly into `seg2`, lowering `state.last` below `seg2_idx`).
+    let mut log = reopen(&mut disk);
+    let mut out = Vec::new();
+    log.set_conf_state(LogIndex(overwritten - 1), ConfState { voters: vec![1, 2], ..ConfState::default() }, &mut out);
+    drive(&mut log, &mut disk, out);
+
+    let mut ov = entry(overwritten, 2, 60);
+    ov.data = vec![0xAB; 60].into();
+    persist(&mut log, &mut disk, 100, vec![ov.clone()], Some(hard(2, 2, overwritten)));
+    log.set_applied(LogIndex(overwritten));
+    // Trailing record in `seg2` after the overwrite + `Applied`.
+    persist(&mut log, &mut disk, 101, Vec::new(), Some(hard(3, 2, overwritten)));
+    log.close(&mut Vec::new());
+    settle(&mut disk);
+
+    // 3. Corrupt only the trailing `HardState` record in `seg2`.
+    let tail = last_record(&disk.files[&seg2_name]);
+    disk.files.get_mut(&seg2_name).unwrap()[tail + record::HEADER_LEN] ^= 0x10;
+    settle(&mut disk);
+
+    // 4. Recover with `log_ram_bytes: 0` so `overwritten` is evicted and
+    //    `read_committed` reads it from disk via `state.points`.
+    let zero_ram = plinth_core::config::Tune { log_segment_bytes: SEGMENT, log_ram_bytes: 0, ..plinth_core::config::Tune::default() };
+    let mut log = RaftLog::new(GROUP, &zero_ram, true);
+    log.set_boot(1);
+    let mut out = Vec::new();
+    log.start(Mono(1), &mut out);
+    let ev = drive(&mut log, &mut disk, out);
+    assert!(recovered(&ev) && !fatal(&ev), "recovery failed: {ev:?}");
+    assert!(log.is_cut());
+    assert_eq!(log.last_index().unwrap(), overwritten);
+    assert_eq!(log.term(overwritten).unwrap(), 2);
+
+    let mut out = Vec::new();
+    log.read_committed(1, LogIndex(overwritten), LogIndex(overwritten + 1), 1 << 20, &mut out);
+    let read_ev = drive(&mut log, &mut disk, out);
+    assert!(!fatal(&read_ev), "disk read after cut emitted Fatal: {read_ev:?}");
+    let got = read_ev
+        .iter()
+        .find_map(|e| match e {
+            LogEvent::ReadDone { request: 1, entries } => Some(entries.clone()),
+            _ => None,
+        })
+        .expect("ReadDone for overwritten entry");
+    assert_eq!(got, vec![ov.clone()]);
+    log.close(&mut Vec::new());
+    settle(&mut disk);
+
+    // 5. A clean restart must keep `seg2` continuous and still serve the
+    //    overwritten term-2 entry (not drop `seg2` and revert to term 1).
+    let mut log2 = RaftLog::new(GROUP, &zero_ram, true);
+    log2.set_boot(1);
+    let mut out = Vec::new();
+    log2.start(Mono(1), &mut out);
+    let ev2 = drive(&mut log2, &mut disk, out);
+    assert!(recovered(&ev2) && !fatal(&ev2), "second recovery failed: {ev2:?}");
+    assert!(log2.damage().is_none(), "second recovery saw segment discontinuity: {:?}", log2.damage());
+    assert_eq!(log2.last_index().unwrap(), overwritten);
+    assert_eq!(log2.term(overwritten).unwrap(), 2);
+    let mut out = Vec::new();
+    log2.read_committed(2, LogIndex(overwritten), LogIndex(overwritten + 1), 1 << 20, &mut out);
+    let read_ev2 = drive(&mut log2, &mut disk, out);
+    assert!(!fatal(&read_ev2), "disk read on restart emitted Fatal: {read_ev2:?}");
+    let got2 = read_ev2
+        .iter()
+        .find_map(|e| match e {
+            LogEvent::ReadDone { request: 2, entries } => Some(entries.clone()),
+            _ => None,
+        })
+        .expect("ReadDone on restart");
+    assert_eq!(got2, vec![ov]);
+}
+
+/// A torn-sector crash (`End::LostSector(0)`) during `Step::Zero` after
+/// `RaftLog::cut` may leave `STOP` and an earlier pre-cut `Record::Synced` in
+/// sector 0 while later sectors containing `Conf([1, 2])` and `backup` land as
+/// zeros. Restarting must never let that stale pre-cut `Record::Synced` flip
+/// `was_only_copy` back to `true` and brick the log with `LogEvent::Fatal`.
+#[test]
+fn torn_zero_fill_after_cut_never_flips_behind_only_copy_to_fatal() {
+    let ends = [End::PowerLoss, End::LostSector(0), End::LostSector(1), End::OneSector(0), End::OneSector(1)];
+    let check_matrix = |label: &str, damaged: &FakeDisk| {
+        for end in ends {
+            for steps in 0.. {
+                let mut disk = damaged.crashed_copy();
+                let mut log = RaftLog::new(GROUP, &tune(1 << 20), true);
+                log.set_boot(1);
+                let mut out = Vec::new();
+                log.start(Mono(1), &mut out);
+                let done = drive_some(&mut log, &mut disk, out, steps);
+                match end {
+                    End::PowerLoss => disk.crash(),
+                    End::LostSector(s) => disk.crash_torn(|i| i != s),
+                    End::OneSector(s) => disk.crash_torn(|i| i == s),
+                    _ => {}
+                }
+                let mut reopened = RaftLog::new(GROUP, &tune(1 << 20), true);
+                reopened.set_boot(1);
+                let mut out = Vec::new();
+                reopened.start(Mono(1), &mut out);
+                let ev = drive(&mut reopened, &mut disk, out);
+                assert!(recovered(&ev) && !fatal(&ev), "{label}, step {steps}, {end:?}: {ev:?}");
+                assert!(reopened.is_cut(), "{label}, step {steps}, {end:?}");
+                if done {
+                    break;
+                }
+            }
+        }
+    };
+
+    // Sub-case A: `offset = 0` rewrite path (damage before entry 1, `backup` at `save`).
+    {
+        let mut disk = FakeDisk::default();
+        let mut log = RaftLog::new(GROUP, &tune(1 << 20), true);
+        log.set_boot(1);
+        log.set_only_copy();
+        let mut out = Vec::new();
+        log.start(Mono(1), &mut out);
+        assert!(recovered(&drive(&mut log, &mut disk, out)));
+        let mut out = Vec::new();
+        log.bootstrap(0, ConfState { voters: vec![1], ..ConfState::default() }, &mut out);
+        drive(&mut log, &mut disk, out);
+        // Second synced write appends `Record::Synced(135)` still inside sector 0 (`< 512`).
+        persist(&mut log, &mut disk, 1, Vec::new(), Some(hard(1, 1, 0)));
+        // Entry 1 pushes the log past sector 0 so `Conf([1, 2])` lands in sector 1 (`>= 512`).
+        persist(&mut log, &mut disk, 2, vec![entry(1, 1, 400)], Some(hard(1, 1, 1)));
+        log.close(&mut Vec::new());
+        settle(&mut disk);
+
+        let mut log = reopen_long(&mut disk);
+        let mut out = Vec::new();
+        log.set_conf_state(LogIndex(1), ConfState { voters: vec![1, 2], ..ConfState::default() }, &mut out);
+        drive(&mut log, &mut disk, out);
+        log.close(&mut Vec::new());
+        settle(&mut disk);
+
+        let name = disk.segment_names().pop().unwrap();
+        let recs = record::decode_all(&disk.files[&name]).unwrap();
+        let synced_offsets: Vec<usize> = recs.iter().filter_map(|(at, r)| matches!(r, Record::Synced(_)).then_some(*at)).collect();
+        assert!(synced_offsets.len() >= 2 && synced_offsets[1] + 17 < 512, "expected second Synced in sector 0: {synced_offsets:?}");
+        let conf_at = recs
+            .iter()
+            .rev()
+            .find_map(|(at, r)| matches!(r, Record::Conf { conf, .. } if conf.voters.len() == 2).then_some(*at))
+            .unwrap();
+        assert!(conf_at >= 512, "expected 2-voter Conf past sector 0 (at {conf_at})");
+        let first_entry = recs.iter().find_map(|(at, r)| matches!(r, Record::Entries { .. }).then_some(*at)).unwrap();
+
+        let mut damaged = disk.crashed_copy();
+        damaged.files.get_mut(&name).unwrap()[first_entry + record::HEADER_LEN] ^= 0x10;
+        settle(&mut damaged);
+        check_matrix("offset=0 rewrite", &damaged);
+    }
+
+    // Sub-case B: `offset > 0` path without `backup` (`!raised && !short_header && !straddles`),
+    // where `Mark + STOP` and a pre-cut `Record::Synced` share sector 0 while `Conf([1, 2])` is in sector 1.
+    {
+        let mut disk = FakeDisk::default();
+        let mut log = RaftLog::new(GROUP, &tune(1 << 20), true);
+        log.set_boot(1);
+        log.set_only_copy();
+        let mut out = Vec::new();
+        log.start(Mono(1), &mut out);
+        assert!(recovered(&drive(&mut log, &mut disk, out)));
+        let mut out = Vec::new();
+        log.bootstrap(0, ConfState { voters: vec![1], ..ConfState::default() }, &mut out);
+        drive(&mut log, &mut disk, out);
+        persist(&mut log, &mut disk, 1, vec![entry(1, 1, 20)], Some(hard(1, 1, 1)));
+        persist(&mut log, &mut disk, 2, vec![entry(2, 1, 20)], Some(hard(1, 1, 1)));
+        persist(&mut log, &mut disk, 3, vec![entry(3, 1, 400)], Some(hard(1, 1, 1)));
+        log.close(&mut Vec::new());
+        settle(&mut disk);
+
+        let mut log = reopen_long(&mut disk);
+        let mut out = Vec::new();
+        log.set_conf_state(LogIndex(1), ConfState { voters: vec![1, 2], ..ConfState::default() }, &mut out);
+        drive(&mut log, &mut disk, out);
+        log.close(&mut Vec::new());
+        settle(&mut disk);
+
+        let name = disk.segment_names().pop().unwrap();
+        let recs = record::decode_all(&disk.files[&name]).unwrap();
+        let entry2_at = recs
+            .iter()
+            .filter_map(|(at, r)| matches!(r, Record::Entries { first: 2, .. }).then_some(*at))
+            .next()
+            .unwrap();
+        let synced_after = recs
+            .iter()
+            .find_map(|(at, r)| (*at > entry2_at && matches!(r, Record::Synced(_))).then_some(*at))
+            .unwrap();
+        assert!(synced_after + 17 < 512, "expected pre-cut Synced after entry 2 inside sector 0 (at {synced_after})");
+        let conf_at = recs
+            .iter()
+            .rev()
+            .find_map(|(at, r)| matches!(r, Record::Conf { conf, .. } if conf.voters.len() == 2).then_some(*at))
+            .unwrap();
+        assert!(conf_at >= 512, "expected 2-voter Conf past sector 0 (at {conf_at})");
+
+        let mut damaged = disk.crashed_copy();
+        damaged.files.get_mut(&name).unwrap()[entry2_at + record::HEADER_LEN] ^= 0x10;
+        settle(&mut damaged);
+        check_matrix("offset>0 no backup", &damaged);
+    }
+}
