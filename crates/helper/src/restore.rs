@@ -1259,7 +1259,7 @@ mod tests {
 
     /// Group 3, asked for what that move brought: it has it.
     fn came(unit: MoveUnit) -> (Admin, String) {
-        (Admin::Freeze { group: G3, unit, epoch: 0 }, "Invalid(\"stale freeze: the unit has the move's epoch already\")".into())
+        (Admin::FreezeStray { group: G3, unit, epoch: 0 }, "Invalid(\"stale freeze: the unit has the move's epoch already\")".into())
     }
 
     /// The old group's last move of a vshard is still recorded, and the
@@ -1272,7 +1272,7 @@ mod tests {
         for nothing in [false, true] {
             let (mut m, v) = cluster().await;
             record_move(&m, unit, G1).await;
-            let ask = Admin::Freeze { group: G3, unit, epoch: 0 };
+            let ask = Admin::FreezeStray { group: G3, unit, epoch: 0 };
             m.cluster.says.extend(nothing.then(|| (ask.clone(), "Invalid(\"unknown vshard\")".into())));
             let line = restore(&m, &v, G1, &gone(1), 99).await.unwrap();
             assert!(!line.contains("unserved"), "{line}");
@@ -1295,7 +1295,7 @@ mod tests {
         let unit = MoveUnit::VShard(VShardId(1));
         let (m, v) = cluster().await;
         record_move(&m, unit, G1).await;
-        lock(&m.cluster.refuse).push(Admin::Freeze { group: G3, unit, epoch: 0 });
+        lock(&m.cluster.refuse).push(Admin::FreezeStray { group: G3, unit, epoch: 0 });
         assert!(restore(&m, &v, G1, &gone(1), 99).await.is_err());
         assert_eq!(map_of(&m, 1).await.0, G1);
         lock(&m.cluster.refuse).clear();

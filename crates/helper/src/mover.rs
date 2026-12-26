@@ -940,8 +940,9 @@ mod tests {
         assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(MapEpoch(8))))]);
         assert_eq!(map_of(&m).await, entry(A, 8));
         let freeze = |group, epoch| Admin::Freeze { group, unit: U, epoch };
+        let ask = Admin::FreezeStray { group: C, unit: U, epoch: 5 };
         // Asked before the map named it, and for the answer after.
-        assert_eq!(m.cluster.steps(), vec![freeze(C, 5), freeze(C, 5), freeze(A, 7), unfreeze(A, 8)]);
+        assert_eq!(m.cluster.steps(), vec![ask.clone(), ask, freeze(A, 7), unfreeze(A, 8)]);
         assert_eq!(m.map.get(&m.keys.move_key(U)).await.unwrap(), None);
     }
 
@@ -951,7 +952,7 @@ mod tests {
     #[tokio::test]
     async fn the_map_does_not_name_a_restored_target_that_may_serve_an_old_copy() {
         let m = restored(B);
-        let ask = Admin::Freeze { group: C, unit: U, epoch: 5 };
+        let ask = Admin::FreezeStray { group: C, unit: U, epoch: 5 };
         lock(&m.cluster.refuse).push(ask);
         crashed_at(&m, (2, 6)).await;
         assert!(m.recover().await[0].1.is_err());
@@ -1158,12 +1159,12 @@ mod tests {
 
     /// `C`, asked for what the move from epoch 5 brought: it has that.
     fn came() -> (Admin, String) {
-        (Admin::Freeze { group: C, unit: U, epoch: 5 }, "Invalid(\"stale freeze: the unit has the move's epoch already\")".into())
+        (Admin::FreezeStray { group: C, unit: U, epoch: 5 }, "Invalid(\"stale freeze: the unit has the move's epoch already\")".into())
     }
 
     /// It has nothing.
     fn never_came() -> (Admin, String) {
-        (Admin::Freeze { group: C, unit: U, epoch: 5 }, "Invalid(\"unknown vshard\")".into())
+        (Admin::FreezeStray { group: C, unit: U, epoch: 5 }, "Invalid(\"unknown vshard\")".into())
     }
 
     fn release(group: GroupId, epoch: u64) -> Admin {

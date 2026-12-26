@@ -1850,9 +1850,14 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     async fn let_go(&self, note: &LeftKey, group: GroupId, log: &mut Vec<String>) -> Result<bool, String> {
         let (c, unit, epoch) = (&self.mover.cluster, MoveUnit::Key(note.key), note.epoch.0);
         let freeze = Admin::Freeze { group, unit, epoch };
-        match cluster::ask(c, &c.voters(group), &freeze, &[LET_GO, SERVED_AGAIN], Instant::now()).await? {
+        match cluster::ask(c, &c.voters(group), &freeze, &[LET_GO, SERVED_AGAIN, "cannot be frozen"], Instant::now()).await? {
             Some(0) => Ok(true),
-            Some(_) => Ok(false),
+            Some(1) => Ok(false),
+            Some(_) => {
+                cluster::step(c, group, &Admin::DropImport { group, unit, epoch }, Instant::now()).await?;
+                log.push(format!("{} left for DC {}, and group {} dropped its unused import", unit_name(unit), note.dc.0, group.0));
+                Ok(true)
+            }
             None => {
                 cluster::step(c, group, &Admin::Release { group, unit, home: note.dc, epoch }, Instant::now()).await?;
                 log.push(format!("{} left for DC {}, but group {} had it from before that: let go again", unit_name(unit), note.dc.0, group.0));

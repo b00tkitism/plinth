@@ -265,37 +265,50 @@ pub(crate) async fn kept<C: Cluster>(c: &C, group: GroupId, unit: MoveUnit, epoc
     kept.map_err(|e| format!("group {} has {} and could still lose it, so its old group keeps a copy: {e}", group.0, unit_name(unit)))
 }
 
-/// How an engine answers `Freeze` at the epoch a move of a unit started from:
+/// How an engine answers `FreezeStray` at the epoch a move of a unit started from:
 /// first, that it has the unit as of that move or later; then, what it has
-/// otherwise (nothing, a note that the key left, an older import, or an older
-/// copy of a key).
-pub(crate) const CAME: &[&str] = &["stale freeze", "unknown vshard", "WrongDc", "cannot be frozen", "still wait for an earlier move"];
+/// otherwise (nothing, a note that the key left, or an older import).
+pub(crate) const CAME: &[&str] = &["stale freeze", "unknown vshard", "WrongDc", "cannot be frozen"];
 
 /// Whether `group`, restored in place of the target of a move that started
 /// from `epoch`, has what that move brought: its import, or the unit served
 /// since. It may be from before that, and have the unit as it was when it gave
 /// it away once: this freezes such a copy.
 pub(crate) async fn came<C: Cluster>(c: &C, nodes: &[NodeId], group: GroupId, unit: MoveUnit, epoch: u64, deadline: Instant) -> Result<bool, String> {
-    Ok(ask(c, nodes, &Admin::Freeze { group, unit, epoch }, CAME, deadline).await? == Some(0))
+    Ok(ask(c, nodes, &Admin::FreezeStray { group, unit, epoch }, CAME, deadline).await? == Some(0))
 }
 
 /// The refusal of `DropImport` for a unit that is no import.
 const NO_IMPORT: &str = "only an inactive import is dropped";
 
+/// Outcome of [`drop_import`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Dropped {
+    /// The target dropped the import (or did not hold it).
+    Done,
+    /// The target has the unit, and not as an import (an older copy).
+    Older,
+    /// No voter of the target has a registered helper: skipped so the move can
+    /// end; callers arrange cleanup once the target returns.
+    Skipped,
+}
+
 /// The target of a move that was undone, `group` by now, drops the import.
-/// True if it has the unit, and not as an import: one restored from an older
-/// copy, for this move or long before it, may have the unit as it was before it
-/// gave it away. It took no import then, and that copy is not this move's.
-pub(crate) async fn drop_import<C: Cluster>(c: &C, group: GroupId, unit: MoveUnit, epoch: u64, deadline: Instant) -> Result<bool, String> {
+/// `Dropped::Older` if it has the unit, and not as an import: one restored from
+/// an older copy, for this move or long before it, may have the unit as it was
+/// before it gave it away. It took no import then, and that copy is not this
+/// move's.
+pub(crate) async fn drop_import<C: Cluster>(c: &C, group: GroupId, unit: MoveUnit, epoch: u64, deadline: Instant) -> Result<Dropped, String> {
     match ask(c, &c.voters(group), &Admin::DropImport { group, unit, epoch }, &[NO_IMPORT], deadline).await {
         // Its engines may be gone for good, and the unit may not move while
-        // this move is recorded. Nobody serves an import that comes back with
-        // one of them, and the next move there drops it.
+        // this move is recorded. Callers record cleanup for when it returns.
         Err(e) if no_helper(c, group) => {
             eprintln!("admin: the end of a move of {} goes on without group {}: {e}", unit_name(unit), group.0);
-            Ok(false)
+            Ok(Dropped::Skipped)
         }
-        dropped => Ok(dropped?.is_some()),
+        Ok(None) => Ok(Dropped::Done),
+        Ok(Some(_)) => Ok(Dropped::Older),
+        Err(e) => Err(e),
     }
 }
 
@@ -612,7 +625,7 @@ mod tests {
             c.voters.insert(g, voters.clone());
             c.gone = vec![NodeId(5)];
             let dropped = drop_import(&c, g, unit, 4, Instant::now()).await;
-            assert_eq!(dropped.ok(), ok.then_some(false), "{voters:?}");
+            assert_eq!(dropped.ok(), ok.then_some(Dropped::Skipped), "{voters:?}");
         }
     }
 
@@ -627,7 +640,7 @@ mod tests {
         let old = "Invalid(\"only an inactive import is dropped\")";
         let same = "Invalid(\"stale drop: the import has the move's epoch already\")";
         let soon = Instant::now() + Duration::from_millis(50);
-        for (says, older, dropped, let_go_too) in [(None, Ok(false), vec![drop.clone()], vec![drop.clone()]), (Some(old), Ok(true), vec![], gone)] {
+        for (says, older, dropped, let_go_too) in [(None, Ok(Dropped::Done), vec![drop.clone()], vec![drop.clone()]), (Some(old), Ok(Dropped::Older), vec![], gone)] {
             let mut c = FakeCluster::default();
             c.voters.insert(g, vec![NodeId(5)]);
             lock(&c.leader).insert(g, NodeId(5));

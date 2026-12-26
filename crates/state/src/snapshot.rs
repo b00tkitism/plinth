@@ -37,6 +37,7 @@
 use std::io::{Read, Write};
 
 use plinth_core::config::{FollowerApply, GroupTune};
+use plinth_core::feed::FeedPos;
 use plinth_core::{DcId, DirEpoch, GroupId, Key, LeftKey, LogIndex, LogTime, VShardId};
 use plinth_wire::DecodeError;
 
@@ -206,6 +207,12 @@ fn header_record(kind: u8, h: Header) -> Vec<u8> {
             put_u16(&mut out, l.dc.0);
             put_u64(&mut out, l.epoch.0);
         }
+        if !from.via.is_empty() {
+            put_len(&mut out, from.via.len());
+            for g in &from.via {
+                put_u64(&mut out, g.0);
+            }
+        }
     }
     out
 }
@@ -221,6 +228,9 @@ fn base_header_record(h: Header) -> Vec<u8> {
 pub struct Origin {
     /// That group. It wrote the side part at the base's index.
     pub group: GroupId,
+    /// Intermediate restored groups between `group` and this base's group that
+    /// wrote no snapshot before being restored again, oldest first.
+    pub via: Vec<GroupId>,
     /// Keys that moved home to another DC. It may have let them go after the
     /// base's index: then the restored group does (`State::adopt`).
     pub left: Vec<LeftKey>,
@@ -283,7 +293,16 @@ fn parse_origin(d: &mut Dec<'_>) -> Result<Origin, DecodeError> {
     let group = GroupId(d.u64()?);
     let n = d.len("keys let go", 19)?;
     let left = (0..n).map(|_| Ok(LeftKey { key: get_key(d)?, dc: DcId(d.u16()?), epoch: DirEpoch(d.u64()?) })).collect::<Result<_, DecodeError>>()?;
-    Ok(Origin { group, left })
+    let via = if d.remaining() > 0 {
+        let m = d.len("restored via", 8)?;
+        if m == 0 {
+            return Err(DecodeError::Invalid("empty restored chain"));
+        }
+        (0..m).map(|_| Ok(GroupId(d.u64()?))).collect::<Result<_, DecodeError>>()?
+    } else {
+        Vec::new()
+    };
+    Ok(Origin { group, via, left })
 }
 
 // ----- engine side -------------------------------------------------------------
@@ -771,6 +790,9 @@ impl<E: ShellEngine> State<E> {
             // A restored base: its history is the old group's up to here,
             // and its streams and keys until `StreamEpoch::Adopt`.
             self.sh.feed_history.restored_from(from.group, index, self.sh.last_fed);
+            for via in from.via.into_iter().filter(|&g| g != self.sh.group) {
+                self.sh.feed_history.restored_from(via, index, FeedPos::start(via));
+            }
             self.sh.outbox.me.1 = from.group;
             self.sh.left = from.left;
         }
@@ -982,7 +1004,15 @@ pub(crate) fn regroup_file(base: &mut dyn Read, to: GroupId, left: &[LeftKey], o
     if h.since != LogIndex(0) {
         return Err(invalid("only a whole state can be restored under another group"));
     }
-    let from = Origin { group: h.from.as_ref().map_or(h.group, |o| o.group), left: left.to_vec() };
+    let from = match h.from {
+        Some(mut o) => {
+            if h.group != o.group && !o.via.contains(&h.group) {
+                o.via.push(h.group);
+            }
+            Origin { group: o.group, via: o.via, left: left.to_vec() }
+        }
+        None => Origin { group: h.group, via: Vec::new(), left: left.to_vec() },
+    };
     let mut buf = Vec::new();
     put_record(&mut buf, &base_header_record(Header { group: to, from: Some(from), ..h }));
     out.write_all(&buf)?;
@@ -1069,12 +1099,20 @@ mod tests {
     #[test]
     fn a_restored_bases_header_names_its_origin() {
         let left = vec![LeftKey { key: Key { kind: 1, id: u64::MAX }, dc: DcId::MAX, epoch: DirEpoch(4) }, LeftKey { key: Key::new(0, 2), dc: DcId(2), epoch: DirEpoch(1) }];
-        let from = Some(Origin { group: GroupId(7), left: left.clone() });
+        let from = Some(Origin { group: GroupId(7), via: Vec::new(), left: left.clone() });
         let rec = base_header_record(Header { from, ..header(0, 9) });
         let mut d = Dec::new(&rec[1..]);
         let h = parse_header(&mut d).unwrap();
         d.finish().unwrap();
-        assert!(h.from.is_some_and(|o| o.group == GroupId(7) && o.left == left));
+        assert!(h.from.is_some_and(|o| o.group == GroupId(7) && o.via.is_empty() && o.left == left));
+        assert!(parse_header(&mut Dec::new(&rec[1..rec.len() - 1])).is_err());
+
+        let from = Some(Origin { group: GroupId(7), via: vec![GroupId(8), GroupId(9)], left: left.clone() });
+        let rec = base_header_record(Header { from, ..header(0, 9) });
+        let mut d = Dec::new(&rec[1..]);
+        let h = parse_header(&mut d).unwrap();
+        d.finish().unwrap();
+        assert!(h.from.is_some_and(|o| o.group == GroupId(7) && o.via == [GroupId(8), GroupId(9)] && o.left == left));
         assert!(parse_header(&mut Dec::new(&rec[1..rec.len() - 1])).is_err());
     }
 

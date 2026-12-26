@@ -337,6 +337,13 @@ impl<E: ShellEngine> State<E> {
                 if !here {
                     return Err(CoreError::Moved { epoch: self.sh.map_epoch });
                 }
+                // Check for an unactivated import before `vs.away`: a key that
+                // previously left this DC and then had an aborted move back
+                // keeps both its `away` note and its `Inactive` import until
+                // `DropImport` clears the import and its `HeldKey::Src`.
+                if self.sh.units.status_of(bkey(key)) == Some(UnitStatus::Inactive) {
+                    return invalid("an imported key cannot be frozen");
+                }
                 if self.sh.vshards.get(&key.vshard()).is_some_and(|v| v.away.contains_key(&key)) {
                     return Err(CoreError::WrongDc);
                 }

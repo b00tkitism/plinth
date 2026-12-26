@@ -404,13 +404,23 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
         let lost = cluster::ask(&self.src, &self.src.voters(source), &unfreeze, &[NOT_HELD], self.deadline()).await?.is_some();
         self.dir.set_moving(key, false).await.map_err(|e| e.to_string())?;
         let heir = self.target_now(key, intent.to).await?;
-        let older = cluster::drop_import(&self.dst, heir, unit, epoch.0, self.deadline()).await?;
+        let dropped = cluster::drop_import(&self.dst, heir, unit, epoch.0, self.deadline()).await?;
         if lost {
             // What the target has may be the last copy.
             return Err(self.in_no_group(intent).await);
         }
-        if older {
-            cluster::let_go(&self.dst, heir, unit, self.src_dc, epoch.0, self.deadline()).await?;
+        match dropped {
+            cluster::Dropped::Done => {}
+            cluster::Dropped::Older => {
+                cluster::let_go(&self.dst, heir, unit, self.src_dc, epoch.0, self.deadline()).await?;
+            }
+            cluster::Dropped::Skipped => {
+                // Target had no helper registered (e.g. rebooting): record
+                // `left/<key>` in the target DC's etcd so `Driver::settle_left`
+                // drops any orphaned `Inactive` import once the target returns
+                // (or `Adopt` drops it if the group is restored).
+                self.note_abandoned_import(key, DirEpoch(intent.epoch), epoch).await?;
+            }
         }
         Ok(Outcome::Aborted(epoch))
     }
@@ -502,6 +512,32 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
         }
     }
 
+    /// Note in the target DC's etcd that `key` stayed in `self.src_dc` at
+    /// `epoch`, when the target had no helper to answer `DropImport`. Guarded
+    /// by `self.arrivals`'s move intent and monotonic epoch, like `note_left`.
+    async fn note_abandoned_import(&self, key: Key, began: DirEpoch, epoch: DirEpoch) -> Result<(), String> {
+        let name = self.keys.left_key(key);
+        let move_key = self.keys.move_key(MoveUnit::Key(key));
+        let note = left_value(&LeftKey { key, dc: self.src_dc, epoch });
+        loop {
+            let intent = self.arrivals.get(&move_key).await.map_err(|e| e.to_string())?;
+            if !intent
+                .as_deref()
+                .and_then(|v| self.keys.parse_intent(&move_key, v))
+                .is_some_and(|i| i.epoch == began.0 && i.dcs == Some((self.src_dc, self.dst_dc)))
+            {
+                return Ok(());
+            }
+            let old = self.arrivals.get(&name).await.map_err(|e| e.to_string())?;
+            if old.as_deref().and_then(|v| self.keys.parse_left(&name, v)).is_some_and(|l| l.epoch >= epoch) {
+                return Ok(());
+            }
+            if self.arrivals.cas_if(&name, old.as_deref(), &note, &[(move_key.clone(), intent)]).await.map_err(|e| e.to_string())? {
+                return Ok(());
+            }
+        }
+    }
+
     /// The source, which still has the key, is to serve it again: a mover that
     /// stopped before the source let it go may have noted it as gone.
     async fn forget_left(&self, key: Key, epoch: DirEpoch) -> Result<(), String> {
@@ -534,7 +570,7 @@ impl<C: Cluster, K: Coord, D: Directory, S: ObjectStore> HomeMover<C, K, D, S> {
     async fn release(&self, from: GroupId, unit: MoveUnit, epoch: DirEpoch) -> Result<(), String> {
         let (group, epoch) = (self.src.restored_as(from), epoch.0);
         if group != from {
-            let freeze = Admin::Freeze { group, unit, epoch };
+            let freeze = Admin::FreezeStray { group, unit, epoch };
             if cluster::ask(&self.src, &self.src.voters(group), &freeze, NOT_HERE, self.deadline()).await?.is_some() {
                 return Ok(());
             }
@@ -586,7 +622,7 @@ mod tests {
     }
 
     /// The question whether `C` has what the move brought, from epoch 3.
-    const CAME: Admin = Admin::Freeze { group: C, unit: U, epoch: 3 };
+    const CAME: Admin = Admin::FreezeStray { group: C, unit: U, epoch: 3 };
 
     fn stale() -> String {
         "Invalid(\"stale freeze: the unit has the move's epoch already\")".into()
@@ -1103,7 +1139,7 @@ mod tests {
     /// already is done.
     #[tokio::test]
     async fn a_move_from_a_lost_group_ends() {
-        let freeze = Admin::Freeze { group: C, unit: U, epoch: 4 };
+        let freeze = Admin::FreezeStray { group: C, unit: U, epoch: 4 };
         let release = Admin::Release { group: C, unit: U, home: DcId(2), epoch: 4 };
         for (name, refusal, steps) in [
             ("left1", None, vec![freeze.clone(), release]),
