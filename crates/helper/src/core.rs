@@ -188,6 +188,10 @@ pub enum CoreEvent {
     BackupSweepDone {
         /// Index into the helper's store list.
         store: usize,
+        /// Non-open local warm segments the store still lacked after the sweep.
+        lacking_warm: BTreeSet<(GroupId, LogIndex)>,
+        /// Snapshot side parts the store still lacked after the sweep.
+        missing_sides: BTreeSet<(GroupId, LogIndex)>,
     },
     /// Periodic housekeeping.
     Tick,
@@ -468,12 +472,27 @@ struct ExportStep {
 const BACKUP_SIDE_TRACK_MAX: usize = 64;
 
 /// Held non-home (`store > 0`) snapshot and merged-base uploads for one
-/// `(store, group)` waiting for `backup_warm_pending`, `backup_side_pending`,
-/// startup `backup_sweeping`, or a free queue slot once unblocked.
+/// `(store, group)` waiting for `backup_warm_pending`, `backup_warm_retry`,
+/// `backup_side_pending`, startup `backup_sweeping`, or a free queue slot once
+/// unblocked.
 #[derive(Default)]
 struct BackupHeldGroup {
     snaps: BTreeMap<LogIndex, UploadJob>,
     base: Option<(LogIndex, UploadJob)>,
+}
+
+/// A non-home (`store > 0`) warm segment upload that was refused (queue full)
+/// or failed, kept by `Core` so it still gates `Snapshot(>= index)` /
+/// `Base(>= index)` and is retried by the helper even when a non-learner
+/// engine drops retries after `home_s3` verification.
+struct BackupWarmRetry {
+    job: UploadJob,
+    /// Ticks remaining before the helper retries the upload on `store`
+    /// (`0` means dispatch as soon as a backup upload slot is free).
+    wait_ticks: u32,
+    /// True if a `CoreEvent::HealDone { path, result: Ok(()) }` should
+    /// clear `wait_ticks` immediately once after a failure.
+    retry_on_heal: bool,
 }
 
 /// Per `(store, group)` tracking of non-home side parts that failed or were
@@ -546,6 +565,21 @@ pub struct Core {
     /// (1-to-1 with in-flight `Warm` jobs in `uploading`): snapshots and merged
     /// bases at or above their index wait for them.
     backup_warm_pending: BTreeSet<(usize, GroupId, LogIndex)>,
+    /// Non-home (`store > 0`) warm segments that were refused (queue full),
+    /// failed, or lacked after startup sweep and await helper-side retry.
+    /// Bounded to `BACKUP_SIDE_TRACK_MAX` entries per `(store, group)`.
+    backup_warm_retry: BTreeMap<(usize, GroupId, LogIndex), BackupWarmRetry>,
+    /// Recently verified warm segment indices per `(store, group)` (bounded to
+    /// `BACKUP_SIDE_TRACK_MAX`) so a stale `BackupSweepDone` never re-blocks a
+    /// segment that already verified on `store`.
+    backup_warm_verified: BTreeMap<(usize, GroupId), BTreeSet<LogIndex>>,
+    /// Lowest warm segment index dropped if `backup_warm_retry` for
+    /// `(store, group)` hit `BACKUP_SIDE_TRACK_MAX`.
+    backup_warm_overflow: BTreeMap<(usize, GroupId), LogIndex>,
+    /// Per `(store, group, index)` cooldown ticks before another immediate
+    /// heal-triggered retry is allowed (prevents tight retry loops on missing
+    /// local files).
+    backup_warm_retried: BTreeMap<(usize, GroupId, LogIndex), u32>,
     /// Non-home (`store > 0`) side parts currently uploading to that store
     /// (1-to-1 with in-flight `Side` jobs in `uploading`): the snapshot and
     /// merged base at the same index wait for them.
@@ -648,6 +682,10 @@ impl Core {
             home_warm: BTreeSet::new(),
             backup_sweeping: BTreeSet::new(),
             backup_warm_pending: BTreeSet::new(),
+            backup_warm_retry: BTreeMap::new(),
+            backup_warm_verified: BTreeMap::new(),
+            backup_warm_overflow: BTreeMap::new(),
+            backup_warm_retried: BTreeMap::new(),
             backup_side_pending: BTreeSet::new(),
             backup_side_state: BTreeMap::new(),
             backup_held: BTreeMap::new(),
@@ -726,7 +764,27 @@ impl Core {
             CoreEvent::HealDone { path, result } => {
                 self.healing.remove(&path);
                 match result {
-                    Ok(()) => vec![file_changed(path)],
+                    Ok(()) => {
+                        let mut out = vec![file_changed(path.clone())];
+                        let mut wake_stores = BTreeSet::new();
+                        let mut ready_groups = Vec::new();
+                        for (&(store, group, index), retry) in self.backup_warm_retry.iter_mut() {
+                            if retry.retry_on_heal && retry.job.path == path {
+                                retry.wait_ticks = 0;
+                                retry.retry_on_heal = false;
+                                self.backup_warm_retried.insert((store, group, index), ASK_AGAIN_TICKS);
+                                ready_groups.push((store, group));
+                                wake_stores.insert(store);
+                            }
+                        }
+                        for (store, group) in ready_groups {
+                            self.note_backup_group_ready(store, group);
+                        }
+                        for store in wake_stores {
+                            self.release_backup_uploads(store, &mut out);
+                        }
+                        out
+                    }
                     Err(FetchFailed::NotChecked(why)) => vec![Action::Log(why)],
                     Err(why) => {
                         let gap = heal::group_of(&path).map(|group| Gap::of(group, &why).unwrap_or(Gap::lost(group)));
@@ -737,8 +795,24 @@ impl Core {
             }
             CoreEvent::Gaps(gaps) => gaps.into_iter().filter_map(|gap| self.ask_members(gap)).collect(),
             CoreEvent::StoredAgain { gap, store } => {
+                let group = gap.group;
                 self.storing.remove(&(store, gap));
-                vec![]
+                let mut out = Vec::new();
+                if store > 0 && store < self.store_dcs.len() {
+                    let mut woke = false;
+                    for (_, retry) in self
+                        .backup_warm_retry
+                        .range_mut((store, group, LogIndex(0))..=(store, group, LogIndex(u64::MAX)))
+                    {
+                        retry.wait_ticks = 0;
+                        woke = true;
+                    }
+                    if woke {
+                        self.note_backup_group_ready(store, group);
+                        self.release_backup_uploads(store, &mut out);
+                    }
+                }
+                out
             }
             CoreEvent::HistoryStored { request, group, stored } => {
                 self.leaving.remove(&group);
@@ -747,10 +821,40 @@ impl Core {
                 }
                 stored.then_some(Action::ToEngine(ToEngine::Stored { request })).into_iter().collect()
             }
-            CoreEvent::BackupSweepDone { store } => {
+            CoreEvent::BackupSweepDone { store, lacking_warm, missing_sides } => {
                 self.backup_sweeping.remove(&store);
                 let mut out = Vec::new();
                 if store > 0 && store < self.store_dcs.len() {
+                    for (group, index) in lacking_warm {
+                        if self.backup_warm_pending.contains(&(store, group, index))
+                            || self.backup_warm_verified.get(&(store, group)).is_some_and(|v| v.contains(&index))
+                        {
+                            continue;
+                        }
+                        let path = local_path(group, Kind::Warm, index);
+                        let key = object_key(group, Kind::Warm, index);
+                        let job = UploadJob {
+                            group,
+                            what: UploadWhat::Engine(Uploaded::Warm { index }),
+                            path: path.clone(),
+                            expect: None,
+                            key,
+                            store,
+                            of_move: true,
+                        };
+                        let retry_on_heal = !self.backup_warm_retried.contains_key(&(store, group, index));
+                        self.record_backup_warm_retry(index, job, ASK_AGAIN_TICKS, retry_on_heal);
+                        out.extend(self.check_file(path));
+                        out.extend(self.ask_members(Gap::lost(group)));
+                    }
+                    for (group, index) in missing_sides {
+                        self.backup_side_state.entry((store, group)).or_default().mark_refused(index);
+                        if self.backup_side_missing_only(store, group, index) {
+                            self.drop_held_for_missing_side(store, group, index);
+                            out.extend(self.check_file(local_path(group, Kind::Sec, index)));
+                            out.extend(self.ask_members(Gap::lost(group)));
+                        }
+                    }
                     let groups: Vec<GroupId> = self
                         .backup_held
                         .range((store, GroupId(0))..=(store, GroupId(u64::MAX)))
@@ -841,7 +945,29 @@ impl Core {
                     *ticks -= 1;
                     *ticks > 0
                 });
-                vec![]
+                self.backup_warm_retried.retain(|_, ticks| {
+                    *ticks -= 1;
+                    *ticks > 0
+                });
+                let mut wake_stores = BTreeSet::new();
+                let mut ready_groups = Vec::new();
+                for (&(store, group, _), retry) in self.backup_warm_retry.iter_mut() {
+                    if retry.wait_ticks > 0 {
+                        retry.wait_ticks -= 1;
+                        if retry.wait_ticks == 0 {
+                            ready_groups.push((store, group));
+                            wake_stores.insert(store);
+                        }
+                    }
+                }
+                let mut out = Vec::new();
+                for (store, group) in ready_groups {
+                    self.note_backup_group_ready(store, group);
+                }
+                for store in wake_stores {
+                    self.release_backup_uploads(store, &mut out);
+                }
+                out
             }
         }
     }
@@ -1091,8 +1217,19 @@ impl Core {
                 }
             }
             if self.uploads_in_flight[store] >= share {
-                if let (true, Uploaded::Side { index, .. }) = (store > 0, &object) {
-                    self.backup_side_state.entry((store, group)).or_default().mark_refused(*index);
+                if store > 0 {
+                    match &object {
+                        Uploaded::Side { index, .. } => {
+                            self.backup_side_state.entry((store, group)).or_default().mark_refused(*index);
+                        }
+                        Uploaded::Warm { index } => {
+                            let what = UploadWhat::Engine(object.clone());
+                            let job = UploadJob { group, what, path: path.clone(), expect: sum, key: key.clone(), store, of_move };
+                            self.record_backup_warm_retry(*index, job, 0, false);
+                            self.note_backup_group_ready(store, group);
+                        }
+                        _ => {}
+                    }
                 }
                 refused.push(store);
                 continue;
@@ -1100,6 +1237,7 @@ impl Core {
             if store > 0 {
                 match &object {
                     Uploaded::Warm { index } => {
+                        self.backup_warm_retry.remove(&(store, group, *index));
                         self.backup_warm_pending.insert((store, group, *index));
                     }
                     Uploaded::Side { index, .. } => {
@@ -1142,12 +1280,46 @@ impl Core {
         (self.queue_max / self.store_dcs.len().max(1)).max(1)
     }
 
-    /// Lowest in-flight warm segment index on `(store, group)`, if any.
+    /// Record a refused, failed, or startup-lacking backup warm upload for
+    /// helper-side retry (bounded per `(store, group)` by `BACKUP_SIDE_TRACK_MAX`).
+    fn record_backup_warm_retry(&mut self, index: LogIndex, job: UploadJob, wait_ticks: u32, retry_on_heal: bool) {
+        let (store, group) = (job.store, job.group);
+        let key = (store, group, index);
+        if let Some(existing) = self.backup_warm_retry.get_mut(&key) {
+            existing.job = job;
+            existing.wait_ticks = existing.wait_ticks.min(wait_ticks);
+            existing.retry_on_heal |= retry_on_heal;
+            return;
+        }
+        let count = self
+            .backup_warm_retry
+            .range((store, group, LogIndex(0))..=(store, group, LogIndex(u64::MAX)))
+            .count();
+        if count >= BACKUP_SIDE_TRACK_MAX {
+            self.backup_warm_overflow
+                .entry((store, group))
+                .and_modify(|low| *low = (*low).min(index))
+                .or_insert(index);
+            return;
+        }
+        self.backup_warm_retry.insert(key, BackupWarmRetry { job, wait_ticks, retry_on_heal });
+    }
+
+    /// Lowest unverified warm segment index on `(store, group)` (in flight,
+    /// queued for helper-side retry, or overflowed), if any.
     fn backup_warm_limit(&self, store: usize, group: GroupId) -> Option<LogIndex> {
-        self.backup_warm_pending
+        let pending = self
+            .backup_warm_pending
             .range((store, group, LogIndex(0))..=(store, group, LogIndex(u64::MAX)))
             .next()
-            .map(|&(_, _, index)| index)
+            .map(|&(_, _, index)| index);
+        let retry = self
+            .backup_warm_retry
+            .range((store, group, LogIndex(0))..=(store, group, LogIndex(u64::MAX)))
+            .next()
+            .map(|(&(_, _, index), _)| index);
+        let overflow = self.backup_warm_overflow.get(&(store, group)).copied();
+        [pending, retry, overflow].into_iter().flatten().min()
     }
 
     /// True when `Side(index)` is known missing on `(store, group)` and no
@@ -1160,11 +1332,11 @@ impl Core {
 
     /// Whether a snapshot or merged base at `index` of `group` must wait
     /// before uploading to non-home `store` (`store > 0`): startup sweep is
-    /// still running, or an in-flight warm segment (`<= index`) or side part
-    /// (`== index`) has not yet finished on that store.
+    /// still running, or an unverified warm segment (`<= index`) or in-flight
+    /// side part (`== index`) has not yet finished on that store.
     fn backup_snap_waits(&self, store: usize, group: GroupId, index: LogIndex) -> bool {
         self.backup_sweeping.contains(&store)
-            || self.backup_warm_pending.range((store, group, LogIndex(0))..=(store, group, index)).next().is_some()
+            || self.backup_warm_limit(store, group).is_some_and(|w| w <= index)
             || self.backup_side_pending.contains(&(store, group, index))
     }
 
@@ -1267,9 +1439,20 @@ impl Core {
         }
     }
 
+    /// Whether `(store, group)` has any backup warm retry ready to dispatch
+    /// immediately (`wait_ticks == 0`).
+    fn backup_group_has_warm_ready(&self, store: usize, group: GroupId) -> bool {
+        self.backup_warm_retry
+            .range((store, group, LogIndex(0))..=(store, group, LogIndex(u64::MAX)))
+            .any(|(_, r)| r.wait_ticks == 0)
+    }
+
     /// Whether `(store, group)` has any held upload whose prerequisites are
     /// satisfied and is ready to dispatch when a slot is free.
     fn backup_group_has_ready(&self, store: usize, group: GroupId) -> bool {
+        if self.backup_group_has_warm_ready(store, group) {
+            return true;
+        }
         if self.backup_sweeping.contains(&store) {
             return false;
         }
@@ -1300,6 +1483,10 @@ impl Core {
     /// Clear all backup gating/hold state for a left or dropped group.
     fn forget_backup_group(&mut self, group: GroupId) {
         self.backup_warm_pending.retain(|&(_, g, _)| g != group);
+        self.backup_warm_retry.retain(|&(_, g, _), _| g != group);
+        self.backup_warm_verified.retain(|&(_, g), _| g != group);
+        self.backup_warm_overflow.retain(|&(_, g), _| g != group);
+        self.backup_warm_retried.retain(|&(_, g, _), _| g != group);
         self.backup_side_pending.retain(|&(_, g, _)| g != group);
         self.backup_side_state.retain(|&(_, g), _| g != group);
         self.base_pending_stores.retain(|&(g, _), _| g != group);
@@ -1316,54 +1503,75 @@ impl Core {
         }
     }
 
-    /// Dispatch held non-home snapshot and base uploads for `store` whose
-    /// prerequisites are satisfied, bounded by `store_queue_max()` and in O(1)
-    /// amortized per completion via `backup_ready[store]`.
+    /// Dispatch ready non-home warm retries and unblocked snapshot/base uploads
+    /// for `store`, bounded by `store_queue_max()` and in O(1) amortized per
+    /// completion via `backup_ready[store]`.
     fn release_backup_uploads(&mut self, store: usize, out: &mut Vec<Action>) {
-        if store == 0 || store >= self.store_dcs.len() || self.backup_sweeping.contains(&store) {
+        if store == 0 || store >= self.store_dcs.len() {
             return;
         }
         let share = self.store_queue_max();
         while self.uploads_in_flight[store] < share {
             let Some(group) = self.backup_ready[store].pop_front() else { break };
             self.backup_ready_set.remove(&(store, group));
-            let warm_limit = self.backup_warm_limit(store, group);
-            let empty = {
-                let Some(held) = self.backup_held.get_mut(&(store, group)) else { continue };
-                let avail = share.saturating_sub(self.uploads_in_flight[store]);
-                let mut ready_snaps = Vec::new();
-                for &idx in held.snaps.keys().take_while(|idx| warm_limit.is_none_or(|w| **idx < w)) {
-                    if ready_snaps.len() >= avail {
-                        break;
-                    }
-                    if !self.backup_side_pending.contains(&(store, group, idx)) {
-                        ready_snaps.push(idx);
-                    }
+            // Dispatch ready backup warm retries first (even during startup sweep).
+            let avail = share.saturating_sub(self.uploads_in_flight[store]);
+            let ready_warms: Vec<LogIndex> = self
+                .backup_warm_retry
+                .range((store, group, LogIndex(0))..=(store, group, LogIndex(u64::MAX)))
+                .filter(|(_, r)| r.wait_ticks == 0)
+                .take(avail)
+                .map(|(&(_, _, idx), _)| idx)
+                .collect();
+            for idx in ready_warms {
+                let Some(retry) = self.backup_warm_retry.remove(&(store, group, idx)) else { continue };
+                if self.uploading.insert((store, retry.job.key.clone())) {
+                    self.uploads_in_flight[store] += 1;
+                    self.backup_warm_pending.insert((store, group, idx));
+                    out.push(Action::Upload(retry.job));
                 }
-                for idx in ready_snaps {
-                    let Some(job) = held.snaps.remove(&idx) else { continue };
-                    self.backup_held_snaps[store] = self.backup_held_snaps[store].saturating_sub(1);
-                    if self.uploading.insert((store, job.key.clone())) {
-                        self.uploads_in_flight[store] += 1;
-                        out.push(Action::Upload(job));
+            }
+            if !self.backup_sweeping.contains(&store) {
+                let warm_limit = self.backup_warm_limit(store, group);
+                let empty = if let Some(held) = self.backup_held.get_mut(&(store, group)) {
+                    let avail = share.saturating_sub(self.uploads_in_flight[store]);
+                    let mut ready_snaps = Vec::new();
+                    for &idx in held.snaps.keys().take_while(|idx| warm_limit.is_none_or(|w| **idx < w)) {
+                        if ready_snaps.len() >= avail {
+                            break;
+                        }
+                        if !self.backup_side_pending.contains(&(store, group, idx)) {
+                            ready_snaps.push(idx);
+                        }
                     }
-                }
-                if self.uploads_in_flight[store] < share {
-                    if let Some(idx) = held.base.as_ref().map(|(i, _)| *i) {
-                        if warm_limit.is_none_or(|w| idx < w) && !self.backup_side_pending.contains(&(store, group, idx)) {
-                            if let Some((_, job)) = held.base.take() {
-                                self.backup_held_bases[store] = self.backup_held_bases[store].saturating_sub(1);
-                                self.uploads_in_flight[store] += 1;
-                                out.push(Action::Upload(job));
+                    for idx in ready_snaps {
+                        let Some(job) = held.snaps.remove(&idx) else { continue };
+                        self.backup_held_snaps[store] = self.backup_held_snaps[store].saturating_sub(1);
+                        if self.uploading.insert((store, job.key.clone())) {
+                            self.uploads_in_flight[store] += 1;
+                            out.push(Action::Upload(job));
+                        }
+                    }
+                    if self.uploads_in_flight[store] < share {
+                        if let Some(idx) = held.base.as_ref().map(|(i, _)| *i) {
+                            if warm_limit.is_none_or(|w| idx < w) && !self.backup_side_pending.contains(&(store, group, idx)) {
+                                if let Some((_, job)) = held.base.take() {
+                                    self.backup_held_bases[store] = self.backup_held_bases[store].saturating_sub(1);
+                                    self.uploads_in_flight[store] += 1;
+                                    out.push(Action::Upload(job));
+                                }
                             }
                         }
                     }
+                    held.snaps.is_empty() && held.base.is_none()
+                } else {
+                    false
+                };
+                if empty {
+                    self.backup_held.remove(&(store, group));
                 }
-                held.snaps.is_empty() && held.base.is_none()
-            };
-            if empty {
-                self.backup_held.remove(&(store, group));
-            } else if self.backup_group_has_ready(store, group) {
+            }
+            if self.backup_group_has_ready(store, group) {
                 self.note_backup_group_ready(store, group);
             }
         }
@@ -1392,7 +1600,23 @@ impl Core {
             match &job.what {
                 UploadWhat::Engine(Uploaded::Warm { index }) => {
                     self.backup_warm_pending.remove(&(store, job.group, *index));
-                    self.note_backup_group_ready(store, job.group);
+                    if result.is_ok() {
+                        self.backup_warm_retry.remove(&(store, job.group, *index));
+                        self.backup_warm_retried.remove(&(store, job.group, *index));
+                        let verified = self.backup_warm_verified.entry((store, job.group)).or_default();
+                        verified.insert(*index);
+                        while verified.len() > BACKUP_SIDE_TRACK_MAX {
+                            verified.pop_first();
+                        }
+                        self.note_backup_group_ready(store, job.group);
+                    } else {
+                        if let Some(verified) = self.backup_warm_verified.get_mut(&(store, job.group)) {
+                            verified.remove(index);
+                        }
+                        let retry_on_heal = !self.backup_warm_retried.contains_key(&(store, job.group, *index));
+                        self.record_backup_warm_retry(*index, job.clone(), ASK_AGAIN_TICKS, retry_on_heal);
+                        self.note_backup_group_ready(store, job.group);
+                    }
                 }
                 UploadWhat::Engine(Uploaded::Side { index, .. }) => {
                     self.backup_side_pending.remove(&(store, job.group, *index));
@@ -3899,7 +4123,7 @@ mod tests {
         assert!(c.handle(CoreEvent::UploadDone { job: base_h.expect("base home"), result: Ok((40, 50)) }).is_empty());
 
         // Startup sweep finishes on store 1 -> both Snapshot(50) and Base(50) release.
-        let released = c.handle(CoreEvent::BackupSweepDone { store: 1 });
+        let released = c.handle(CoreEvent::BackupSweepDone { store: 1, lacking_warm: BTreeSet::new(), missing_sides: BTreeSet::new() });
         let mut snap_b = None;
         let mut base_b = None;
         for a in released {

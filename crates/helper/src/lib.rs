@@ -508,12 +508,14 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
         let (data, slots, events) = (cfg.data_dir.clone(), upload_slots.clone(), events.clone());
         tokio::spawn(async move {
             let Some(slot) = slots.get(i) else { return };
-            let n = jobs::upload_sweep::<F, S>(std::slice::from_ref(&store), &data, backoff, std::slice::from_ref(slot)).await;
-            if n > 0 {
-                eprintln!("plinth-helper: start-up sweep uploaded {n} files to store {i}");
+            let report = jobs::upload_sweep_report::<F, S>(std::slice::from_ref(&store), &data, backoff, std::slice::from_ref(slot)).await;
+            if report.uploaded > 0 {
+                eprintln!("plinth-helper: start-up sweep uploaded {} files to store {i}", report.uploaded);
             }
             if i > 0 {
-                let _ = events.send(CoreEvent::BackupSweepDone { store: i }).await;
+                let lacking_warm = report.lacking_warm.into_iter().next().unwrap_or_default();
+                let missing_sides = report.missing_sides.into_iter().next().unwrap_or_default();
+                let _ = events.send(CoreEvent::BackupSweepDone { store: i, lacking_warm, missing_sides }).await;
             }
         });
     }
@@ -2232,7 +2234,7 @@ mod tests {
         );
         let done = tokio::time::timeout(Duration::from_secs(2), async {
             while let Some(ev) = events_rx2.recv().await {
-                if matches!(ev, CoreEvent::BackupSweepDone { store: 1 }) {
+                if matches!(ev, CoreEvent::BackupSweepDone { store: 1, .. }) {
                     return true;
                 }
             }

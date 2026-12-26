@@ -340,12 +340,45 @@ async fn present<S: ObjectStore>(store: &S, group: GroupId, index: LogIndex) -> 
     false
 }
 
+/// Outcome of [`upload_sweep_report`] / [`sweep_files_report`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SweepReport {
+    /// Number of files uploaded across all swept stores.
+    pub uploaded: usize,
+    /// Per store (indexed like `stores`): non-open local warm segments the
+    /// store still lacked after the sweep.
+    pub lacking_warm: Vec<BTreeSet<(GroupId, LogIndex)>>,
+    /// Per store (indexed like `stores`): snapshot side parts the store still
+    /// lacked after the sweep.
+    pub missing_sides: Vec<BTreeSet<(GroupId, LogIndex)>>,
+}
+
+/// Filter out segments in `open` that already carry a complete closed trailer
+/// (`MSWE`) on disk: once sealed, the engine never appends to them again, so
+/// startup `upload_sweep` must upload them rather than skipping them behind
+/// the filename-only [`open_segments`] heuristic.
+async fn still_open_segments(data_dir: &str, mut open: BTreeMap<GroupId, LogIndex>) -> BTreeMap<GroupId, LogIndex> {
+    let mut closed = Vec::new();
+    for (&group, &index) in &open {
+        let rel = local_path(group, Kind::Warm, index);
+        if let Ok(path) = resolve(data_dir, &rel) {
+            if matches!(closed_segment(&path).await, Ok(Some(_))) {
+                closed.push(group);
+            }
+        }
+    }
+    for group in closed {
+        open.remove(&group);
+    }
+    open
+}
+
 /// Once at helper start: upload every local file a store (home or backup)
 /// lacks, so a file whose upload an engine or helper restart cut short
 /// still reaches S3. Rules:
 /// - warm segments first, and only closed ones: an open or partial segment
 ///   (a crashed leader's) is never uploaded, and one that the engine may
-///   still write is skipped ([`open_segments`]; the engine announces it);
+///   still write (unsealed newest segment) is skipped;
 /// - nothing is overwritten: an object with other contents is an alarm;
 /// - a snapshot or base at index I goes to a store only once that store
 ///   has every local segment at or below I (a snapshot never points
@@ -359,9 +392,15 @@ async fn present<S: ObjectStore>(store: &S, group: GroupId, index: LogIndex) -> 
 /// `Hello` and those uploads find the object already there. Returns how
 /// many uploads were made.
 pub async fn upload_sweep<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, backoff: Backoff, slots: &[Semaphore]) -> usize {
+    upload_sweep_report::<F, S>(stores, data_dir, backoff, slots).await.uploaded
+}
+
+/// [`upload_sweep`], also reporting per-store non-open warm segments and side
+/// parts that the store still lacked after the sweep.
+pub(crate) async fn upload_sweep_report<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], data_dir: &str, backoff: Backoff, slots: &[Semaphore]) -> SweepReport {
     let files = local_files(data_dir);
-    let open = open_segments(&files);
-    sweep_files::<F, S>(stores, data_dir, &files, &open, backoff, slots).await
+    let open = still_open_segments(data_dir, open_segments(&files)).await;
+    sweep_files_report::<F, S>(stores, data_dir, &files, &open, backoff, slots).await
 }
 
 /// [`upload_sweep`] of the local files `files`; `open` are the segments
@@ -374,18 +413,36 @@ pub(crate) async fn sweep_files<F: EngineFiles, S: ObjectStore>(
     backoff: Backoff,
     slots: &[Semaphore],
 ) -> usize {
+    sweep_files_report::<F, S>(stores, data_dir, files, open, backoff, slots).await.uploaded
+}
+
+/// [`sweep_files`], returning the full [`SweepReport`].
+async fn sweep_files_report<F: EngineFiles, S: ObjectStore>(
+    stores: &[Arc<S>],
+    data_dir: &str,
+    files: &[(GroupId, Kind, LogIndex)],
+    open: &BTreeMap<GroupId, LogIndex>,
+    backoff: Backoff,
+    slots: &[Semaphore],
+) -> SweepReport {
     let mut n = 0;
-    // Per store: the local segments it lacks after the warm pass.
+    // Per store: all local segments it lacks after the warm pass, and the
+    // non-open subset reported to `Core` for backup upload gating.
     let mut lacking: Vec<BTreeSet<(GroupId, LogIndex)>> = vec![BTreeSet::new(); stores.len()];
+    let mut lacking_closed: Vec<BTreeSet<(GroupId, LogIndex)>> = vec![BTreeSet::new(); stores.len()];
     for &(group, _, index) in files.iter().filter(|(_, k, _)| *k == Kind::Warm) {
         // The file is read once for every store.
         let mut sum = None;
+        let is_open = open.get(&group) == Some(&index);
         for (i, store) in stores.iter().enumerate() {
-            if open.get(&group) != Some(&index) && sweep_one::<F, S>(store.as_ref(), i, data_dir, (group, Kind::Warm, index), &mut sum, backoff, slots).await == Swept::Uploaded {
+            if !is_open && sweep_one::<F, S>(store.as_ref(), i, data_dir, (group, Kind::Warm, index), &mut sum, backoff, slots).await == Swept::Uploaded {
                 n += 1;
             }
             if !present(store.as_ref(), group, index).await {
                 lacking[i].insert((group, index));
+                if !is_open {
+                    lacking_closed[i].insert((group, index));
+                }
             }
         }
     }
@@ -396,6 +453,7 @@ pub(crate) async fn sweep_files<F: EngineFiles, S: ObjectStore>(
         files.iter().filter(|(_, k, _)| *k != Kind::Warm).map(|&(g, k, i)| (g, i, k != Kind::Sec, k)).collect();
     snaps.sort();
     let mut parts_failed: BTreeSet<(usize, GroupId, LogIndex)> = BTreeSet::new();
+    let mut missing_sides: Vec<BTreeSet<(GroupId, LogIndex)>> = vec![BTreeSet::new(); stores.len()];
     let parts: BTreeSet<(GroupId, LogIndex)> = files.iter().filter(|(_, k, _)| *k == Kind::Sec).map(|&(g, _, i)| (g, i)).collect();
     let now = LogTime(unix_ms().unwrap_or(0));
     // Per store: its first base of the group at hand (an error: none).
@@ -411,22 +469,23 @@ pub(crate) async fn sweep_files<F: EngineFiles, S: ObjectStore>(
             if first_base[i].is_some_and(|b| index < b) {
                 continue;
             }
-            if let Some((_, seg)) = lacking[i].range((group, LogIndex(0))..=(group, index)).next() {
-                eprintln!("plinth-helper: {kind:?} {} of group {} not swept to the store of DC {}: segment {} is not there", index.0, group.0, store.dc().0, seg.0);
-                if kind == Kind::Sec {
-                    parts_failed.insert((i, group, index));
+            if kind != Kind::Sec {
+                if let Some((_, seg)) = lacking[i].range((group, LogIndex(0))..=(group, index)).next() {
+                    eprintln!("plinth-helper: {kind:?} {} of group {} not swept to the store of DC {}: segment {} is not there", index.0, group.0, store.dc().0, seg.0);
+                    continue;
                 }
-                continue;
             }
             if kind != Kind::Sec
                 && parts_failed.contains(&(i, group, index))
                 && !matches!(stored_side(store.as_ref(), group, index).await, Ok(Some(_)))
             {
                 eprintln!("plinth-helper: snapshot {} of group {} not swept to the store of DC {}: its side part is not there", index.0, group.0, store.dc().0);
+                missing_sides[i].insert((group, index));
                 continue;
             }
             if kind != Kind::Sec && !parts.contains(&(group, index)) && !side_stored(store.as_ref(), data_dir, group, index, now).await {
                 eprintln!("plinth-helper: snapshot {} of group {} not swept to the store of DC {}: its side part is lost", index.0, group.0, store.dc().0);
+                missing_sides[i].insert((group, index));
                 continue;
             }
             match sweep_one::<F, S>(store.as_ref(), i, data_dir, (group, kind, index), &mut sum, backoff, slots).await {
@@ -434,12 +493,15 @@ pub(crate) async fn sweep_files<F: EngineFiles, S: ObjectStore>(
                 Swept::Held => {}
                 Swept::Failed if kind == Kind::Sec => {
                     parts_failed.insert((i, group, index));
+                    if !matches!(stored_side(store.as_ref(), group, index).await, Ok(Some(_))) {
+                        missing_sides[i].insert((group, index));
+                    }
                 }
                 Swept::Failed => {}
             }
         }
     }
-    n
+    SweepReport { uploaded: n, lacking_warm: lacking_closed, missing_sides }
 }
 
 /// Whether `store` has the side part of `group`'s snapshot at `index`, or
@@ -1926,10 +1988,11 @@ const NEXT_SEGMENT_WAIT: Duration = Duration::from_secs(5);
 /// `read` (`FromEngine::NextSegment`): the local folder's first, if its
 /// header says that no record between lies in another one, so what is on
 /// this disk is read whatever S3 does. Else the lower of it and the S3
-/// listings' first under `prefix` across all answering stores (home and
-/// backup): the local folder lacks segments another leader closed while
-/// this node did not lead, S3 lacks segments not uploaded yet, and one
-/// store may be down or have lost an archived segment another still holds.
+/// listings' first under `prefix` across `home_s3` (`stores[0]`) and any
+/// answering backup stores: `home_s3` must answer so a lagging backup store
+/// never causes feed readers to permanently skip warm segments not yet copied
+/// there, while taking the minimum across answering stores still recovers an
+/// archived segment lost from `home_s3`.
 pub async fn next_segment<S: ObjectStore>(
     stores: &[Arc<S>],
     data_dir: &str,
@@ -1947,32 +2010,38 @@ pub async fn next_segment<S: ObjectStore>(
     }
     let start = format!("{prefix}{:020}", after.0);
     let mut lists = tokio::task::JoinSet::new();
-    for store in stores {
+    for (idx, store) in stores.iter().enumerate() {
         let (store, prefix, start) = (store.clone(), prefix.to_string(), start.clone());
         lists.spawn(async move {
             let listed = tokio::time::timeout(NEXT_SEGMENT_WAIT, store.list(&prefix, Some(&start), 1)).await;
-            listed
-                .map_err(|_| format!("listing {prefix}: no answer in {NEXT_SEGMENT_WAIT:?}"))?
-                .map_err(|e| format!("listing {prefix}: {e}"))
+            let res = listed
+                .map_err(|_| format!("listing {prefix}: no answer in {NEXT_SEGMENT_WAIT:?}"))
+                .and_then(|r| r.map_err(|e| format!("listing {prefix}: {e}")));
+            (idx, res)
         });
     }
     let mut stored: Option<LogIndex> = None;
-    let mut any_ok = false;
-    let mut last_err = None;
+    let mut home_ok = false;
+    let mut home_err = None;
     while let Some(done) = lists.join_next().await {
         match done {
-            Ok(Ok(listed)) => {
-                any_ok = true;
+            Ok((idx, Ok(listed))) => {
+                if idx == 0 {
+                    home_ok = true;
+                }
                 if let Some(i) = listed.first().and_then(|k| parse_object_key(prefix, k)).filter(counts) {
                     stored = Some(stored.map_or(i, |s| s.min(i)));
                 }
             }
-            Ok(Err(e)) => last_err = Some(e),
-            Err(e) => last_err = Some(format!("listing {prefix}: {e}")),
+            Ok((0, Err(e))) => home_err = Some(e),
+            Ok((_, Err(_))) => {}
+            Err(e) => {
+                home_err.get_or_insert_with(|| format!("listing {prefix}: {e}"));
+            }
         }
     }
-    if !any_ok {
-        return Err(last_err.unwrap_or_else(|| format!("listing {prefix}: no store answered")));
+    if !home_ok {
+        return Err(home_err.unwrap_or_else(|| format!("listing {prefix}: home store did not answer")));
     }
     Ok(match (local, stored) {
         (Some(a), Some(b)) => Some(a.min(b)),
