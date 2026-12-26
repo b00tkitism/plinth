@@ -1017,17 +1017,24 @@ fn ends_at(path: &Path) -> std::io::Result<LogIndex> {
 async fn fetch_side_part<S: ObjectStore>(stores: &[Arc<S>], (group, index): (GroupId, LogIndex), to: &Path, over: bool) -> Result<Option<LogTime>, String> {
     let mut failed = None;
     for store in stores {
-        let Some(key) = stored_side(store.as_ref(), group, index).await? else {
-            if over {
-                break;
+        let key = match stored_side(store.as_ref(), group, index).await {
+            Ok(Some(key)) => key,
+            Ok(None) if over && failed.is_none() => break,
+            Ok(None) => continue,
+            Err(e) => {
+                failed.get_or_insert(e);
+                continue;
             }
+        };
+        let Some((_, time)) = parse_side_key(&object_prefix(group, Kind::Sec), &key) else {
+            failed.get_or_insert_with(|| format!("{key} is no side part's key"));
             continue;
         };
-        let Some((_, time)) = parse_side_key(&object_prefix(group, Kind::Sec), &key) else { return Err(format!("{key} is no side part's key")) };
-        let err = match store.get_to_file(&key, to).await.map_err(|e| format!("{key}: {e}"))? {
-            Some(d) if d.intact() => return Ok(Some(time)),
-            Some(d) => format!("{key}: CRC {} does not match {:?}", d.crc, d.meta_crc),
-            None => format!("{key} vanished"),
+        let err = match store.get_to_file(&key, to).await {
+            Ok(Some(d)) if d.intact() => return Ok(Some(time)),
+            Ok(Some(d)) => format!("{key}: CRC {} does not match {:?}", d.crc, d.meta_crc),
+            Ok(None) => format!("{key} vanished"),
+            Err(e) => format!("{key}: {e}"),
         };
         failed.get_or_insert(err);
     }
