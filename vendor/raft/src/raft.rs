@@ -2395,6 +2395,15 @@ impl<T: Storage> Raft<T> {
             res = VoteResult::Pending;
             self.ask_removed_members();
         }
+        if res == VoteResult::Won
+            && self.lost_tail
+            && (self.raft_log.last_term(), self.raft_log.last_index()) < self.lost_tail_longer
+        {
+            // A reachable peer holds a longer log: defer to it even if every
+            // voter of our (possibly stale) configuration granted (patch:
+            // vendor/raft-lost-tail-longer-poll.md).
+            res = VoteResult::Pending;
+        }
         // Unlike etcd, we log when necessary.
         if from != self.id {
             info!(

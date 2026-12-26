@@ -750,10 +750,11 @@ impl<T: Storage> RawNode<T> {
     }
 
     /// `Raft::lower_commit`, and hand the entries committed above `index`
-    /// again (patch: vendor/raft-lost-commit.md).
+    /// again (patch: vendor/raft-lost-commit.md, vendor/raft-lower-commit-prev-hs.md).
     pub fn lower_commit(&mut self, index: u64) {
         self.raft.lower_commit(index);
         self.commit_since_index = cmp::min(self.commit_since_index, index);
+        self.prev_hs.commit = cmp::min(self.prev_hs.commit, index);
     }
 
     /// Request a snapshot from a leader.

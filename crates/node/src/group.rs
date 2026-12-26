@@ -1539,7 +1539,7 @@ impl<E: NodeEngine> Group<E> {
         if let Store::Running(raw) = &mut self.store {
             let hand_on = removed_and_ahead(&raw.raft, &msg)
                 && !lacks(raw, self.past)
-                && !may_lack_voters(raw, self.id, self.me, named)
+                && !may_lack_voters(raw, self.id, named)
                 && !persist_waits(raw, &self.waiting);
             let heartbeat = (msg.get_msg_type() == MessageType::MsgHeartbeat).then_some((msg.from, msg.term));
             if msg.get_msg_type() == MessageType::MsgHeartbeatResponse {
@@ -1685,7 +1685,7 @@ impl<E: NodeEngine> Group<E> {
         if !snapshot_waits(&self.waiting) {
             if campaigns
                 && (lacks(raw, self.past)
-                    || may_lack_voters(raw, self.id, self.me, env.routing.members(self.id))
+                    || may_lack_voters(raw, self.id, env.routing.members(self.id))
                     || waits_for_clock
                     || persist_waits(raw, &self.waiting))
             {
@@ -1828,7 +1828,7 @@ impl<E: NodeEngine> Group<E> {
             if let (Some(_), Store::Running(raw)) = (self.leave_ask, &mut self.store) {
                 if alone_ahead(&raw.raft)
                     && !lacks(raw, self.past)
-                    && !may_lack_voters(raw, self.id, self.me, env.routing.members(self.id))
+                    && !may_lack_voters(raw, self.id, env.routing.members(self.id))
                     && !persist_waits(raw, &self.waiting)
                 {
                     let _ = raw.campaign();
@@ -3262,56 +3262,71 @@ fn added_voters(entries: &[Entry]) -> impl Iterator<Item = u64> + '_ {
     changes.filter(|c| c.get_change_type() == ConfChangeType::AddNode).map(|c| c.node_id)
 }
 
-/// The log was cut at damage, and what it lost may have added or removed
-/// voters: `named`, the voters in etcd, already excludes `me`, or this
-/// member's log says it is the only voter (a rescued group), or `named` has
-/// one that it does not know or is not here yet. With the votes of all that
-/// the log names, others that forgot as much, this member would lead beside
-/// the voters there are now (sim seeds 731605751, 828500349). A cut-log
-/// member excluded from `named` never campaigns even past
-/// `lost_tail_alone_ms`; a member in `named` does not campaign while the
-/// lost-tail guard waits for the missing voters, nor while it defers to a
-/// longer log. (Etcd may still name a voter that the newest change removed:
-/// a campaign asks that one too, `raft.lost_tail_removed`.)
-fn may_lack_voters(raw: &Raw, group: GroupId, me: NodeId, named: &[NodeId]) -> bool {
+/// The log was cut at damage, and what it lost may have added voters: `named`,
+/// the voters in etcd, is not known yet (`named.is_empty()`), or already names
+/// a voter this cut log does not know (neither in our voters nor removed by
+/// our newest change) — in either case, campaigning in our obsolete
+/// configuration is unsafe even past `lost_tail_alone_ms`. When every voter in
+/// `named` is already known to this cut log, a lone-voter prefix (`is_alone()`,
+/// e.g. a rescued group) still waits while the lost-tail guard waits or defers
+/// to a longer log (sim seeds 731605751, 828500349).
+fn may_lack_voters(raw: &Raw, group: GroupId, named: &[NodeId]) -> bool {
     let (r, log) = (&raw.raft, &raw.raft.raft_log);
     if !(r.lost_tail && raw.store().is_cut()) {
         return false;
     }
-    if !named.is_empty() && !named.contains(&me) {
+    let known = |id: u64| r.prs().conf().voters().contains(id) || r.lost_tail_removed.contains(&id);
+    if named.is_empty() || named.iter().any(|n| !known(to_raft(group, *n))) {
         return true;
     }
     let waits = !r.lost_tail_may_vote || (log.last_term(), log.last_index()) < r.lost_tail_longer;
-    if !waits {
-        return false;
-    }
-    let known = |id: u64| r.prs().conf().voters().contains(id) || r.lost_tail_removed.contains(&id);
-    raw.store().is_alone() || named.is_empty() || named.iter().any(|n| !known(to_raft(group, *n)))
+    waits && raw.store().is_alone()
 }
 
 /// Symmetric vote guard for a member whose log was cut at damage: even when
 /// cut-log members do not campaign, an uncut removed voter still holding the
 /// pre-cut configuration can campaign and win with their votes beside the new
 /// voters (`named`, sim seed 828500349).
-/// - When `named` is not known yet (`named.is_empty()`), allow guarded weak
-///   votes so a 2-voter group or `removed_and_ahead` hand-on can still recover
-///   while `may_lack_voters` keeps the cut node from campaigning.
-/// - If `named` already excludes `me`, this cut-log node was removed and must
-///   not grant votes while cut.
-/// - If `named` excludes `cand` and `cand` is an old voter in our cut log
-///   (`known(cand)`), `cand` was removed and is refused; if `cand` is in
-///   `named` (even when `me`'s cut log rolled back to learner) or not in our
-///   cut log (a newly added voter or an empty cut log), guarded weak votes
-///   stay allowed.
+/// - While `named` is not known yet (`named.is_empty()`), refuse votes so
+///   uncut removed voters cannot win if helpers/etcd are unreachable past
+///   `election_ms`.
+/// - If the cut log lost even its first configuration (`voters` empty), allow
+///   guarded votes when `me` is in `named`; when `named` excludes `me`, only
+///   allow `cand` in `named` (immediately if `cand` is the sole named voter,
+///   or once the lost-tail guard expires when `named` may be stale after a
+///   planner crash).
+/// - If the cut log has voters and already knows every voter in `named` (via
+///   its current voters or `lost_tail_removed`), `named` is no newer than the
+///   cut log (it may be stale after a planner crash between `ChangeMembers`
+///   and recording), so allow guarded votes.
+/// - Otherwise `named` is strictly newer than the cut log: refuse all votes if
+///   `named` excludes `me`, and refuse old voters (`known(cand)`) excluded
+///   from `named`.
 fn may_not_vote_for(raw: &Raw, group: GroupId, me: NodeId, cand: NodeId, named: &[NodeId]) -> bool {
     let r = &raw.raft;
-    if !(r.lost_tail && raw.store().is_cut()) || named.is_empty() {
+    if !(r.lost_tail && raw.store().is_cut()) {
+        return false;
+    }
+    if named.is_empty() {
+        return true;
+    }
+    let voters = r.prs().conf().voters();
+    if voters.ids().is_empty() {
+        if named.contains(&me) {
+            return false;
+        }
+        if !named.contains(&cand) {
+            return true;
+        }
+        return !r.lost_tail_may_vote && named.len() > 1;
+    }
+    let known = |id: u64| voters.contains(id) || r.lost_tail_removed.contains(&id);
+    if named.iter().all(|n| known(to_raft(group, *n))) {
         return false;
     }
     if !named.contains(&me) {
         return true;
     }
-    let known = |id: u64| r.prs().conf().voters().contains(id) || r.lost_tail_removed.contains(&id);
     !named.contains(&cand) && known(to_raft(group, cand))
 }
 
