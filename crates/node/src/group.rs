@@ -818,12 +818,7 @@ impl<E: NodeEngine> Group<E> {
             // The log's segment open found no descriptor: close idle
             // read handles; the log tries again at its next tick.
             LogEvent::FdShortage => env.disk.fds.shed(&mut sink.out),
-            LogEvent::SyncWanted => {
-                *env.sync_wanted = true;
-                if !std::mem::replace(&mut self.sync_noted, true) {
-                    env.syncfs.wrote.push(self.id);
-                }
-            }
+            LogEvent::SyncWanted => self.note_sync(env),
             LogEvent::Fatal(why) => sink.fail(format!("group {}: {}", self.id.0, why)),
         }
     }
@@ -970,7 +965,28 @@ impl<E: NodeEngine> Group<E> {
         }
         // Ready numbers start at 1; 0 is the bootstrap's, handled above.
         self.release(Some(n), sink);
+        if !env.cfg.sync_on_commit {
+            let needs_sync = match &self.store {
+                Store::Running(raw) => {
+                    let index = raw.raft.raft_log.persisted;
+                    raw.raft.raft_log.term(index).is_ok_and(|term| (index, term) != self.durable)
+                }
+                _ => false,
+            };
+            if needs_sync {
+                self.note_sync(env);
+            }
+        }
         sink.wake = true;
+    }
+
+    /// Periodic mode: note that this group has persisted writes for the next
+    /// `syncfs` to cover (`Group::written_mark`).
+    fn note_sync(&mut self, env: &mut Env<'_, E>) {
+        *env.sync_wanted = true;
+        if !std::mem::replace(&mut self.sync_noted, true) {
+            env.syncfs.wrote.push(self.id);
+        }
     }
 
     /// Send held messages of every Ready up to `upto` (a durable number),
@@ -1679,9 +1695,6 @@ impl<E: NodeEngine> Group<E> {
         let waits_for_clock = !env.clock_checked && self.needs_nobody(env.cfg.voters);
         let Store::Running(raw) = &mut self.store else { return };
         let campaigns = campaigns_now(&raw.raft);
-        if campaigns {
-            raw.raft.lost_tail_removed = asked_besides_voters(&raw.raft);
-        }
         if !snapshot_waits(&self.waiting) {
             if campaigns
                 && (lacks(raw, self.past)
@@ -1693,6 +1706,9 @@ impl<E: NodeEngine> Group<E> {
                 // it votes for another, and no longer counts as led.
                 raw.raft.election_elapsed += 1;
             } else {
+                if campaigns {
+                    raw.raft.lost_tail_removed = asked_besides_voters(&raw.raft);
+                }
                 self.answered.note(&raw.raft);
                 raw.tick();
             }
@@ -3262,21 +3278,54 @@ fn added_voters(entries: &[Entry]) -> impl Iterator<Item = u64> + '_ {
     changes.filter(|c| c.get_change_type() == ConfChangeType::AddNode).map(|c| c.node_id)
 }
 
-/// The log was cut at damage, and what it lost may have added voters: `named`,
-/// the voters in etcd, is not known yet (`named.is_empty()`), or already names
-/// a voter this cut log does not know (neither in our voters nor removed by
-/// our newest change) — in either case, campaigning in our obsolete
-/// configuration is unsafe even past `lost_tail_alone_ms`. When every voter in
-/// `named` is already known to this cut log, a lone-voter prefix (`is_alone()`,
-/// e.g. a rescued group) still waits while the lost-tail guard waits or defers
-/// to a longer log (sim seeds 731605751, 828500349).
+/// The non-joint voter set of `cs`: its outgoing voters while in a joint
+/// configuration (the configuration before the change started), or its
+/// voters otherwise.
+fn base_voters(cs: &ConfState) -> &[u64] {
+    if cs.voters_outgoing.is_empty() { &cs.voters } else { &cs.voters_outgoing }
+}
+
+/// Whether `named` matches the voter set `voters` (ignoring order).
+fn same_voters(group: GroupId, named: &[NodeId], voters: &[u64]) -> bool {
+    if voters.is_empty() {
+        return false;
+    }
+    let mut a: Vec<u64> = named.iter().map(|n| to_raft(group, *n)).collect();
+    let mut b: Vec<u64> = voters.to_vec();
+    a.sort_unstable();
+    a.dedup();
+    b.sort_unstable();
+    b.dedup();
+    a == b
+}
+
+/// Whether `named` matches this cut log's current applied configuration or the
+/// configuration immediately before its newest applied change (so `named` is
+/// no newer than the cut log — e.g. stale etcd state after a planner crash
+/// between `ChangeMembers` and recording). Never consults
+/// `raft.lost_tail_removed`, which may also hold unapplied `AddNode`s.
+fn named_not_newer(raw: &Raw, group: GroupId, named: &[NodeId]) -> bool {
+    let cur = raw.raft.prs().conf().to_conf_state();
+    if same_voters(group, named, base_voters(&cur)) {
+        return true;
+    }
+    raw.store().newest_change().is_some_and(|(before, _)| same_voters(group, named, base_voters(before)))
+}
+
+/// The log was cut at damage, and what it lost may have added or removed
+/// voters: `named`, the voters in etcd, is not known yet (`named.is_empty()`),
+/// or does not match an applied configuration known to this cut log — in
+/// either case, campaigning in our obsolete configuration is unsafe even past
+/// `lost_tail_alone_ms`. When `named` matches our current or pre-newest-change
+/// applied configuration, a lone-voter prefix (`is_alone()`, e.g. a rescued
+/// group) still waits while the lost-tail guard waits or defers to a longer
+/// log (sim seeds 731605751, 828500349).
 fn may_lack_voters(raw: &Raw, group: GroupId, named: &[NodeId]) -> bool {
     let (r, log) = (&raw.raft, &raw.raft.raft_log);
     if !(r.lost_tail && raw.store().is_cut()) {
         return false;
     }
-    let known = |id: u64| r.prs().conf().voters().contains(id) || r.lost_tail_removed.contains(&id);
-    if named.is_empty() || named.iter().any(|n| !known(to_raft(group, *n))) {
+    if named.is_empty() || !named_not_newer(raw, group, named) {
         return true;
     }
     let waits = !r.lost_tail_may_vote || (log.last_term(), log.last_index()) < r.lost_tail_longer;
@@ -3295,13 +3344,13 @@ fn may_lack_voters(raw: &Raw, group: GroupId, named: &[NodeId]) -> bool {
 ///   allow `cand` in `named` (immediately if `cand` is the sole named voter,
 ///   or once the lost-tail guard expires when `named` may be stale after a
 ///   planner crash).
-/// - If the cut log has voters and already knows every voter in `named` (via
-///   its current voters or `lost_tail_removed`), `named` is no newer than the
-///   cut log (it may be stale after a planner crash between `ChangeMembers`
-///   and recording), so allow guarded votes.
+/// - If `named` matches this cut log's current or pre-newest-change applied
+///   configuration (`named_not_newer`), `named` is no newer than the cut log
+///   (it may be stale after a planner crash between `ChangeMembers` and
+///   recording), so allow guarded votes.
 /// - Otherwise `named` is strictly newer than the cut log: refuse all votes if
-///   `named` excludes `me`, and refuse old voters (`known(cand)`) excluded
-///   from `named`.
+///   `named` excludes `me`, and refuse old voters (from our applied voters or
+///   `removed_by_newest_change`) excluded from `named`.
 fn may_not_vote_for(raw: &Raw, group: GroupId, me: NodeId, cand: NodeId, named: &[NodeId]) -> bool {
     let r = &raw.raft;
     if !(r.lost_tail && raw.store().is_cut()) {
@@ -3320,14 +3369,15 @@ fn may_not_vote_for(raw: &Raw, group: GroupId, me: NodeId, cand: NodeId, named: 
         }
         return !r.lost_tail_may_vote && named.len() > 1;
     }
-    let known = |id: u64| voters.contains(id) || r.lost_tail_removed.contains(&id);
-    if named.iter().all(|n| known(to_raft(group, *n))) {
+    if named_not_newer(raw, group, named) {
         return false;
     }
     if !named.contains(&me) {
         return true;
     }
-    !named.contains(&cand) && known(to_raft(group, cand))
+    let removed = removed_by_newest_change(raw.store());
+    let old_voter = |id: u64| voters.contains(id) || removed.contains(&id);
+    !named.contains(&cand) && old_voter(to_raft(group, cand))
 }
 
 /// The next tick makes this member campaign, if raft lets it.

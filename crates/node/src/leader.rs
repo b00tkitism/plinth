@@ -4159,7 +4159,7 @@ impl<E: NodeEngine> Leader<E> {
     /// not start at once is left for the next pass. A repeated proposal is
     /// a no-op at apply.
     fn repair(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        if self.repairs > 0 || sink.now < self.next_repair {
+        if self.unsettled() || self.repairs > 0 || sink.now < self.next_repair {
             return;
         }
         self.next_repair = sink.now.plus_ms(REPAIR_EVERY_MS);
@@ -4168,6 +4168,9 @@ impl<E: NodeEngine> Leader<E> {
 
     /// One pass of `repair`.
     pub(super) fn repair_pass(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if self.unsettled() {
+            return;
+        }
         let now = self.batcher.stamp(sink.wall_ms);
         for nth in 0.. {
             if Self::evicting() && self.due_wait(Pace::Pass, nth, now, env.disk, sink) {
