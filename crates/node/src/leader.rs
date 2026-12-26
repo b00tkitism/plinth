@@ -7908,4 +7908,248 @@ mod tests {
         assert!(te.syncfs.waiting.is_empty(), "released Export must not leave group in syncfs.waiting");
         assert!(!te.sync_wanted, "released Export must not re-arm sync_wanted");
     }
+
+    /// A gated leader replaying a stream that was already drained before
+    /// `Phase::Serving` must not leave a stale `mark = 0` entry in `outbox`.
+    /// When a later entry is sequenced on that stream, its `PeerMsg::Deliveries`
+    /// frame must carry the post-replay `acked` mark so a rolled-back
+    /// destination raises its applied mark instead of livelocking on `Resume(0)`.
+    #[test]
+    fn gated_leader_replaying_drained_stream_names_acked_mark_on_next_entry() {
+        let g_src = GroupId::in_dc(DcId(1), 1).unwrap();
+        let g_dst = GroupId::in_dc(DcId(1), 2).unwrap();
+        let stream = StreamKey { src_dc: DcId(1), src_group: g_src, dst_dc: DcId(1), dst_group: g_dst };
+        let from = key(1);
+        let to_key = (2u64..).map(key).find(|k| k.vshard() != from.vshard()).unwrap();
+        let to = KeyAt { key: to_key, dc: DcId(1) };
+
+        let mut te = TestEnv::new(Tune::default());
+        te.cfg.sync_on_commit = false;
+        te.periodic.set(crate::tests::nid(1), true);
+        te.routing
+            .set_map(DcId(1), MapEpoch(1), &[(from.vshard(), g_src, MapEpoch(1)), (to_key.vshard(), g_dst, MapEpoch(1))])
+            .unwrap();
+        te.routing.set_members(g_dst, vec![crate::tests::nid(2)]);
+
+        let now = Mono(1_000_000_000);
+        let mut sink = Sink::new(now, 1_000, 1);
+        let mut raw = test_raw(g_src);
+        let term = raw.raft.term;
+        let mut leader = Leader::<Kv>::new(g_src, term, 3, &te.env(), discard_log(), &mut sink);
+        leader.start_gated();
+        leader.phase = Phase::Replaying;
+        leader.set_map(MapEpoch(1), vec![from.vshard()]);
+        leader.next_apply = 1;
+
+        let batch_entry = |index: u64, cmds: Vec<KvCmd>| {
+            let batch = EntryData::Batch(Batch { time: LogTime(index * 1_000), cmds });
+            Entry { index, term, data: to_bytes(&batch).into(), ..Default::default() }
+        };
+
+        // Replay earlier leader's log: Activate + Put(from), Debit (seq 1 on
+        // `stream`), and DeliveryAck(1) draining `stream`.
+        let ack = KvCmd::Ack(plinth_core::cmd::DeliveryAck {
+            stream,
+            applied: StreamSeq(1),
+            epoch: 0,
+            bounced: Vec::new(),
+            moved: Vec::new(),
+        });
+        leader.hand_committed(
+            vec![
+                batch_entry(
+                    1,
+                    vec![
+                        KvCmd::Core(CoreCmd::Move(MoveCmd::Activate { unit: MoveUnit::VShard(from.vshard()), epoch: 1 })),
+                        KvCmd::Put { key: from, value: 1, if_version: None },
+                    ],
+                ),
+                batch_entry(2, vec![KvCmd::Debit { from, to, group: Some(g_dst), amount: 1 }]),
+                batch_entry(3, vec![ack]),
+            ],
+            sink.now,
+        );
+        {
+            let mut env = te.env();
+            leader.apply(&mut raw, 3, usize::MAX, &mut env, &mut sink);
+        }
+        assert_eq!(leader.next_apply, 4);
+        assert_eq!(leader.state.outbox_acked(stream), StreamSeq(1));
+        assert!(leader.state.pending_streams().is_empty(), "stream is drained after replay");
+
+        // Enter `Phase::Serving`, open durability up to 3, pump, and tick past quiet window.
+        leader.sweep = None;
+        {
+            let mut env = te.env();
+            leader.serve(&mut env, &mut sink);
+            leader.open_durable(&raw, (3, term), &mut env, &mut sink);
+            leader.pump(&mut env, &mut sink);
+            sink.now = sink.now.plus_ms(outbox::STREAM_QUIET_MS);
+            leader.tick(&mut raw, false, &mut env, &mut sink);
+        }
+
+        // Now in `Phase::Serving`, sequence entry 2 on `stream` at index 4.
+        leader.hand_committed(
+            vec![batch_entry(4, vec![KvCmd::Debit { from, to, group: Some(g_dst), amount: 1 }])],
+            sink.now,
+        );
+        sink.peer.clear();
+        {
+            let mut env = te.env();
+            leader.apply(&mut raw, 4, usize::MAX, &mut env, &mut sink);
+            leader.open_durable(&raw, (4, term), &mut env, &mut sink);
+            leader.pump(&mut env, &mut sink);
+        }
+
+        let deliveries: Vec<(StreamSeq, Vec<StreamSeq>)> = sink
+            .peer
+            .iter()
+            .filter_map(|(_, msg)| match msg {
+                PeerMsg::Deliveries { stream: s, acked, entries, .. } if *s == stream => {
+                    Some((*acked, entries.iter().map(|e| e.seq).collect()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            deliveries,
+            vec![(StreamSeq(1), vec![StreamSeq(2)])],
+            "new entry on previously drained stream must carry acked=1, not stale acked=0"
+        );
+    }
+
+    /// An in-flight outbox spill read completing while the leader is fenced
+    /// must not transmit `PeerMsg::Deliveries` over the network (and for a
+    /// held spill read must reset `held_back` to `Idle` without staging
+    /// `HeldBack::Read` or arming `requeue_now`). Once the fence lifts, the
+    /// stream resumes reading and delivers its spilled entries.
+    #[test]
+    fn fenced_leader_spill_done_does_not_send_deliveries_or_stage_held() {
+        let g1 = GroupId::in_dc(DcId(1), 1).unwrap();
+        let g2 = GroupId::in_dc(DcId(1), 2).unwrap();
+        let dst_dc = DcId(1);
+        let stream = StreamKey { src_dc: DcId(1), src_group: g1, dst_dc, dst_group: g2 };
+
+        let mut te = TestEnv::new(Tune { outbox_ram_cap: 1, ..Tune::default() });
+        te.routing.set_map(DcId(1), MapEpoch(1), &[]).unwrap();
+        te.routing.set_members(g2, vec![crate::tests::nid(2)]);
+
+        let now = Mono(1_000_000_000);
+        let mut sink = Sink::new(now, 1_000, 1);
+        let mut raw = test_raw(g1);
+        let mut leader = Leader::<Kv>::new(g1, raw.raft.term, 1, &te.env(), discard_log(), &mut sink);
+        leader.phase = Phase::Serving;
+        leader.state.sh.group_tune.outbox_ram_cap = 1;
+        leader.state.sh.outbox.tally.set_cap(1);
+
+        let k_stream = key(1);
+        let k_hold = (2u64..).map(key).find(|k| k.vshard() != k_stream.vshard()).unwrap();
+        leader.state.sh.outbox.enqueue(key(100), KeyAt { key: k_stream, dc: dst_dc }, Some(g2), plinth_kvtest::KvItem::Refund { amount: 1 }, &mut Vec::new());
+        leader.state.sh.outbox.enqueue(key(101), KeyAt { key: k_stream, dc: dst_dc }, Some(g2), plinth_kvtest::KvItem::Refund { amount: 2 }, &mut Vec::new());
+        leader.state.sh.outbox.enqueue(key(102), KeyAt { key: k_hold, dc: dst_dc }, None, plinth_kvtest::KvItem::Refund { amount: 3 }, &mut Vec::new());
+        let mut fx = Effects::default();
+        leader.state.apply(LogIndex(1), 1, LogTime(1_000), &[KvCmd::Core(CoreCmd::Slice(Slice { close: true }))], &mut fx);
+        let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for f in fx.files.drain(..) {
+            files.entry(f.path).or_default().extend_from_slice(&f.bytes);
+        }
+
+        // Start a `SpillFor::Stream` read before fencing.
+        leader.outbox.track(stream);
+        sink.out.clear();
+        sink.peer.clear();
+        {
+            let mut env = te.env();
+            leader.pump(&mut env, &mut sink);
+        }
+        assert!(sink.peer.is_empty(), "spilled stream must read from disk before sending");
+        assert!(sink.out.iter().any(|o| matches!(o, Output::Open { .. })), "pump must start a spill read");
+
+        // Complete the in-flight spill read via `on_io` while fenced.
+        let mut open: BTreeMap<FileId, String> = BTreeMap::new();
+        let mut next_fd = 1u64;
+        let mut drive_reads = |leader: &mut Leader<Kv>, raw: &mut Raw, te: &mut TestEnv, sink: &mut Sink<Kv>, fenced: bool| {
+            loop {
+                let outs = std::mem::take(&mut sink.out);
+                let mut progressed = false;
+                for out in outs {
+                    match out {
+                        Output::Open { token, path, .. } => {
+                            let res = match files.get(&path) {
+                                Some(b) => {
+                                    let id = FileId(next_fd);
+                                    next_fd += 1;
+                                    open.insert(id, path);
+                                    Ok((id, b.len() as u64))
+                                }
+                                None => Err(IoError::NotFound),
+                            };
+                            let mut env = te.env();
+                            env.fenced = fenced;
+                            leader.on_io(Input::Opened { token, result: res }, raw, &mut env, sink);
+                            progressed = true;
+                        }
+                        Output::Read { token, file, offset, len } => {
+                            let res = match open.get(&file).and_then(|p| files.get(p)) {
+                                Some(b) => {
+                                    let start = offset as usize;
+                                    let end = (start + len as usize).min(b.len());
+                                    Ok(b[start..end].to_vec())
+                                }
+                                None => Err(IoError::NotFound),
+                            };
+                            let mut env = te.env();
+                            env.fenced = fenced;
+                            leader.on_io(Input::Read { token, result: res }, raw, &mut env, sink);
+                            progressed = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+        };
+
+        drive_reads(&mut leader, &mut raw, &mut te, &mut sink, true);
+        assert!(sink.peer.is_empty(), "fenced spill_done must not emit PeerMsg::Deliveries: {:?}", sink.peer);
+        assert!(leader.outbox.has_ready(), "fenced spill_done must clear reading and re-ready stream");
+
+        // Once the fence lifts, `pump` resumes reading and emits `Deliveries`.
+        {
+            let mut env = te.env();
+            leader.pump(&mut env, &mut sink);
+        }
+        drive_reads(&mut leader, &mut raw, &mut te, &mut sink, false);
+        let sent_seqs: Vec<StreamSeq> = sink
+            .peer
+            .iter()
+            .filter_map(|(_, msg)| match msg {
+                PeerMsg::Deliveries { stream: s, entries, .. } if *s == stream => Some(entries.iter().map(|e| e.seq).collect::<Vec<_>>()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(sent_seqs, vec![StreamSeq(1), StreamSeq(2)], "unfenced leader must resume and deliver spilled entries");
+
+        // `SpillFor::Held` completing while fenced must reset `held_back` to
+        // `Idle` without staging `HeldBack::Read` or setting `requeue_now`.
+        te.routing.set_map(DcId(1), MapEpoch(2), &[(k_hold.vshard(), g2, MapEpoch(2))]).unwrap();
+        let read = leader
+            .state
+            .requeue_read(&mut leader.held_turns, |dc, v| te.routing.dest_group(dc, v))
+            .expect("held record on disk");
+        let records: Vec<Vec<u8>> = read.reads().iter().map(|r| files[&r.path][r.offset as usize..][..r.len as usize].to_vec()).collect();
+        leader.held_back = HeldBack::Out;
+        leader.requeue_now = false;
+        let done = ReadDone { purpose: SpillFor::Held(read), cont: (), reads: Vec::new(), result: Ok(records) };
+        {
+            let mut env = te.env();
+            env.fenced = true;
+            leader.spill_done(done, &mut env, &mut sink);
+        }
+        assert!(matches!(leader.held_back, HeldBack::Idle), "fenced Held spill_done must reset held_back to Idle");
+        assert!(!leader.requeue_now, "fenced Held spill_done must not set requeue_now");
+    }
 }

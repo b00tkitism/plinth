@@ -3816,4 +3816,20 @@ mod tests {
         r.resolved(SK, StreamSeq(64), Prep::Duplicate, &dr, &mut acts);
         assert_eq!(proposed(&acts), vec![11], "stale read completion drains queued epoch-2 entry");
     }
+
+    /// A tracked stream whose `pump` finds no entry (`take_frame` returns
+    /// `None`) must still schedule a check so `tick` forgets it once drained;
+    /// otherwise `check_at` stays `None` and the stream leaks forever.
+    #[test]
+    fn drained_tracked_stream_with_empty_pump_is_forgotten_by_tick() {
+        let mut o = Outbox::gated();
+        o.track_new(&[(SK, StreamSeq(1))], 10, no_mark);
+        assert!(o.durable(10));
+        // The stream's entries were already dropped (drained) before pump ran.
+        assert!(o.pump(&applied(), Mono(0)).is_empty());
+        assert!(!o.has_ready());
+        o.tick(Mono(0).plus_ms(STREAM_QUIET_MS), &applied());
+        assert!(o.streams.is_empty(), "drained stream must be forgotten by tick");
+        assert_eq!(o.checks.len(), 0);
+    }
 }
