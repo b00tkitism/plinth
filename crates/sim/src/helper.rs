@@ -210,7 +210,7 @@ const STORED_KEEP_MS: u64 = 10_000;
 
 /// A member change in progress: one voter is removed, then added back.
 pub(crate) struct MemberChange {
-    group: GroupId,
+    pub(crate) group: GroupId,
     /// The voter removed (node index).
     victim: usize,
     /// The voters before the change (restored at the end).

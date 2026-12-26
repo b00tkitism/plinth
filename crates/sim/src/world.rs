@@ -1597,22 +1597,29 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
     }
 
     /// Whether every member of `g` but node `i` holds all it ever did. A
-    /// group rescued on its last copy, or made for one voter: only once at
-    /// least three voters are recorded and every surviving voter has applied a
-    /// three-voter configuration (else losing `i` loses the two-voter quorum
-    /// before the third voter's promotion reaches the survivors).
+    /// group with fewer than two other voters, mid-member-change, or whose
+    /// surviving voters have not yet applied a three-voter configuration has
+    /// no spare copy to lose.
     fn others_whole(&self, g: GroupId, i: usize) -> bool {
-        let grows = self.cfg.extra.grows || self.restored.values().any(|to| *to == g);
-        let applied_three = |v: &Vec<usize>| {
-            v.len() >= 3
-                && v.iter().filter(|&&n| n != i).all(|&n| {
-                    let knows_three = self.nodes[n].machine.as_ref().is_some_and(|m| m.debug_voters(g).len() >= 3);
-                    let votes = self.nodes[n].machine.as_ref().is_some_and(|m| m.debug_raft().into_iter().any(|(h, r)| h == g && r.voter));
-                    knows_three && votes
-                })
+        if self.restored.contains_key(&g) || self.member_change.as_ref().is_some_and(|mc| mc.group == g) {
+            return false;
+        }
+        let Some(voters) = self.groups.get(&g) else {
+            return false;
         };
-        let few = grows && self.groups.get(&g).is_none_or(|v| !applied_three(v));
-        if self.restored.contains_key(&g) || few {
+        let others: Vec<usize> = voters.iter().copied().filter(|&n| n != i).collect();
+        if others.len() < 2 {
+            return false;
+        }
+        let strict = self.cfg.extra.grows || self.restored.values().any(|to| *to == g) || voters.len() < 3;
+        let applied_three = |m: &M| {
+            m.debug_voters(g).len() >= 3 && m.debug_raft().into_iter().any(|(h, r)| h == g && r.voter)
+        };
+        let survivors_ready = others.iter().all(|&n| match self.nodes[n].machine.as_ref() {
+            Some(m) => applied_three(m),
+            None => !strict,
+        });
+        if !survivors_ready {
             return false;
         }
         self.behind.range((g, 0)..=(g, usize::MAX)).all(|((_, n), _)| *n == i)
