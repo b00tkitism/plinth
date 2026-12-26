@@ -1025,6 +1025,7 @@ impl<E: NodeEngine> Group<E> {
             if env.fenced {
                 // It answers nothing, nor what came before the fence.
                 leader.refuse_reads(&CoreError::NotReady, None, sink);
+                leader.refuse_open_batch(sink);
             }
             leader.start_round(raw, sink);
             leader.stepped();
@@ -2231,6 +2232,16 @@ impl<E: NodeEngine> Group<E> {
         let needed = LogIndex(raw.store().first_index().unwrap_or(1).saturating_sub(1));
         if let Some(leader) = self.own_files.on_listed(self.id, result, needed) {
             sink.peer.push((leader, PeerMsg::LoadsAlone { group: self.id }));
+        }
+    }
+
+    /// The engine fenced itself: refuse waiting reads and abandon any
+    /// unproposed open batch so buffered writes get `NotReady` instead of
+    /// firing a batch timer while fenced or stranding after the fence ends.
+    pub fn on_fence(&mut self, sink: &mut Sink<E>) {
+        if let Some(leader) = self.leader.as_mut() {
+            leader.refuse_reads(&CoreError::NotReady, None, sink);
+            leader.refuse_open_batch(sink);
         }
     }
 

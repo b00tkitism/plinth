@@ -1401,9 +1401,13 @@ impl<E: NodeEngine> Node<E> {
         match request.core() {
             // Connection state, answered here: not routed to a group.
             Some(CoreRequestRef::SubscribeLed) => {
-                let serving = self.groups.iter().filter(|(_, g)| g.serves()).map(|(id, _)| *id);
-                self.subs.subscribe_led(conn, serving);
-                sink.replies.push((c, answer_reply::<E>(Ok(CoreAnswer::Subscribed { not_leader: Vec::new() }))));
+                if !self.routing.known() || self.fenced {
+                    sink.replies.push((c, error_reply::<E>(CoreError::NotReady)));
+                } else {
+                    let serving = self.groups.iter().filter(|(_, g)| g.serves()).map(|(id, _)| *id);
+                    self.subs.subscribe_led(conn, serving);
+                    sink.replies.push((c, answer_reply::<E>(Ok(CoreAnswer::Subscribed { not_leader: Vec::new() }))));
+                }
             }
             Some(CoreRequestRef::Subscribe { groups, replace }) => {
                 let reply = self.subscribe(conn, groups, replace);
@@ -1426,6 +1430,9 @@ impl<E: NodeEngine> Node<E> {
     /// `Request::Subscribe` of `conn`: the groups this engine leads are
     /// subscribed; the others come back with the leader known here.
     fn subscribe(&mut self, conn: ConnId, groups: &[GroupId], replace: bool) -> E::Reply {
+        if !self.routing.known() || self.fenced {
+            return error_reply::<E>(CoreError::NotReady);
+        }
         let local = &self.groups;
         // Raft's own leadership, not the role from the last handled Ready.
         let leads = |g: GroupId| local.get(&g).map_or(Err(None), |group| group.leads());
@@ -2377,6 +2384,10 @@ impl<E: NodeEngine> Node<E> {
         for c in self.feeds.refuse_parked() {
             sink.replies.push((c, error_reply::<E>(CoreError::NotReady)));
         }
+        self.subs.end_all();
+        for g in self.groups.values_mut() {
+            g.on_fence(sink);
+        }
         if let Some(conn) = self.conns.control() {
             self.close(conn, sink);
         }
@@ -2417,6 +2428,11 @@ impl<E: NodeEngine> Node<E> {
         }
         info!(self.log, "fence ended by a new map");
         self.fenced = false;
+        for (&id, g) in self.groups.iter() {
+            if g.serves() {
+                self.subs.started(id);
+            }
+        }
         self.dirty.insert_all();
         self.uploads.resend();
         self.retry_helper_asks(sink);
@@ -4295,6 +4311,7 @@ mod tests {
     fn subscribe_is_answered_by_the_node_and_goes_with_the_connection() {
         let mut n = Node::new(config(1), 1);
         run(&mut n, Input::Start);
+        n.control(ToEngine::Map { dc: DcId(1), epoch: MapEpoch(1), entries: vec![] }, &mut sink());
         client(&mut n, 5);
         // No group here: not subscribed, no leader known.
         let out = request(&mut n, 5, 1, KvRequest::Core(CoreRequest::Subscribe { groups: vec![GroupId(3)], replace: false }));
@@ -4365,6 +4382,7 @@ mod tests {
     fn subscribe_led_is_answered_by_the_node_and_goes_with_the_connection() {
         let mut n = Node::new(config(1), 1);
         run(&mut n, Input::Start);
+        n.control(ToEngine::Map { dc: DcId(1), epoch: MapEpoch(1), entries: vec![] }, &mut sink());
         client(&mut n, 5);
         let out = request(&mut n, 5, 1, KvRequest::Core(CoreRequest::SubscribeLed));
         assert_eq!(replies(&out), vec![(1, subscribed(vec![]))]);

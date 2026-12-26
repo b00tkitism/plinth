@@ -272,6 +272,20 @@ impl<P: Clone> Subs<P> {
         }
     }
 
+    /// End every active subscription with no leader hint (the engine fenced
+    /// itself): explicit subscriptions are removed and `SubscribeLed`
+    /// connections hear `Ended` for every group announced to them, while
+    /// keeping their `SubscribeLed` registration so surviving groups
+    /// announce `Started` again once the fence ends.
+    pub fn end_all(&mut self) {
+        let mut groups: Vec<GroupId> = self.by_group.keys().copied().chain(self.serving.iter().copied()).collect();
+        groups.sort_unstable();
+        groups.dedup();
+        for g in groups {
+            self.ended(g, None);
+        }
+    }
+
     /// Hand this turn's frames to `send(conn, frame, bulk)`: per
     /// connection, `Ended` and `Started` (reliable lane, `bulk` false)
     /// then `Pushed` (bulk lane). The buffers go back to their connection.

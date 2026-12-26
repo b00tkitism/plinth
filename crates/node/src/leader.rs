@@ -2014,7 +2014,9 @@ impl<E: NodeEngine> Leader<E> {
             "load_us" => loaded.since(began) / 1_000, "replay_us" => replayed.since(loaded) / 1_000, "sweep_us" => sink.now.since(replayed) / 1_000,
             "entries" => self.next_apply.saturating_sub(self.last_snapshot_index.0 + 1), "log_reads" => reads);
         // Pushed from now on: a led subscription hears it first.
-        env.subs.started(self.group);
+        if !env.fenced && env.routing.known() {
+            env.subs.started(self.group);
+        }
         // Gated: what earlier terms sequenced and recorded waits until a quorum holds this leader's log up to here on disk.
         let applied = self.state.applied().0;
         for stream in self.state.pending_streams() {
@@ -2174,6 +2176,61 @@ impl<E: NodeEngine> Leader<E> {
                 self.outbox.wait_durable(stream, StreamSeq(0), mark, self.state.applied().0);
             }
             Waiter::Nobody => {}
+        }
+    }
+
+    /// Refuse a waiter that was not proposed yet because the engine fenced
+    /// itself: client writes get `NotReady`, in-flight internal markers are
+    /// cleared so work resumes if the fence ends, and no peer frame is sent.
+    fn refuse_waiter(&mut self, waiter: Waiter, sink: &mut Sink<E>) {
+        match waiter {
+            Waiter::Client(c, _) | Waiter::Retry(c, _) => sink.replies.push((c, error_reply::<E>(CoreError::NotReady))),
+            Waiter::Admin(a) => {
+                if matches!(a, Admin::IndexMerge { .. }) {
+                    self.merges.answered();
+                }
+                if let Admin::Import { unit, object, .. } | Admin::ImportDelta { unit, object, .. } = &a {
+                    self.state.import_stage_drop(*unit, object);
+                }
+                sink.admin_done(a, Err("not ready".into()));
+            }
+            Waiter::Deliver { stream, seq } => {
+                let applied = self.state.inbound_applied(stream);
+                self.inbound.settled(stream, seq, applied);
+            }
+            Waiter::Timer(timer) => {
+                self.timers.remove(&timer);
+            }
+            Waiter::Slice { .. } => {
+                self.slice_inflight = false;
+            }
+            Waiter::Requeue { records } => {
+                self.requeue_now = true;
+                if records {
+                    self.held_back = HeldBack::Idle;
+                }
+            }
+            Waiter::Invalidate(name) => {
+                self.invalidating.remove(&name);
+            }
+            Waiter::Rebase(stream) => {
+                let (epoch, applied) = (self.state.inbound_epoch(stream), self.state.inbound_applied(stream));
+                let _ = self.inbound.rebased(stream, epoch, applied);
+            }
+            Waiter::Raise(stream) => {
+                let applied = self.state.inbound_applied(stream);
+                let _ = self.inbound.raised(stream, applied);
+            }
+            Waiter::Recorded(_) | Waiter::Nobody => {}
+        }
+    }
+
+    /// Abandon any commands buffered in the open batcher because the engine
+    /// fenced itself: nothing is proposed, and waiters are refused instead
+    /// of firing while fenced or stranding across a transient fence.
+    pub fn refuse_open_batch(&mut self, sink: &mut Sink<E>) {
+        for w in self.batcher.abandon() {
+            self.refuse_waiter(w, sink);
         }
     }
 
@@ -2374,6 +2431,10 @@ impl<E: NodeEngine> Leader<E> {
     /// `prepared_next`: `self.next_apply` when `state.prepare` first ran.
     #[allow(clippy::too_many_arguments)]
     fn prepared_at(&mut self, p: Prepared<E>, waiter: Waiter, prepared_next: u64, round: Round, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if env.fenced {
+            self.refuse_waiter(waiter, sink);
+            return;
+        }
         match p {
             Prepared::Command(mut cmd) => {
                 // The destinations' groups go into the log, so
@@ -2439,6 +2500,10 @@ impl<E: NodeEngine> Leader<E> {
     /// As [`Self::propose`], with explicit size estimate `bytes` (closes the open
     /// non-empty batch first if adding `bytes` would exceed `close_bytes`).
     fn propose_sized(&mut self, cmd: E::Cmd, bytes: usize, waiter: Waiter, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if env.fenced {
+            self.refuse_waiter(waiter, sink);
+            return;
+        }
         if self.batcher.would_overflow(bytes) {
             self.close_batch(Close::Full, raw, env, sink);
         }
@@ -2463,6 +2528,10 @@ impl<E: NodeEngine> Leader<E> {
     /// no raft round: it leaves with the next command somebody waits for, or
     /// after `COMPANY_US`.
     fn propose_idle_sized(&mut self, cmd: E::Cmd, bytes: usize, waiter: Waiter, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if env.fenced {
+            self.refuse_waiter(waiter, sink);
+            return;
+        }
         if self.batcher.would_overflow(bytes) {
             self.close_batch(Close::Full, raw, env, sink);
         }
@@ -2503,6 +2572,10 @@ impl<E: NodeEngine> Leader<E> {
         if !self.batcher.is_timer(seq) {
             return false;
         }
+        if env.fenced {
+            self.refuse_open_batch(sink);
+            return true;
+        }
         self.close_batch(Close::Window, raw, env, sink);
         true
     }
@@ -2514,6 +2587,10 @@ impl<E: NodeEngine> Leader<E> {
 
     /// Propose the open batch; `Close::Other` even with no commands.
     fn close_batch(&mut self, why: Close, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if env.fenced {
+            self.refuse_open_batch(sink);
+            return;
+        }
         // The batcher's size estimate: the encoding below then rarely grows
         // its buffer (a batch is up to `batch_close_bytes`).
         let estimate = self.batcher.bytes();
@@ -2845,6 +2922,10 @@ impl<E: NodeEngine> Leader<E> {
         let data = match result {
             Ok(d) => d,
             Err(why) => {
+                if env.fenced {
+                    self.drop_read_fenced(purpose, env, sink);
+                    return;
+                }
                 // Busy and Expired are load (the engine's read queue is
                 // full or past capacity, or no descriptor came free), Away
                 // a file on its way from S3: counted, not logged; the
@@ -2893,29 +2974,34 @@ impl<E: NodeEngine> Leader<E> {
         self.read_continue(purpose, cont, (reads, data), raw, env, sink);
     }
 
+    /// Drop an in-flight read completion because the engine fenced itself.
+    fn drop_read_fenced(&mut self, purpose: ReadFor<E::Then>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        match purpose {
+            ReadFor::Prepare(w, _) => self.refuse_waiter(w, sink),
+            ReadFor::Query(c, _, then) => {
+                E::read_dropped(env.cache, self.group, then);
+                sink.replies.push((c, error_reply::<E>(CoreError::NotReady)));
+            }
+            ReadFor::Fill(then) => E::read_dropped(env.cache, self.group, then),
+            ReadFor::Repair => self.repairs = self.repairs.saturating_sub(1),
+            ReadFor::Timer(timer) => {
+                self.timers.remove(&timer);
+            }
+            ReadFor::Delivery(stream, _) => {
+                let applied = self.state.inbound_applied(stream);
+                let _ = self.inbound.read_failed(stream, applied);
+            }
+        }
+    }
+
     /// A step's reads are back: continue it, once the units it reads are
     /// in RAM (`Unit::EVICT`; else it waits for them and runs here again).
     pub(super) fn read_continue(&mut self, purpose: ReadFor<E::Then>, cont: Continuation<E>, got: Got, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        if env.fenced && !matches!(purpose, ReadFor::Prepare(..)) {
+        if env.fenced {
             for b in got.1 {
                 plinth_core::buf::recycle(b);
             }
-            match purpose {
-                ReadFor::Query(c, _, then) => {
-                    E::read_dropped(env.cache, self.group, then);
-                    sink.replies.push((c, error_reply::<E>(CoreError::NotReady)));
-                }
-                ReadFor::Fill(then) => E::read_dropped(env.cache, self.group, then),
-                ReadFor::Repair => self.repairs = self.repairs.saturating_sub(1),
-                ReadFor::Timer(timer) => {
-                    self.timers.remove(&timer);
-                }
-                ReadFor::Delivery(stream, _) => {
-                    let applied = self.state.inbound_applied(stream);
-                    let _ = self.inbound.read_failed(stream, applied);
-                }
-                ReadFor::Prepare(..) => unreachable!(),
-            }
+            self.drop_read_fenced(purpose, env, sink);
             return;
         }
         if Self::evicting() {

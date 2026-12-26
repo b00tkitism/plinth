@@ -533,7 +533,7 @@ impl<E: NodeEngine> Leader<E> {
             }
             self.unpin(p);
             match w {
-                UnitWaiter::Write(c, _, _, true) if env.fenced || self.phase != Phase::Serving => sink.replies.push((c, error_reply::<E>(CoreError::NotReady))),
+                UnitWaiter::Write(c, _, _, _) if env.fenced || self.phase != Phase::Serving => sink.replies.push((c, error_reply::<E>(CoreError::NotReady))),
                 UnitWaiter::Write(c, at, req, true) => self.retry_write(c, at, req, raw, env, sink),
                 UnitWaiter::Write(c, at, req, false) => self.client_write_ready(c, at, req, raw, env, sink),
                 UnitWaiter::Read(c, _) if env.fenced => sink.replies.push((c, error_reply::<E>(CoreError::NotReady))),
