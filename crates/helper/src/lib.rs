@@ -890,14 +890,23 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                 store::lock(&self.kept).insert(group, list);
             }
             Action::Reindex { group, gen, limits, drain, jobs: work, carry } => {
-                let (cfg, events, stores) = (self.cfg.clone(), self.events.clone(), self.stores.clone());
+                let (cfg, events, stores, remote) = (self.cfg.clone(), self.events.clone(), self.stores.clone(), self.remote.clone());
+                let (found, open) = (self.discovery.clone(), self.open_remote);
                 let (permits, slots) = (self.reindex_slots.clone(), self.upload_slots.clone());
                 tokio::spawn(async move {
                     // Its own pool; its uploads take the stores' slots too.
                     let Ok(_permit) = permits.acquire_owned().await else { return };
                     let job = jobs::Reindex { group, gen, limits, drain: &drain, jobs: &work, carry: &carry };
                     let mut unread = jobs::Unread::default();
-                    let result = jobs::reindex::<F, S>(&stores, &cfg.data_dir, &job, backoff(&cfg), &slots, &mut unread).await;
+                    let dc = cfg.dc;
+                    let others = |key: String| {
+                        let (remote, found) = (remote.clone(), found.clone());
+                        async move {
+                            let keys = [key];
+                            remote::stores_for(&keys, dc, &remote, found.as_deref(), open).await
+                        }
+                    };
+                    let result = jobs::reindex_from_any_dc::<F, S, _, _>(&stores, others, &cfg.data_dir, &job, backoff(&cfg), &slots, &mut unread).await;
                     tell_changed(&events, unread.replaced).await;
                     let _ = events.send(CoreEvent::ReindexDone { group, result, failed: unread.failed, lost: unread.lost }).await;
                 });

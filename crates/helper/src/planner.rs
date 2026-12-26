@@ -32,7 +32,7 @@ use crate::cluster::{self, each_within, Cluster, STATUS_WAIT};
 use crate::config::PlannerConfig;
 use crate::coord::Coord;
 use crate::homemove::{arrived_key, arrived_keys, arrived_value, left_keys, LET_GO, NOT_IMPORTED, SERVED_AGAIN};
-use crate::mover::{record_of, Mover, Outcome};
+use crate::mover::{record_of, Mover, Outcome, OwnedMove};
 use crate::proto::FreeId;
 use crate::restore::{self, Detector, Lost};
 use plinth_directory::keys::{group_value, left_value, node_key, parse_group_value, parse_rescue_value, rescue_value, restore_value, unit_name, EtcdKeys, GroupMembers, MoveIntent, Rescue};
@@ -1270,13 +1270,17 @@ pub async fn change_members<C: Cluster, K: Coord>(mover: &Mover<C, K>, g: GroupI
 /// B5. Group ids are recorded before their start (`create_groups`) so an id is
 /// never given twice: an engine answers `CreateGroup` of a group it has as done.
 pub async fn dedicate<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, v: VShardId, deadline: Instant) -> Result<GroupId, String> {
-    let from = view.group_of(v).ok_or_else(|| format!("vshard {} is not assigned", v.0))?;
+    dedicate_tracked(mover, view, v, deadline).await.map_err(|(e, _)| e)
+}
+
+async fn dedicate_tracked<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterView, v: VShardId, deadline: Instant) -> Result<GroupId, (String, Option<OwnedMove>)> {
+    let from = view.group_of(v).ok_or_else(|| (format!("vshard {} is not assigned", v.0), None))?;
     let mut owned: BTreeMap<GroupId, usize> = BTreeMap::new();
     for (g, _) in view.map.values() {
         *owned.entry(*g).or_insert(0) += 1;
     }
     if owned.get(&from).copied().unwrap_or(0) < 2 {
-        return Err(format!("vshard {} is already alone in group {}", v.0, from.0));
+        return Err((format!("vshard {} is already alone in group {}", v.0, from.0), None));
     }
     // A restore under way starts its new group itself, from a snapshot, and
     // gives it vshards. If that one was lost in turn, the last one gets them.
@@ -1295,11 +1299,11 @@ pub async fn dedicate<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterV
     }
     let to = match to {
         Some(g) => g,
-        None => create_groups(mover, view, 1, deadline).await?.first().copied().ok_or("no group created")?,
+        None => create_groups(mover, view, 1, deadline).await.map_err(|e| (e, None))?.first().copied().ok_or_else(|| ("no group created".into(), None))?,
     };
-    match mover.move_vshard(v, to).await? {
+    match mover.move_vshard_tracked(v, to).await? {
         Outcome::Moved(_) => Ok(to),
-        Outcome::Aborted(_) => Err(format!("move of vshard {} to group {} aborted; the empty group is reused next time", v.0, to.0)),
+        Outcome::Aborted(_) => Err((format!("move of vshard {} to group {} aborted; the empty group is reused next time", v.0, to.0), None)),
     }
 }
 
@@ -1370,9 +1374,9 @@ pub struct Driver<C, K> {
     held: bool,
     /// The lock as last read, and since when it is that.
     lock_seen: Option<(String, u64)>,
-    /// Vshards whose move is still recorded because a step failed: tried
-    /// again every round.
-    unfinished: BTreeSet<VShardId>,
+    /// Vshards whose move is still recorded because a step failed, with the
+    /// intent `(from, to, epoch)` this planner owns: tried again every round.
+    unfinished: BTreeMap<VShardId, OwnedMove>,
     /// The recorded vshard moves of others (`take_abandoned`).
     foreign: BTreeMap<VShardId, Foreign>,
     /// The keys noted as gone from this DC, as far as this driver knows.
@@ -1387,7 +1391,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     /// A driver that has not taken the lock yet.
     pub fn new(mover: Mover<C, K>, view: watch::Receiver<Arc<ClusterView>>, me: NodeId, cfg: PlannerConfig) -> Self {
         let planner = Planner::new(cfg.clone(), 0);
-        Self { mover, view, me, wait_on_takeover: true, clock: steady_ms, restored: 0, cfg, planner, detector: Detector::default(), silent: Silent::default(), leaderless: Leaderless::default(), behind: copies::Behind::default(), refused: Refused::default(), given: BTreeMap::new(), deaf_since: None, let_go_at: None, alarmed_at: BTreeMap::new(), held: false, lock_seen: None, unfinished: BTreeSet::new(), foreign: BTreeMap::new(), left: BTreeMap::new(), arrived: BTreeMap::new(), unknown: BTreeMap::new() }
+        Self { mover, view, me, wait_on_takeover: true, clock: steady_ms, restored: 0, cfg, planner, detector: Detector::default(), silent: Silent::default(), leaderless: Leaderless::default(), behind: copies::Behind::default(), refused: Refused::default(), given: BTreeMap::new(), deaf_since: None, let_go_at: None, alarmed_at: BTreeMap::new(), held: false, lock_seen: None, unfinished: BTreeMap::new(), foreign: BTreeMap::new(), left: BTreeMap::new(), arrived: BTreeMap::new(), unknown: BTreeMap::new() }
     }
 
     /// Take or renew the planner lock. False if another planner holds it;
@@ -1447,7 +1451,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         if !self.held {
             // Taking over: finish or abort what a previous planner left
             // (safe even if it still runs: one map swap wins).
-            self.unfinished = self.intents().await?.iter().filter_map(vshard_of).collect();
+            self.unfinished = self.intents().await?.iter().filter_map(|i| vshard_of(i).map(|v| (v, intent_id(i)))).collect();
             self.held = true;
             // Nobody looked for a while: what is missing now counts anew.
             self.silent = Silent::default();
@@ -1802,10 +1806,10 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         let ours = std::mem::take(&mut self.unfinished);
         let wait = std::mem::replace(&mut self.mover.step_timeout, Duration::ZERO);
         for i in &intents {
-            let Some(v) = vshard_of(i).filter(|v| ours.contains(v)) else { continue };
+            let Some(v) = vshard_of(i).filter(|v| ours.get(v) == Some(&intent_id(i))) else { continue };
             let r = self.mover.resolve(i).await;
             if r.is_err() {
-                self.unfinished.insert(v);
+                self.unfinished.insert(v, intent_id(i));
             }
             log.push(format!("recovered vshard {}: {r:?}", v.0));
         }
@@ -1821,13 +1825,13 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     fn take_abandoned(&mut self, open: &[MoveIntent], view: &ClusterView, now_ms: u64, log: &mut Vec<String>) {
         let mut before = std::mem::take(&mut self.foreign);
         for i in open {
-            let Some(v) = vshard_of(i).filter(|v| !self.unfinished.contains(v)) else { continue };
+            let Some(v) = vshard_of(i).filter(|v| !self.unfinished.contains_key(v)) else { continue };
             let owner = view.map.get(&v).copied();
             let same = before.remove(&v).filter(|f| f.intent == *i && f.owner == owner);
             let seen = same.unwrap_or_else(|| Foreign { intent: i.clone(), owner, since: now_ms });
             if now_ms.saturating_sub(seen.since) >= self.cfg.lock_ttl_ms {
                 log.push(format!("the move of vshard {} from group {} to {} was left unfinished: this planner ends it", v.0, i.from.0, i.to.0));
-                self.unfinished.insert(v);
+                self.unfinished.insert(v, intent_id(i));
             } else {
                 self.foreign.insert(v, seen);
             }
@@ -2103,7 +2107,7 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
     async fn take_moves_of(&mut self, group: GroupId) -> Result<(), String> {
         let c = &self.mover.cluster;
         let its = |i: &&MoveIntent| restore::one_now(c, i.from, group) || restore::one_now(c, i.to, group);
-        let found: Vec<VShardId> = self.intents().await?.iter().filter(its).filter_map(vshard_of).collect();
+        let found: Vec<(VShardId, OwnedMove)> = self.intents().await?.iter().filter(its).filter_map(|i| vshard_of(i).map(|v| (v, intent_id(i)))).collect();
         self.unfinished.extend(found);
         Ok(())
     }
@@ -2133,33 +2137,41 @@ impl<C: Cluster, K: Coord> Driver<C, K> {
         if self.mover.map.get(&record).await.map_err(|e| e.to_string())?.is_some() {
             return Err(format!("somebody moves vshard {} already", vshard.0));
         }
-        let r = self.execute(d, view).await;
-        if r.is_err() {
-            self.unfinished.insert(*vshard);
+        match self.execute_tracked(d, view).await {
+            Ok(done) => Ok(done),
+            Err((e, owned)) => {
+                if let Some(intent) = owned {
+                    self.unfinished.insert(*vshard, intent);
+                }
+                Err(e)
+            }
         }
-        r
     }
 
     async fn execute(&mut self, d: &Decision, view: &ClusterView) -> Result<String, String> {
+        self.execute_tracked(d, view).await.map_err(|(e, _)| e)
+    }
+
+    async fn execute_tracked(&mut self, d: &Decision, view: &ClusterView) -> Result<String, (String, Option<OwnedMove>)> {
         let deadline = Instant::now() + self.mover.step_timeout;
         match d {
             // Once: a leader refuses for as long as the other disk is slow,
             // and the next round decides anew.
             Decision::Transfer { group, to } => {
                 let led = cluster::step(&self.mover.cluster, *group, &Admin::TransferLeader { group: *group, to: *to }, Instant::now()).await;
-                led.inspect_err(|_| self.refused.did_not_lead(*to)).map(|()| "done".into())
+                led.inspect_err(|_| self.refused.did_not_lead(*to)).map(|()| "done".into()).map_err(|e| (e, None))
             }
             Decision::Move { vshard, to, .. } => {
-                let end = self.mover.move_vshard(*vshard, *to).await?;
+                let end = self.mover.move_vshard_tracked(*vshard, *to).await?;
                 if matches!(end, Outcome::Aborted(_)) {
                     self.planner.did_not_go(d);
                 }
                 Ok(format!("{end:?}"))
             }
-            Decision::Dedicate { vshard, .. } => dedicate(&self.mover, view, *vshard, deadline).await.map(|g| format!("now alone in group {}", g.0)),
+            Decision::Dedicate { vshard, .. } => dedicate_tracked(&self.mover, view, *vshard, deadline).await.map(|g| format!("now alone in group {}", g.0)),
             // An empty group, or a new one, as for B5; it then has room.
-            Decision::Split { vshard, .. } => dedicate(&self.mover, view, *vshard, deadline).await.map(|g| format!("moved to group {}", g.0)),
-            Decision::Replica { group, node, add } => self.replica_step(*group, *node, *add, view).await.map(|()| "done".into()),
+            Decision::Split { vshard, .. } => dedicate_tracked(&self.mover, view, *vshard, deadline).await.map(|g| format!("moved to group {}", g.0)),
+            Decision::Replica { group, node, add } => self.replica_step(*group, *node, *add, view).await.map(|()| "done".into()).map_err(|e| (e, None)),
         }
     }
 
@@ -2228,6 +2240,11 @@ fn vshard_of(i: &MoveIntent) -> Option<VShardId> {
         MoveUnit::VShard(v) if i.dcs.is_none() => Some(v),
         _ => None,
     }
+}
+
+/// Identifies a recorded vshard move intent across `prepare`'s `object` update.
+fn intent_id(i: &MoveIntent) -> OwnedMove {
+    (i.from, i.to, i.epoch)
 }
 
 /// An error if no planner of this DC is at work: nobody has its lock, or the

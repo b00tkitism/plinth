@@ -19,7 +19,7 @@ pub const REMOTE_STORES_MAX: usize = 16;
 
 /// The DC whose store has the object `key`: the first part of the key, or of
 /// a block file the DC of the group that wrote it.
-fn dc_of_key(key: &str) -> Option<DcId> {
+pub(crate) fn dc_of_key(key: &str) -> Option<DcId> {
     match FileId::group_of(key) {
         Some(group) => group.dc(),
         None => key.split('/').next()?.parse().ok().map(DcId),

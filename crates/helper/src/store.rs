@@ -397,9 +397,22 @@ async fn build_s3_clients(cfg: &S3Config, key: String, side: String) -> (aws_sdk
         .credentials_provider(creds)
         .load()
         .await;
-    // RGW buckets are addressed by path, not by virtual host.
+    // RGW buckets are addressed by path, not by virtual host. Opt out of the
+    // SDK's automatic flexible checksums (which add CRC32 + aws-chunked
+    // trailers on PutObject and x-amz-checksum-mode on GetObject): older RGW
+    // rejects them, `send_checksum` sets CRC32C explicitly when enabled, and
+    // downloads verify `plinth-crc32c` metadata directly.
     let put_max = Duration::from_millis(cfg.read_timeout_ms);
-    let client = |answer| aws_sdk_s3::Client::from_conf(aws_sdk_s3::config::Builder::from(&shared).force_path_style(true).timeout_config(timeouts(cfg, answer)).build());
+    let client = |answer| {
+        aws_sdk_s3::Client::from_conf(
+            aws_sdk_s3::config::Builder::from(&shared)
+                .force_path_style(true)
+                .request_checksum_calculation(aws_sdk_s3::config::RequestChecksumCalculation::WhenRequired)
+                .response_checksum_validation(aws_sdk_s3::config::ResponseChecksumValidation::WhenRequired)
+                .timeout_config(timeouts(cfg, answer))
+                .build(),
+        )
+    };
     (client(put_max), client(put_max.min(ANSWER_MAX)))
 }
 

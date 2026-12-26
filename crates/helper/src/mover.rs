@@ -42,6 +42,10 @@ const IMPORTED: &str = "cannot be frozen";
 /// `Inactive` import in a restored source group).
 const NOT_FROZEN: &str = "only a frozen vshard is released";
 
+/// Identifies a recorded vshard move intent (`from`, `to`, `epoch`), which
+/// stays unchanged when `object` is filled in during `prepare`.
+pub(crate) type OwnedMove = (GroupId, GroupId, u64);
+
 /// How a move ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -201,30 +205,37 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
 
     /// Move `v` to group `to`. Any failure before the commit point aborts.
     pub async fn move_vshard(&self, v: VShardId, to: GroupId) -> Result<Outcome, String> {
+        self.move_vshard_tracked(v, to).await.map_err(|(e, _)| e)
+    }
+
+    /// Like [`move_vshard`], also returning the intent id in an error only when
+    /// this call created `moves/<v>` and left it unresolved.
+    pub(crate) async fn move_vshard_tracked(&self, v: VShardId, to: GroupId) -> Result<Outcome, (String, Option<OwnedMove>)> {
         let unit = MoveUnit::VShard(v);
-        let (from, e) = self.read_map(v).await?.ok_or_else(|| format!("vshard {} is not assigned", v.0))?;
+        let (from, e) = self.read_map(v).await.map_err(|e| (e, None))?.ok_or_else(|| (format!("vshard {} is not assigned", v.0), None))?;
         if from == to {
-            return Err(format!("vshard {} is already in group {}", v.0, to.0));
+            return Err((format!("vshard {} is already in group {}", v.0, to.0), None));
         }
         // The new group exists only once its restore is recorded.
         if self.cluster.restored_as(from) == self.cluster.restored_as(to) {
-            return Err(format!("group {} is being restored: its vshards go to group {}", from.0, self.cluster.restored_as(from).0));
+            return Err((format!("group {} is being restored: its vshards go to group {}", from.0, self.cluster.restored_as(from).0), None));
         }
-        self.record_of(from).await?;
-        self.record_of(to).await?;
+        self.record_of(from).await.map_err(|e| (e, None))?;
+        self.record_of(to).await.map_err(|e| (e, None))?;
         let mut intent = MoveIntent { unit, from, to, epoch: e.0, dcs: None, dir: String::new(), object: None };
         let ikey = self.keys.move_key(unit);
-        let created = self.map.cas(&ikey, None, &intent_value(&intent)).await.map_err(|e| e.to_string())?;
+        let created = self.map.cas(&ikey, None, &intent_value(&intent)).await.map_err(|e| (e.to_string(), None))?;
         if !created {
-            return Err(format!("a move of vshard {} is already recorded; run recover first", v.0));
+            return Err((format!("a move of vshard {} is already recorded; run recover first", v.0), None));
         }
-        match self.prepare(&mut intent).await {
+        let res = match self.prepare(&mut intent).await {
             Ok(()) => self.commit(&intent).await,
             Err(why) => {
                 eprintln!("admin: move of vshard {} failed before commit ({why}); aborting", v.0);
                 self.resolve(&intent).await
             }
-        }
+        };
+        res.map_err(|e| (e, Some((intent.from, intent.to, intent.epoch))))
     }
 
     /// Steps 1-3, live (item 38): copy the vshard while it is served (the
