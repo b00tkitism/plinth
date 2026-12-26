@@ -558,6 +558,15 @@ mod tests {
         assert_eq!(cli(["plinth-sim", "--voters", "2"], &mut Vec::new()), 2);
     }
 
+    #[test]
+    fn rescues_requires_copies() {
+        assert!(Args::try_parse_from(["plinth-sim", "--rescues"]).is_err(), "--rescues needs --copies");
+        assert_eq!(cli(["plinth-sim", "--rescues"], &mut Vec::new()), 2);
+        let args = Args::try_parse_from(["plinth-sim", "--copies", "--rescues"]).expect("parses");
+        let cfg = config(&args, 1);
+        assert!(cfg.extra.copies && cfg.extra.rescues);
+    }
+
     /// A seed's line names what other DCs' tables evicted, only when any
     /// count is not zero (one DC never has one).
     #[test]

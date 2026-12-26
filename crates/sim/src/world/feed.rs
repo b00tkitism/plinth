@@ -733,4 +733,82 @@ mod tests {
         assert_eq!(w2.feeds[0].reloaded, 1, "{:?}", w2.feeds[0].violations);
         assert!(w2.feeds[0].violations.is_empty(), "{:?}", w2.feeds[0].violations);
     }
+
+    /// `Event::FeedOver` must not overwrite reader 0's cursor with
+    /// `FeedPos::start(g)` while keeping pre-restart `seen`/`docs`: if a
+    /// record reader 0 saw is lost before `FeedOver` and before reader 0
+    /// receives `FeedRewound`, resetting `f.from` prevents the rewind and
+    /// causes false-positive `feed_check` violations. Instead, `feed_over`
+    /// spawns a second independent reader from `FeedPos::start(g)` while
+    /// reader 0 keeps its cursor so its next ask is still rewound.
+    #[test]
+    fn feed_over_preserves_reader_cursor_for_unrewound_reads() {
+        use crate::kv::KvFinal;
+        use plinth_core::feed::{FeedItem, FeedRecord};
+        use plinth_kvtest::KvState;
+        use plinth_state::codec::put_record;
+        use plinth_state::warm::SegRecord;
+
+        let kv_item = |key: Key, version: u64, value: u64, changes: u64| -> FeedItem {
+            let s = KvState { key, version, value, balance: 0, changes };
+            let mut payload = Vec::new();
+            s.encode(&mut payload);
+            let mut rec = Vec::new();
+            put_record(&mut rec, &payload);
+            FeedItem { bytes: s.entry_bytes().to_vec(), attached: vec![rec] }
+        };
+        let chunk = |group: GroupId, index: u64, term: u64, items: Vec<FeedItem>| -> FeedChunk {
+            let mark = FeedMark { index: LogIndex(index), term };
+            let after = FeedPos { group, seg: LogIndex(1), offset: index, last: mark };
+            let rec = FeedRecord { mark, closing: false, after, items };
+            FeedChunk { group, records: plinth_wire::feed_records(&[rec]), next: after, at_end: true }
+        };
+
+        let mut w = World::<Shown, KvSim>::new(
+            SimConfig { sync_on_commit: Some(false), feed: true, ..SimConfig::default() },
+            Box::new(|_, _| leader(1, 0, 1)),
+        );
+        let voters = w.groups[&G].clone();
+        let log: BTreeMap<u64, u64> = (1..=30).map(|i| (i, 1)).chain((31..=50).map(|i| (i, 3))).collect();
+        for &v in &voters {
+            w.nodes[v].machine = Some(Shown { view: leader(3, 50, 1).view, log: log.clone() });
+        }
+        w.feeds.push(FeedReader::new(1, 0, std::iter::once(G)));
+
+        let k0 = plinth_kvtest::key(10);
+        // Reader 0 reads index 40 (term 2) from a window that is then lost
+        // (leader now has term 3 at 31..=50).
+        w.feed_chunk(0, G, chunk(G, 40, 2, vec![kv_item(k0, 1, 10, 1)]));
+
+        // Halfway through the run, `feed_over` fires before reader 0 has
+        // polled the new leader and received `FeedRewound`.
+        w.feed_over();
+        w.feed_ask(0, G, 0);
+
+        // Reader 0 must keep its cursor at (40, term 2) so the new leader
+        // will still answer `FeedRewound`; a second reader starts at `start(G)`.
+        let pos0 = w.feeds[0].position(G).expect("reader 0 follows G").pos;
+        assert_eq!(pos0.last, FeedMark { index: LogIndex(40), term: 2 }, "feed_over clobbered reader 0's cursor");
+        assert_eq!(w.feeds.len(), 2, "feed_over should start a second independent reader");
+        assert_eq!(w.feeds[1].position(G).expect("reader 1 follows G").pos, FeedPos::start(G));
+
+        // Reader 1 asks on its own connection without colliding with reader 0.
+        w.feed_ask(1, G, 0);
+        let c0 = w.feeds[0].groups_asking(G).map(|(c, _)| c);
+        let c1 = w.feeds[1].groups_asking(G).map(|(c, _)| c);
+        assert!(c0.is_some() && c1.is_some() && c0 != c1, "readers must use distinct connections: {c0:?} vs {c1:?}");
+
+        // Simulate the leader answering reader 0's ask (from its preserved
+        // cursor at index 40) with `FeedRewound` to checkpoint 30.
+        let to = FeedPos { group: G, seg: LogIndex(1), offset: 30, last: FeedMark { index: LogIndex(30), term: 1 } };
+        w.feed_rewound(0, G, FeedRewound { group: G, to });
+
+        w.history.finals.insert(k0, KvFinal { version: 0, value: 0, balance: 0 });
+        w.feed_check(0);
+        w.feed_check(1);
+        assert!(w.feeds[0].violations.is_empty(), "{:?}", w.feeds[0].violations);
+        assert_eq!(w.feeds[0].reloaded, 1);
+        assert!(w.feeds[1].violations.is_empty(), "{:?}", w.feeds[1].violations);
+        assert_eq!(w.feeds[1].reloaded, 0);
+    }
 }
