@@ -898,4 +898,79 @@ mod tests {
         periodic.feed_rewound(0, G, FeedRewound { group: G, to });
         assert!(periodic.feeds[0].violations.is_empty(), "{:?}", periodic.feeds[0].violations);
     }
+
+    /// `feed_chunk` must check records against a monotonic high-water commit
+    /// mark across allowed losses and rescues:
+    /// 1. While `World::committed` is cleared after an allowed loss (before
+    ///    the new leader commits), an uncommitted record past the prior commit
+    ///    must still be flagged (no blind spot).
+    /// 2. Once the new leader commits at a lower index, a late/cached
+    ///    legitimately committed pre-loss record must not trigger a false
+    ///    positive, while an uncommitted record past the monotonic max still
+    ///    triggers a violation.
+    /// 3. After `note_rescue` removes the old group from `World::committed`,
+    ///    historical records for that group remain checked against its
+    ///    monotonic max commit.
+    #[test]
+    fn feed_chunk_uses_monotonic_max_committed_across_allowed_loss() {
+        use plinth_core::feed::FeedRecord;
+
+        let chunk = |group: GroupId, index: u64, term: u64| -> FeedChunk {
+            let mark = FeedMark { index: LogIndex(index), term };
+            let after = FeedPos { group, seg: LogIndex(1), offset: index, last: mark };
+            let rec = FeedRecord { mark, closing: false, after, items: vec![] };
+            FeedChunk { group, records: plinth_wire::feed_records(&[rec]), next: after, at_end: true }
+        };
+
+        let mut w = World::<Shown, KvSim>::new(
+            SimConfig { sync_on_commit: Some(false), feed: true, ..SimConfig::default() },
+            Box::new(|_, _| leader(1, 0, 1)),
+        );
+        let voters = w.groups[&G].clone();
+        let (n0, n1) = (voters[0], voters[1]);
+        w.feeds.push(FeedReader::new(1, 0, std::iter::once(G)));
+
+        // Term-1 leader commits entry 50.
+        w.nodes[n0].machine = Some(leader(1, 50, 1));
+        w.check_leader_completeness(n0);
+
+        // Allowed double power loss: term-2 leader is elected at index 40,
+        // lacking entry 50, clearing `World::committed[G]`.
+        w.nodes[n0].machine = None;
+        w.nodes[n1].machine = Some(leader(2, 40, 1));
+        w.check_leader_completeness(n1);
+        assert!(w.committed.get(&G).is_none());
+
+        // No blind spot while `committed[G]` is `None`: uncommitted index 51 is caught.
+        w.feed_chunk(0, G, chunk(G, 51, 1));
+        assert_eq!(w.feeds[0].violations.len(), 1, "uncommitted record past 50 must be caught while committed is None");
+        w.feeds[0].violations.clear();
+
+        // Term-2 leader commits its no-op at index 41 (lowering `committed[G]` to 41).
+        w.nodes[n1].machine = Some(leader(2, 41, 1));
+        w.check_leader_completeness(n1);
+
+        // Late/cached legitimately committed pre-loss record 50 must NOT be flagged.
+        w.feed_chunk(0, G, chunk(G, 50, 1));
+        assert!(
+            w.feeds[0].violations.is_empty(),
+            "legitimately committed pre-loss record 50 must not trigger a violation: {:?}",
+            w.feeds[0].violations
+        );
+
+        // Uncommitted record past monotonic high-water mark 50 is still flagged.
+        w.feed_chunk(0, G, chunk(G, 51, 2));
+        assert_eq!(w.feeds[0].violations.len(), 1, "uncommitted record past monotonic max 50 must be caught");
+        w.feeds[0].violations.clear();
+
+        // After `note_rescue` removes `G` from `committed`, `G`'s monotonic max
+        // still accepts 50 and rejects 51.
+        const G2: GroupId = GroupId((1 << GroupId::DC_SHIFT) | 99);
+        w.note_rescue(G, G2, n1, LogIndex(41));
+        assert!(w.committed.get(&G).is_none());
+        w.feed_chunk(0, G, chunk(G, 50, 1));
+        assert!(w.feeds[0].violations.is_empty(), "{:?}", w.feeds[0].violations);
+        w.feed_chunk(0, G, chunk(G, 51, 1));
+        assert_eq!(w.feeds[0].violations.len(), 1, "uncommitted record past 50 must be caught after note_rescue");
+    }
 }

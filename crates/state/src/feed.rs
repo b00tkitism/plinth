@@ -1137,4 +1137,31 @@ pub(crate) mod tests {
         assert_eq!(s.feed_history().term_at(LogIndex(1_002)), Some(1_002));
         assert_eq!(s.feed_history().term_at(LogIndex(1_003)), Some(1_003));
     }
+
+    /// `note_since` must pop any stale trailing run with `first >= index` even
+    /// when its term equals `term` (e.g. a post-snapshot run carried across a
+    /// restore), otherwise `term_at` at `index` keeps the older run's term.
+    #[test]
+    fn note_since_pops_stale_trailing_run_with_matching_term() {
+        let mut h = FeedHistory::default();
+        h.note_since(LogIndex(1), 1, LogIndex(0));
+        h.note_since(LogIndex(13), 2, LogIndex(10));
+        assert_eq!(h.terms(), &[(LogIndex(1), 1), (LogIndex(13), 2)]);
+
+        // Rewriting at an earlier index in the same term must lower the run start.
+        h.note_since(LogIndex(11), 2, LogIndex(10));
+        assert_eq!(h.terms(), &[(LogIndex(1), 1), (LogIndex(11), 2)]);
+        assert_eq!(h.term_at(LogIndex(11)), Some(2));
+        assert_eq!(h.term_at(LogIndex(12)), Some(2));
+        assert_eq!(h.check(GroupId(2), LogIndex(12), &at(2, 12, 2)), FeedCheck::Holds);
+
+        // Same when jumping directly to a batch index below the stale run.
+        let mut h2 = FeedHistory::default();
+        h2.note_since(LogIndex(1), 1, LogIndex(0));
+        h2.note_since(LogIndex(13), 2, LogIndex(10));
+        h2.note_since(LogIndex(12), 2, LogIndex(10));
+        assert_eq!(h2.terms(), &[(LogIndex(1), 1), (LogIndex(12), 2)]);
+        assert_eq!(h2.term_at(LogIndex(12)), Some(2));
+        assert_eq!(h2.check(GroupId(2), LogIndex(12), &at(2, 12, 2)), FeedCheck::Holds);
+    }
 }

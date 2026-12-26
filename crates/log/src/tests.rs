@@ -485,6 +485,178 @@ fn a_segment_open_out_of_descriptors_for_too_long_is_fatal() {
 }
 
 #[test]
+fn sync_dir_out_of_descriptors_retries_at_the_next_tick_and_fails_past_cap() {
+    let mut disk = FakeDisk::default();
+    let (mut log, _) = open(&mut disk, 1 << 20, true);
+    let mut refused = false;
+    let mut events = Vec::new();
+    let mut out = Vec::new();
+    log.persist(1, None, vec![entry(1, 1, 10)], None, &mut out);
+    let mut queue: std::collections::VecDeque<Output> = out.into();
+    while let Some(o) = queue.pop_front() {
+        let input = match o {
+            Output::SyncDir { token, .. } if !refused => {
+                refused = true;
+                Some(Input::Done { token, result: Err(IoError::Os(24)) })
+            }
+            o => disk.exec(o),
+        };
+        if let Some(input) = input {
+            let mut more = Vec::new();
+            log.on_input_into(Mono(1), input, &mut more, &mut events);
+            queue.extend(more);
+        }
+    }
+    assert!(refused, "segment creation issued SyncDir");
+    assert!(!fatal(&events), "{events:?}");
+    assert!(events.iter().any(|e| matches!(e, LogEvent::FdShortage)));
+    assert!(!persisted(&events).contains(&1), "waits for SyncDir retry");
+    let mut out = Vec::new();
+    log.tick(Mono(2), &mut out);
+    let ev = drive(&mut log, &mut disk, out);
+    assert!(!fatal(&ev), "{ev:?}");
+    assert!(persisted(&ev).contains(&1), "{ev:?}");
+
+    // Persistent ENFILE on SyncDir fails fatally after OPEN_FD_RETRIES_MAX shortages.
+    let mut disk = FakeDisk::default();
+    let (mut log, _) = open(&mut disk, 1 << 20, true);
+    let mut events = Vec::new();
+    let mut out = Vec::new();
+    log.persist(1, None, vec![entry(1, 1, 10)], None, &mut out);
+    for tick in 1..=(crate::writer::OPEN_FD_RETRIES_MAX + 5) {
+        if fatal(&events) {
+            break;
+        }
+        if tick > 1 {
+            log.tick(Mono(u64::from(tick)), &mut out);
+        }
+        let mut queue: std::collections::VecDeque<Output> = std::mem::take(&mut out).into();
+        while let Some(o) = queue.pop_front() {
+            let input = match o {
+                Output::SyncDir { token, .. } => Some(Input::Done { token, result: Err(IoError::Os(23)) }),
+                o => disk.exec(o),
+            };
+            if let Some(input) = input {
+                let mut more = Vec::new();
+                log.on_input_into(Mono(u64::from(tick)), input, &mut more, &mut events);
+                queue.extend(more);
+            }
+        }
+    }
+    assert!(fatal(&events), "gives up after OPEN_FD_RETRIES_MAX ticks");
+    let shortages = events.iter().filter(|e| matches!(e, LogEvent::FdShortage)).count();
+    assert_eq!(shortages, crate::writer::OPEN_FD_RETRIES_MAX as usize);
+}
+
+#[test]
+fn recovery_list_and_open_out_of_descriptors_retry_at_the_next_tick_and_fail_past_cap() {
+    let mut disk = FakeDisk::default();
+    let (mut log, _) = open(&mut disk, 1 << 20, true);
+    fill(&mut log, &mut disk, 1, 3, 1, 20);
+    disk.crash();
+
+    // Transient EMFILE on Output::List during recovery retries on the next tick.
+    let mut log = RaftLog::new(GROUP, &tune(1 << 20), true);
+    let mut out = Vec::new();
+    log.start(Mono(1), &mut out);
+    let mut refused = false;
+    let mut events = Vec::new();
+    let mut queue: std::collections::VecDeque<Output> = out.into();
+    while let Some(o) = queue.pop_front() {
+        let input = match o {
+            Output::List { token, .. } if !refused => {
+                refused = true;
+                Some(Input::Listed { token, result: Err(IoError::Os(24)) })
+            }
+            o => disk.exec(o),
+        };
+        if let Some(input) = input {
+            let mut more = Vec::new();
+            log.on_input_into(Mono(1), input, &mut more, &mut events);
+            queue.extend(more);
+        }
+    }
+    assert!(refused, "recovery issued List");
+    assert!(!fatal(&events), "{events:?}");
+    assert!(events.iter().any(|e| matches!(e, LogEvent::FdShortage)));
+    assert!(!recovered(&events) && log.is_reading());
+    let mut out = Vec::new();
+    log.tick(Mono(2), &mut out);
+    let ev = drive(&mut log, &mut disk, out);
+    assert!(!fatal(&ev) && recovered(&ev), "{ev:?}");
+    assert_eq!(log.last_index().unwrap(), 3);
+
+    // Transient ENFILE on Output::Open during recovery retries on the next tick.
+    disk.crash();
+    let mut log = RaftLog::new(GROUP, &tune(1 << 20), true);
+    let mut out = Vec::new();
+    log.start(Mono(1), &mut out);
+    let mut refused = false;
+    let mut events = Vec::new();
+    let mut queue: std::collections::VecDeque<Output> = out.into();
+    while let Some(o) = queue.pop_front() {
+        let input = match o {
+            Output::Open { token, create: false, .. } if !refused => {
+                refused = true;
+                Some(Input::Opened { token, result: Err(IoError::Os(23)) })
+            }
+            o => disk.exec(o),
+        };
+        if let Some(input) = input {
+            let mut more = Vec::new();
+            log.on_input_into(Mono(1), input, &mut more, &mut events);
+            queue.extend(more);
+        }
+    }
+    assert!(refused, "recovery issued Open");
+    assert!(!fatal(&events), "{events:?}");
+    assert!(events.iter().any(|e| matches!(e, LogEvent::FdShortage)));
+    assert!(!recovered(&events) && log.is_reading());
+    let mut out = Vec::new();
+    log.tick(Mono(2), &mut out);
+    let ev = drive(&mut log, &mut disk, out);
+    assert!(!fatal(&ev) && recovered(&ev), "{ev:?}");
+    assert_eq!(log.last_index().unwrap(), 3);
+
+    // Persistent EMFILE on List or Open fails fatally after OPEN_FD_RETRIES_MAX shortages.
+    for fail_list in [true, false] {
+        disk.crash();
+        let mut log = RaftLog::new(GROUP, &tune(1 << 20), true);
+        let mut out = Vec::new();
+        log.start(Mono(1), &mut out);
+        let mut events = Vec::new();
+        for tick in 1..=(crate::writer::OPEN_FD_RETRIES_MAX + 5) {
+            if fatal(&events) {
+                break;
+            }
+            if tick > 1 {
+                log.tick(Mono(u64::from(tick)), &mut out);
+            }
+            let mut queue: std::collections::VecDeque<Output> = std::mem::take(&mut out).into();
+            while let Some(o) = queue.pop_front() {
+                let input = match o {
+                    Output::List { token, .. } if fail_list => {
+                        Some(Input::Listed { token, result: Err(IoError::Os(24)) })
+                    }
+                    Output::Open { token, create: false, .. } if !fail_list => {
+                        Some(Input::Opened { token, result: Err(IoError::Os(24)) })
+                    }
+                    o => disk.exec(o),
+                };
+                if let Some(input) = input {
+                    let mut more = Vec::new();
+                    log.on_input_into(Mono(u64::from(tick)), input, &mut more, &mut events);
+                    queue.extend(more);
+                }
+            }
+        }
+        assert!(fatal(&events), "fail_list={fail_list}: gives up after OPEN_FD_RETRIES_MAX ticks");
+        let shortages = events.iter().filter(|e| matches!(e, LogEvent::FdShortage)).count();
+        assert_eq!(shortages, crate::writer::OPEN_FD_RETRIES_MAX as usize, "fail_list={fail_list}");
+    }
+}
+
+#[test]
 fn read_failure_during_recovery_is_fatal() {
     let mut disk = FakeDisk::default();
     let (mut log, _) = open(&mut disk, 1 << 20, true);

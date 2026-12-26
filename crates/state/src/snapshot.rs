@@ -1199,4 +1199,59 @@ mod tests {
         assert_eq!(restored4, vec![g1, g2, g3]);
         assert_eq!(s4.stream_group(), g1);
     }
+
+    /// A snapshot taken at `applied` must not leak post-snapshot `note_entry`
+    /// term runs into a restored group, and applying a batch in the same term
+    /// after restore must record the right term in both `FeedHistory::check`
+    /// and subsequent snapshot headers.
+    #[test]
+    fn restore_after_post_snapshot_empty_entry_records_new_term_correctly() {
+        use crate::feed::FeedCheck;
+        use crate::tiny::{TinyCmd, TinyEngine};
+        use plinth_core::config::Tune;
+        use plinth_core::feed::FeedMark;
+
+        let (g1, g2) = (GroupId(1), GroupId(2));
+        let mut s1: State<TinyEngine<0>> = State::new(g1, DcId(1), &Tune::default());
+        let mut fx = crate::Effects::default();
+        s1.apply(LogIndex(1), 1, LogTime(100), &[TinyCmd::Other], &mut fx);
+        s1.apply(LogIndex(10), 1, LogTime(101), &[TinyCmd::Other], &mut fx);
+        // Empty leader entry in term 2 past `applied = 10`.
+        s1.note_entry(LogIndex(13), 2);
+        assert_eq!(s1.applied(), LogIndex(10));
+
+        s1.snapshot_begin().unwrap();
+        let mut base = Vec::new();
+        while let Some(chunk) = s1.snapshot_next(1 << 20) {
+            base.extend_from_slice(&chunk);
+        }
+        let mut g2_base = Vec::new();
+        regroup_file(&mut base.as_slice(), g2, &[], &mut g2_base).unwrap();
+        verify_file(&mut g2_base.as_slice()).unwrap();
+
+        let mut s2: State<TinyEngine<0>> = State::new(g2, DcId(1), &Tune::default());
+        s2.restore_chunk(&g2_base).unwrap();
+        s2.restore_finish(LogIndex(10)).unwrap();
+        assert_eq!(s2.feed_history().terms(), &[(LogIndex(1), 1)]);
+
+        // Restored group elects a leader in term 2 and applies at index 12.
+        s2.note_entry(LogIndex(11), 2);
+        s2.apply(LogIndex(12), 2, LogTime(102), &[TinyCmd::Other], &mut fx);
+        assert_eq!(s2.feed_history().term_at(LogIndex(12)), Some(2));
+        let pos = FeedPos {
+            group: g2,
+            seg: LogIndex(1),
+            offset: 1,
+            last: FeedMark { index: LogIndex(12), term: 2 },
+        };
+        assert_eq!(s2.feed_history().check(g2, LogIndex(12), &pos), FeedCheck::Holds);
+
+        // Next snapshot header at index 12 must stamp term 2, not term 1.
+        s2.snapshot_begin().unwrap();
+        let mut snap2 = Vec::new();
+        while let Some(chunk) = s2.snapshot_next(1 << 20) {
+            snap2.extend_from_slice(&chunk);
+        }
+        assert_eq!(file_end(&mut snap2.as_slice()).unwrap(), (LogIndex(12), 2));
+    }
 }
