@@ -758,4 +758,108 @@ mod tests {
         assert_eq!(s.get("k/1").unwrap(), b"xyz");
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
+
+    /// `send_checksum = false` (the default for older Ceph RGW) must not let
+    /// aws-sdk-s3 inject automatic `x-amz-sdk-checksum-algorithm` / `aws-chunked`
+    /// trailer framing on `PutObject` or `x-amz-checksum-mode` on `GetObject`.
+    /// When `send_checksum = true`, `PutObject` sends `x-amz-checksum-crc32c`
+    /// with raw body bytes.
+    #[tokio::test]
+    async fn put_without_send_checksum_omits_flexible_checksum_and_chunked_framing() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured: Arc<Mutex<Vec<(String, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = captured.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut raw = Vec::new();
+                while !raw.ends_with(b"\r\n\r\n") {
+                    assert!(socket.read_until(b'\n', &mut raw).await.unwrap() > 0, "a whole request");
+                }
+                let head = String::from_utf8_lossy(&raw).into_owned();
+                let lower = head.to_ascii_lowercase();
+                if lower.contains("expect: 100-continue") {
+                    socket.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.unwrap();
+                    socket.flush().await.unwrap();
+                }
+                let content_len: usize = lower
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    socket.read_exact(&mut body).await.unwrap();
+                }
+                let is_get = head.starts_with("GET ");
+                lock(&seen).push((lower, body));
+                let resp = if is_get {
+                    let payload = b"hello world";
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nx-amz-meta-{}: {}\r\nconnection: close\r\n\r\n{}",
+                        payload.len(),
+                        META_CRC,
+                        crc32c::crc32c(payload),
+                        std::str::from_utf8(payload).unwrap(),
+                    )
+                } else {
+                    "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                };
+                socket.write_all(resp.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("plinth-s3-checksum-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let src = dir.join("payload");
+        let dst = dir.join("downloaded");
+        let payload: &[u8] = b"hello world";
+        let crc = crc32c::crc32c(payload);
+        tokio::fs::write(&src, payload).await.unwrap();
+
+        let make_store = |send_checksum: bool| async move {
+            let text = format!(
+                "dc = 1\nendpoint = \"http://{addr}\"\nbucket = \"b\"\naccess_key_env = \"K\"\nsecret_key_env = \"S\"\nsend_checksum = {send_checksum}\n"
+            );
+            let cfg: S3Config = toml::from_str(&text).unwrap();
+            let (client, asks) = build_s3_clients(&cfg, "k".into(), "s".into()).await;
+            S3Store { dc: cfg.dc, bucket: cfg.bucket, send_checksum: cfg.send_checksum, conditional_put: false, client, asks }
+        };
+
+        let plain = make_store(false).await;
+        plain.put_file("k/plain", &src, payload.len() as u64, crc, false).await.unwrap();
+        let got = plain.get_to_file("k/plain", &dst).await.unwrap().unwrap();
+        assert!(got.intact());
+
+        let checked = make_store(true).await;
+        checked.put_file("k/checked", &src, payload.len() as u64, crc, false).await.unwrap();
+
+        server.await.unwrap();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+
+        let reqs = lock(&captured);
+        assert_eq!(reqs.len(), 3);
+
+        let (put_plain_hdrs, put_plain_body) = &reqs[0];
+        assert!(!put_plain_hdrs.contains("x-amz-sdk-checksum-algorithm"), "unexpected checksum algorithm header:\n{put_plain_hdrs}");
+        assert!(!put_plain_hdrs.contains("x-amz-checksum-"), "unexpected checksum header:\n{put_plain_hdrs}");
+        assert!(!put_plain_hdrs.contains("x-amz-trailer"), "unexpected trailer header:\n{put_plain_hdrs}");
+        assert!(!put_plain_hdrs.contains("aws-chunked"), "unexpected aws-chunked encoding:\n{put_plain_hdrs}");
+        assert_eq!(put_plain_body.as_slice(), payload);
+
+        let (get_plain_hdrs, _) = &reqs[1];
+        assert!(!get_plain_hdrs.contains("x-amz-checksum-mode"), "unexpected checksum-mode header:\n{get_plain_hdrs}");
+
+        let (put_checked_hdrs, put_checked_body) = &reqs[2];
+        let expected_hdr = format!("x-amz-checksum-crc32c: {}", checksum_header(crc).to_ascii_lowercase());
+        assert!(put_checked_hdrs.contains(&expected_hdr), "missing {expected_hdr}:\n{put_checked_hdrs}");
+        assert!(!put_checked_hdrs.contains("x-amz-trailer"), "unexpected trailer header:\n{put_checked_hdrs}");
+        assert!(!put_checked_hdrs.contains("aws-chunked"), "unexpected aws-chunked encoding:\n{put_checked_hdrs}");
+        assert_eq!(put_checked_body.as_slice(), payload);
+    }
 }

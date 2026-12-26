@@ -3623,6 +3623,120 @@ pub(crate) mod tests {
         assert_eq!(d.mover.map.get(&d.mover.keys.move_key(theirs.unit)).await.unwrap(), Some(intent_value(&theirs)));
     }
 
+    /// `carry_out` must only record a vshard in `unfinished` when this planner
+    /// actually created `moves/<v>` and left it unresolved. A CAS race against
+    /// an operator's move, a pre-intent `dedicate` failure, a clean abort in
+    /// `dedicate`, or an intent later replaced by an operator's move must not
+    /// cause the next round's `finish_moves` to abort a live operator
+    /// `move-vshard`.
+    #[tokio::test]
+    async fn carry_out_does_not_claim_unowned_moves_on_error() {
+        const V: VShardId = VShardId(1);
+        let unit = MoveUnit::VShard(V);
+        let from = dc1(1);
+
+        let setup = || {
+            let mut c = fake();
+            for g in 2..=3 {
+                c.voters.insert(dc1(g), vec![NodeId(1), NodeId(2), NodeId(3)]);
+                lock(&c.leader).insert(dc1(g), NodeId(1));
+            }
+            let view = view_for(&c);
+            let (_tx, rx) = watch::channel(Arc::new(view.clone()));
+            let m = Mover { cluster: c, map: MemCoord::new(), keys: EtcdKeys::default(), dc: DcId(1), step_timeout: Duration::from_millis(50) };
+            record_groups(&m, &view);
+            (Driver::new(m, rx, NodeId(7), cfg()), view)
+        };
+
+        // Case 1: planner loses the `moves/<v>` CAS to a concurrent operator
+        // `move-vshard`. `finish_moves` on the next round must leave it alone.
+        {
+            let (mut d, view) = setup();
+            put_map(&d.mover, &[(V.0, 1, 1), (2, 1, 1)]).await;
+            let op_intent = MoveIntent { unit, from, to: dc1(3), epoch: 1, dcs: None, dir: String::new(), object: None };
+            let mkey = d.mover.keys.move_key(unit);
+            d.mover.map.race_next_cas(&mkey, &intent_value(&op_intent));
+            let err = d.carry_out(&Decision::Move { vshard: V, from, to: dc1(2) }, &view).await.unwrap_err();
+            assert!(err.contains("already recorded"), "{err}");
+            d.finish_moves(&mut Vec::new()).await.unwrap();
+            assert_eq!(d.mover.map.get(&mkey).await.unwrap(), Some(intent_value(&op_intent)), "operator move must survive");
+            assert_eq!(d.mover.read_map(V).await, Ok(Some((from, MapEpoch(1)))), "epoch must not be bumped by abort");
+            assert_eq!(d.mover.cluster.steps(), vec![]);
+        }
+
+        // Case 2: `dedicate` fails before creating any intent (e.g. alone in
+        // view), then an operator starts `move-vshard` before the next round.
+        {
+            let (mut d, mut view) = setup();
+            view.map.remove(&VShardId(2));
+            put_map(&d.mover, &[(V.0, 1, 1)]).await;
+            let err = d.carry_out(&Decision::Dedicate { vshard: V, from }, &view).await.unwrap_err();
+            assert!(err.contains("alone"), "{err}");
+            let op_intent = MoveIntent { unit, from, to: dc1(3), epoch: 1, dcs: None, dir: String::new(), object: None };
+            let mkey = d.mover.keys.move_key(unit);
+            d.mover.map.put(&mkey, &intent_value(&op_intent)).await.unwrap();
+            d.finish_moves(&mut Vec::new()).await.unwrap();
+            assert_eq!(d.mover.map.get(&mkey).await.unwrap(), Some(intent_value(&op_intent)), "operator move must survive pre-intent error");
+            assert_eq!(d.mover.read_map(V).await, Ok(Some((from, MapEpoch(1)))));
+        }
+
+        // Case 3: `dedicate` cleanly aborts its own move (deleting `moves/<v>`),
+        // then an operator starts `move-vshard` before the next round.
+        {
+            let (mut d, view) = setup();
+            put_map(&d.mover, &[(V.0, 1, 1), (2, 1, 1)]).await;
+            lock(&d.mover.cluster.refuse).push(Admin::ExportLive { group: from, unit, epoch: 2, base: None });
+            let err = d.carry_out(&Decision::Dedicate { vshard: V, from }, &view).await.unwrap_err();
+            assert!(err.contains("aborted"), "{err}");
+            let mkey = d.mover.keys.move_key(unit);
+            assert_eq!(d.mover.map.get(&mkey).await.unwrap(), None, "clean abort deleted planner intent");
+            assert_eq!(d.mover.read_map(V).await, Ok(Some((from, MapEpoch(2)))));
+            let op_intent = MoveIntent { unit, from, to: dc1(3), epoch: 2, dcs: None, dir: String::new(), object: None };
+            d.mover.map.put(&mkey, &intent_value(&op_intent)).await.unwrap();
+            lock(&d.mover.cluster.log).clear();
+            d.finish_moves(&mut Vec::new()).await.unwrap();
+            assert_eq!(d.mover.map.get(&mkey).await.unwrap(), Some(intent_value(&op_intent)), "operator move must survive clean dedicate abort");
+            assert_eq!(d.mover.read_map(V).await, Ok(Some((from, MapEpoch(2)))));
+            assert_eq!(d.mover.cluster.steps(), vec![]);
+        }
+
+        // Case 4 (positive): when this planner actually creates `moves/<v>` and
+        // fails to resolve it, `finish_moves` DOES recover it on the next round.
+        {
+            let (mut d, view) = setup();
+            put_map(&d.mover, &[(V.0, 1, 1), (2, 1, 1)]).await;
+            lock(&d.mover.cluster.refuse).push(Admin::ExportLive { group: from, unit, epoch: 2, base: None });
+            d.mover.map.fail_cas_after(1);
+            let err = d.carry_out(&Decision::Move { vshard: V, from, to: dc1(2) }, &view).await.unwrap_err();
+            assert!(!err.is_empty());
+            let mkey = d.mover.keys.move_key(unit);
+            assert!(d.mover.map.get(&mkey).await.unwrap().is_some(), "planner intent left unresolved");
+            d.finish_moves(&mut Vec::new()).await.unwrap();
+            assert_eq!(d.mover.map.get(&mkey).await.unwrap(), None, "stuck planner move recovered next round");
+            assert_eq!(d.mover.read_map(V).await, Ok(Some((from, MapEpoch(2)))));
+        }
+
+        // Case 5: even when this planner left a stuck intent, if an operator
+        // recovered it and started a new move at a newer epoch before the next
+        // round, `finish_moves` must not abort the operator's new move.
+        {
+            let (mut d, view) = setup();
+            put_map(&d.mover, &[(V.0, 1, 1), (2, 1, 1)]).await;
+            lock(&d.mover.cluster.refuse).push(Admin::ExportLive { group: from, unit, epoch: 2, base: None });
+            d.mover.map.fail_cas_after(1);
+            assert!(d.carry_out(&Decision::Move { vshard: V, from, to: dc1(2) }, &view).await.is_err());
+            let mkey = d.mover.keys.move_key(unit);
+            put_map(&d.mover, &[(V.0, 1, 2)]).await;
+            let op_intent = MoveIntent { unit, from, to: dc1(3), epoch: 2, dcs: None, dir: String::new(), object: None };
+            d.mover.map.put(&mkey, &intent_value(&op_intent)).await.unwrap();
+            lock(&d.mover.cluster.log).clear();
+            d.finish_moves(&mut Vec::new()).await.unwrap();
+            assert_eq!(d.mover.map.get(&mkey).await.unwrap(), Some(intent_value(&op_intent)), "newer operator move must survive");
+            assert_eq!(d.mover.read_map(V).await, Ok(Some((from, MapEpoch(2)))));
+            assert_eq!(d.mover.cluster.steps(), vec![]);
+        }
+    }
+
     #[tokio::test]
     async fn the_one_voter_of_a_group_is_not_replaced() {
         let (m, members, _) = three_to_change();

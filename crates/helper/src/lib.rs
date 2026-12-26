@@ -1767,4 +1767,227 @@ mod tests {
         assert!(!actions.iter().any(|a| matches!(a, Action::ToEngine(ToEngine::NotHealed { .. } | ToEngine::FileChanged { .. }) | Action::AskMembers(_))), "{actions:?}");
         assert_eq!(c.handle(CoreEvent::Engine(FromEngine::Damaged { path: key.clone() })), vec![Action::Heal { path: key }]);
     }
+
+    /// Minimal `EngineFiles` for reindex tests: concatenates the old block
+    /// head region and slice runs into the output block file.
+    struct EchoFiles;
+
+    impl EngineFiles for EchoFiles {
+        type Old<'a> = &'a [u8];
+        type Input<'a> = (Option<&'a [u8]>, &'a [Vec<u8>]);
+        type Need = (String, u64, u64);
+        type Built = plinth_core::engine::BlockDone;
+
+        fn old_block(_file: plinth_core::cold::FileId, _at: u64, region: &[u8]) -> Self::Old<'_> {
+            region
+        }
+
+        fn input<'a>(
+            _group: GroupId,
+            old: Option<Self::Old<'a>>,
+            runs: &'a [Vec<u8>],
+            _drain: &'a [plinth_core::LogIndex],
+            _limits: plinth_core::control::BlockLimits,
+        ) -> Self::Input<'a> {
+            (old, runs)
+        }
+
+        fn need_range(need: &Self::Need) -> (&str, u64, u64) {
+            (&need.0, need.1, need.2)
+        }
+
+        fn build(input: &Self::Input<'_>, _got: &std::collections::BTreeMap<Self::Need, Vec<u8>>, out: &mut Vec<u8>) -> Result<Self::Built, String> {
+            let offset = out.len() as u64;
+            if let Some(old) = input.0 {
+                out.extend_from_slice(old);
+            }
+            for run in input.1 {
+                out.extend_from_slice(run);
+            }
+            let len = out.len() as u64 - offset;
+            Ok(plinth_core::engine::BlockDone { offset, len, sealed: 0, freed: Vec::new() })
+        }
+
+        fn built(built: Self::Built) -> Result<plinth_core::engine::BlockDone, Vec<Self::Need>> {
+            Ok(built)
+        }
+
+        fn run_record(_run: &plinth_core::cmd::RunRef, _bytes: &[u8]) -> Result<Option<Self::Need>, String> {
+            Ok(None)
+        }
+
+        fn carry_run(_run: &[u8], _record: Option<&[u8]>, _out: &mut Vec<u8>) -> Result<plinth_core::cmd::CarriedRun, String> {
+            Err("unused".into())
+        }
+
+        fn carried_record(_run: &plinth_core::cmd::RunRef) -> Option<(Self::Need, Self::Need)> {
+            None
+        }
+
+        fn finish_file(out: &mut Vec<u8>) -> (u64, u32) {
+            (out.len() as u64, crc32c::crc32c(out))
+        }
+
+        fn check_file(_bytes: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn export_files(_unit: MoveUnit, _export: &[u8]) -> Result<Vec<plinth_core::engine::UnitFiles>, String> {
+            Ok(Vec::new())
+        }
+
+        fn verify_side(_file: &mut dyn std::io::Read) -> std::io::Result<(plinth_core::LogIndex, plinth_core::LogTime)> {
+            Err(std::io::Error::other("unused"))
+        }
+
+        fn unit_cold_files(_home: GroupId, _unit: &[u8], _f: &mut dyn FnMut(plinth_core::cold::FileId)) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A home-moved key's runs may still live in a foreign DC's S3 (for example
+    /// after failover to a backup DC or loss/damage in `home_s3`): `Action::Reindex`
+    /// falls back to that DC's store via `remote::stores_for`, and if a foreign
+    /// file is absent everywhere it does not emit local `AskMembers` for the
+    /// foreign group.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reindex_falls_back_to_remote_dc_s3_for_foreign_files() {
+        use plinth_core::cmd::{ObjectRef, RunFile, RunRef};
+        use plinth_core::cold::FileId;
+        use plinth_core::control::BlockLimits;
+        use plinth_core::{DcId, Key, LogIndex, LogTime};
+
+        let dir = std::env::temp_dir().join(format!("plinth-reindex-remote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        files::reset_tmp(&dir.to_string_lossy()).await.unwrap();
+
+        let dc1_group = GroupId::in_dc(DcId(1), 1).unwrap();
+        let dc3_group = GroupId::in_dc(DcId(3), 7).unwrap();
+        let home = Arc::new(store::MemStore::new(DcId(1)));
+
+        // Foreign block file (damaged in DC 1's home_s3) + foreign warm segment
+        // (missing in DC 1's home_s3): both intact in DC 3's remote store.
+        let blk_bytes = b"dc3-block-head";
+        let blk_id = FileId::of(dc3_group, LogIndex(3), blk_bytes);
+        home.insert(&blk_id.key(), blk_bytes.to_vec());
+        home.damage(&blk_id.key());
+
+        let seg_bytes = files::sealed(b"dc3-warm-slice");
+        let seg_key = files::object_key(dc3_group, files::Kind::Warm, LogIndex(4));
+
+        let mut cfg = test_config();
+        cfg.data_dir = dir.to_string_lossy().into_owned();
+        let (events, mut reported) = mpsc::channel(16);
+        let etcd = EtcdCoord::connect(&["http://127.0.0.1:1".into()]).await.unwrap();
+        let (_, view) = watch::channel(Arc::new(plinth_directory::ClusterView::default()));
+        let remote = Arc::new(remote::RemoteStores::new(4));
+        let dc3_cfg: config::S3Config = toml::from_str(
+            "dc = 3\nendpoint = \"http://s3.3\"\nbucket = \"b\"\naccess_key_env = \"K\"\nsecret_key_env = \"S\"\n",
+        )
+        .unwrap();
+        let blk_key = blk_id.key();
+        let seg_bytes_copy = seg_bytes.clone();
+        let held = remote
+            .get(DcId(3), Some(dc3_cfg), move |_| {
+                let (blk_key, seg_key, seg_bytes) = (blk_key.clone(), seg_key.clone(), seg_bytes_copy.clone());
+                async move {
+                    let s = store::MemStore::new(DcId(3));
+                    s.insert(&blk_key, blk_bytes.to_vec());
+                    s.insert(&seg_key, seg_bytes);
+                    Ok::<_, String>(s)
+                }
+            })
+            .await;
+        assert!(held.is_some());
+
+        let rt: Runtime<store::MemStore, EchoFiles> = Runtime {
+            cfg: Arc::new(cfg),
+            upload_slots: Arc::new(vec![Semaphore::new(4)]),
+            move_slots: Arc::new(vec![Semaphore::new(MOVE_UPLOADS_MAX)]),
+            moving: watch::channel(BTreeSet::new()).0,
+            stores: Arc::new(vec![home.clone()]),
+            remote,
+            open_remote: |_| Box::pin(async { Err("no other DC".into()) }),
+            discovery: None,
+            events,
+            out: mpsc::channel(16).0,
+            statuses: watch::channel(Vec::new()).0,
+            kept: jobs::KeptLists::default(),
+            left: jobs::LeftGroups::new(KEEPERS),
+            reindex_slots: Arc::new(Semaphore::new(1)),
+            merge_slots: Arc::new(Semaphore::new(MERGE_JOBS_MAX)),
+            heal_slots: Arc::new(Semaphore::new(HEAL_JOBS_MAX)),
+            store_slots: Arc::new(vec![Semaphore::new(STORE_JOBS_MAX)]),
+            prune_slots: Arc::new(vec![Semaphore::new(PRUNE_JOBS_MAX)]),
+            members: Arc::new(cluster::HelperCluster::new(view, Duration::from_secs(1))),
+            moves: (etcd, EtcdKeys::default()),
+            files: PhantomData,
+        };
+
+        let limits = BlockLimits {
+            head_max: 4096,
+            page_max: 1024,
+            pts_since: LogTime(0),
+            rid_since: LogTime(0),
+            act_since: LogTime(0),
+            compress: false,
+        };
+        let key = Key::new(7, 1);
+        let runs = vec![
+            RunRef {
+                file: RunFile::Merged(ObjectRef { key: blk_id.key(), len: blk_id.len, crc: blk_id.crc }),
+                offset: 0,
+                len: blk_bytes.len() as u64,
+            },
+            RunRef {
+                file: RunFile::Warm { group: dc3_group, seg: LogIndex(4) },
+                offset: 0,
+                len: 14,
+            },
+        ];
+        rt.execute(Action::Reindex {
+            group: dc1_group,
+            gen: LogIndex(9),
+            limits,
+            drain: vec![],
+            jobs: vec![(key, runs)],
+            carry: vec![],
+        });
+        let done = tokio::time::timeout(Duration::from_secs(5), reported.recv()).await.expect("reindex in time");
+        let Some(CoreEvent::ReindexDone { group, result, failed, lost }) = done else {
+            panic!("expected ReindexDone");
+        };
+        assert_eq!(group, dc1_group);
+        assert!(failed.is_empty(), "failed: {failed:?}");
+        assert!(lost.is_empty(), "lost: {lost:?}");
+        let built = result.expect("reindex should succeed via remote DC 3 store");
+        assert_eq!(built.keys.len(), 1);
+        let expected: Vec<u8> = [blk_bytes.as_slice(), &seg_bytes[..14]].concat();
+        assert_eq!(home.get(&built.merged.key), Some(expected));
+
+        // Missing in both local and remote stores: fails the key without
+        // emitting local AskMembers for the foreign group.
+        let missing_runs = vec![RunRef {
+            file: RunFile::Warm { group: dc3_group, seg: LogIndex(99) },
+            offset: 0,
+            len: 4,
+        }];
+        rt.execute(Action::Reindex {
+            group: dc1_group,
+            gen: LogIndex(10),
+            limits,
+            drain: vec![],
+            jobs: vec![(key, missing_runs)],
+            carry: vec![],
+        });
+        let done = tokio::time::timeout(Duration::from_secs(5), reported.recv()).await.expect("reindex in time");
+        let Some(CoreEvent::ReindexDone { result, failed, lost, .. }) = done else {
+            panic!("expected ReindexDone");
+        };
+        assert!(result.is_err());
+        assert_eq!(failed, vec![key]);
+        assert!(lost.is_empty(), "foreign group must not be reported in local lost gaps: {lost:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
