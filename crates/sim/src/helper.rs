@@ -94,7 +94,7 @@ pub(crate) struct AdminTask {
 
 /// How an engine refuses to freeze a unit it has nothing of, or only an
 /// import from another move (`cluster::CAME`).
-const NOT_FROZEN: [&str; 4] = ["unknown vshard", "WrongDc", "cannot be frozen", "still wait for an earlier move"];
+const NOT_FROZEN: [&str; 3] = ["unknown vshard", "WrongDc", "cannot be frozen"];
 
 /// How it refuses to freeze a leaving key that it does not have
 /// (`restore::freeze_leaving_keys`).
@@ -1378,7 +1378,12 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 (task.done, let_go) = (gone, let_go || gone);
             }
             if matches!(task.admin, Admin::FreezeStray { .. }) {
-                task.done = NOT_THERE.iter().any(|r| e.contains(r));
+                if Some(t) == step {
+                    let gone = ["WrongDc", "Moved {"].iter().any(|r| e.contains(r));
+                    (task.done, let_go) = (gone, let_go || gone);
+                } else {
+                    task.done = NOT_THERE.iter().any(|r| e.contains(r));
+                }
             }
             if let (Admin::DropImport { unit, .. }, true) = (&task.admin, e.contains("only an inactive import is dropped")) {
                 // As the two movers: a vshard's older copy is a stray
@@ -1975,7 +1980,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 let heir = self.restored_as(from);
                 let again = heir != from && matches!(unit, MoveUnit::Key(_));
                 if again && !self.moving.as_ref().is_some_and(|m| m.refrozen) {
-                    if self.move_step(Admin::Freeze { group: heir, unit, epoch: epoch + 1 }, heir) {
+                    if self.move_step(Admin::FreezeStray { group: heir, unit, epoch: epoch + 1 }, heir) {
                         self.set_stage(Stage::Release);
                         self.moving.iter_mut().for_each(|m| m.refrozen = true);
                     }
@@ -2019,7 +2024,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             // As `cluster::came`: done, it had an old copy.
             Stage::Came => {
                 let began = self.moving.as_ref().map_or(0, |m| m.began);
-                if self.move_step(Admin::Freeze { group: to, unit, epoch: began }, to) {
+                let heir = self.restored_as(to);
+                if self.move_step(Admin::FreezeStray { group: heir, unit, epoch: began }, heir) {
                     self.never_came();
                 }
             }

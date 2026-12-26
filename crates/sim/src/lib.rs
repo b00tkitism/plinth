@@ -146,6 +146,9 @@ impl<E: plinth_node::NodeEngine> SimMachine for plinth_node::Node<E> {
     fn debug_raft(&self) -> Vec<(plinth_core::GroupId, plinth_node::RaftView)> {
         plinth_node::Node::<E>::debug_raft(self)
     }
+    fn debug_voters(&self, group: plinth_core::GroupId) -> Vec<plinth_core::NodeId> {
+        plinth_node::Node::<E>::debug_voters(self, group)
+    }
     fn debug_holds(&self, group: plinth_core::GroupId, v: plinth_core::VShardId) -> Option<bool> {
         plinth_node::Node::<E>::debug_holds(self, group, v)
     }

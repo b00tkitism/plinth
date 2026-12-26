@@ -158,6 +158,10 @@ pub trait SimMachine: Machine {
     fn debug_raft(&self) -> Vec<(GroupId, RaftView)> {
         Vec::new()
     }
+    /// Applied non-joint voters of `group` on this machine.
+    fn debug_voters(&self, _group: GroupId) -> Vec<NodeId> {
+        Vec::new()
+    }
     /// The term of `group`'s entry at `index`, if this machine holds it.
     fn debug_term(&self, _group: GroupId, _index: u64) -> Option<u64> {
         None
@@ -1586,7 +1590,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let applied_three = |v: &Vec<usize>| {
             v.len() >= 3
                 && v.iter().filter(|&&n| n != i).all(|&n| {
-                    let knows_three = self.helpers[n].status.get(&g).and_then(|s| s.members.as_ref()).is_some_and(|m| m.voters.len() >= 3);
+                    let knows_three = self.nodes[n].machine.as_ref().is_some_and(|m| m.debug_voters(g).len() >= 3);
                     let votes = self.nodes[n].machine.as_ref().is_some_and(|m| m.debug_raft().into_iter().any(|(h, r)| h == g && r.voter));
                     knows_three && votes
                 })

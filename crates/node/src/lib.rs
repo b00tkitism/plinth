@@ -605,6 +605,11 @@ impl<E: NodeEngine> Node<E> {
         self.groups.get(&group).map(|g| g.members()).unwrap_or_default()
     }
 
+    /// For simulations: the applied non-joint voters of `group`.
+    pub fn debug_voters(&self, group: GroupId) -> Vec<NodeId> {
+        self.groups.get(&group).map(|g| g.debug_voters()).unwrap_or_default()
+    }
+
     /// For simulations: spare copies this node gave up and built again.
     pub fn debug_copy_give_ups(&self) -> (u64, u64) {
         self.groups.values().map(|g| g.copy_give_ups()).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))

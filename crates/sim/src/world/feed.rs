@@ -70,10 +70,13 @@ struct Doc<F> {
     state: F,
     /// The record that wrote it.
     src: (GroupId, LogIndex),
+    /// The group's rewind epoch when the record was read.
+    epoch: u64,
 }
 
-/// A record the reader took: its group and mark, for the end check.
-type Seen = (GroupId, FeedMark);
+/// A record the reader took: its group, mark, and rewind epoch when read,
+/// for the end check.
+type Seen = (GroupId, FeedMark, u64);
 
 /// The reader of one run.
 pub(crate) struct FeedReader<F> {
@@ -82,8 +85,11 @@ pub(crate) struct FeedReader<F> {
     conns: BTreeMap<(usize, GroupId), u64>,
     frames: BTreeMap<u64, FrameReader>,
     docs: BTreeMap<Key, Doc<F>>,
-    /// Ranges of indexes `(after, through]` a rewind said were lost.
-    lost: BTreeMap<GroupId, Vec<(LogIndex, LogIndex)>>,
+    /// Per-group rewind epoch: incremented on each rewind so post-rewind
+    /// records at reused log indexes are never matched by earlier lost ranges.
+    rewind_epochs: BTreeMap<GroupId, u64>,
+    /// Ranges of indexes `(after, through]` a rewind at `epoch` said were lost.
+    lost: BTreeMap<GroupId, Vec<(LogIndex, LogIndex, u64)>>,
     seen: Vec<Seen>,
     /// When the reader last took a record.
     last_record: u64,
@@ -113,6 +119,7 @@ impl<F> FeedReader<F> {
             conns: BTreeMap::new(),
             frames: BTreeMap::new(),
             docs: BTreeMap::new(),
+            rewind_epochs: BTreeMap::new(),
             lost: BTreeMap::new(),
             seen: Vec::new(),
             last_record: 0,
@@ -139,8 +146,8 @@ impl<F> FeedReader<F> {
 
     /// The ranges a rewind reported lost in `group`.
     #[cfg(test)]
-    pub(crate) fn lost_ranges(&self, group: GroupId) -> &[(LogIndex, LogIndex)] {
-        self.lost.get(&group).map_or(&[], Vec::as_slice)
+    pub(crate) fn lost_ranges(&self, group: GroupId) -> Vec<(LogIndex, LogIndex)> {
+        self.lost.get(&group).map_or_else(Vec::new, |r| r.iter().map(|&(a, b, _)| (a, b)).collect())
     }
 
     /// Where the reader reads followed group `group` on, with its
@@ -161,20 +168,26 @@ impl<F> FeedReader<F> {
         self.groups.get(&group).and_then(|f| f.asking)
     }
 
-    /// True if `(group, index)` lies in a range a rewind reported lost.
-    fn in_lost(&self, group: GroupId, index: LogIndex) -> bool {
-        self.lost.get(&group).is_some_and(|r| r.iter().any(|&(after, through)| index > after && index <= through))
+    /// Current rewind epoch of `group`.
+    fn rewind_epoch(&self, group: GroupId) -> u64 {
+        self.rewind_epochs.get(&group).copied().unwrap_or(0)
+    }
+
+    /// True if `(group, index)` read at `epoch` lies in a range a rewind at or
+    /// after `epoch` reported lost.
+    fn in_lost(&self, group: GroupId, index: LogIndex, epoch: u64) -> bool {
+        self.lost.get(&group).is_some_and(|r| r.iter().any(|&(after, through, at)| epoch <= at && index > after && index <= through))
     }
 
     /// Take one entry's state: it replaces the document if it is newer, or
     /// if the document came from a lost range.
-    fn take(&mut self, key: Key, order: u64, state: F, src: (GroupId, LogIndex)) {
+    fn take(&mut self, key: Key, order: u64, state: F, src: (GroupId, LogIndex), epoch: u64) {
         let stale = |d: &Doc<F>, lost: bool| order > d.order || lost;
-        let lost = self.docs.get(&key).is_some_and(|d| self.in_lost(d.src.0, d.src.1));
+        let lost = self.docs.get(&key).is_some_and(|d| self.in_lost(d.src.0, d.src.1, d.epoch));
         match self.docs.get(&key) {
             Some(d) if !stale(d, lost) => {}
             _ => {
-                self.docs.insert(key, Doc { order, state, src });
+                self.docs.insert(key, Doc { order, state, src, epoch });
             }
         }
     }
@@ -404,9 +417,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         // A rescue may lose what the last copy had not got.
         let three_synced = self.sync_on_commit && self.cfg.voters.get() == 3 && !self.restored.contains_key(&w.group);
         let Some(r) = self.feeds.get_mut(reader) else { return };
+        let epoch = r.rewind_epoch(w.group);
         let Some(f) = r.groups.get_mut(&g) else { return };
         let old = f.from.pos.last.index;
-        r.lost.entry(w.group).or_default().push((w.to.last.index, old));
+        r.lost.entry(w.group).or_default().push((w.to.last.index, old, epoch));
+        r.rewind_epochs.insert(w.group, epoch + 1);
         f.from.pos = w.to;
         f.from.checkpoints.retain(|c| c.last.index <= w.to.last.index);
         r.rewinds += 1;
@@ -420,6 +435,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let commit = self.committed_index(c.group);
         let now = self.now;
         let Some(r) = self.feeds.get_mut(reader) else { return false };
+        let epoch = r.rewind_epoch(c.group);
         let news = !c.records.is_empty();
         for bytes in c.records.iter() {
             let Ok(rec) = plinth_wire::FeedRecordRef::parse(bytes) else {
@@ -430,11 +446,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             if commit.is_some_and(|k| rec.mark.index.0 > k) {
                 r.violations.push(Violation(format!("feed: group {} record at {:?} past the commit {commit:?} its leaders reported", c.group.0, rec.mark)));
             }
-            r.seen.push((c.group, rec.mark));
+            r.seen.push((c.group, rec.mark, epoch));
             for item in rec.items() {
                 let attached: Vec<&[u8]> = item.attached().collect();
                 match E::feed_entry(item.bytes, &attached) {
-                    Some((key, order, state)) => r.take(key, order, state, (c.group, rec.mark.index)),
+                    Some((key, order, state)) => r.take(key, order, state, (c.group, rec.mark.index), epoch),
                     None => r.violations.push(Violation(format!("feed: group {} record at {:?} holds an entry the engine cannot read", c.group.0, rec.mark))),
                 }
             }
@@ -499,20 +515,20 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
         let terms: Vec<Option<u64>> = {
             let Some(r) = self.feeds.get(reader) else { return };
-            r.seen.iter().map(|(g, m)| self.final_term(*g, m.index.0)).collect()
+            r.seen.iter().map(|(g, m, _)| self.final_term(*g, m.index.0)).collect()
         };
         let finals = &self.history.finals;
         let Some(r) = self.feeds.get_mut(reader) else { return };
         let mut found = Vec::new();
-        for ((g, mark), term) in r.seen.iter().zip(terms) {
-            if term.is_some_and(|t| t != mark.term) && !r.in_lost(*g, mark.index) {
+        for ((g, mark, epoch), term) in r.seen.iter().zip(terms) {
+            if term.is_some_and(|t| t != mark.term) && !r.in_lost(*g, mark.index, *epoch) {
                 found.push(format!("feed: group {} record at {mark:?} is not in its log (term {term:?} there) and no rewind said so", g.0));
             }
         }
         let mut reloaded = 0;
         for (key, fin) in finals {
             match r.docs.get(key) {
-                Some(d) if r.in_lost(d.src.0, d.src.1) => reloaded += 1,
+                Some(d) if r.in_lost(d.src.0, d.src.1, d.epoch) => reloaded += 1,
                 // A key that had just moved to a group which was then rescued
                 // from a copy without it is gone, all of it (an allowed loss).
                 Some(_) if self.history.lossy_rescue && E::feed_untouched(fin) => {}
@@ -599,9 +615,9 @@ mod tests {
         w.nodes[voters[0]].machine = Some(leader(2, 96, 50));
         let mut reader = FeedReader::new(1, 0, std::iter::once(G));
         // Index 10 is trimmed (<= 96, debug_term == None): valid.
-        reader.seen.push((G, FeedMark { index: LogIndex(10), term: 1 }));
+        reader.seen.push((G, FeedMark { index: LogIndex(10), term: 1 }, 0));
         // Index 100 is past last_index (96): lost tail, never rewound.
-        reader.seen.push((G, FeedMark { index: LogIndex(100), term: 2 }));
+        reader.seen.push((G, FeedMark { index: LogIndex(100), term: 2 }, 0));
         w.feeds.push(reader);
         w.feed_check(0);
         let violations = &w.feeds[0].violations;
@@ -609,7 +625,7 @@ mod tests {
         assert!(violations[0].0.contains("100"), "{violations:?}");
         // Once a rewind reports (90, 100] lost, the same record is accepted.
         w.feeds[0].violations.clear();
-        w.feeds[0].lost.insert(G, vec![(LogIndex(90), LogIndex(100))]);
+        w.feeds[0].lost.insert(G, vec![(LogIndex(90), LogIndex(100), 0)]);
         w.feed_check(0);
         assert!(w.feeds[0].violations.is_empty(), "{:?}", w.feeds[0].violations);
     }

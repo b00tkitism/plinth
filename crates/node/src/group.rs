@@ -755,6 +755,17 @@ impl<E: NodeEngine> Group<E> {
         }
     }
 
+    /// Applied non-joint voters of this group (empty before Raft runs or while
+    /// in a joint configuration).
+    pub fn debug_voters(&self) -> Vec<NodeId> {
+        let Store::Running(raw) = &self.store else { return Vec::new() };
+        let conf = raw.raft.prs().conf().to_conf_state();
+        if !conf.voters_outgoing.is_empty() {
+            return Vec::new();
+        }
+        conf.voters.iter().map(|id| from_raft(self.id, *id)).collect()
+    }
+
     // ----- log events ---------------------------------------------------
 
     /// A completion for the log.

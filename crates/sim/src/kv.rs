@@ -279,11 +279,27 @@ fn explained_by_losses(h: &History<KvRecord, KvFinal>) -> Vec<Violation> {
         Some(dcs) => dcs.iter().rfind(|&&(at, _)| at <= at_ns).is_some_and(|&(_, home)| home == dc),
         None => h.key_homes.is_empty(),
     };
+    let loss_dc = |l: &crate::history::AllowedLoss| {
+        l.group.dc().or_else(|| {
+            h.active
+                .iter()
+                .rev()
+                .filter(|s| s.at_ns <= l.at_ns)
+                .find_map(|s| s.active.iter().find(|a| a.2 == l.group).map(|a| a.1))
+        })
+    };
     let lossy = |k: &Key| {
         let v = k.vshard();
-        h.allowed_losses
-            .iter()
-            .any(|l| h.active.iter().any(|s| s.at_ns <= l.at_ns && s.active.iter().any(|a| a.2 == l.group && a.3 == v && homed_in(k, a.1, l.at_ns))))
+        h.allowed_losses.iter().any(|l| {
+            let Some(dc) = loss_dc(l) else { return false };
+            if !homed_in(k, dc, l.at_ns) {
+                return false;
+            }
+            h.active
+                .iter()
+                .rfind(|s| s.at_ns <= l.at_ns && s.active.iter().any(|a| a.1 == dc && a.3 == v))
+                .is_some_and(|s| s.active.iter().any(|a| a.1 == dc && a.2 == l.group && a.3 == v))
+        })
     };
     let per_key = check_versions_rise(h).into_iter().chain(check_acked_puts(h)).chain(check_read_values(h));
     // A lossy rescue loses what a quorum held on disk too.
@@ -754,6 +770,9 @@ mod tests {
         }
         fn debug_raft(&self) -> Vec<(plinth_core::GroupId, plinth_node::RaftView)> {
             self.node.debug_raft()
+        }
+        fn debug_voters(&self, group: plinth_core::GroupId) -> Vec<plinth_core::NodeId> {
+            self.node.debug_voters(group)
         }
         fn debug_term(&self, group: plinth_core::GroupId, index: u64) -> Option<u64> {
             self.node.debug_term(group, index)
