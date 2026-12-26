@@ -508,7 +508,7 @@ pub enum Uploaded {
         unit: MoveUnit,
     },
     // CONTRACT: added (side data).
-    /// The side part of the snapshot at `index` (device key queues).
+    /// The side part of the snapshot at `index` (engine per-key side state).
     /// Written and verified before that snapshot is uploaded.
     Side {
         /// The snapshot's index.

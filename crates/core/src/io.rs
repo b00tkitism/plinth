@@ -32,7 +32,7 @@ pub mod tag {
     pub const SNAPSHOT: u16 = 3;
     /// Move export/import files.
     pub const MOVE: u16 = 4;
-    /// Disk reads for queries (history, difference, origin lookup).
+    /// Disk reads for queries.
     pub const QUERY: u16 = 5;
     /// Timers.
     pub const TIMER: u16 = 6;

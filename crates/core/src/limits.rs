@@ -47,7 +47,7 @@ pub const CLIENT_BATCH_MAX_ITEMS: usize = 1024;
 /// connection.
 pub const SUBSCRIBE_GROUPS_MAX: usize = 16_384;
 // CONTRACT: added (push of delivered copies).
-/// Most `Delivered` events queued for one connection in one engine turn
+/// Most push events queued for one connection in one engine turn
 /// (one `Pushed` frame, under 1 MiB); later ones of that turn are dropped
 /// and counted, and the frame's `next` shows the gap to the client.
 pub const PUSH_EVENTS_MAX: usize = 16_384;

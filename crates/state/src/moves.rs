@@ -476,7 +476,7 @@ impl<E: ShellEngine> State<E> {
                     return Err(CoreError::Moved { epoch: self.sh.map_epoch });
                 }
                 let present = if loaded { self.sh.units.get(&bkey(key)) } else { self.sh.units.get_in_ram(&bkey(key)) };
-                if present.is_some_and(|b| !b.is_blank()) {
+                if present.is_some_and(|b| !b.is_blank() || b.status() != UnitStatus::Active || b.epoch() != 0) {
                     return invalid("key already present");
                 }
             }
@@ -660,37 +660,43 @@ impl<E: ShellEngine> State<E> {
                     return invalid(&format!("unfreeze to epoch {epoch} needs a frozen or active unit at a lower epoch; found {saw:?}"));
                 }
             },
-            MoveUnit::Key(key) => match self.sh.units.get(&bkey(key)).map(|b| (b.status(), b.epoch())) {
-                Some((UnitStatus::Active, e)) if e == epoch => return done0(),
-                Some((UnitStatus::Active, e)) if e < epoch => {
-                    self.sh.units.edit(bkey(key), |b| b.set_epoch(epoch));
-                    return done0();
-                }
-                // A key never written here counts as Active at epoch 0 when
-                // its vshard is served: the blank key holds the new epoch.
-                None if self.key_unit_vshard_active(key)
-                    && !self.sh.vshards.get(&key.vshard()).is_some_and(|vs| vs.away.contains_key(&key)) =>
-                {
-                    if epoch > 0 {
-                        self.sh.units.edit(bkey(key), |b| b.set_epoch(epoch));
-                    }
-                    return done0();
-                }
+            MoveUnit::Key(key) => {
                 // The key's vshard moved to another group before the key was
                 // frozen (it stays while one is): nothing to undo here, and
                 // the key is served there. Refused, its home move would
                 // never end.
-                None if !self.sh.vshards.contains_key(&key.vshard()) => return done0(),
-                Some((UnitStatus::Frozen, e)) if epoch > e => {
-                    self.sh.units.edit(bkey(key), |b| {
-                        b.set_status(UnitStatus::Active);
-                        b.set_epoch(epoch);
-                    });
+                let Some(vs) = self.sh.vshards.get(&key.vshard()) else {
+                    return done0();
+                };
+                if vs.status != UnitStatus::Active {
+                    return Err(CoreError::Moved { epoch: self.sh.map_epoch });
                 }
-                saw => {
-                    return invalid(&format!("unfreeze to epoch {epoch} needs a frozen or active key at a lower epoch; found {saw:?}"));
+                let away = vs.away.contains_key(&key);
+                match self.sh.units.get(&bkey(key)).map(|b| (b.status(), b.epoch())) {
+                    Some((UnitStatus::Active, e)) if e == epoch => return done0(),
+                    Some((UnitStatus::Active, e)) if e < epoch => {
+                        self.sh.units.edit(bkey(key), |b| b.set_epoch(epoch));
+                        return done0();
+                    }
+                    // A key never written here counts as Active at epoch 0 when
+                    // its vshard is served: the blank key holds the new epoch.
+                    None if !away => {
+                        if epoch > 0 {
+                            self.sh.units.edit(bkey(key), |b| b.set_epoch(epoch));
+                        }
+                        return done0();
+                    }
+                    Some((UnitStatus::Frozen, e)) if epoch > e => {
+                        self.sh.units.edit(bkey(key), |b| {
+                            b.set_status(UnitStatus::Active);
+                            b.set_epoch(epoch);
+                        });
+                    }
+                    saw => {
+                        return invalid(&format!("unfreeze to epoch {epoch} needs a frozen or active key at a lower epoch; found {saw:?}"));
+                    }
                 }
-            },
+            }
         }
         // Served here again: its entries are this group's as before.
         self.sh.outbox.streams.marks.remove(&unit);
@@ -948,8 +954,8 @@ impl<E: ShellEngine> State<E> {
                     // A frozen unit does not change, so writing keys across
                     // several calls still gives one consistent state. A
                     // base's keys may change between calls: each is written
-                    // whole, and the delta resends the changed ones. A
-                    // device key's queue follows its key (`side`).
+                    // whole, and the delta resends the changed ones. Any
+                    // extra per-key state follows its key (`export_extra`).
                     match self.sh.units.get(&k) {
                         Some(b) if run.skip_pending && b.has_pending() => {}
                         Some(b) => {

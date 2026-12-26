@@ -262,7 +262,7 @@ pub enum MoveEvent {
 
 /// Result of `prepare_delivery`.
 pub enum PreparedDelivery<E: LeaderEngine> {
-    /// Propose this `Deliver` command.
+    /// Propose this delivery command.
     Command(E::Cmd),
     /// Already applied (seq <= applied): acknowledge again, propose nothing.
     Duplicate,
