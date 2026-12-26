@@ -309,6 +309,45 @@ struct Staging {
     also: Vec<Admin>,
 }
 
+/// Group-owned tune fields (`Admin::SetFollowers`, `Admin::SetReplicas`)
+/// carried by an in-flight batch.
+#[derive(Clone, Copy, Default)]
+struct OwnTune {
+    followers: Option<FollowerApply>,
+    replicas: Option<u8>,
+}
+
+impl OwnTune {
+    fn is_empty(self) -> bool {
+        self.followers.is_none() && self.replicas.is_none()
+    }
+
+    fn observe(&mut self, waiter: &Waiter) {
+        match waiter {
+            Waiter::Admin(Admin::SetFollowers { mode, .. }) => self.followers = Some(*mode),
+            Waiter::Admin(Admin::SetReplicas { count, .. }) => self.replicas = Some(*count),
+            _ => {}
+        }
+    }
+
+    fn of(waiters: &[Waiter]) -> Self {
+        let mut own = Self::default();
+        for w in waiters {
+            own.observe(w);
+        }
+        own
+    }
+
+    fn apply_to(self, tune: &mut GroupTune) {
+        if let Some(f) = self.followers {
+            tune.followers = f;
+        }
+        if let Some(r) = self.replicas {
+            tune.replicas = r;
+        }
+    }
+}
+
 struct Pending<C> {
     term: u64,
     waiters: Vec<Waiter>,
@@ -848,10 +887,12 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// it, also those this leader has not applied, for its own disk may be
     /// the slowest.
     shown: u64,
-    /// Leader: the group's own settings (`Admin::SetFollowers`,
-    /// `Admin::SetReplicas`) as last proposed and not applied yet: a
-    /// group-settings change proposed meanwhile carries them.
-    own_wanted: Option<GroupTune>,
+    /// Leader: group-owned settings (`Admin::SetFollowers`,
+    /// `Admin::SetReplicas`) buffered in `batcher` (not yet proposed).
+    batch_own: OwnTune,
+    /// Leader: group-owned settings (`Admin::SetFollowers`,
+    /// `Admin::SetReplicas`) in `pending`, by log index (oldest first).
+    pending_own: VecDeque<(u64, OwnTune)>,
     /// Follower role, and its own state (`follow`).
     follow: Option<Box<follow::Follow>>,
 }
@@ -982,7 +1023,8 @@ impl<E: NodeEngine> Leader<E> {
             asks: Vec::new(),
             follow_sent: None,
             shown: 0,
-            own_wanted: None,
+            batch_own: OwnTune::default(),
+            pending_own: VecDeque::new(),
             follow: None,
         }
     }
@@ -2042,6 +2084,9 @@ impl<E: NodeEngine> Leader<E> {
         sink: &mut Sink<E>,
     ) {
         let Some(p) = self.pending.remove(index) else { return };
+        if self.pending_own.front().is_some_and(|(i, _)| *i == index) {
+            self.pending_own.pop_front();
+        }
         self.unapplied_bytes = self.unapplied_bytes.saturating_sub(p.bytes);
         if p.term != term {
             // Our entry was replaced by another leader's; it never applied.
@@ -2229,6 +2274,7 @@ impl<E: NodeEngine> Leader<E> {
     /// fenced itself: nothing is proposed, and waiters are refused instead
     /// of firing while fenced or stranding across a transient fence.
     pub fn refuse_open_batch(&mut self, sink: &mut Sink<E>) {
+        self.batch_own = OwnTune::default();
         for w in self.batcher.abandon() {
             self.refuse_waiter(w, sink);
         }
@@ -2507,6 +2553,7 @@ impl<E: NodeEngine> Leader<E> {
         if self.batcher.would_overflow(bytes) {
             self.close_batch(Close::Full, raw, env, sink);
         }
+        self.batch_own.observe(&waiter);
         match self.batcher.push_sized(cmd, bytes, waiter) {
             Push::Opened if self.pending.is_empty() => {
                 self.close_batch(Close::Idle, raw, env, sink);
@@ -2596,6 +2643,7 @@ impl<E: NodeEngine> Leader<E> {
         let estimate = self.batcher.bytes();
         let taken = if why == Close::Other { Some(self.batcher.take_any(sink.wall_ms)) } else { self.batcher.take(sink.wall_ms) };
         let Some((mut batch, mut waiters)) = taken else { return };
+        let own = std::mem::take(&mut self.batch_own);
         let closed = &mut self.stats.closed;
         *match why {
             Close::Idle => &mut closed.idle,
@@ -2609,7 +2657,7 @@ impl<E: NodeEngine> Leader<E> {
             batch.cmds.insert(0, E::Cmd::from(CoreCmd::StreamEpoch(StreamEpoch::Start { term })));
             waiters.insert(0, Waiter::Nobody);
         }
-        self.propose_batch(batch, waiters, epoch.is_some(), estimate, raw, env, sink);
+        self.propose_batch(batch, waiters, epoch.is_some(), own, estimate, raw, env, sink);
     }
 
     /// Encode and propose `batch`, splitting multi-command batches that exceed
@@ -2620,6 +2668,7 @@ impl<E: NodeEngine> Leader<E> {
         batch: Batch<E::Cmd>,
         mut waiters: Vec<Waiter>,
         has_epoch: bool,
+        own: OwnTune,
         estimate: usize,
         raw: &mut Raw,
         env: &mut Env<'_, E>,
@@ -2642,8 +2691,13 @@ impl<E: NodeEngine> Leader<E> {
                 let right_waiters = waiters.split_off(mid);
                 let time = left.time;
                 let half = bytes / 2;
-                self.propose_batch(left, waiters, has_epoch, half, raw, env, sink);
-                self.propose_batch(Batch { time, cmds: right_cmds }, right_waiters, false, half, raw, env, sink);
+                let (left_own, right_own) = if own.is_empty() {
+                    (OwnTune::default(), OwnTune::default())
+                } else {
+                    (OwnTune::of(&waiters), OwnTune::of(&right_waiters))
+                };
+                self.propose_batch(left, waiters, has_epoch, left_own, half, raw, env, sink);
+                self.propose_batch(Batch { time, cmds: right_cmds }, right_waiters, false, right_own, half, raw, env, sink);
                 return;
             }
             // A single command exceeds `PEER_FRAME_MAX`: refusing it keeps the
@@ -2664,6 +2718,9 @@ impl<E: NodeEngine> Leader<E> {
                 }
                 let index = raw.raft.raft_log.last_index();
                 self.unapplied_bytes += bytes;
+                if !own.is_empty() {
+                    self.pending_own.push_back((index, own));
+                }
                 self.pending.push(index, Pending { term: raw.raft.term, waiters, at: sink.now, committed: None, bytes, batch: Some(batch) });
             }
             _ => {
@@ -4135,6 +4192,18 @@ impl<E: NodeEngine> Leader<E> {
         }
     }
 
+    /// The group's applied `GroupTune` overlaid with any in-flight
+    /// `Admin::SetFollowers` / `Admin::SetReplicas` steps in `pending` or
+    /// `batcher`.
+    fn own_tune(&self) -> GroupTune {
+        let mut tune = self.state.group_tune();
+        for (_, own) in &self.pending_own {
+            own.apply_to(&mut tune);
+        }
+        self.batch_own.apply_to(&mut tune);
+        tune
+    }
+
     /// The slice timer: every `SLICE_CHECK_MS`, propose the
     /// config's group settings if they changed, else the due
     /// `Slice`, one at a time. While a snapshot is wanted the slice
@@ -4147,7 +4216,10 @@ impl<E: NodeEngine> Leader<E> {
         // The config's group settings reach `apply` only through the log
         //: proposed on the first tick after this leader starts
         // and again whenever they differ. Shares the slice's one slot.
-        let own = self.own_wanted.unwrap_or(self.state.group_tune());
+        if !self.batch_own.is_empty() && self.state.tune_change(&self.state.group_tune()).is_some() {
+            self.close_batch(Close::Other, raw, env, sink);
+        }
+        let own = self.own_tune();
         if let Some(cmd) = self.state.tune_change(&own) {
             self.slice_inflight = true;
             self.propose(cmd, Waiter::Slice { snapshot: false }, raw, env, sink);
@@ -5141,8 +5213,10 @@ impl<E: NodeEngine> Leader<E> {
                     sink.admin_done(admin.clone(), Err("followers of an engine with evicting units keep the log only".into()));
                     None
                 } else {
-                    let tune = GroupTune { followers: *mode, ..self.own_wanted.unwrap_or(self.state.group_tune()) };
-                    self.own_wanted = Some(tune);
+                    if !self.batch_own.is_empty() {
+                        self.close_batch(Close::Other, raw, env, sink);
+                    }
+                    let tune = GroupTune { followers: *mode, ..self.own_tune() };
                     Some(E::Cmd::from(CoreCmd::SetGroupTune(tune)))
                 }
             }
@@ -5157,8 +5231,10 @@ impl<E: NodeEngine> Leader<E> {
                     sink.admin_done(admin.clone(), Err("a 1-voter group has no read replicas".into()));
                     None
                 } else {
-                    let tune = GroupTune { replicas: *count, ..self.own_wanted.unwrap_or(self.state.group_tune()) };
-                    self.own_wanted = Some(tune);
+                    if !self.batch_own.is_empty() {
+                        self.close_batch(Close::Other, raw, env, sink);
+                    }
+                    let tune = GroupTune { replicas: *count, ..self.own_tune() };
                     Some(E::Cmd::from(CoreCmd::SetGroupTune(tune)))
                 }
             }

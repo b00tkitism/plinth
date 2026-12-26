@@ -543,11 +543,7 @@ impl<E: NodeEngine> Leader<E> {
         if self.phase != Phase::Serving || raw.raft.state != StateRole::Leader {
             return;
         }
-        let applied = self.state.group_tune();
-        if self.own_wanted.is_some_and(|w| w.followers == applied.followers && w.replicas == applied.replicas) {
-            self.own_wanted = None;
-        }
-        let mode = applied.followers;
+        let mode = self.state.group_tune().followers;
         let prs = raw.raft.prs();
         let replicas = crate::group::replicas_of(prs, self.group, env.cfg.node.dc());
         if mode == FollowerApply::Off && replicas.is_empty() {
