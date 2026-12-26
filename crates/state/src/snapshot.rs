@@ -512,6 +512,9 @@ impl<E: ShellEngine> State<E> {
 
     pub(crate) fn snapshot_next_impl(&mut self, max_bytes: usize) -> Option<Vec<u8>> {
         let run = self.sh.snap.as_mut()?;
+        if run.failed.is_some() {
+            return Some(Vec::new());
+        }
         let mut chunk = std::mem::take(&mut run.pending);
         let evict = E::Unit::EVICT != Evict::Off;
         while chunk.len() < max_bytes.max(1) && run.global_at < run.global.len() {
@@ -535,7 +538,7 @@ impl<E: ShellEngine> State<E> {
                     Ok(WholeStep::Read) => break,
                     Err(e) => {
                         run.failed = Some(format!("{e:?}"));
-                        break;
+                        return Some(Vec::new());
                     }
                 }
             } else {

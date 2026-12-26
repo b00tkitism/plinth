@@ -1241,7 +1241,11 @@ impl<E: ShellEngine> State<E> {
 
     /// The bytes of the read `snapshot_read` named.
     pub fn snapshot_feed(&mut self, read: &cache::SpanRead, bytes: &[u8]) -> Result<(), plinth_wire::DecodeError> {
-        self.sh.units.whole_feed(read, bytes)
+        let res = self.sh.units.whole_feed(read, bytes);
+        if let (Err(e), Some(run)) = (&res, self.sh.snap.as_mut()) {
+            run.failed = Some(format!("{e:?}"));
+        }
+        res
     }
 
     /// Why the running snapshot cannot go on (a file it merges is bad):

@@ -125,19 +125,20 @@ impl<U: Unit> Units<U> {
         let Some(w) = self.whole.as_mut() else { return Ok(()) };
         match w.want {
             Some(Want::Base(r)) if r == *read => {
-                w.stream.push(bytes);
-                w.at = w.at.saturating_add(bytes.len() as u64);
+                w.want = None;
                 if bytes.is_empty() {
                     return Err(DecodeError::Invalid("base file shorter than its index"));
                 }
+                w.stream.push(bytes);
+                w.at = w.at.saturating_add(bytes.len() as u64);
             }
             Some(Want::Unit(k, r)) if r == *read => {
+                w.want = None;
                 let payload = unit_payload(k, bytes)?.ok_or(DecodeError::Invalid("a unit out of RAM is missing from its file"))?;
                 w.saved.insert(k.1, payload);
             }
-            _ => return Ok(()),
+            _ => {}
         }
-        w.want = None;
         Ok(())
     }
 
@@ -164,7 +165,7 @@ impl<U: Unit> Units<U> {
                         w.want = Some(Want::Base(r));
                         return Ok(WholeStep::Read);
                     }
-                    None => {}
+                    None => return Err(DecodeError::Invalid("base cut inside a record")),
                 }
             }
             let pending = self.pending_peek();
