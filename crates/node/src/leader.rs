@@ -218,7 +218,9 @@ enum Phase {
 }
 
 enum LoadStep {
-    Listing(u64),
+    /// Listing `snap/<group>` (`token: None` while waiting for the next tick
+    /// to retry after `EMFILE`/`ENFILE`).
+    Listing { token: Option<u64>, fd_retries: u32 },
     /// A whole state (base) covering at least `needed` is being fetched
     /// from S3.
     Fetching { request: u64, needed: LogIndex },
@@ -228,9 +230,9 @@ enum LoadStep {
     /// The chain's files are known but the side part of its last
     /// snapshot is not local: it is being fetched.
     FetchingSide { request: u64, files: Vec<String>, index: LogIndex, chain: Chain },
-    /// The fetched side part, at `part`, is being opened (`Open` with this
-    /// token).
-    OpeningSide { token: u64, part: String, files: Vec<String>, index: LogIndex, chain: Chain },
+    /// The fetched side part, at `part`, is being opened (`token: None`
+    /// while waiting for the next tick to retry after `EMFILE`/`ENFILE`).
+    OpeningSide { token: Option<u64>, part: String, files: Vec<String>, index: LogIndex, chain: Chain, fd_retries: u32 },
     /// Restoring a chain that covers the index.
     Feeding(FileFeed, LogIndex, Chain),
     Retry(Mono),
@@ -428,9 +430,11 @@ struct RoundWait<R> {
 /// several rounds may be out at once.
 struct ReadQueue<R> {
     queued: Vec<(ClientRef, R)>,
-    /// Rounds out, oldest first, with their contexts. raft answers them in
-    /// order, and its answer to one covers every older one.
-    rounds: VecDeque<(u64, RoundWait<R>)>,
+    /// Rounds out, oldest first, with their contexts and the configuration
+    /// epoch at which each may renew the read lease (`None` if not eligible).
+    /// raft answers them in order, and its answer to one covers every older
+    /// one.
+    rounds: VecDeque<(u64, RoundWait<R>, Option<u64>)>,
     /// Reads in `rounds`.
     in_rounds: usize,
     /// Reads waiting for their read index to be applied, in index order,
@@ -452,8 +456,14 @@ impl<R> ReadQueue<R> {
 
     /// A round with context `ctx` went out.
     fn push_round(&mut self, ctx: u64, round: RoundWait<R>) {
+        self.push_round_for_lease(ctx, round, None);
+    }
+
+    /// A leader round with context `ctx` went out; `lease_epoch` is the
+    /// configuration epoch at send time if it may renew the read lease.
+    fn push_round_for_lease(&mut self, ctx: u64, round: RoundWait<R>, lease_epoch: Option<u64>) {
         self.in_rounds += round.reqs.len();
-        self.rounds.push_back((ctx, round));
+        self.rounds.push_back((ctx, round, lease_epoch));
     }
 
     /// raft (or the leader, for a follower's ask) confirmed the round with
@@ -463,26 +473,33 @@ impl<R> ReadQueue<R> {
     /// silently). The followers' asks of those rounds go to `asks`. Returns
     /// when that round was sent; nothing if it is not out (it expired).
     fn end_round(&mut self, ctx: u64, index: u64, now: Mono, asks: &mut Vec<Ask>) -> Option<Mono> {
-        let pos = self.rounds.iter().position(|(c, _)| *c == ctx)?;
+        self.end_round_with_epoch(ctx, index, now, asks).map(|(at, _)| at)
+    }
+
+    /// As [`Self::end_round`], also returning the confirmed round's lease epoch.
+    fn end_round_with_epoch(&mut self, ctx: u64, index: u64, now: Mono, asks: &mut Vec<Ask>) -> Option<(Mono, Option<u64>)> {
+        let pos = self.rounds.iter().position(|(c, _, _)| *c == ctx)?;
         // A lease read queued meanwhile may wait for a higher index: wait
         // for it too (a higher index only adds), keeping the index order.
         let index = index.max(self.waiting.back().map_or(0, |(i, _, _, _)| *i));
         let mut at = None;
-        for (_, r) in self.rounds.drain(..=pos) {
+        let mut lease_epoch = None;
+        for (_, r, epoch) in self.rounds.drain(..=pos) {
             self.in_rounds -= r.reqs.len();
             at = Some(r.at);
+            lease_epoch = epoch;
             asks.extend(r.asks);
             for (c, req) in r.reqs {
                 self.waiting.push_back((index, now, c, req));
             }
         }
-        at
+        at.map(|at| (at, lease_epoch))
     }
 
     /// Take the round with context `ctx` out, unanswered.
     fn take_round(&mut self, ctx: u64) -> Option<RoundWait<R>> {
-        let pos = self.rounds.iter().position(|(c, _)| *c == ctx)?;
-        let (_, r) = self.rounds.remove(pos)?;
+        let pos = self.rounds.iter().position(|(c, _, _)| *c == ctx)?;
+        let (_, r, _) = self.rounds.remove(pos)?;
         self.in_rounds -= r.reqs.len();
         Some(r)
     }
@@ -501,10 +518,10 @@ impl<R> ReadQueue<R> {
 
     /// Take the oldest round if it was sent at least `limit_ns` before `now`.
     fn expire_oldest(&mut self, now: Mono, limit_ns: u64) -> Option<RoundWait<R>> {
-        if !self.rounds.front().is_some_and(|(_, r)| now.since(r.at) >= limit_ns) {
+        if !self.rounds.front().is_some_and(|(_, r, _)| now.since(r.at) >= limit_ns) {
             return None;
         }
-        let (_, r) = self.rounds.pop_front()?;
+        let (_, r, _) = self.rounds.pop_front()?;
         self.in_rounds -= r.reqs.len();
         Some(r)
     }
@@ -513,7 +530,7 @@ impl<R> ReadQueue<R> {
     fn drain_all(&mut self, asks: &mut Vec<Ask>) -> Vec<ClientRef> {
         let mut all: Vec<ClientRef> = self.queued.drain(..).map(|(c, _)| c).collect();
         all.extend(self.waiting.drain(..).map(|(_, _, c, _)| c));
-        for (_, r) in self.rounds.drain(..) {
+        for (_, r, _) in self.rounds.drain(..) {
             all.extend(r.reqs.into_iter().map(|(c, _)| c));
             asks.extend(r.asks);
         }
@@ -613,6 +630,11 @@ pub(crate) struct Leader<E: NodeEngine> {
     lease_ns: Option<u64>,
     /// A read arrived since the last renewal round: keep the lease.
     lease_wanted: bool,
+    /// Bumped whenever a configuration change is proposed or applied so
+    /// pre-change leases and in-flight ReadIndex rounds cannot survive it.
+    conf_epoch: u64,
+    /// True while the applied Raft configuration is joint.
+    conf_joint: bool,
     outbox: Outbox<<E as Engine>::Item>,
     inbound: Inbound<<E as Engine>::Item>,
     /// Spare buffer for the actions of inbound deliveries, so a frame or an
@@ -851,7 +873,7 @@ impl<E: NodeEngine> Leader<E> {
             disk_full: false,
             unserved_frames: 0,
             ready_at,
-            load: LoadStep::Listing(token.seq),
+            load: LoadStep::Listing { token: Some(token.seq), fd_retries: 0 },
             stores_late_at: None,
             refused_chain: LogIndex(0),
             next_apply: 1,
@@ -876,6 +898,8 @@ impl<E: NodeEngine> Leader<E> {
             lease_until: Mono(0),
             lease_ns: crate::group::lease_ns(tune),
             lease_wanted: false,
+            conf_epoch: 0,
+            conf_joint: false,
             outbox: Outbox::new(),
             inbound: Inbound::new(),
             in_acts: Vec::new(),
@@ -1288,12 +1312,27 @@ impl<E: NodeEngine> Leader<E> {
 
     // ----- loading ------------------------------------------------------
 
-    fn on_listed(&mut self, result: Result<Vec<String>, IoError>, raw: &Raw, env: &Env<'_, E>, sink: &mut Sink<E>) {
+    fn on_listed(&mut self, result: Result<Vec<String>, IoError>, raw: &Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let fd_retries = match self.load {
+            LoadStep::Listing { fd_retries, .. } => fd_retries,
+            _ => 0,
+        };
         let names = match result {
             Ok(n) => n,
             Err(IoError::NotFound) => Vec::new(),
+            Err(e) if files::out_of_fds(&e) && fd_retries < files::FD_RETRIES_MAX => {
+                env.disk.fds.shed(&mut sink.out);
+                self.load = LoadStep::Listing { token: None, fd_retries: fd_retries + 1 };
+                return;
+            }
             Err(e) => {
-                sink.fail(format!("group {}: listing snapshots failed: {:?}", self.group.0, e));
+                let why = format!("listing snapshots failed: {:?}", e);
+                if let Some(f) = self.follow.as_mut() {
+                    self.load = LoadStep::Done;
+                    f.broken.get_or_insert(why);
+                    return;
+                }
+                sink.fail(format!("group {}: {}", self.group.0, why));
                 return;
             }
         };
@@ -1335,15 +1374,15 @@ impl<E: NodeEngine> Leader<E> {
     fn on_side_fetched(&mut self, part: String, files: Vec<String>, index: LogIndex, chain: Chain, sink: &mut Sink<E>) {
         let token = sink.token(tag::SNAPSHOT, self.group);
         sink.out.push(Output::Open { token, path: part.clone(), create: false });
-        self.load = LoadStep::OpeningSide { token: token.seq, part, files, index, chain };
+        self.load = LoadStep::OpeningSide { token: Some(token.seq), part, files, index, chain, fd_retries: 0 };
     }
 
     /// The fetched side part is open (or not: the load starts over). It is
     /// kept beside its snapshot, so that the next start needs no store. Should
     /// that fail, the next start fetches it again. An empty one is not kept: it
     /// only says that nothing in the part counted when it was asked for.
-    fn on_side_opened(&mut self, result: Result<(FileId, u64), IoError>, env: &Env<'_, E>, sink: &mut Sink<E>) {
-        let LoadStep::OpeningSide { part, files, index, chain, .. } = std::mem::replace(&mut self.load, LoadStep::Done) else { return };
+    fn on_side_opened(&mut self, result: Result<(FileId, u64), IoError>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        let LoadStep::OpeningSide { part, files, index, chain, fd_retries, .. } = std::mem::replace(&mut self.load, LoadStep::Done) else { return };
         match result {
             Ok(side) => {
                 if side.1 > 0 {
@@ -1351,6 +1390,10 @@ impl<E: NodeEngine> Leader<E> {
                     sink.out.push(Output::Rename { token, from: part, to: files::side_path(self.group, index) });
                 }
                 self.start_feed(files, Some(side), index, chain, env, sink);
+            }
+            Err(e) if files::out_of_fds(&e) && fd_retries < files::FD_RETRIES_MAX => {
+                env.disk.fds.shed(&mut sink.out);
+                self.load = LoadStep::OpeningSide { token: None, part, files, index, chain, fd_retries: fd_retries + 1 };
             }
             Err(e) => {
                 warn!(self.log, "opening the fetched side part failed, retrying"; "group" => self.group.0, "error" => format!("{:?}", e));
@@ -2583,13 +2626,30 @@ impl<E: NodeEngine> Leader<E> {
         self.reads.queued.push((c, Asked::Read(req)));
     }
 
+    /// A configuration change was proposed: drop any read lease from before
+    /// it and advance the epoch so in-flight ReadIndex rounds cannot renew it.
+    pub(crate) fn on_conf_proposed(&mut self) {
+        self.lease_until = Mono(0);
+        self.conf_epoch = self.conf_epoch.wrapping_add(1);
+    }
+
+    /// A configuration change applied (`joint`: still in a joint
+    /// configuration): drop any read lease from the previous voter set and
+    /// advance the epoch so rounds started before it cannot renew the lease.
+    pub(crate) fn on_conf_change(&mut self, joint: bool) {
+        self.lease_until = Mono(0);
+        self.conf_joint = joint;
+        self.conf_epoch = self.conf_epoch.wrapping_add(1);
+    }
+
     /// Whether this member may hold or renew a lease: still raft's
-    /// leader in our term and a voter, and no leadership transfer in
-    /// the term. The transferee campaigns past the followers' vote fence,
-    /// even on a `MsgTimeoutNow` that arrives after the transfer was
-    /// aborted here, so one transfer ends leases for the whole term.
-    /// Checked on raft itself: it may have stepped down in this turn
-    /// before the group drops the leader.
+    /// leader in our term and a voter, with no pending or joint
+    /// configuration change and no leadership transfer in the term. The
+    /// transferee campaigns past the followers' vote fence, even on a
+    /// `MsgTimeoutNow` that arrives after the transfer was aborted here, so
+    /// one transfer ends leases for the whole term. Checked on raft itself:
+    /// it may have stepped down in this turn before the group drops the
+    /// leader.
     fn lease_allowed(&self, raw: &Raw) -> bool {
         let r = &raw.raft;
         self.lease_ns.is_some()
@@ -2598,6 +2658,9 @@ impl<E: NodeEngine> Leader<E> {
             && r.promotable()
             && r.lead_transferee.is_none()
             && !r.timeout_now_sent
+            && !r.has_pending_conf()
+            && !self.conf_joint
+            && !r.prs().conf().auto_leave()
     }
 
     /// Whether a read arriving at `now` takes its read index from the
@@ -2649,7 +2712,8 @@ impl<E: NodeEngine> Leader<E> {
         raw.read_index(ctx.to_le_bytes().to_vec());
         let reqs = std::mem::take(&mut self.reads.queued);
         let asks = std::mem::take(&mut self.asks);
-        self.reads.push_round(ctx, RoundWait { reqs, asks, at: sink.now });
+        let lease_epoch = self.lease_allowed(raw).then_some(self.conf_epoch);
+        self.reads.push_round_for_lease(ctx, RoundWait { reqs, asks, at: sink.now }, lease_epoch);
     }
 
     /// A ReadIndex round finished: its reads wait for the index, and the
@@ -2657,8 +2721,10 @@ impl<E: NodeEngine> Leader<E> {
     pub fn on_read_state(&mut self, rs: ReadState, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let Ok(ctx) = <[u8; 8]>::try_from(rs.request_ctx.as_slice()).map(u64::from_le_bytes) else { return };
         let mut asks = Vec::new();
-        let Some(at) = self.reads.end_round(ctx, rs.index, sink.now, &mut asks) else { return };
-        self.renew_lease(at, raw);
+        let Some((at, lease_epoch)) = self.reads.end_round_with_epoch(ctx, rs.index, sink.now, &mut asks) else { return };
+        if lease_epoch == Some(self.conf_epoch) {
+            self.renew_lease(at, raw);
+        }
         self.answer_asks(asks, rs.index, raw, sink);
         self.run_reads(raw, env, sink);
     }
@@ -3745,15 +3811,31 @@ impl<E: NodeEngine> Leader<E> {
     }
 
     fn retry_fetches(&mut self, sink: &mut Sink<E>) {
+        match &mut self.load {
+            LoadStep::Listing { token, .. } if token.is_none() => {
+                let t = sink.token(tag::SNAPSHOT, self.group);
+                sink.out.push(Output::List { token: t, path: files::snap_dir(self.group) });
+                *token = Some(t.seq);
+            }
+            LoadStep::OpeningSide { token, part, .. } if token.is_none() => {
+                let t = sink.token(tag::SNAPSHOT, self.group);
+                sink.out.push(Output::Open { token: t, path: part.clone(), create: false });
+                *token = Some(t.seq);
+            }
+            LoadStep::Feeding(feed, ..) => feed.retry_opens(sink),
+            _ => {}
+        }
         if let LoadStep::Retry(at) = self.load {
             if sink.now >= at {
                 let token = sink.token(tag::SNAPSHOT, self.group);
                 sink.out.push(Output::List { token, path: files::snap_dir(self.group) });
-                self.load = LoadStep::Listing(token.seq);
+                self.load = LoadStep::Listing { token: Some(token.seq), fd_retries: 0 };
             }
         }
         if let Some(st) = &mut self.staging {
-            if let StageStep::Retry(at) = st.step {
+            if let StageStep::Feeding(feed) = &mut st.step {
+                feed.retry_opens(sink);
+            } else if let StageStep::Retry(at) = st.step {
                 if sink.now >= at {
                     let request = sink.fetch(self.group, Uploaded::Export { unit: st.unit }, Some(st.object.clone()));
                     st.step = StageStep::Fetching(request);
@@ -4280,7 +4362,7 @@ impl<E: NodeEngine> Leader<E> {
             | Input::Done { token, .. } => token.seq,
             _ => return false,
         };
-        if let LoadStep::Listing(s) = self.load {
+        if let LoadStep::Listing { token: Some(s), .. } = self.load {
             if s == seq {
                 if let Input::Listed { result, .. } = input {
                     self.on_listed(result, raw, env, sink);
@@ -4300,7 +4382,7 @@ impl<E: NodeEngine> Leader<E> {
                 return true;
             }
         }
-        if matches!(self.load, LoadStep::OpeningSide { token, .. } if token == seq) {
+        if matches!(self.load, LoadStep::OpeningSide { token: Some(t), .. } if t == seq) {
             if let Input::Opened { result, .. } = input {
                 self.on_side_opened(result, env, sink);
             }
@@ -4309,6 +4391,7 @@ impl<E: NodeEngine> Leader<E> {
         if let LoadStep::Feeding(feed, ..) = &mut self.load {
             if feed.owns(seq) {
                 let ev = match input {
+                    Input::Opened { result: Err(e), .. } if feed.retry_open(&e, env.disk, sink) => None,
                     Input::Opened { result, .. } => feed.on_opened(result, sink),
                     Input::Read { result: Ok(bytes), .. } if sink.catch_up_left == 0 => {
                         self.load_rest = Some((seq, bytes));
@@ -4326,6 +4409,7 @@ impl<E: NodeEngine> Leader<E> {
         if let Some(Staging { step: StageStep::Feeding(feed), .. }) = &mut self.staging {
             if feed.owns(seq) {
                 let ev = match input {
+                    Input::Opened { result: Err(e), .. } if feed.retry_open(&e, env.disk, sink) => None,
                     Input::Opened { result, .. } => feed.on_opened(result, sink),
                     Input::Read { result, .. } => feed.on_read(result, sink),
                     _ => None,

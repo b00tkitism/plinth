@@ -1773,7 +1773,12 @@ pub(crate) struct FileFeed {
     /// The file to read after `files`, open already, and its length.
     last: Option<(FileId, u64)>,
     current: Option<(FileId, u64, u64)>,
+    /// Path currently being opened (`waiting` holds its token), or awaiting
+    /// next-tick retry after `EMFILE`/`ENFILE` (`reopen`).
+    opening: Option<String>,
     waiting: Option<u64>,
+    reopen: bool,
+    fd_retries: u32,
     opened: usize,
 }
 
@@ -1781,7 +1786,7 @@ impl FileFeed {
     /// A feed over `files`, in order, then the open file `last` (its length
     /// with it). Nothing happens until `advance`.
     pub fn new(group: GroupId, files: Vec<String>, last: Option<(FileId, u64)>) -> Self {
-        Self { group, files: files.into(), last, current: None, waiting: None, opened: 0 }
+        Self { group, files: files.into(), last, current: None, opening: None, waiting: None, reopen: false, fd_retries: 0, opened: 0 }
     }
 
     /// Files opened so far: the chunks that come now are of file
@@ -1798,7 +1803,7 @@ impl FileFeed {
     /// Issue the next IO, or report `Done`. Nothing to do while a read
     /// ahead is in flight: its slice comes with its completion.
     pub fn advance(&mut self, sink: &mut IoSink) -> Option<FeedEvent> {
-        if self.waiting.is_some() {
+        if self.waiting.is_some() || self.reopen {
             return None;
         }
         if let Some((file, len, offset)) = self.current {
@@ -1812,7 +1817,8 @@ impl FileFeed {
         match self.files.pop_front() {
             Some(path) => {
                 let token = sink.token(tag::SNAPSHOT, self.group);
-                sink.out.push(Output::Open { token, path, create: false });
+                sink.out.push(Output::Open { token, path: path.clone(), create: false });
+                self.opening = Some(path);
                 self.waiting = Some(token.seq);
                 None
             }
@@ -1830,11 +1836,42 @@ impl FileFeed {
         self.advance(sink)
     }
 
+    /// The open in flight failed with `e`. For want of descriptors, close some
+    /// idle cached read handles and open again at the next tick
+    /// ([`FileFeed::retry_opens`]), up to `FD_RETRIES_MAX` times, and return
+    /// true. Otherwise false: the caller fails the feed (`on_opened`).
+    pub fn retry_open(&mut self, e: &IoError, disk: &mut DiskReads, sink: &mut IoSink) -> bool {
+        if !out_of_fds(e) || self.opening.is_none() || self.fd_retries >= FD_RETRIES_MAX {
+            return false;
+        }
+        self.waiting = None;
+        self.reopen = true;
+        self.fd_retries += 1;
+        disk.fds.shed(&mut sink.out);
+        true
+    }
+
+    /// Send again an open that found no descriptor (every tick).
+    pub fn retry_opens(&mut self, sink: &mut IoSink) {
+        if !self.reopen {
+            return;
+        }
+        self.reopen = false;
+        let Some(path) = self.opening.clone() else { return };
+        let token = sink.token(tag::SNAPSHOT, self.group);
+        sink.out.push(Output::Open { token, path, create: false });
+        self.waiting = Some(token.seq);
+    }
+
     /// `Opened` for the feed.
     pub fn on_opened(&mut self, result: Result<(FileId, u64), IoError>, sink: &mut IoSink) -> Option<FeedEvent> {
         self.waiting = None;
+        self.opening = None;
         match result {
-            Ok(file) => self.begin(file, sink),
+            Ok(file) => {
+                self.fd_retries = 0;
+                self.begin(file, sink)
+            }
             Err(e) => Some(FeedEvent::Failed(io_text(&e))),
         }
     }
@@ -1869,6 +1906,9 @@ impl FileFeed {
 
     /// Close the open files (the feed is dropped).
     pub fn close(&mut self, sink: &mut IoSink) {
+        self.opening = None;
+        self.waiting = None;
+        self.reopen = false;
         let current = self.current.take().map(|(file, ..)| file);
         for file in current.into_iter().chain(self.last.take().map(|(file, _)| file)) {
             sink.out.push(Output::CloseFile { file });

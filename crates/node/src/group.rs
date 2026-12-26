@@ -585,6 +585,9 @@ impl<E: NodeEngine> Group<E> {
 
     /// Read the log back, and start with what it holds.
     pub fn recover_log(&mut self, sink: &mut Sink<E>) {
+        if self.leaving {
+            return;
+        }
         let now = sink.now;
         if let Some(log) = self.raft_log_mut() {
             log.start(now, &mut sink.out);
@@ -818,6 +821,12 @@ impl<E: NodeEngine> Group<E> {
     }
 
     fn recovered(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if self.leaving {
+            if let Some(Start::Create(_, admin) | Start::Restore(_, _, admin)) = self.start.take() {
+                sink.admin_done(admin, Err("group dropped".into()));
+            }
+            return;
+        }
         let Some(start) = self.start.take() else { return };
         let conf = self.raft_log().and_then(|l| l.initial_state().ok()).map(|s| s.conf_state).unwrap_or_default();
         // A damaged log may have been cut before its first configuration.
@@ -933,6 +942,17 @@ impl<E: NodeEngine> Group<E> {
     }
 
     fn persisted(&mut self, n: u64, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if self.leaving {
+            if let Store::Bootstrapping(..) = self.store {
+                if let Store::Bootstrapping(log, admin) = std::mem::replace(&mut self.store, Store::Gone) {
+                    self.store = Store::Recovering(log);
+                    sink.admin_done(admin, Err("group dropped".into()));
+                }
+            }
+            self.waiting.clear();
+            self.meta_waiting = 0;
+            return;
+        }
         if let Store::Bootstrapping(..) = self.store {
             let Store::Bootstrapping(log, admin) = std::mem::replace(&mut self.store, Store::Gone) else { return };
             self.store = Store::Recovering(log);
@@ -1181,6 +1201,9 @@ impl<E: NodeEngine> Group<E> {
         let Store::Running(raw) = &mut self.store else { return };
         match raw.apply_conf_change(cc) {
             Ok(cs) => {
+                if let Some(leader) = self.leader.as_mut() {
+                    leader.on_conf_change(!cs.voters_outgoing.is_empty());
+                }
                 raw.mut_store().set_conf_state(LogIndex(index), cs, &mut sink.out);
                 raw.raft.lost_tail_removed = removed_by_newest_change(raw.store());
                 if !raw.raft.lost_tail_removed.is_empty() {
@@ -1311,8 +1334,13 @@ impl<E: NodeEngine> Group<E> {
         // raft-rs leaves a joint configuration automatically only on the
         // leader that entered it; a new leader must propose the leave.
         let cs = raw.raft.prs().conf().to_conf_state();
-        if !cs.voters_outgoing.is_empty() && cs.auto_leave {
-            let _ = raw.propose_conf_change(Vec::new(), ConfChangeV2::default());
+        if !cs.voters_outgoing.is_empty() {
+            if let Some(leader) = self.leader.as_mut() {
+                leader.on_conf_change(true);
+            }
+            if cs.auto_leave {
+                let _ = raw.propose_conf_change(Vec::new(), ConfChangeV2::default());
+            }
         }
     }
 
@@ -1836,13 +1864,24 @@ impl<E: NodeEngine> Group<E> {
     /// one (`Admin::DropGroup`): this member stops at once, whatever it is,
     /// and waits for its `close`. Its files stay.
     pub fn retire(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        self.leaving = true;
+        if let Some(Start::Create(_, admin) | Start::Restore(_, _, admin)) = self.start.take() {
+            sink.admin_done(admin, Err("group dropped".into()));
+        }
+        if let Store::Bootstrapping(..) = self.store {
+            if let Store::Bootstrapping(log, admin) = std::mem::replace(&mut self.store, Store::Gone) {
+                self.store = Store::Recovering(log);
+                sink.admin_done(admin, Err("group dropped".into()));
+            }
+        }
+        self.waiting.clear();
+        self.meta_waiting = 0;
         self.soft = None;
         if let Store::Running(raw) = &mut self.store {
             let term = raw.raft.term;
             raw.raft.become_follower(term, raft::INVALID_ID);
         }
         self.on_soft_state(raft::INVALID_ID, StateRole::Follower, env, sink);
-        self.leaving = true;
         self.fail_read_logs(env.routing.epoch(), sink);
     }
 
@@ -1954,6 +1993,9 @@ impl<E: NodeEngine> Group<E> {
     /// (other learners keep the log only); the engine's units never leave
     /// RAM, and its process has memory to spare.
     fn may_follow(&self, env: &Env<'_, E>) -> bool {
+        if self.leaving {
+            return false;
+        }
         let Store::Running(raw) = &self.store else { return false };
         let voter = raw.raft.prs().conf().voters().contains(to_raft(self.id, self.me));
         let replica = self.is_replica(env) && !silent(raw, &self.tune);
@@ -2087,6 +2129,9 @@ impl<E: NodeEngine> Group<E> {
     /// `ReadRefused`, `Follow`, and the question of membership with its
     /// answers) from `from`, whatever this member's role.
     pub fn on_follower_msg(&mut self, from: NodeId, msg: PeerFrame<E>, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if self.leaving {
+            return;
+        }
         match msg {
             PeerMsg::Member { ctx, term, .. } => return self.on_member(ctx, term, sink),
             PeerMsg::NotMember { ctx, .. } => return self.on_not_member(ctx),
@@ -2481,6 +2526,10 @@ impl<E: NodeEngine> Group<E> {
     /// `ChangeMembers`, `TransferLeader`, or a leader step. Every step is
     /// idempotent: a repeat of a step already in effect answers `Ok`.
     pub fn admin(&mut self, admin: Admin, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if self.leaving {
+            sink.admin_done(admin, Err("group is leaving".into()));
+            return;
+        }
         let Store::Running(raw) = &mut self.store else {
             sink.admin_done(admin, Err("group is starting".into()));
             return;
@@ -2517,19 +2566,31 @@ impl<E: NodeEngine> Group<E> {
                     let why = format!("node {} is a learner until it holds the log; retry", first.0);
                     let nodes = |ids: &[u64]| ids.iter().map(|id| from_raft(self.id, *id)).collect::<Vec<_>>();
                     let cc = member_change(self.id, &current, &nodes(&current.voters), &[nodes(&current.learners), behind].concat());
-                    let added = if cc.changes.is_empty() { Ok(()) } else { raw.propose_conf_change(Vec::new(), cc) };
+                    let changed = !cc.changes.is_empty();
+                    let added = if changed { raw.propose_conf_change(Vec::new(), cc) } else { Ok(()) };
+                    if changed && added.is_ok() {
+                        if let Some(leader) = self.leader.as_mut() {
+                            leader.on_conf_proposed();
+                        }
+                    }
                     sink.admin_done(admin, Err(added.map_or_else(|e| e.to_string(), |()| why)));
                     return;
                 }
                 let cc = member_change(self.id, &current, voters, learners);
                 let before = raw.raft.raft_log.last_index();
+                let changed = !cc.changes.is_empty();
                 // Nothing to change: an empty entry. These are the members
                 // applied here, but this log may hold a change of them not
                 // applied yet, or another member may lead by now: answered
                 // once an entry of this leadership is committed.
-                let proposed = if cc.changes.is_empty() { raw.propose(Vec::new(), Vec::new()) } else { raw.propose_conf_change(Vec::new(), cc) };
+                let proposed = if changed { raw.propose_conf_change(Vec::new(), cc) } else { raw.propose(Vec::new(), Vec::new()) };
                 match proposed {
                     Ok(()) if raw.raft.raft_log.last_index() > before => {
+                        if changed {
+                            if let Some(leader) = self.leader.as_mut() {
+                                leader.on_conf_proposed();
+                            }
+                        }
                         self.conf_waiters.insert(raw.raft.raft_log.last_index(), admin);
                     }
                     Ok(()) => sink.admin_done(admin, Err("proposal dropped".into())),
