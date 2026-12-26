@@ -262,6 +262,8 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let term = |at: u64| self.nodes[i].machine.as_ref().and_then(|m| m.debug_term(from, at));
         let known = self.last_copy(from, i).unwrap_or(index);
         let Some(c) = self.committed.get(&from).copied() else { return };
+        let max = self.max_committed.entry(from).or_insert(0);
+        *max = (*max).max(c.index);
         let keeps = c.index <= index.0 || term(c.index) == Some(c.term);
         // Checked on the new group's first leader already.
         let held = match keeps {

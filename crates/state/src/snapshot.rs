@@ -423,7 +423,7 @@ impl<E: ShellEngine> State<E> {
             put_bool(&mut out, c.invalid);
         }
         self.sh.units.cold.encode_dead(&mut out);
-        self.sh.feed_history.encode(&mut out);
+        self.sh.feed_history.encode_up_to(self.sh.applied, &mut out);
         crate::feed::put_feed_pos(&mut out, &self.sh.last_fed);
         put_u64(&mut out, self.sh.outbox.streams.pending.len() as u64);
         out
@@ -815,6 +815,7 @@ impl<E: ShellEngine> State<E> {
             return Err(format!("snapshot covers {:?}, expected {}", self.sh.restore.last_end, index.0));
         }
         self.sh.applied = index;
+        self.sh.feed_history.truncate_after(index);
         if let Some(from) = self.sh.restore.side_from.take().filter(|o| o.group != self.sh.group) {
             // A restored base: its history is the old group's up to here,
             // and its streams and keys until `StreamEpoch::Adopt`.

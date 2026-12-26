@@ -815,6 +815,9 @@ pub struct World<M, E: SimEngine> {
     strays: BTreeMap<(GroupId, VShardId), u64>,
     /// Leader completeness: the highest committed entry seen per group.
     committed: BTreeMap<GroupId, Committed>,
+    /// Monotonic high-water commit index seen per group (never cleared or
+    /// lowered on allowed losses or rescues): bounds feed records.
+    max_committed: BTreeMap<GroupId, u64>,
     /// Keys whose home move into a group ended: the group, and what a leader
     /// of it had reported committed by then.
     came: BTreeMap<Key, (GroupId, LogIndex)>,
@@ -984,6 +987,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             last_active: Vec::new(),
             strays: BTreeMap::new(),
             committed: BTreeMap::new(),
+            max_committed: BTreeMap::new(),
             came: BTreeMap::new(),
             power_losses: vec![Vec::new(); n],
             behind: BTreeMap::new(),
@@ -2130,9 +2134,10 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         live.fold(self.give_ups_gone, |a, b| (a.0 + b.0, a.1 + b.1))
     }
 
-    /// The highest index group `g`'s leaders reported committed.
+    /// The highest index any leader of group `g` ever reported committed
+    /// (monotonic: never cleared or lowered on an allowed loss or rescue).
     fn committed_index(&self, g: GroupId) -> Option<u64> {
-        self.committed.get(&g).map(|c| c.index)
+        self.max_committed.get(&g).copied()
     }
 
     /// Leader completeness: an entry a leader reported committed is in
@@ -2152,9 +2157,11 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
                 if !v.guarded {
                     self.behind.remove(&(g, i));
                 }
+                let max = self.max_committed.entry(g).or_insert(0);
                 if !v.leader {
                     continue;
                 }
+                *max = (*max).max(v.commit);
                 let held = self.committed.get(&g).copied();
                 if let Some(c) = held.filter(|c| v.term > c.leader_term) {
                     let has = if v.last_index < c.index { Some(0) } else { m.debug_term(g, c.index) };

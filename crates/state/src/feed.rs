@@ -559,7 +559,7 @@ impl FeedHistory {
     /// unboundedly on idle groups. O(1) amortized.
     #[inline]
     pub(crate) fn note_since(&mut self, index: LogIndex, term: u64, applied: LogIndex) {
-        while self.terms.last().is_some_and(|&(first, t)| first >= index && t != term) {
+        while self.terms.last().is_some_and(|&(first, _)| first >= index) {
             self.terms.pop();
         }
         if let Some((first, last_term)) = self.terms.last_mut() {
@@ -572,6 +572,14 @@ impl FeedHistory {
             }
         }
         self.terms.push((index, term));
+    }
+
+    /// Drop trailing runs starting strictly after `applied` (post-snapshot
+    /// empty-entry runs that belong to entries past the snapshot point).
+    pub(crate) fn truncate_after(&mut self, applied: LogIndex) {
+        while self.terms.last().is_some_and(|&(first, _)| first > applied) {
+            self.terms.pop();
+        }
     }
 
     /// The group was restored from `group`'s snapshot at `at`, whose last
@@ -668,10 +676,22 @@ impl FeedHistory {
         FeedPos::start(self.from.first().map_or(me, |r| r.group))
     }
 
-    /// Append the history (the snapshot's global record).
+    /// Append the history (the snapshot's global record), omitting any
+    /// trailing runs starting past `applied`.
+    pub(crate) fn encode_up_to(&self, applied: LogIndex, out: &mut Vec<u8>) {
+        let end = self.terms.partition_point(|&(first, _)| first <= applied);
+        self.encode_terms(&self.terms[..end], out);
+    }
+
+    /// Append the whole history (tests).
+    #[cfg(test)]
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
-        put_len(out, self.terms.len());
-        for &(first, term) in &self.terms {
+        self.encode_terms(&self.terms, out);
+    }
+
+    fn encode_terms(&self, terms: &[(LogIndex, u64)], out: &mut Vec<u8>) {
+        put_len(out, terms.len());
+        for &(first, term) in terms {
             put_u64(out, first.0);
             put_u64(out, term);
         }

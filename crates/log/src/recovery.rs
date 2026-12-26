@@ -34,8 +34,8 @@ use crate::reads::ReadJob;
 use crate::record::{self, Record, HEADER_LEN, RECORD_MAX, SYNCED};
 use crate::ram::RamTail;
 use crate::state::{one_voter, Location, LogState};
-use crate::writer::{Doom, Segment, Step, ZERO_CHUNK};
-use crate::{Phase, RaftLog};
+use crate::writer::{is_fd_shortage, Doom, Segment, Step, OPEN_FD_RETRIES_MAX, ZERO_CHUNK};
+use crate::{LogEvent, Phase, RaftLog};
 use plinth_core::io::{FileId, IoError, Output};
 use raft::eraftpb::HardState;
 
@@ -74,6 +74,13 @@ const ZEROS_TELL: usize = HEADER_LEN + 8;
 /// would look like a write cut short.
 const STOP: [u8; HEADER_LEN] = [0xff; HEADER_LEN];
 
+/// Recovery operation deferred to the next `tick` after `EMFILE`/`ENFILE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryRetry {
+    List,
+    Open,
+}
+
 /// Progress of recovery.
 #[derive(Default)]
 pub(crate) struct Recovery {
@@ -83,6 +90,8 @@ pub(crate) struct Recovery {
     at: usize,
     /// Token sequence of the operation in flight.
     pending: Option<u64>,
+    /// Operation waiting for the next `tick` after a descriptor shortage.
+    retry: Option<RecoveryRetry>,
     /// The segment being read.
     scan: Option<Scan>,
     /// A `BEGIN` was applied (the first one sets the log's base).
@@ -294,15 +303,42 @@ impl RaftLog {
     pub(crate) fn recovery_listed(&mut self, seq: u64, result: Result<Vec<String>, IoError>, out: &mut Vec<Output>) {
         let Some(mut rec) = self.take_recovery(seq) else { return };
         match result {
-            Ok(names) => rec.names = parse_names(&names),
+            Ok(names) => {
+                self.open_retries = 0;
+                rec.names = parse_names(&names);
+            }
             // No directory yet: a new, empty log.
-            Err(IoError::NotFound) => {}
+            Err(IoError::NotFound) => {
+                self.open_retries = 0;
+            }
+            Err(IoError::Os(n)) if is_fd_shortage(n) && self.open_retries < OPEN_FD_RETRIES_MAX => {
+                self.open_retries += 1;
+                rec.retry = Some(RecoveryRetry::List);
+                self.recovery = Some(rec);
+                self.events.push(LogEvent::FdShortage);
+                return;
+            }
             Err(e) => {
                 self.fail(format!("cannot list {}: {e:?}", self.dir));
                 return;
             }
         }
         self.next_segment(rec, out);
+    }
+
+    /// Retry a recovery `List` or `Open` that waited a tick after `EMFILE`/`ENFILE`.
+    pub(crate) fn retry_recovery(&mut self, out: &mut Vec<Output>) {
+        let Some(mut rec) = self.recovery.take() else { return };
+        match rec.retry.take() {
+            Some(RecoveryRetry::List) => {
+                let token = self.next_token();
+                rec.pending = Some(token.seq);
+                out.push(Output::List { token, path: self.dir.clone() });
+                self.recovery = Some(rec);
+            }
+            Some(RecoveryRetry::Open) => self.next_segment(rec, out),
+            None => self.recovery = Some(rec),
+        }
     }
 
     fn next_segment(&mut self, mut rec: Box<Recovery>, out: &mut Vec<Output>) {
@@ -322,6 +358,7 @@ impl RaftLog {
         let name = rec.names.get(rec.at).copied().unwrap_or(0);
         match result {
             Ok((file, len)) => {
+                self.open_retries = 0;
                 let mut scan = Scan::new(name, file, len);
                 if self.damage.is_some() {
                     // Behind the damage: only searched.
@@ -329,6 +366,12 @@ impl RaftLog {
                 }
                 rec.scan = Some(scan);
                 self.scan_step(rec, out);
+            }
+            Err(IoError::Os(n)) if is_fd_shortage(n) && self.open_retries < OPEN_FD_RETRIES_MAX => {
+                self.open_retries += 1;
+                rec.retry = Some(RecoveryRetry::Open);
+                self.recovery = Some(rec);
+                self.events.push(LogEvent::FdShortage);
             }
             Err(e) => self.fail(format!("cannot open segment {name}: {e:?}")),
         }

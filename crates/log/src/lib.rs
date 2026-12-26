@@ -124,8 +124,8 @@ pub enum LogEvent {
         /// The entries.
         entries: Vec<Entry>,
     },
-    /// The open of a new segment failed for want of file descriptors
-    ///: the caller closes idle cached handles; the open is tried
+    /// A file or directory open failed for want of file descriptors:
+    /// the caller closes idle cached handles; the operation is tried
     /// again at the next `tick`.
     FdShortage,
     /// Unrecoverable (corruption, write or sync error). The process exits.
@@ -700,10 +700,12 @@ impl RaftLog {
     /// writing records without a persist number once they waited long enough).
     pub fn tick(&mut self, now: Mono, out: &mut Vec<Output>) {
         self.now = now;
-        // A segment open that ran out of descriptors is tried again.
+        // A step or recovery open/list that ran out of descriptors is tried again.
         self.open_wait = false;
         if self.phase == Phase::Ready {
             self.evict();
+        } else if self.phase == Phase::Recovering {
+            self.retry_recovery(out);
         }
         self.finish(out);
     }

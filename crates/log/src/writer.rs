@@ -43,9 +43,14 @@ pub(crate) const UNNUMBERED_HOLD_BYTES: usize = 4 << 10;
 const EMFILE: i32 = 24;
 /// `ENFILE`: the system has no file left.
 const ENFILE: i32 = 23;
-/// Ticks a new segment's open is retried for want of descriptors before
+/// Ticks a file or directory open is retried for want of descriptors before
 /// the log gives up (fatal, as any failed open).
 pub(crate) const OPEN_FD_RETRIES_MAX: u32 = 40;
+
+/// True for a transient descriptor shortage (`EMFILE` or `ENFILE`).
+pub(crate) fn is_fd_shortage(errno: i32) -> bool {
+    errno == EMFILE || errno == ENFILE
+}
 
 /// How many of `entries` go into one record: up to and including the entry
 /// that brings the record to `ENTRIES_RECORD_TARGET` (at least one).
@@ -654,7 +659,7 @@ impl RaftLog {
             // No descriptor left: a shortage, not a disk fault. The
             // open goes back to the front of the queue and runs again at
             // the next tick, after the node closed idle cached handles.
-            Err(IoError::Os(n)) if (n == EMFILE || n == ENFILE) && self.open_retries < OPEN_FD_RETRIES_MAX => {
+            Err(IoError::Os(n)) if is_fd_shortage(n) && self.open_retries < OPEN_FD_RETRIES_MAX => {
                 self.open_retries += 1;
                 self.open_wait = true;
                 self.steps.push_front(Step::Open { seg });
@@ -732,7 +737,17 @@ impl RaftLog {
                     self.synced = to;
                 }
             }
-            (Doing::SyncDir, Ok(())) => {}
+            (Doing::SyncDir, Ok(())) => {
+                self.open_retries = 0;
+            }
+            // `SyncDir` opens the log directory: retry a descriptor shortage at
+            // the next tick, after the node closed idle cached handles.
+            (Doing::SyncDir, Err(IoError::Os(n))) if is_fd_shortage(n) && self.open_retries < OPEN_FD_RETRIES_MAX => {
+                self.open_retries += 1;
+                self.open_wait = true;
+                self.steps.push_front(Step::SyncDir);
+                self.events.push(LogEvent::FdShortage);
+            }
             (what, Err(e)) => self.fail(format!("{what:?} failed: {e:?}")),
             (what, Ok(())) => self.fail(format!("unexpected completion for {what:?}")),
         }
