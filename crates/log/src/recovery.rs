@@ -98,6 +98,8 @@ pub(crate) struct Recovery {
     behind: (u64, u64),
     /// Whether the log is its group's only copy, by those records.
     behind_only_copy: Option<bool>,
+    /// Offset where `cut` synced its `Boot(BOOT_CUT)` + `HardState` backup past the tail.
+    backup_at: Option<u64>,
     /// The last segment ends inside its first records (`Scan::whole`).
     short_header: bool,
     /// Part of the last segment cannot be read.
@@ -574,12 +576,20 @@ impl RaftLog {
             self.push_sync();
             return;
         };
-        // If `seg` still carries `Record::Synced` (`segment_says_so`) and holds
-        // no entries (`state.last < seg`), we cannot roll a newer segment
-        // (`last + 1 <= seg`): rewrite `seg` from offset 0 without
-        // `Record::Synced`, backing up `Boot(BOOT_CUT)` + `HardState` past the
-        // tail first (as for `short_header`).
-        if offset > 0 && self.segment_says_so && self.state.last < seg {
+        // If `seg` is the sole segment, still carries `Record::Synced`
+        // (`segment_says_so`), and holds no live entries (`first == seg` and
+        // `last < seg`), we cannot roll a newer segment (`last + 1 <= seg`):
+        // rewrite `seg` from offset 0 without `Record::Synced`, backing up
+        // `Boot(BOOT_CUT)` + `HardState` past the tail first (as for
+        // `short_header`). Never rewrite when older segments precede `seg`, as
+        // `seg` may hold divergent-overwrite entries (`state.points` pointing
+        // into `seg`) or `Conf`/`Compact` records absent from older segments.
+        if offset > 0
+            && self.segment_says_so
+            && self.segments.len() == 1
+            && self.state.first == seg
+            && self.state.last < seg
+        {
             offset = 0;
             rec.short_header = true;
         }
@@ -626,6 +636,7 @@ impl RaftLog {
                 record::write(&mut backup, &Record::Boot { boot: BOOT_CUT, synced: false });
                 record::write(&mut backup, &Record::HardState(self.state.hard.clone()));
                 *to = save + backup.len() as u64;
+                rec.backup_at = Some(save);
                 self.steps.push_back(Step::Mark { seg, offset: save, data: backup, written: None });
                 self.steps.push_back(Step::Sync { seg });
                 if straddles {
@@ -648,9 +659,11 @@ impl RaftLog {
     }
 
     /// Whether nobody else has what was here, by the newest of all that is
-    /// left of the log.
+    /// left of the log. Once `Boot(BOOT_CUT)` is already in the applied prefix,
+    /// a stale pre-cut `Record::Synced` surviving behind `STOP` after a torn
+    /// zero-fill cannot make the log an only copy again.
     fn was_only_copy(&self, rec: &Recovery) -> bool {
-        self.only_copy || rec.behind_only_copy.unwrap_or(self.state.only_copy)
+        self.only_copy || (self.state.boot != BOOT_CUT && rec.behind_only_copy.unwrap_or(self.state.only_copy))
     }
 
     fn finish_recovery(&mut self, mut rec: Recovery, out: &mut Vec<Output>) {
@@ -683,6 +696,17 @@ impl RaftLog {
             // The bytes of `STOP` too, and whole blocks for those that
             // cannot be read.
             let to = to.max(offset + STOP.len() as u64).next_multiple_of(BLOCK);
+            // If `cut` synced a backup past the tail at `save`, zero and sync
+            // `[offset..save)` first so a torn zero-fill cannot erase `backup`
+            // while pre-cut records ahead of it (e.g. `Record::Synced`) remain.
+            if let Some(save) = rec.backup_at.filter(|&s| s > offset && s < to) {
+                while offset < save {
+                    let len = (save - offset).min(ZERO_CHUNK - offset % BLOCK);
+                    self.steps.push_back(Step::Zero { seg, offset, len });
+                    offset += len;
+                }
+                self.steps.push_back(Step::Sync { seg });
+            }
             while offset < to {
                 let len = (to - offset).min(ZERO_CHUNK - offset % BLOCK);
                 self.steps.push_back(Step::Zero { seg, offset, len });

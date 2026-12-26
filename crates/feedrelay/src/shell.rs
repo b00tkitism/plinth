@@ -201,10 +201,16 @@ impl Links {
         (cid, r)
     }
 
-    /// Drop `link` only if its current connection is `cid`; true if it was.
+    /// Drop every open connection to `node`.
+    fn drop_node(&mut self, node: NodeId) {
+        self.open.retain(|(n, _), _| *n != node);
+    }
+
+    /// Drop every open connection to `link.0` if `link`'s current connection is
+    /// `cid`; true if it was.
     fn lost(&mut self, link: &Link, cid: u64) -> bool {
         if self.open.get(link).is_some_and(|(cur, _)| *cur == cid) {
-            self.open.remove(link);
+            self.drop_node(link.0);
             return true;
         }
         false
@@ -287,12 +293,18 @@ pub async fn run<C: FeedCodec, S: ObjectStore>(cfg: ShellConfig, mut view: watch
                     send_consumer(conn, framed::<C>(&ClientFrame::Reply { id, reply }), &mut consumers, &mut pending_in);
                 }
                 Out::Read { ask, node, lane, from, wait_ms } => {
+                    if node_loss_pending(&pending_in, node) {
+                        continue;
+                    }
                     let req = C::Request::from(CoreRequest::ReadFeed { from, wait_ms, max_bytes: crate::relay::REPLY_MAX as u32 });
                     if let Some(lost) = send_up::<C>((node, Some(lane)), ask, req, &clients, &mut links, &tx) {
                         pending_in.push_back(lost);
                     }
                 }
                 Out::Info { ask, node, groups } => {
+                    if node_loss_pending(&pending_in, node) {
+                        continue;
+                    }
                     if let Some(lost) = send_up::<C>((node, None), ask, C::Request::from(CoreRequest::FeedInfo { groups }), &clients, &mut links, &tx) {
                         pending_in.push_back(lost);
                     }
@@ -508,19 +520,27 @@ async fn pipe<C: FeedCodec, F: std::future::Future<Output = bool>>(
     writer.abort();
 }
 
+/// True if `In::NodeLost { node }` is already queued for `Relay`.
+fn node_loss_pending(pending_in: &VecDeque<In>, node: NodeId) -> bool {
+    pending_in.iter().any(|i| matches!(i, In::NodeLost { node: n } if *n == node))
+}
+
 /// Send a request on an upstream link, connecting it first if needed.
 /// Returns `Some(In::NodeLost { .. })` when the link cannot be used so the
 /// event loop handles it directly without self-sending to bounded `tx`.
 fn send_up<C: FeedCodec>(link: Link, id: u64, request: C::Request, view: &ClusterView, links: &mut Links, tx: &mpsc::Sender<Ev<C>>) -> Option<In> {
     let bytes = framed::<C>(&ClientFrame::Request { id, request });
     let Err(bytes) = links.try_send(&link, bytes) else { return None };
-    if links.open.remove(&link).is_some() {
+    if links.open.contains_key(&link) {
         // The previous connection ended (or filled) before its `Ev::Lost` was
-        // processed: report `NodeLost` so `Relay` drops asks sent on it
-        // instead of overwriting the entry and swallowing the stale loss.
+        // processed: drop every link to this node and report `NodeLost` so
+        // `Relay` drops asks sent on it instead of overwriting the entry and
+        // swallowing the stale loss.
+        links.drop_node(link.0);
         return Some(In::NodeLost { node: link.0 });
     }
     let Some(addr) = view.clients.get(&link.0).cloned() else {
+        links.drop_node(link.0);
         return Some(In::NodeLost { node: link.0 });
     };
     let (cid, r) = links.open(link, bytes);

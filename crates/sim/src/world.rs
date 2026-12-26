@@ -2186,11 +2186,36 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
     }
 
-    /// The groups node `i` votes in, by its own view or the world's.
+    /// The groups node `i` votes in: every group whose world membership lists
+    /// `i`, plus any un-restored group whose current live leader already
+    /// includes `i` as a voter (promoted before `World::groups` recorded it).
     fn votes_in(&self, i: usize) -> BTreeSet<GroupId> {
-        let own = self.nodes[i].machine.iter().flat_map(|m| m.debug_raft()).filter(|(_, v)| v.voter).map(|(g, _)| g);
+        let id = self.node_id(i);
         let meant = self.groups.iter().filter(|(_, voters)| voters.contains(&i)).map(|(g, _)| *g);
+        let own = self.nodes[i]
+            .machine
+            .iter()
+            .flat_map(|m| m.debug_raft())
+            .filter(|(_, v)| v.voter)
+            .map(|(g, _)| g)
+            .filter(|g| !self.restored.contains_key(g) && self.current_leader_voters(*g).is_some_and(|v| v.contains(&id)));
         own.chain(meant).collect()
+    }
+
+    /// Voters of `g` according to the highest-term live leader among
+    /// `World::groups[&g]`, if any.
+    fn current_leader_voters(&self, g: GroupId) -> Option<Vec<NodeId>> {
+        let voters = self.groups.get(&g)?;
+        let leader = voters
+            .iter()
+            .filter_map(|&n| {
+                let m = self.nodes[n].machine.as_ref()?;
+                let term = m.debug_raft().into_iter().find_map(|(h, v)| (h == g && v.leader).then_some(v.term))?;
+                Some((term, m))
+            })
+            .max_by_key(|(term, _)| *term)?
+            .1;
+        Some(leader.debug_voters(g))
     }
 
     /// Two of `g`'s voters lost power, the second before the first had
