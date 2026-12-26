@@ -111,8 +111,9 @@ pub(crate) enum Step {
     Write { seg: u64, offset: u64, data: Vec<u8> },
     /// Overwrite a torn tail with zeros.
     Zero { seg: u64, offset: u64, len: u64 },
-    /// Write the mark of a cut (`RaftLog::cut`) over damage.
-    Mark { seg: u64, offset: u64, data: Vec<u8> },
+    /// Write the mark of a cut (`RaftLog::cut`) over damage. When `written` is
+    /// `Some(end)`, advance `Segment::written` to `end` on completion.
+    Mark { seg: u64, offset: u64, data: Vec<u8>, written: Option<u64> },
     /// fdatasync a segment.
     Sync { seg: u64 },
     /// Report `Persisted(n)`: every step before it has completed.
@@ -129,7 +130,7 @@ pub(crate) enum Doing {
     Open { seg: u64 },
     SyncDir,
     Write { seg: u64, end: u64 },
-    Repair,
+    Repair { seg: u64, written: Option<u64> },
     /// Everything written up to `to` is synced once it completes.
     Sync { seg: u64, to: u64 },
     Remove { seg: u64 },
@@ -480,7 +481,11 @@ impl RaftLog {
         if self.phase != Phase::Ready {
             return;
         }
-        self.start_reads(out);
+        // Do not start recovery reloads (or any reads) until all recovery
+        // steps ahead of `Step::Recovered` have completed.
+        if self.recovered || (self.in_flight.is_none() && matches!(self.steps.front(), Some(Step::Recovered))) {
+            self.start_reads(out);
+        }
         self.queue_removals();
         while self.phase == Phase::Ready && self.in_flight.is_none() && !self.open_wait {
             // Only a `Persisted` may pass a write running beside the queue:
@@ -489,10 +494,11 @@ impl RaftLog {
                 break;
             }
             // Wait for any recovery reload into `RamTail` before reporting `Recovered`.
-            if matches!(self.steps.front(), Some(Step::Recovered))
-                && (!self.reads.is_empty() || !self.waiting_reads.is_empty())
-            {
-                break;
+            if matches!(self.steps.front(), Some(Step::Recovered)) {
+                self.start_reads(out);
+                if self.phase != Phase::Ready || !self.reads.is_empty() || !self.waiting_reads.is_empty() {
+                    break;
+                }
             }
             match self.steps.pop_front() {
                 Some(step) => self.start_step(step, out),
@@ -576,16 +582,16 @@ impl RaftLog {
                 let len = usize::try_from(len).unwrap_or(0);
                 let mut data = plinth_core::buf::take(len);
                 data.resize(len, 0);
-                return self.start_step(Step::Mark { seg, offset, data }, out);
+                return self.start_step(Step::Mark { seg, offset, data, written: None }, out);
             }
-            Step::Mark { seg, offset, data } => {
+            Step::Mark { seg, offset, data, written } => {
                 let Some(file) = self.file_of(seg) else {
                     self.fail(format!("repair of segment {seg} that is not open"));
                     return;
                 };
                 let token = self.next_token();
                 out.push(Output::Write { token, file, offset, data });
-                (token.seq, Doing::Repair)
+                (token.seq, Doing::Repair { seg, written })
             }
             Step::Sync { seg } => {
                 let Some(file) = self.file_of(seg) else {
@@ -686,7 +692,13 @@ impl RaftLog {
                     self.events.push(LogEvent::SyncWanted);
                 }
             }
-            Doing::Repair => {}
+            Doing::Repair { seg, written } => {
+                if let Some(end) = written {
+                    if let Some(s) = self.segment_mut(seg) {
+                        s.written = end;
+                    }
+                }
+            }
             other => self.fail(format!("write completion for {other:?}")),
         }
     }

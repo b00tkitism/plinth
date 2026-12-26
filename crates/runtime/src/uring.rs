@@ -1270,6 +1270,9 @@ pub struct Executor<M: Machine + StatsSource> {
     handle_at: u64,
     /// Completions of one reap (reused).
     cqes: Vec<(u64, i32, u32)>,
+    /// Completions drained early by `push` when the CQ ring filled during a
+    /// burst of >`RING_ENTRIES` SQEs, delivered on the next `reap`.
+    pending_cqes: Vec<(u64, i32, u32)>,
     /// Machine timers that came due in one `fire_timers` (reused).
     due_timers: Vec<Token>,
     /// `allocations()` at the last report (feature `alloc-count`).
@@ -1372,6 +1375,7 @@ impl<M: Machine + StatsSource> Executor<M> {
             received_at: VecDeque::new(),
             handle_at: 0,
             cqes: Vec::new(),
+            pending_cqes: Vec::new(),
             due_timers: Vec::new(),
             allocations_seen: allocations().unwrap_or(0),
         })
@@ -1609,8 +1613,9 @@ impl<M: Machine + StatsSource> Executor<M> {
     /// Submit and sleep until a completion or the next timer.
     fn wait(&mut self) -> io::Result<()> {
         // Inputs left over from a full drain, or completions already
-        // posted: submit and reap, do not sleep (and arm no kernel timer).
-        let mut work_left = !self.inputs.is_empty() || !self.ring.completion().is_empty();
+        // posted (or drained early by `push`): submit and reap, do not sleep
+        // (and arm no kernel timer).
+        let mut work_left = !self.inputs.is_empty() || !self.pending_cqes.is_empty() || !self.ring.completion().is_empty();
         let next = wake_at(self.timers.keys().next().map(|(at, _)| *at), self.held.front().map(|&(_, due)| due));
         // It would sleep: with spare time earned, one slice of the machine's
         // spare-time work, then look for completions again without sleeping.
@@ -1646,7 +1651,7 @@ impl<M: Machine + StatsSource> Executor<M> {
         }
         match result {
             Ok(_) => Ok(()),
-            Err(e) if matches!(e.raw_os_error(), Some(libc::ETIME) | Some(libc::EINTR) | Some(libc::EBUSY)) => Ok(()),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ETIME) | Some(libc::EINTR) | Some(libc::EBUSY) | Some(libc::EAGAIN)) => Ok(()),
             Err(e) => Err(e),
         }
     }
@@ -1705,6 +1710,7 @@ impl<M: Machine + StatsSource> Executor<M> {
     fn reap(&mut self) -> io::Result<()> {
         let mut done = std::mem::take(&mut self.cqes);
         done.clear();
+        done.append(&mut self.pending_cqes);
         done.extend(self.ring.completion().map(|c| (c.user_data(), c.result(), c.flags())));
         self.stats.reaped(done.len() as u64);
         let now = mono_now().0;
@@ -1826,18 +1832,47 @@ impl<M: Machine + StatsSource> Executor<M> {
             // back so far in this pass are published first: a receive
             // re-armed in this submit would otherwise find them missing
             // (`ENOBUFS`).
-            self.publish_recv_buffers();
-            self.stats.entered();
-            self.enter_submit()?;
+            self.submit_for_room()?;
         }
     }
 
-    fn enter_submit(&mut self) -> io::Result<usize> {
+    /// Submit queued entries to make room in a full submission queue,
+    /// retrying transient kernel errors (`EINTR`, `EBUSY`, `EAGAIN`) and
+    /// draining ready completions when the CQ ring is under pressure.
+    fn submit_for_room(&mut self) -> io::Result<()> {
+        let mut get_events = false;
+        loop {
+            self.publish_recv_buffers();
+            self.stats.entered();
+            match self.enter_for_room(get_events) {
+                Ok(_) => return Ok(()),
+                Err(e) if e.raw_os_error() == Some(libc::EINTR) => {}
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EBUSY) | Some(libc::EAGAIN)) => {
+                    let drained = self.drain_cqes();
+                    if get_events && drained == 0 {
+                        std::thread::yield_now();
+                    }
+                    get_events = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn enter_for_room(&mut self, get_events: bool) -> io::Result<usize> {
         #[cfg(test)]
         if let Some(errno) = self.inject_enter_errors.pop_front() {
             return Err(io::Error::from_raw_os_error(errno));
         }
-        self.ring.submit()
+        if get_events { self.submit_no_wait() } else { self.ring.submit() }
+    }
+
+    /// Drain ready completions from the CQ ring into `pending_cqes` so the
+    /// kernel has room to flush CQ overflow entries before `reap` runs.
+    fn drain_cqes(&mut self) -> usize {
+        let before = self.pending_cqes.len();
+        self.pending_cqes.extend(self.ring.completion().map(|c| (c.user_data(), c.result(), c.flags())));
+        self.pending_cqes.len() - before
     }
 
     // ----- outputs --------------------------------------------------------

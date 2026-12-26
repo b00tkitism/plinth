@@ -557,7 +557,7 @@ impl RaftLog {
     fn cut(&mut self, rec: &mut Recovery) {
         let (term, vote) = rec.behind;
         let hard = &mut self.state.hard;
-        let raised = term > hard.term || (term == hard.term && vote != 0 && vote != hard.vote);
+        let before = (hard.term, hard.vote);
         if term > hard.term || (term == hard.term && vote != 0) {
             (hard.term, hard.vote) = (term, vote);
         }
@@ -566,6 +566,7 @@ impl RaftLog {
         if hard.term > 0 && hard.vote == 0 {
             hard.vote = VOTE_LOST;
         }
+        let raised = (hard.term, hard.vote) != before;
         (self.state.boot, self.state.synced) = (BOOT_CUT, false);
         self.state.only_copy = false;
         let Some((seg, offset)) = self.segments.last().map(|s| (s.name, s.end)) else {
@@ -593,24 +594,27 @@ impl RaftLog {
             let whole = (offset + data.len() as u64).next_multiple_of(BLOCK) - offset;
             data.resize(whole as usize, STOP[0]);
         }
-        // If the newest term/vote came from behind the damage in this segment,
-        // sync a copy past the damaged tail before overwriting `offset` in
-        // place: a torn sector write of `Mark` can otherwise destroy both the
-        // old record and the straddling new `HardState`.
+        // Before overwriting `offset` in place, sync a backup (`Boot(BOOT_CUT)`
+        // + `HardState`) past the damaged tail whenever a torn sector write of
+        // `Mark` could otherwise destroy a raised/closed vote or overwrite the
+        // damage before `Boot(BOOT_CUT)` lands (for example `short_header`,
+        // where `Boot` must come last for `Scan::whole`).
         if let Some((rseg, _, to)) = rec.repair.as_mut() {
-            if raised && *rseg == seg {
+            let straddles = offset.saturating_add(data.len() as u64).saturating_sub(1) / SECTOR != offset / SECTOR;
+            if *rseg == seg && (raised || rec.short_header || straddles) {
                 let save = (offset + data.len() as u64).max(*to).next_multiple_of(BLOCK);
                 let mut backup = Vec::new();
+                record::write(&mut backup, &Record::Boot { boot: BOOT_CUT, synced: false });
                 record::write(&mut backup, &Record::HardState(self.state.hard.clone()));
                 *to = save + backup.len() as u64;
-                self.steps.push_back(Step::Mark { seg, offset: save, data: backup });
+                self.steps.push_back(Step::Mark { seg, offset: save, data: backup, written: None });
                 self.steps.push_back(Step::Sync { seg });
             }
         }
-        self.steps.push_back(Step::Mark { seg, offset, data });
+        self.steps.push_back(Step::Mark { seg, offset, data, written: Some(end) });
         self.steps.push_back(Step::Sync { seg });
         if let Some(s) = self.segments.last_mut() {
-            (s.end, s.written) = (end, end);
+            s.end = end;
         }
     }
 
