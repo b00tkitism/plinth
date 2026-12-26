@@ -510,6 +510,8 @@ impl Group {
             c.clear();
         }
         self.tail = None;
+        self.tail_ends = false;
+        self.look = false;
         self.refused.clear();
         stats.resets += 1;
         self.take_waiting()
@@ -1357,11 +1359,18 @@ impl Relay {
     // ----- leaders ----------------------------------------------------------
 
     fn set_groups(&mut self, view: Vec<GroupView>, out: &mut Vec<Out>) {
+        let mut again = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for v in view {
             seen.insert(v.group);
             self.changed.push(v.group);
             let g = self.groups.entry(v.group).or_default();
+            let left = g.leader.is_some_and(|l| !v.voters.contains(&l))
+                || g.info.as_ref().is_some_and(|i| !v.voters.contains(&i.node))
+                || g.info_at.is_some_and(|n| !v.voters.contains(&n));
+            if left {
+                again.extend(g.reset(&mut self.stats));
+            }
             if g.leader.is_none_or(|l| !v.voters.contains(&l)) {
                 g.leader = v.voters.first().copied();
             }
@@ -1370,7 +1379,6 @@ impl Relay {
             g.changed = true;
         }
         let gone: Vec<GroupId> = self.groups.keys().filter(|g| !seen.contains(g)).copied().collect();
-        let mut again = Vec::new();
         for g in gone {
             if let Some(mut grp) = self.groups.remove(&g) {
                 again.extend(grp.take_waiting());
@@ -1439,9 +1447,9 @@ impl Relay {
             Err(Upstream::Lost) => return self.node_lost(up.node, out),
             // Not ready: the parts waiting are answered "retry later".
             Err(Upstream::Retry) => {
-                for g in up.parts.iter().map(|a| a.group) {
-                    // Another node is asked by now: its answer counts.
-                    let Some(grp) = self.groups.get_mut(&g).filter(|grp| grp.info_at == Some(up.node)) else { continue };
+                for a in &up.parts {
+                    // Another node is asked by now, or the group was reset: its answer counts.
+                    let Some(grp) = self.groups.get_mut(&a.group).filter(|grp| grp.epoch == a.epoch && grp.info_at == Some(up.node)) else { continue };
                     grp.info_at = None;
                     grp.failed(self.now, &mut self.stats);
                     for p in std::mem::take(&mut grp.want_info) {
@@ -1451,9 +1459,14 @@ impl Relay {
                 return;
             }
         };
+        let asked: HashMap<GroupId, u64> = up.parts.iter().map(|a| (a.group, a.epoch)).collect();
+        let current = |relay: &Self, g| asked.get(&g).is_some_and(|&epoch| relay.groups.get(&g).is_some_and(|grp| grp.epoch == epoch && grp.info_at == Some(up.node)));
         let mut answered = BTreeSet::new();
         for (g, hint) in not_leader {
             answered.insert(g);
+            if !current(self, g) {
+                continue;
+            }
             // No hint, or itself (a leader not serving yet): wait first.
             let failed = hint.is_none_or(|h| h == up.node);
             self.reset(g, Some(hint), failed, out);
@@ -1461,26 +1474,28 @@ impl Relay {
         let any_info = !infos.is_empty();
         for info in infos {
             answered.insert(info.group);
-            self.info(up.node, info, out);
+            if current(self, info.group) {
+                self.info(up.node, info, out);
+            }
         }
         // Requested groups absent from both `infos` and `not_leader`: if the
         // leader returned at least one `FeedInfo`, it hit the reply budget and
         // deferred the rest — clear `info_at` and re-enqueue at the front of
         // `info_q` without resetting or backing off. If `infos` is empty, treat
         // omitted groups as failed/backoff to avoid a tight spin.
-        let omitted: Vec<GroupId> = up.parts.iter().map(|a| a.group).filter(|g| !answered.contains(g)).collect();
+        let omitted: Vec<(GroupId, u64)> = up.parts.iter().filter(|a| !answered.contains(&a.group)).map(|a| (a.group, a.epoch)).collect();
         if !omitted.is_empty() {
             if any_info {
-                for g in omitted.into_iter().rev() {
-                    let Some(grp) = self.groups.get_mut(&g).filter(|grp| grp.info_at == Some(up.node)) else { continue };
+                for (g, epoch) in omitted.into_iter().rev() {
+                    let Some(grp) = self.groups.get_mut(&g).filter(|grp| grp.epoch == epoch && grp.info_at == Some(up.node)) else { continue };
                     grp.info_at = None;
                     if grp.leader == Some(up.node) && !grp.want_info.is_empty() && grp.retry_at <= self.now {
                         self.info_q.entry(up.node).or_default().push_front(g);
                     }
                 }
             } else {
-                for g in omitted {
-                    if self.groups.get(&g).is_some_and(|grp| grp.info_at == Some(up.node)) {
+                for (g, epoch) in omitted {
+                    if self.groups.get(&g).is_some_and(|grp| grp.epoch == epoch && grp.info_at == Some(up.node)) {
                         self.reset(g, Some(Some(up.node)), true, out);
                     }
                 }
@@ -1491,6 +1506,13 @@ impl Relay {
     fn info(&mut self, node: NodeId, info: FeedInfo, out: &mut Vec<Out>) {
         self.mark(info.group);
         let Some(grp) = self.groups.get_mut(&info.group) else { return };
+        if grp.info.as_ref().is_some_and(|i| info.term < i.term) {
+            if grp.info_at == Some(node) {
+                grp.info_at = None;
+                grp.failed(self.now, &mut self.stats);
+            }
+            return;
+        }
         let Ok(history) = FeedHistory::from_parts(info.terms, info.restored) else { return };
         let other = grp.info.as_ref().is_some_and(|i| i.term != info.term || i.node != node);
         let again = if other { grp.reset(&mut self.stats) } else { std::mem::take(&mut grp.want_info) };
@@ -1522,19 +1544,23 @@ impl Relay {
             Err(Upstream::Lost) => return self.node_lost(up.node, out),
             Err(Upstream::Retry) => {
                 for asked in up.parts {
-                    self.refused(asked, tail, true, out);
+                    if self.groups.get(&asked.group).is_some_and(|grp| grp.leader == Some(up.node)) {
+                        self.refused(asked, tail, true, out);
+                    }
                 }
                 return;
             }
         };
+        // Asked before the group was reset: its history may be gone.
+        let current = |relay: &Self, g| {
+            up.part(g).filter(|a| relay.groups.get(&a.group).is_some_and(|grp| grp.epoch == a.epoch && grp.leader == Some(up.node)))
+        };
         for (g, hint) in not_leader {
-            if let Some(asked) = up.part(g) {
+            if let Some(asked) = current(self, g) {
                 let failed = hint.is_none_or(|h| h == up.node);
                 self.reset(asked.group, Some(hint), failed, out);
             }
         }
-        // Asked before the group was reset: its history may be gone.
-        let current = |relay: &Self, g| up.part(g).filter(|a| relay.groups.get(&a.group).is_some_and(|grp| grp.epoch == a.epoch));
         for w in rewound {
             if let Some(asked) = current(self, w.group) {
                 self.rewound(asked, w.to, tail, out);
@@ -1832,13 +1858,15 @@ impl Relay {
     }
 
     fn send_info(&mut self, node: NodeId, groups: Vec<GroupId>, out: &mut Vec<Out>) {
-        for g in &groups {
-            self.groups.get_mut(g).expect("held").info_at = Some(node);
+        let mut asked = Vec::with_capacity(groups.len());
+        for &g in &groups {
+            let grp = self.groups.get_mut(&g).expect("held");
+            grp.info_at = Some(node);
+            asked.push(Asked { group: g, pos: FeedPos::start(g), epoch: grp.epoch, tail: None, tail_gen: 0, asks: 0 });
         }
         let ask = self.req();
         self.stats.infos += 1;
         self.lanes.insert((node, None), ask);
-        let asked = groups.iter().map(|g| Asked { group: *g, pos: FeedPos::start(*g), epoch: 0, tail: None, tail_gen: 0, asks: 0 }).collect();
         self.upstream.insert(ask, Upstreaming::new(node, None, asked, 0, self.now));
         out.push(Out::Info { ask, node, groups });
     }

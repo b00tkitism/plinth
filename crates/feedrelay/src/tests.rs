@@ -1289,8 +1289,10 @@ fn an_end_told_by_a_node_that_left_the_group_is_asked_for_again() {
         let mut out = Vec::new();
         r.handle(In::Groups(vec![GroupView { group: G1, voters, restored_as: None }]), 3, &mut out);
         out.extend(asks(&mut r, 4, 2, &[p(G1, 20)], 0));
-        assert!(!out.iter().any(|o| matches!(o, Out::Answer { .. })), "nobody told it yet: {out:?}");
-        if !gone {
+        if gone {
+            assert_eq!(out, vec![Out::Answer { conn: 2, id: 1, answer: Answer::Retry }], "no voter left: {out:?}");
+        } else {
+            assert!(!out.iter().any(|o| matches!(o, Out::Answer { .. })), "nobody told it yet: {out:?}");
             l.ends.push(30);
             l.written = 30;
             let got = drive(&mut r, 4, out, &mut |o| l.answer(o));
