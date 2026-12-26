@@ -173,3 +173,154 @@ fn aborted_or_rolled_back_home_move_does_not_record_came() {
     assert!(!w.history.lost(rolled_back), "rolled-back home move must not be falsely excused on target rescue");
     assert!(w.history.lost(committed));
 }
+
+/// Damaging a log file on a non-voting read replica must not poison
+/// `World::behind`: `others_whole` must stay true and a later single-voter
+/// power loss must not record a spurious double loss or excuse a lost commit.
+/// Damaging an actual voter's log still records that voter in `World::behind`.
+#[test]
+fn damage_log_on_non_voter_does_not_poison_behind() {
+    let cfg = SimConfig {
+        dcs: 1,
+        nodes: 3,
+        readers: 1,
+        groups: 1,
+        sync_on_commit: Some(false),
+        ..SimConfig::default()
+    };
+    let mut w = World::<Shown, KvSim>::new(cfg, Box::new(|_, _| leader(0, 0, 0)));
+    let g = *w.groups.keys().next().expect("one group");
+    let voters = w.groups[&g].clone();
+    assert_eq!(voters.len(), 3);
+    let reader = (0..w.nodes.len()).find(|&i| w.is_reader(i)).expect("read replica");
+    assert!(!voters.contains(&reader));
+
+    let path = format!("log/{}/000001.log", g.0);
+    w.nodes[reader].disk.put_durable(&path, vec![0xAB; 8192]);
+    w.nodes[voters[1]].disk.put_durable(&path, vec![0xAB; 8192]);
+    w.faults_on = true;
+
+    let mut damaged = false;
+    for step in 1..=200 {
+        w.now = step * MS;
+        w.damage_log(reader);
+        if w.history.notes.iter().any(|n| n.contains("damaged:")) {
+            damaged = true;
+            break;
+        }
+    }
+    assert!(damaged, "expected damage_log to damage reader's log file");
+    assert!(!w.behind.contains_key(&(g, reader)), "non-voter read replica must not enter behind");
+    assert!(w.others_whole(g, voters[0]), "others_whole must stay true after reader log damage");
+
+    w.unguarded.insert(g);
+    let at = w.now + MS;
+    w.now = at;
+    w.note_power_loss(voters[0]);
+    assert!(
+        w.double_losses.get(&g).is_none_or(Vec::is_empty),
+        "single-voter power loss must not pair with damaged reader: {:?}",
+        w.double_losses.get(&g)
+    );
+    assert!(!w.double_loss_allowed(g, at), "single-voter power loss must not be excused as double loss");
+
+    // Damaging an actual voter's log still records that voter in `behind`.
+    w.behind.clear();
+    w.history.notes.clear();
+    let mut voter_damaged = false;
+    for step in 1..=200 {
+        w.now = at + step * MS;
+        w.damage_log(voters[1]);
+        if w.history.notes.iter().any(|n| n.contains("damaged:")) {
+            voter_damaged = true;
+            break;
+        }
+    }
+    assert!(voter_damaged, "expected damage_log to damage voter's log file");
+    assert!(w.behind.contains_key(&(g, voters[1])), "damaged voter must enter behind");
+    assert!(!w.others_whole(g, voters[0]), "others_whole must be false while another voter is behind");
+}
+
+/// Removing a voter that is still in `World::behind` via `drive_members`
+/// (e.g. while down after a power loss, then replaced by a fresh voter under
+/// `Extra::fresh_voters`) must prune `(g, victim)` from `World::behind` so
+/// `others_whole` stays true and a later single-voter power loss is not
+/// excused as a double loss.
+#[test]
+fn drive_members_prunes_removed_voter_from_behind() {
+    let cfg = SimConfig {
+        dcs: 1,
+        nodes: 4,
+        groups: 1,
+        clients: 0,
+        faults: false,
+        moves: false,
+        members: true,
+        sync_on_commit: Some(false),
+        extra: Extra { fresh_voters: true, ..Extra::default() },
+        ..SimConfig::default()
+    };
+    let mut w = crate::kv::world(cfg);
+    let g = *w.groups.keys().next().expect("one group");
+    let initial = w.groups[&g].clone();
+    assert_eq!(initial.len(), 3);
+    for i in 0..w.nodes.len() {
+        w.start_node(i);
+    }
+    w.schedule(MS, Event::AdminTick);
+    let run_until = |w: &mut crate::kv::KvWorld, max_ms: u64, pred: &dyn Fn(&crate::kv::KvWorld) -> bool| -> bool {
+        let end = w.now + max_ms * MS;
+        while w.now < end {
+            if pred(w) {
+                return true;
+            }
+            let Some(Reverse(s)) = w.queue.pop() else { break };
+            w.now = s.at;
+            w.handle(s.event);
+        }
+        pred(w)
+    };
+    assert!(run_until(&mut w, 30_000, &|w| w.bootstrapped()), "cluster did not bootstrap");
+
+    w.faults_on = true;
+    assert!(run_until(&mut w, 60_000, &|w| w.member_change.is_some()), "member change did not start");
+    w.faults_on = false;
+
+    let victim = w
+        .history
+        .notes
+        .iter()
+        .rev()
+        .find_map(|n| {
+            let rest = n.split(" removes node ").nth(1)?;
+            let one_based: usize = rest.split_whitespace().next()?.parse().ok()?;
+            one_based.checked_sub(1)
+        })
+        .expect("member change note names victim");
+    assert!(initial.contains(&victim));
+
+    // Crash `victim` with power loss and hold it down so `(g, victim)` enters
+    // `World::behind` and stays there while the remaining two voters remove it.
+    w.planner.dead.insert(victim, u64::MAX);
+    w.crash(victim, true);
+    assert!(w.behind.contains_key(&(g, victim)), "power loss must record victim in behind");
+
+    assert!(run_until(&mut w, 30_000, &|w| !w.groups[&g].contains(&victim)), "victim was not removed");
+    assert!(!w.behind.contains_key(&(g, victim)), "removed voter must be pruned from behind");
+
+    assert!(run_until(&mut w, 30_000, &|w| w.member_changes_done == 1), "member change did not finish");
+    assert!(!w.groups[&g].contains(&victim), "fresh_voters should replace victim with spare");
+    let survivor = w.groups[&g][0];
+    assert!(w.others_whole(g, survivor), "others_whole must not be suppressed by removed voter");
+
+    w.unguarded.insert(g);
+    let at = w.now + MS;
+    w.now = at;
+    w.note_power_loss(survivor);
+    assert!(
+        w.double_losses.get(&g).is_none_or(Vec::is_empty),
+        "single-voter power loss must not pair with removed voter: {:?}",
+        w.double_losses.get(&g)
+    );
+    assert!(!w.double_loss_allowed(g, at), "single-voter power loss must not be excused as double loss");
+}

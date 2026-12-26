@@ -671,4 +671,54 @@ mod tests {
             assert!(!w.others_whole(g, i), "others_whole must be false when surviving voters have not applied 3-voter conf (victim node {})", i + 1);
         }
     }
+
+    /// `World::record_voters` must prune any removed voter from `World::behind`,
+    /// even when the removed node is alive (e.g. emptied/drained rather than
+    /// `planner.is_dead`), while preserving entries for voters that stay in `g`.
+    #[test]
+    fn record_voters_prunes_removed_live_voter_from_behind() {
+        let extra = crate::Extra { copies: true, ..crate::Extra::default() };
+        let cfg = crate::SimConfig {
+            dcs: 1,
+            nodes: 4,
+            groups: 1,
+            sync_on_commit: Some(false),
+            extra,
+            ..crate::SimConfig::default()
+        };
+        let mut w = crate::kv::world(cfg);
+        let g = *w.groups.keys().next().expect("one group");
+        let voters = w.groups[&g].clone();
+        assert_eq!(voters.len(), 3);
+        let spare = (0..w.nodes.len()).find(|i| !voters.contains(i)).expect("spare node");
+        let removed = voters[0];
+
+        w.now = 10_000 * MS;
+        w.note_power_loss(removed);
+        assert!(!w.planner.is_dead(removed));
+        assert!(w.behind.contains_key(&(g, removed)));
+        assert!(!w.others_whole(g, voters[1]));
+
+        let next_ids = w.node_ids(&[voters[1], voters[2], spare]);
+        w.record_voters(g, &next_ids);
+
+        assert!(!w.behind.contains_key(&(g, removed)), "removed live voter must be pruned from behind");
+        assert!(w.others_whole(g, voters[1]), "others_whole must not be suppressed by removed voter");
+
+        w.unguarded.insert(g);
+        let at = 11_000 * MS;
+        w.now = at;
+        w.note_power_loss(voters[1]);
+        assert!(
+            w.double_losses.get(&g).is_none_or(Vec::is_empty),
+            "single-voter power loss must not pair with removed voter: {:?}",
+            w.double_losses.get(&g)
+        );
+        assert!(!w.double_loss_allowed(g, at), "single-voter power loss must not be excused as double loss");
+
+        // A voter that remains in `g` across a swap stays in `behind`.
+        let swap_ids = w.node_ids(&[voters[1], spare, removed]);
+        w.record_voters(g, &swap_ids);
+        assert!(w.behind.contains_key(&(g, voters[1])), "retained voter must stay in behind");
+    }
 }
