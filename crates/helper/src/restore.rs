@@ -314,6 +314,7 @@ pub async fn restore<C: Cluster, K: Coord>(mover: &Mover<C, K>, view: &ClusterVi
     };
     freeze_leaving_keys(mover, from, &heir, deadline).await?;
     let unserved = take_vshards(mover, from, &heir, deadline).await?;
+    unfreeze_undone_keys(mover, &heir, deadline).await?;
     let missing = match lost.on {
         None => "its writes after it are lost",
         Some(_) => "and that engine's log, if it had one: writes that copy had not got are lost (the engine logged from when on)",
@@ -605,6 +606,52 @@ async fn freeze_leaving_keys<C: Cluster, K: Coord>(mover: &Mover<C, K>, from: Gr
             let freeze = Admin::FreezeStray { group: heir.group, unit: i.unit, epoch: i.epoch + 1 };
             cluster::ask(&mover.cluster, &heir.voters, &freeze, &no_need, deadline).await?;
         }
+    }
+    Ok(())
+}
+
+/// Unfreeze any key that the restored group still holds frozen from the old
+/// group's snapshot or rescued log for a move that was already undone
+/// (neither `moves/<key>` nor `left/<key>` is in etcd). Done before the
+/// restore record is marked `done`, after which `homemove::frozen_for`
+/// treats any missing move record as an older etcd.
+async fn unfreeze_undone_keys<C: Cluster, K: Coord>(mover: &Mover<C, K>, heir: &Heir, deadline: Instant) -> Result<(), String> {
+    let frozen = loop {
+        let mut found = None;
+        for &n in &heir.voters {
+            if let Some(frozen) = mover
+                .cluster
+                .status_of(n)
+                .await
+                .ok()
+                .and_then(|list| list.into_iter().find(|s| s.group == heir.group && s.role == Role::Leader && !s.loading))
+                .map(|s| s.frozen)
+            {
+                found = Some(frozen);
+                break;
+            }
+        }
+        if let Some(frozen) = found {
+            break frozen;
+        }
+        if mover.step_timeout.is_zero() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("group {} did not report leader status in time", heir.group.0));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    for (unit, epoch) in frozen {
+        let MoveUnit::Key(key) = unit else { continue };
+        if mover.map.get(&mover.keys.move_key(unit)).await.map_err(|e| e.to_string())?.is_some() {
+            continue;
+        }
+        if mover.map.get(&mover.keys.left_key(key)).await.map_err(|e| e.to_string())?.is_some() {
+            continue;
+        }
+        let unfreeze = Admin::Unfreeze { group: heir.group, unit, epoch };
+        cluster::ask(&mover.cluster, &heir.voters, &unfreeze, &[NOT_HELD, "stale unfreeze"], deadline).await?;
     }
     Ok(())
 }

@@ -481,6 +481,14 @@ pub struct Core {
     /// What is frozen for a move that etcd does not know, and how often that was
     /// found so (`CoreEvent::MoveFound`).
     unknown_moves: BTreeMap<(GroupId, MoveUnit, u64), u32>,
+    /// Frozen `(unit, epoch)` entries already present when this helper first
+    /// saw `group` leading and loaded (`!loading`), minus any `Freeze` /
+    /// `FreezeStray` forwarded through this helper: only those can have come
+    /// from a restored snapshot rather than a live home move started after
+    /// serving.
+    restored_frozen: BTreeMap<GroupId, BTreeSet<(MoveUnit, u64)>>,
+    /// Freezes forwarded through this helper for groups not yet seen live.
+    local_freezes: BTreeSet<(GroupId, MoveUnit, u64)>,
     /// Ticks since then; none since the engine connected: `None`.
     status_age: Option<u32>,
     /// Uploads waiting or running, per store (index as `store_dcs`): one
@@ -546,6 +554,8 @@ impl Core {
             held_exports: BTreeMap::new(),
             statuses: Vec::new(),
             unknown_moves: BTreeMap::new(),
+            restored_frozen: BTreeMap::new(),
+            local_freezes: BTreeSet::new(),
             status_age: None,
             uploads_in_flight: vec![0; stores],
             uploading: BTreeSet::new(),
@@ -634,16 +644,19 @@ impl Core {
             }
             CoreEvent::FilesChanged(paths) => paths.into_iter().map(file_changed).collect(),
             // The step that ended the move is among the writes a restore
-            // lost. One of a later move freezes at a later epoch, and refuses
-            // this one.
-            CoreEvent::MoveFound { group, unit, epoch, found: FrozenFor::Undone } => {
+            // lost. Only freezes already present when this group first became
+            // live (and not forwarded locally) may be auto-unfrozen; any later
+            // freeze is treated as an unknown move ("An older etcd").
+            CoreEvent::MoveFound { group, unit, epoch, found: FrozenFor::Undone }
+                if self.restored_frozen.get(&group).is_some_and(|set| set.contains(&(unit, epoch))) =>
+            {
                 let unfreeze = Admin::Unfreeze { group, unit, epoch };
                 vec![
                     Action::Log(format!("ALARM: {} was frozen in group {} for a move that was undone; served again", unit_name(unit), group.0)),
                     Action::ToEngine(ToEngine::Admin(unfreeze)),
                 ]
             }
-            CoreEvent::MoveFound { group, unit, epoch, found: FrozenFor::Unknown } => {
+            CoreEvent::MoveFound { group, unit, epoch, found: FrozenFor::Unknown | FrozenFor::Undone } => {
                 let looks = self.unknown_moves.entry((group, unit, epoch)).or_default();
                 *looks += 1;
                 // There is a look for each status, once a second. The first
@@ -771,6 +784,13 @@ impl Core {
                 self.exports_led(&list);
                 self.unknown_moves.retain(|(group, unit, epoch), _| list.iter().any(|s| s.group == *group && s.frozen.contains(&(*unit, *epoch))));
                 for s in &list {
+                    if s.role == Role::Leader && !s.loading {
+                        let entry = self.restored_frozen.entry(s.group).or_insert_with(|| {
+                            s.frozen.iter().copied().filter(|&(unit, epoch)| !self.local_freezes.contains(&(s.group, unit, epoch))).collect()
+                        });
+                        entry.retain(|pair| s.frozen.contains(pair));
+                        self.local_freezes.retain(|(g, _, _)| *g != s.group);
+                    }
                     out.extend(s.frozen.iter().map(|(unit, epoch)| Action::FindMove { group: s.group, unit: *unit, epoch: *epoch }));
                 }
                 out.push(Action::Statuses(list));
@@ -1091,6 +1111,16 @@ impl Core {
                 if let Err(e) = self.can_forward() {
                     let _ = reply.send(AdminReply::Done(Err(e)));
                     return vec![];
+                }
+                if let Admin::Freeze { group, unit, epoch } | Admin::FreezeStray { group, unit, epoch } = &admin {
+                    match self.restored_frozen.get_mut(group) {
+                        Some(set) => {
+                            set.remove(&(*unit, *epoch));
+                        }
+                        None => {
+                            self.local_freezes.insert((*group, *unit, *epoch));
+                        }
+                    }
                 }
                 self.pending.push_back((admin.clone(), Pending::Done(reply)));
                 vec![Action::ToEngine(ToEngine::Admin(admin))]

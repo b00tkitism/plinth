@@ -24,7 +24,7 @@ pub enum Kind {
     Base,
     /// A warm segment.
     Warm,
-    /// The side part of a snapshot (device key queues).
+    /// The side part of a snapshot (per-key side state).
     /// Its S3 key also carries the snapshot's log time (`side_key`).
     Sec,
 }

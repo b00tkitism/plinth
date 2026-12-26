@@ -37,7 +37,7 @@ pub(crate) fn snap_path(group: GroupId, index: LogIndex) -> String {
 }
 
 /// `snap/<group>/<index:020>.sec`: the side part of the snapshot at
-/// `index` (device key queues).
+/// `index` (per-key side state).
 pub(crate) fn side_path(group: GroupId, index: LogIndex) -> String {
     format!("snap/{}/{:020}.sec", group.0, index.0)
 }

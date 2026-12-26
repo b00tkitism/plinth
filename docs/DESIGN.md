@@ -2356,8 +2356,8 @@ With no copy in S3 the file is one that never got there, or one S3 lost:
   for it first, and stores its copy again where it is not: a unit that moved to
   another group may still refer to the file. An engine that left a group does
   the same with every segment and block file it held.
-- A side part is needed for 8 days: all that was queued by then is taken or has
-  expired. A restore whose snapshot is older takes a missing part as empty. Of
+- A side part is needed for 8 days: all side-state entries by then have been
+  acknowledged or have expired. A restore whose snapshot is older takes a missing part as empty. Of
   a younger one the part was lost: the members are asked for it, and a leader
   takes a newer snapshot if there is one, or its log from the start if it has
   all of it. A snapshot whose part is lost is not stored again.
@@ -2372,8 +2372,8 @@ voter whose file is damaged before S3 has it. Its writes go on, its log is not t
 meanwhile and the `ALARM` repeats. Stop the engine, remove `snap/<group>` and
 start it: the state comes from S3 and the log, which writes the file again.
 The other is a side part that S3 and every member lost within its 8 days: the
-group is not loaded, or restored, without what was queued in it, and the
-`ALARM` repeats. To give the queue up, store an empty object as
+group is not loaded, or restored, without its side state, and the
+`ALARM` repeats. To give the side state up, store an empty object as
 `<dc>/<group>/sec/<index>-<log time in ms>` (20 digits each) with the metadata
 `plinth-len=0` and `plinth-crc32c=0`.
 

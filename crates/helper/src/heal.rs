@@ -181,8 +181,11 @@ pub async fn heal<F: EngineFiles, S: ObjectStore>(stores: &[Arc<S>], data_dir: &
         let got = match file {
             LocalFile::Block(id) => jobs::download_verified(store.as_ref(), data_dir, &key, rel, Some((id.len, id.crc))).await,
             LocalFile::Object(_, Kind::Warm, _) => jobs::download_segment(store.as_ref(), data_dir, &key, rel).await,
-            // Only its upload asks, and found that no store has it.
-            LocalFile::Object(_, Kind::Sec, _) => Ok(false),
+            LocalFile::Object(group, Kind::Sec, index) => match jobs::stored_side(store.as_ref(), group, index).await {
+                Ok(Some(key)) => jobs::download_verified(store.as_ref(), data_dir, &key, rel, None).await,
+                Ok(None) => Ok(false),
+                Err(e) => Err(e.into()),
+            },
             LocalFile::Object(group, Kind::Base, index) => jobs::base_at(store.as_ref(), data_dir, group, index, rel).await,
             LocalFile::Object(..) => jobs::download_verified(store.as_ref(), data_dir, &key, rel, None).await,
         };

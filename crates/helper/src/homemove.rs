@@ -119,13 +119,31 @@ pub enum FrozenFor {
     Unknown,
 }
 
+/// Whether `group` is the target of an in-progress restore (`restores/<from>`
+/// exists in etcd with `to == group` and `!done`). Once a restore finishes
+/// (`done == true`), `groups/<from>` keeps `;restored=<group>` forever, so a
+/// missing move record later means etcd rolled back ("An older etcd"), not a
+/// lost `Unfreeze` from that historical restore.
+async fn restoring_now<K: Coord>(map: &K, keys: &EtcdKeys, view: &ClusterView, group: GroupId) -> Result<bool, CoordError> {
+    for (&from, m) in &view.groups {
+        if m.restored != Some(group) {
+            continue;
+        }
+        let key = keys.restore_key(from);
+        if map.get(&key).await?.and_then(|v| keys.parse_restore(&key, &v)).is_some_and(|(_, r)| r.to == group && !r.done) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// What `unit` is frozen for in `group`. (A record goes only after the note
 /// that the key left, or the map's new entry, is written: it is looked for
 /// first.) It also goes only once the group did the last step of the move. So
-/// where nothing is recorded, either the group lost that step, which only one
-/// can that others were restored or rescued as; or etcd lost the record, and
-/// the move may be committed: a group that served the unit again would be the
-/// second one.
+/// where nothing is recorded, either the group lost that step while it is
+/// being restored (`restores/<from>` not yet `done`); or etcd lost the record,
+/// and the move may be committed: a group that served the unit again would be
+/// the second one.
 pub async fn frozen_for<K: Coord>(map: &K, keys: &EtcdKeys, view: &ClusterView, group: GroupId, unit: MoveUnit) -> Result<FrozenFor, CoordError> {
     if map.get(&keys.move_key(unit)).await?.is_some() {
         return Ok(FrozenFor::Move);
@@ -134,10 +152,9 @@ pub async fn frozen_for<K: Coord>(map: &K, keys: &EtcdKeys, view: &ClusterView, 
         MoveUnit::Key(key) => map.get(&keys.left_key(key)).await?.is_some(),
         MoveUnit::VShard(v) => view.map.get(&v).is_none_or(|(owner, _)| *owner != group),
     };
-    let restored = || matches!(unit, MoveUnit::Key(_)) && view.groups.values().any(|m| m.restored == Some(group));
     Ok(if left {
         FrozenFor::Move
-    } else if restored() {
+    } else if matches!(unit, MoveUnit::Key(_)) && restoring_now(map, keys, view, group).await? {
         FrozenFor::Undone
     } else {
         FrozenFor::Unknown
@@ -911,6 +928,17 @@ mod tests {
         assert_eq!(frozen_for(&m.intents, &m.keys, &view, A, U).await, Ok(FrozenFor::Unknown));
         view.apply(&m.keys, &m.keys.group_key(GroupId(7)), Some(&format!("voters=;learners=;restored={}", C.0)));
         assert_eq!(frozen_for(&m.intents, &m.keys, &view, A, U).await, Ok(FrozenFor::Unknown), "another group was");
+        assert_eq!(frozen_for(&m.intents, &m.keys, &view, C, U).await, Ok(FrozenFor::Unknown), "no active restore record");
+        let rec = plinth_directory::keys::RestoreRecord {
+            to: C,
+            node: NodeId(5),
+            gone: vec![NodeId(1)],
+            at_ms: 1,
+            end: Some((LogIndex(40), 4)),
+            done: false,
+            replaces: None,
+        };
+        m.intents.put(&m.keys.restore_key(GroupId(7)), &plinth_directory::keys::restore_value(&rec)).await.unwrap();
         assert_eq!(frozen_for(&m.intents, &m.keys, &view, C, U).await, Ok(FrozenFor::Undone));
         m.intents.set_down(true);
         assert!(frozen_for(&m.intents, &m.keys, &view, C, U).await.is_err(), "not known");
