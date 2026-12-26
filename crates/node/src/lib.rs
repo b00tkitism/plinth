@@ -5026,4 +5026,82 @@ mod tests {
         assert!(matches!(&msgs[1], FromEngine::AdminDone { admin, result: Err(_) } if *admin == drop_g6));
         assert!(!n.is_dropping(g6));
     }
+
+    /// A delayed or retried `CreateGroup`, `JoinGroup`, or `RestoreGroup` for a
+    /// group already dropped (`routing.is_restored(g)` or `set_aside.contains(g)`)
+    /// must be refused with `Err`, never starting or resurrecting the group live.
+    #[test]
+    fn delayed_start_admins_cannot_start_or_resurrect_dropped_group() {
+        let g = |n: u64| GroupId::in_dc(DcId(1), n).unwrap();
+        let (g0, g1, g2, g3, g4) = (g(10), g(11), g(12), g(13), g(14));
+        let start_node = |listed: Vec<String>| {
+            let mut n = Node::new(config(1), 1);
+            let start_out = run(&mut n, Input::Start);
+            let list_token = start_out
+                .iter()
+                .find_map(|o| match o {
+                    Output::List { token, path } if path == "log" => Some(*token),
+                    _ => None,
+                })
+                .expect("Start must list log/");
+            run(&mut n, Input::Listed { token: list_token, result: Ok(listed) });
+            let helper = ConnId(10);
+            run(&mut n, Input::Accepted { conn: helper, listener: Listener::Control });
+            (n, helper)
+        };
+        let send_ctrl = |n: &mut Node, helper: ConnId, msg: &ToEngine| {
+            let mut data = Vec::new();
+            frame_into(&to_bytes(msg), &mut data);
+            run(n, Input::Received { conn: helper, data })
+        };
+
+        // Case A: `DropGroup` arrived for a group not on disk (`routing.is_restored(g1)`
+        // is true, `set_aside` does not contain `g1`).
+        let (mut n, helper) = start_node(vec![]);
+        let drop_g1 = Admin::DropGroup { group: g1, to: g2 };
+        let drop_out = send_ctrl(&mut n, helper, &ToEngine::Admin(drop_g1.clone()));
+        assert_eq!(frames(&drop_out, helper), vec![FromEngine::AdminDone { admin: drop_g1, result: Ok(()) }]);
+        assert!(n.routing.is_restored(g1) && !n.set_aside.contains(&g1));
+        assert!(!n.may_start(g1), "restored group must not be startable");
+
+        for admin in [
+            Admin::CreateGroup { group: g1, voters: vec![nid(1), nid(2), nid(3)], learners: vec![] },
+            Admin::JoinGroup { group: g1 },
+            Admin::RestoreGroup { group: g1, from: g0, index: LogIndex(1), term: 1 },
+        ] {
+            let out = send_ctrl(&mut n, helper, &ToEngine::Admin(admin.clone()));
+            let msgs = frames(&out, helper);
+            assert!(
+                matches!(msgs.as_slice(), [FromEngine::AdminDone { admin: a, result: Err(_) }] if *a == admin),
+                "delayed {admin:?} after DropGroup must fail: {msgs:?}"
+            );
+            assert!(!n.groups.contains_key(&g1), "dropped group must never start live after {admin:?}");
+        }
+
+        // Case B: Restarted node finds `log/<g3>` + `log/<g3>.dropped` on disk
+        // (`set_aside` contains `g3`, `routing.is_restored(g3)` is still false).
+        let (mut n2, helper2) = start_node(vec![g3.0.to_string(), format!("{}.dropped", g3.0)]);
+        assert!(n2.set_aside.contains(&g3) && !n2.routing.is_restored(g3));
+        assert!(!n2.may_start(g3), "set-aside group must not be startable");
+
+        for admin in [
+            Admin::CreateGroup { group: g3, voters: vec![nid(1), nid(2), nid(3)], learners: vec![] },
+            Admin::JoinGroup { group: g3 },
+            Admin::RestoreGroup { group: g3, from: g0, index: LogIndex(1), term: 1 },
+        ] {
+            let out = send_ctrl(&mut n2, helper2, &ToEngine::Admin(admin.clone()));
+            let msgs = frames(&out, helper2);
+            assert!(
+                matches!(msgs.as_slice(), [FromEngine::AdminDone { admin: a, result: Err(_) }] if *a == admin),
+                "delayed {admin:?} for set-aside group must fail: {msgs:?}"
+            );
+            assert!(!n2.groups.contains_key(&g3), "set-aside group must never resurrect after {admin:?}");
+        }
+
+        // Sanity: restoring a fresh successor `g4` FROM set-aside `g3` still starts TakeOver.
+        let restore_g4 = Admin::RestoreGroup { group: g4, from: g3, index: LogIndex(1), term: 1 };
+        let out = send_ctrl(&mut n2, helper2, &ToEngine::Admin(restore_g4));
+        assert!(frames(&out, helper2).is_empty(), "valid RestoreGroup from set-aside group waits for TakeOver");
+        assert!(n2.takeover.is_some());
+    }
 }

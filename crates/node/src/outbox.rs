@@ -3590,4 +3590,54 @@ mod tests {
         assert_eq!(f2.len(), 1);
         assert_eq!(f2[0].1.iter().map(|e| e.seq.0).collect::<Vec<_>>(), vec![2]);
     }
+
+    /// A source-epoch `Rebase` must reset `InStream::src_acked` so neither
+    /// `Inbound::recorded` nor subsequent `Deliver`/`Skip` proposals keep the
+    /// old epoch's higher `src_acked` mark.
+    #[test]
+    fn rebase_resets_src_acked_for_recorded_deliver_and_skip() {
+        let mut i = Inbound::new();
+        let d = Dst::new(100);
+        *d.epoch.borrow_mut() = 1;
+        let mut acts = Vec::new();
+
+        // Epoch-1 frame records `src_acked = 80`.
+        i.on_deliveries(SK, StreamSeq(80), 1, &[], Vec::new(), Vec::new(), NodeId(7), &d, &mut acts);
+        assert_eq!(i.recorded(SK), StreamSeq(80));
+
+        // Epoch-2 frame rebases back to base 50 with a lower source mark `acked = 30`.
+        acts.clear();
+        i.on_deliveries(SK, StreamSeq(30), 2, &[(2, StreamSeq(50))], vec![credit(51)], Vec::new(), NodeId(8), &d, &mut acts);
+        assert_eq!(rebases(&acts), vec![(2, Some(50))]);
+        assert_eq!(i.recorded(SK), StreamSeq(0), "initiating a rebase must clear stale src_acked");
+
+        // Rebase settles at epoch 2, applied 50: `recorded` must still be 0
+        // so `Waiter::Rebase`'s ack does not omit bounced entries `<= 80`.
+        *d.epoch.borrow_mut() = 2;
+        *d.applied.borrow_mut() = 50;
+        assert_eq!(i.rebased(SK, 2, StreamSeq(50)), Some(NodeId(8)));
+        assert_eq!(i.recorded(SK), StreamSeq(0), "settling a rebase must keep src_acked reset");
+
+        // Post-rebase epoch-2 `Deliver` and `Skip` must carry the new epoch's
+        // `acked = 30`, not the old epoch's `80`.
+        acts.clear();
+        i.on_deliveries(SK, StreamSeq(30), 2, &[], vec![credit(51)], vec![StreamSeq(52)], NodeId(8), &d, &mut acts);
+        assert_eq!(i.recorded(SK), StreamSeq(30));
+        assert_eq!(acts.len(), 2, "expected Deliver(51) and Skip(52)");
+        assert!(
+            matches!(&acts[0], InAction::Propose { seq: StreamSeq(51), cmd: KvCmd::Deliver { acked: StreamSeq(30), .. }, .. }),
+            "Deliver after rebase carried stale acked"
+        );
+        assert!(
+            matches!(
+                &acts[1],
+                InAction::Propose {
+                    seq: StreamSeq(52),
+                    cmd: KvCmd::Core(CoreCmd::StreamEpoch(StreamEpoch::Skip { first: StreamSeq(52), last: StreamSeq(52), acked: StreamSeq(30), .. })),
+                    ..
+                }
+            ),
+            "Skip after rebase carried stale acked"
+        );
+    }
 }

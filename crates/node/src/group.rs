@@ -2789,6 +2789,12 @@ impl<E: NodeEngine> Group<E> {
         self.leader.as_ref()
     }
 
+    /// The follower copy, if built (tests).
+    #[cfg(test)]
+    pub(crate) fn follower_side(&self) -> Option<&Leader<E>> {
+        self.follower.as_deref()
+    }
+
     /// This member's Raft role.
     pub fn role(&self) -> StateRole {
         self.role

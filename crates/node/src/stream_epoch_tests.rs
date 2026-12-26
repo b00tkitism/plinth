@@ -329,3 +329,94 @@ fn a_leader_replaced_while_it_was_paused_does_not_answer_that_a_unit_is_drained(
     w.send_test(from_far, &question);
     assert_eq!(answers(&mut w), vec![true]);
 }
+
+/// After a source-epoch rebase lowers the stream's mark, a stale `src_acked`
+/// from the earlier epoch must not omit bounced entries `<= old_src_acked`
+/// from either the post-rebase `Ack` or subsequent renumbered deliveries.
+#[test]
+fn rebase_resets_source_recorded_mark_so_bounced_entries_are_not_lost() {
+    let stream = StreamKey { src_dc: DcId(1), src_group: FAR, dst_dc: DcId(1), dst_group: GROUP };
+    let (mut w, _, l) = world(true);
+    let source = connect(&mut w, l);
+    let entry = |seq| StreamEntry { seq: StreamSeq(seq), key: there(), item: KvItem::Refund { amount: 1 }, unblocks: false };
+
+    // Epoch 0: deliver entries 1..=6 for a key not served here so all bounce.
+    let f0 = PeerMsg::Deliveries {
+        stream,
+        acked: StreamSeq(0),
+        epoch: 0,
+        bases: vec![],
+        entries: (1..=6).map(entry).collect(),
+        skipped: vec![],
+        restores: vec![],
+    };
+    w.send_test(source, &to_bytes(&f0));
+    assert!(
+        w.run_until(1_000, |w| w.nodes[l].leader_state(GROUP).is_some_and(|st| st.inbound_applied(stream) == StreamSeq(6))),
+        "epoch-0 deliveries never applied: {}",
+        w.describe()
+    );
+    assert!(w.quiesce());
+    let _ = received(&mut w);
+
+    // Same-turn pair: epoch-0 frame sets `src_acked = 5`, immediately followed
+    // by an epoch-2 frame rebasing back to base 4 with new `acked = 2` (so
+    // `forget_idle` cannot evict the stream between them).
+    let f1 = PeerMsg::Deliveries {
+        stream,
+        acked: StreamSeq(5),
+        epoch: 0,
+        bases: vec![],
+        entries: vec![],
+        skipped: vec![],
+        restores: vec![],
+    };
+    let f2 = PeerMsg::Deliveries {
+        stream,
+        acked: StreamSeq(2),
+        epoch: 2,
+        bases: vec![(2, StreamSeq(4))],
+        entries: vec![entry(5)],
+        skipped: vec![],
+        restores: vec![],
+    };
+    let (b1, b2) = (to_bytes(&f1), to_bytes(&f2));
+    w.send_test_frames(source, &[&b1, &b2]);
+    assert!(
+        w.run_until(1_000, |w| w.nodes[l].leader_state(GROUP).is_some_and(|st| st.inbound_epoch(stream) == 2)),
+        "rebase never applied: {}",
+        w.describe()
+    );
+
+    // Queue renumbered epoch-2 entry 5 before any timer can run `forget_idle`,
+    // so the same `InStream` handles both the rebase ack and entry 5.
+    let f3 = PeerMsg::Deliveries {
+        stream,
+        acked: StreamSeq(2),
+        epoch: 2,
+        bases: vec![],
+        entries: vec![entry(5)],
+        skipped: vec![],
+        restores: vec![],
+    };
+    w.send_test(source, &to_bytes(&f3));
+    assert!(
+        w.run_until(1_000, |w| w.nodes[l].leader_state(GROUP).is_some_and(|st| st.inbound_applied(stream) == StreamSeq(5))),
+        "post-rebase delivery never applied: {}",
+        w.describe()
+    );
+    assert!(w.quiesce());
+
+    let acks: Vec<(u64, Vec<u64>)> = received(&mut w)
+        .into_iter()
+        .filter_map(|m| match m {
+            PeerMsg::Ack { applied, epoch: 2, bounced, .. } => Some((applied.0, bounced.iter().map(|e| e.seq.0).collect())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        acks,
+        vec![(4, vec![1, 2, 3, 4]), (5, vec![3, 4, 5])],
+        "stale src_acked must not omit pre-rebase or renumbered bounced entries"
+    );
+}

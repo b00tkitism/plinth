@@ -529,3 +529,47 @@ fn an_answer_to_the_process_before_confirms_no_read() {
         }
     }
 }
+
+/// `Node::map_changed` must update a read replica's `map_epoch` and `owned`
+/// set on `ToEngine::Map` and `ToEngine::MapChanges`, not leave it stuck on
+/// its initial map.
+#[test]
+fn replica_updates_map_epoch_and_owned_on_map_and_map_changes() {
+    let (mut w, helpers, _l, _client, active) = replicated(Tune::default());
+    let mut other_keys = (0..1_000).map(key).filter(|k| k.vshard() != active.vshard());
+    let k_stay = other_keys.next().expect("stay vshard");
+    let k_move = other_keys.find(|k| k.vshard() != k_stay.vshard()).expect("move vshard");
+    let other_group = GroupId(2);
+    let at_r = w.connect_test(R, Listener::Client);
+
+    let entries_2: Vec<(VShardId, GroupId, MapEpoch)> = (0..VSHARDS as u16)
+        .map(|v| {
+            let vs = VShardId(v);
+            let g = if vs == k_move.vshard() { other_group } else { GROUP };
+            (vs, g, MapEpoch(2))
+        })
+        .collect();
+    w.control(helpers[R], &ToEngine::Map { dc: DcId(1), epoch: MapEpoch(2), entries: entries_2 });
+    assert!(w.quiesce());
+
+    assert_eq!(
+        ask(&mut w, at_r, 1, history(k_stay)),
+        KvReply::Err(CoreError::Moved { epoch: MapEpoch(2) }),
+        "replica must report updated map_epoch after ToEngine::Map"
+    );
+    let st = w.nodes[R].groups.get(&GROUP).and_then(|g| g.follower_side()).expect("replica copy").state();
+    assert_eq!(st.sh.map_epoch, MapEpoch(2));
+    assert!(!st.sh.owned.contains(&k_move.vshard()), "vshard moved out must leave replica owned set");
+
+    w.control(helpers[R], &ToEngine::MapChanges { dc: DcId(1), epoch: MapEpoch(3), entries: vec![(k_move.vshard(), GROUP, MapEpoch(3))] });
+    assert!(w.quiesce());
+
+    assert_eq!(
+        ask(&mut w, at_r, 2, history(k_move)),
+        KvReply::Err(CoreError::Moved { epoch: MapEpoch(3) }),
+        "replica must report updated map_epoch after ToEngine::MapChanges"
+    );
+    let st = w.nodes[R].groups.get(&GROUP).and_then(|g| g.follower_side()).expect("replica copy").state();
+    assert_eq!(st.sh.map_epoch, MapEpoch(3));
+    assert!(st.sh.owned.contains(&k_move.vshard()), "vshard moved in must enter replica owned set");
+}

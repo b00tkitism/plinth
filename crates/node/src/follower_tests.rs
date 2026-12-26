@@ -650,3 +650,55 @@ fn a_trim_held_back_for_a_copy_is_done_after_a_restart() {
     restart_member(&mut w, f);
     assert!(w.run_until(70_000, |w| first(w, f) >= trimmed), "the trim is forgotten: {}", w.describe());
 }
+
+/// `Node::map_changed` must update a follower copy's `map_epoch` and `owned`
+/// set on both `ToEngine::Map` and `ToEngine::MapChanges`, so reads on an
+/// inactive vshard report the current `map_epoch` and `state.sh.owned` tracks
+/// vshard moves.
+#[test]
+fn follower_copy_updates_map_epoch_and_owned_on_map_changes() {
+    let (mut w, helpers, l, _client, active) = written(Tune::default());
+    assert_eq!(set_followers(&mut w, helpers[l], FollowerApply::Full), Ok(()));
+    let f = followers(l)[0];
+    assert!(w.run_until(5_000, |w| applies(w, f)), "no copy: {}", w.describe());
+
+    let mut other_keys = (0..1_000).map(key).filter(|k| k.vshard() != active.vshard());
+    let k_stay = other_keys.next().expect("stay vshard");
+    let k_move = other_keys.find(|k| k.vshard() != k_stay.vshard()).expect("move vshard");
+    let other_group = GroupId(2);
+    let at_f = w.connect_test(f, Listener::Client);
+
+    // Full map at epoch 2 moves `k_move`'s vshard away from `GROUP` while
+    // keeping `k_stay`'s vshard mapped to `GROUP` (still inactive in state).
+    let entries_2: Vec<(VShardId, GroupId, MapEpoch)> = (0..VSHARDS as u16)
+        .map(|v| {
+            let vs = VShardId(v);
+            let g = if vs == k_move.vshard() { other_group } else { GROUP };
+            (vs, g, MapEpoch(2))
+        })
+        .collect();
+    w.control(helpers[f], &ToEngine::Map { dc: DcId(1), epoch: MapEpoch(2), entries: entries_2 });
+    assert!(w.quiesce());
+
+    assert_eq!(
+        ask(&mut w, at_f, 1, history(k_stay)),
+        KvReply::Err(CoreError::Moved { epoch: MapEpoch(2) }),
+        "follower copy must report updated map_epoch after ToEngine::Map"
+    );
+    let st = w.nodes[f].groups.get(&GROUP).and_then(|g| g.follower_side()).expect("follower copy").state();
+    assert_eq!(st.sh.map_epoch, MapEpoch(2));
+    assert!(!st.sh.owned.contains(&k_move.vshard()), "vshard moved out must leave follower owned set");
+
+    // Incremental map change at epoch 3 moves `k_move`'s vshard back to `GROUP`.
+    w.control(helpers[f], &ToEngine::MapChanges { dc: DcId(1), epoch: MapEpoch(3), entries: vec![(k_move.vshard(), GROUP, MapEpoch(3))] });
+    assert!(w.quiesce());
+
+    assert_eq!(
+        ask(&mut w, at_f, 2, history(k_move)),
+        KvReply::Err(CoreError::Moved { epoch: MapEpoch(3) }),
+        "follower copy must report updated map_epoch after ToEngine::MapChanges"
+    );
+    let st = w.nodes[f].groups.get(&GROUP).and_then(|g| g.follower_side()).expect("follower copy").state();
+    assert_eq!(st.sh.map_epoch, MapEpoch(3));
+    assert!(st.sh.owned.contains(&k_move.vshard()), "vshard moved in must enter follower owned set");
+}
