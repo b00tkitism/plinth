@@ -688,4 +688,69 @@ mod tests {
         assert!(!l.locate_waits(dc, ms(t2 + 1)), "changed door address must clear locate wait");
         assert_eq!(l.locate(dc, ms(t2 + 1)), LocateNow::Ask { door: NodeId(4), rediscover: false });
     }
+
+    /// Periodic unchanged `ToEngine::Dc` deliveries must preserve the active
+    /// rotated door and keep an in-flight `Locate` synchronized with `at` and
+    /// `failed` so failover does not snap back to a dead `doors[0]`.
+    #[test]
+    fn set_doors_preserves_rotation_and_in_flight_locate_on_unchanged_doors() {
+        let dc = DcId(3);
+        let ms = |n: u64| Mono(n * 1_000_000);
+        let doors = vec![(NodeId(1), "a1".into()), (NodeId(2), "a2".into()), (NodeId(3), "a3".into())];
+
+        // Case (a): healthy rotated door stays active across unchanged and
+        // reordered identical door lists, and across adding a new door while idle.
+        let mut l = Learned::new(Caps::of(1));
+        l.set_doors(dc, doors.clone());
+        assert_eq!(l.door(dc), Some(NodeId(1)));
+        assert!(!l.door_failed(dc, NodeId(1)));
+        assert_eq!(l.door(dc), Some(NodeId(2)));
+        l.door_answered(dc, NodeId(2));
+
+        l.set_doors(dc, doors.clone());
+        assert_eq!(l.door(dc), Some(NodeId(2)), "unchanged set_doors must not snap back to dead doors[0]");
+
+        l.set_doors(dc, vec![(NodeId(3), "a3".into()), (NodeId(2), "a2".into()), (NodeId(1), "a1".into())]);
+        assert_eq!(l.door(dc), Some(NodeId(2)), "reordered identical doors must preserve active door");
+
+        l.set_doors(dc, vec![(NodeId(1), "a1".into()), (NodeId(2), "a2".into()), (NodeId(3), "a3".into()), (NodeId(4), "a4".into())]);
+        assert_eq!(l.door(dc), Some(NodeId(2)), "adding a new door while idle must keep healthy active door");
+
+        // Case (b): in-flight Locate to door 2 stays aligned with `at` and `failed`
+        // across unchanged set_doors, so timing out on door 2 advances to door 3
+        // and failing door 3 triggers rediscover.
+        let mut l2 = Learned::new(Caps::of(1));
+        l2.set_doors(dc, doors.clone());
+        assert_eq!(l2.locate(dc, ms(0)), LocateNow::Ask { door: NodeId(1), rediscover: false });
+        assert_eq!(l2.locate(dc, ms(LOCATE_RETRY_MS)), LocateNow::Ask { door: NodeId(2), rediscover: false });
+
+        l2.set_doors(dc, doors);
+        assert!(l2.locate_waits(dc, ms(LOCATE_RETRY_MS + 10)), "unchanged doors must preserve locate wait");
+        assert_eq!(l2.door(dc), Some(NodeId(2)), "active door must stay aligned with in-flight locate");
+
+        let t2 = LOCATE_RETRY_MS + 2 * LOCATE_RETRY_MS;
+        assert_eq!(
+            l2.locate(dc, ms(t2)),
+            LocateNow::Ask { door: NodeId(3), rediscover: false },
+            "timeout on door 2 must advance to door 3 instead of snapping back to dead door 1"
+        );
+        let t3 = t2 + 4 * LOCATE_RETRY_MS;
+        assert_eq!(
+            l2.locate(dc, ms(t3)),
+            LocateNow::Ask { door: NodeId(1), rediscover: true },
+            "preserved failed count must trigger rediscover after all 3 doors fail"
+        );
+
+        // Case (c): adding a new door while a Locate is stuck tries the new door immediately.
+        let mut l3 = Learned::new(Caps::of(1));
+        l3.set_doors(dc, vec![(NodeId(1), "a1".into()), (NodeId(2), "a2".into())]);
+        assert_eq!(l3.locate(dc, ms(0)), LocateNow::Ask { door: NodeId(1), rediscover: false });
+        assert_eq!(l3.locate(dc, ms(LOCATE_RETRY_MS)), LocateNow::Ask { door: NodeId(2), rediscover: false });
+        l3.set_doors(dc, vec![(NodeId(1), "a1".into()), (NodeId(2), "a2".into()), (NodeId(3), "a3".into())]);
+        assert_eq!(
+            l3.locate(dc, ms(LOCATE_RETRY_MS + 1)),
+            LocateNow::Ask { door: NodeId(3), rediscover: false },
+            "new door added while locating must be tried immediately"
+        );
+    }
 }

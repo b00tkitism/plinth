@@ -6878,4 +6878,314 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn on_ask_and_answer_asks_advance_shown_when_followers_off() {
+        let g = GroupId::in_dc(DcId(1), 1).unwrap();
+        let mut te = TestEnv::new(Tune::default());
+        let now = Mono(1_000_000_000);
+        let mut sink = Sink::new(now, 1_000, 1);
+        let mut raw = test_raw(g);
+        let mut leader = Leader::<Kv>::new(g, raw.raft.term, 1, &te.env(), discard_log(), &mut sink);
+        leader.phase = Phase::Serving;
+        leader.lease_until = now.plus_ms(5_000);
+        assert!(leader.lease_holds(&raw, now), "lease must hold");
+        assert_eq!(leader.followers_setting(), FollowerApply::Off);
+        assert_eq!(leader.follow_sent, None);
+
+        // Part 1: lease-backed `on_ask` when `mode == Off && replicas.is_empty()` and
+        // `follow_sent == None`. `committed == 101`, leader has not applied 101 yet
+        // (`next_apply == 101`, `shown == 100`).
+        raw.raft.raft_log.committed = 101;
+        leader.next_apply = 101;
+        leader.shown = 100;
+        let follower = crate::tests::nid(2);
+        leader.on_ask(follower, 7, &mut raw, &mut sink);
+        assert!(
+            sink.peer.iter().any(|(to, msg)| *to == follower && matches!(msg, PeerMsg::ReadAnswer { ctx: 7, index: 101, .. })),
+            "on_ask under lease must emit ReadAnswer at committed=101: {:?}",
+            sink.peer
+        );
+        // `send_follow` returns early on `follow_sent == None`.
+        {
+            let env = te.env();
+            leader.send_follow(&raw, (101, raw.raft.term), &env, &mut sink);
+        }
+        assert!(leader.shown >= 101, "answering ReadAsk at 101 must advance shown (got {})", leader.shown);
+
+        // A direct-from-state write reply while `next_apply == 101` must be refused as Behind,
+        // not served from stale pre-101 state under the lease.
+        let c1 = ClientRef { conn: plinth_core::io::ConnId(1), id: 1 };
+        {
+            let mut env = te.env();
+            leader.prepared(
+                Prepared::Reply(KvReply::Done { version: 1 }),
+                Waiter::Client(c1, now),
+                Round::First,
+                &mut raw,
+                &mut env,
+                &mut sink,
+            );
+        }
+        assert_eq!(sink.replies.len(), 1);
+        assert!(
+            matches!(sink.replies[0].1, KvReply::Err(CoreError::RetryLater { .. })),
+            "stale Prepared::Reply after ReadAnswer(101) must be refused as Behind, got {:?}",
+            sink.replies[0].1
+        );
+
+        // Part 2: ReadIndex round path (`answer_asks` via `on_read_state`) without lease.
+        sink.peer.clear();
+        sink.replies.clear();
+        leader.lease_until = Mono(0);
+        leader.next_apply = 105;
+        leader.shown = 101;
+        raw.raft.raft_log.committed = 105;
+        leader.on_ask(follower, 8, &mut raw, &mut sink);
+        assert!(sink.peer.is_empty(), "without lease, on_ask queues for ReadIndex round");
+        leader.start_round(&mut raw, &mut sink);
+        let ctx = leader.reads.rounds.front().expect("ReadIndex round started").0;
+        {
+            let mut env = te.env();
+            leader.on_read_state(
+                ReadState { index: 105, request_ctx: ctx.to_le_bytes().to_vec() },
+                &mut raw,
+                &mut env,
+                &mut sink,
+            );
+        }
+        assert!(
+            sink.peer.iter().any(|(to, msg)| *to == follower && matches!(msg, PeerMsg::ReadAnswer { ctx: 8, index: 105, .. })),
+            "ReadIndex round must emit ReadAnswer at 105: {:?}",
+            sink.peer
+        );
+        assert!(leader.shown >= 105, "ReadIndex ReadAnswer at 105 must advance shown (got {})", leader.shown);
+    }
+
+    #[test]
+    fn answer_from_state_checks_shown_against_prepare_index_after_need_read() {
+        let g = GroupId::in_dc(DcId(1), 1).unwrap();
+        let mut te = TestEnv::new(Tune::default());
+        let now = Mono(1_000_000_000);
+        let mut sink = Sink::new(now, 1_000, 1);
+        let mut raw = test_raw(g);
+        let mut leader = Leader::<Kv>::new(g, raw.raft.term, 1, &te.env(), discard_log(), &mut sink);
+        leader.phase = Phase::Serving;
+        leader.lease_until = now.plus_ms(5_000);
+        assert!(leader.lease_holds(&raw, now), "lease must hold");
+        sink.out.clear();
+
+        let dirs = BTreeMap::new();
+        let mut files = BTreeMap::new();
+        for name in ["kvprobe1", "kvprobe2", "kvprobe3"] {
+            files.insert(name.to_string(), vec![42u8]);
+        }
+        let need_read = |name: &str| Prepared::NeedRead {
+            reads: vec![plinth_state::FileRead { path: name.into(), offset: 0, len: 1, keep: false }],
+            cont: Continuation { inner: plinth_kvtest::KvCont::Prepare(KvRequest::Get { key: key(1) }) },
+        };
+
+        // Case 1: write prepared when `next_apply (100) <= shown (100)` returns `NeedRead`.
+        // While the disk read is in flight, apply advances `next_apply` to `101 (> shown)`.
+        // When `prepare_continue` returns `Prepared::Reply`, `answer_from_state` must still
+        // refuse with `Refusal::Behind` (`RetryLater`) rather than sending the stale reply.
+        leader.next_apply = 100;
+        leader.shown = 100;
+        let c1 = ClientRef { conn: plinth_core::io::ConnId(1), id: 1 };
+        {
+            let mut env = te.env();
+            leader.prepared(need_read("kvprobe1"), Waiter::Client(c1, now), Round::First, &mut raw, &mut env, &mut sink);
+        }
+        assert!(sink.replies.is_empty(), "NeedRead must wait for disk IO");
+        assert!(!sink.out.is_empty(), "NeedRead must emit disk read IO");
+
+        leader.next_apply = 101;
+        drive_disk_io(&mut leader, &dirs, &files, &mut raw, &mut te, &mut sink);
+        assert_eq!(sink.replies.len(), 1, "completed NeedRead must reply");
+        assert_eq!(sink.replies[0].0, c1);
+        assert!(
+            matches!(sink.replies[0].1, KvReply::Err(CoreError::RetryLater { .. })),
+            "Prepared::Reply from pre-100 NeedRead must be refused as Behind, got {:?}",
+            sink.replies[0].1
+        );
+
+        // Case 2: `shown` was below `next_apply` (99 < 100) when `prepare` started, then a
+        // follower served index 100 (`shown = 100`) and leader applied 100 (`next_apply = 101`)
+        // while `NeedRead` was in flight (`Waiter::Retry` path too).
+        sink.replies.clear();
+        sink.out.clear();
+        leader.next_apply = 100;
+        leader.shown = 99;
+        let c2 = ClientRef { conn: plinth_core::io::ConnId(1), id: 2 };
+        {
+            let mut env = te.env();
+            leader.prepared(need_read("kvprobe2"), Waiter::Retry(c2, now), Round::First, &mut raw, &mut env, &mut sink);
+        }
+        leader.shown = 100;
+        leader.next_apply = 101;
+        drive_disk_io(&mut leader, &dirs, &files, &mut raw, &mut te, &mut sink);
+        assert_eq!(sink.replies.len(), 1);
+        assert_eq!(sink.replies[0].0, c2);
+        assert!(
+            matches!(sink.replies[0].1, KvReply::Err(CoreError::RetryLater { .. })),
+            "Retry Prepared::Reply prepared before shown reached 100 must be refused as Behind, got {:?}",
+            sink.replies[0].1
+        );
+
+        // Case 3: write prepared after `next_apply (101) > shown (100)` returns its
+        // `Prepared::Reply` normally rather than refusing as Behind.
+        sink.replies.clear();
+        sink.out.clear();
+        leader.next_apply = 101;
+        leader.shown = 100;
+        let c3 = ClientRef { conn: plinth_core::io::ConnId(1), id: 3 };
+        {
+            let mut env = te.env();
+            leader.prepared(need_read("kvprobe3"), Waiter::Client(c3, now), Round::First, &mut raw, &mut env, &mut sink);
+        }
+        drive_disk_io(&mut leader, &dirs, &files, &mut raw, &mut te, &mut sink);
+        assert_eq!(sink.replies.len(), 1);
+        assert_eq!(sink.replies[0].0, c3);
+        assert!(
+            matches!(sink.replies[0].1, KvReply::Err(CoreError::Invalid(_))),
+            "non-stale NeedRead Prepared::Reply must not be refused as Behind, got {:?}",
+            sink.replies[0].1
+        );
+    }
+
+    #[test]
+    fn follower_closing_slice_waits_for_quorum_after_term_change_or_lowered_durable() {
+        let g = GroupId::in_dc(DcId(1), 1).unwrap();
+        let mut te = TestEnv::new(Tune { outbox_ram_cap: 1, ..Tune::default() });
+        assert!(te.cfg.sync_on_commit, "test requires sync-on-commit follower");
+        let now = Mono(1_000_000_000);
+        let mut sink = Sink::new(now, 1_000, 1);
+        let mut raw = test_raw(g);
+        let mut follower = Leader::<Kv>::follower(g, 1, FollowerApply::Full, &te.env(), discard_log(), &mut sink);
+        follower.phase = Phase::Serving;
+        follower.next_apply = 2;
+        follower.state.sh.group_tune.outbox_ram_cap = 1;
+        follower.state.sh.outbox.tally.set_cap(1);
+        sink.out.clear();
+
+        let enqueue_spill = |f: &mut Leader<Kv>, seq: u64| {
+            let dst_dc = DcId(2);
+            let g2 = GroupId::in_dc(dst_dc, 2).unwrap();
+            f.state.sh.outbox.enqueue(key(100 + seq), KeyAt { key: key(1), dc: dst_dc }, Some(g2), plinth_kvtest::KvItem::Refund { amount: 1 }, &mut Vec::new());
+            f.state.sh.outbox.enqueue(key(200 + seq), KeyAt { key: key(2), dc: dst_dc }, Some(g2), plinth_kvtest::KvItem::Refund { amount: 2 }, &mut Vec::new());
+        };
+        let closing_slice = |index: u64, term: u64| {
+            let batch = EntryData::Batch(Batch { time: LogTime(index * 1_000), cmds: vec![KvCmd::Core(CoreCmd::Slice(Slice { close: true }))] });
+            Entry { index, term, data: to_bytes(&batch).into(), ..Default::default() }
+        };
+        let mut next_fd = 1u64;
+        let mut drive_writer = |f: &mut Leader<Kv>, raw: &mut Raw, te: &mut TestEnv, sink: &mut Sink<Kv>| {
+            loop {
+                let outs = std::mem::take(&mut sink.out);
+                let mut progressed = false;
+                for out in outs {
+                    let input = match out {
+                        Output::Open { token, .. } => {
+                            let fd = FileId(next_fd);
+                            next_fd += 1;
+                            Input::Opened { token, result: Ok((fd, 0)) }
+                        }
+                        Output::Write { token, .. } => Input::Written { token, result: Ok(()) },
+                        Output::Sync { token, .. } => Input::Synced { token, result: Ok(()) },
+                        Output::SyncDir { token, .. } => Input::Done { token, result: Ok(()) },
+                        _ => continue,
+                    };
+                    let mut env = te.env();
+                    f.on_io(input, raw, &mut env, sink);
+                    progressed = true;
+                }
+                if !progressed {
+                    break;
+                }
+            }
+        };
+
+        // Term 1: sync-on-commit leader reports `durable == u64::MAX`. Closing slice at index 2
+        // passes through `writer_syncfs`, setting `writer.durable = LogIndex(u64::MAX)`.
+        let t1 = raw.raft.term;
+        follower.set_quorum_mark(t1, u64::MAX);
+        enqueue_spill(&mut follower, 1);
+        follower.hand_committed(vec![closing_slice(2, t1)], now);
+        {
+            let mut env = te.env();
+            follower.apply(&mut raw, 2, usize::MAX, &mut env, &mut sink);
+            follower.writer_syncfs(&mut raw, (0, 0), &mut env, &mut sink);
+        }
+        assert!(!follower.writer.waits_quorum(WriteLane::Append), "term 1 u64::MAX releases closing slice 2");
+        drive_writer(&mut follower, &mut raw, &mut te, &mut sink);
+        assert!(follower.writer.append_path().is_none(), "warm segment 2 finished");
+
+        // Case (a): term advances to `t1 + 1` with no `Follow` from the new leader yet.
+        // Applying a closing slice at index 3 (before `writer_syncfs`, matching `Group::step`)
+        // must park at `Stage::Quorum` instead of reusing stale `writer.durable == u64::MAX`.
+        let t2 = t1 + 1;
+        raw.raft.term = t2;
+        sink.slice_applied = false;
+        sink.out.clear();
+        enqueue_spill(&mut follower, 2);
+        follower.hand_committed(vec![closing_slice(3, t2)], now);
+        {
+            let mut env = te.env();
+            follower.apply(&mut raw, 3, usize::MAX, &mut env, &mut sink);
+        }
+        assert!(
+            follower.writer.waits_quorum(WriteLane::Append),
+            "term change must lower writer.durable so closing slice 3 waits at Stage::Quorum"
+        );
+        assert!(
+            !sink.out.iter().any(|o| matches!(o, Output::Open { .. })),
+            "closing slice 3 above quorum mark must not start warm segment IO: {:?}",
+            sink.out
+        );
+
+        // Once the term-2 leader reports `durable == u64::MAX`, `writer_syncfs` releases slice 3
+        // and sets `writer.durable` back to `u64::MAX`.
+        follower.set_quorum_mark(t2, u64::MAX);
+        {
+            let mut env = te.env();
+            follower.writer_syncfs(&mut raw, (0, 0), &mut env, &mut sink);
+        }
+        assert!(!follower.writer.waits_quorum(WriteLane::Append), "term 2 u64::MAX releases closing slice 3");
+        assert!(sink.out.iter().any(|o| matches!(o, Output::Open { .. })), "released slice 3 opens warm segment");
+        drive_writer(&mut follower, &mut raw, &mut te, &mut sink);
+        assert!(follower.writer.append_path().is_none(), "warm segment 3 finished");
+
+        // Case (b): same term `t2`, leader transitions from `u64::MAX` to gated `durable = 3`.
+        // Applying a closing slice at index 4 before `writer_syncfs` must park at `Stage::Quorum`.
+        sink.slice_applied = false;
+        sink.out.clear();
+        follower.set_quorum_mark(t2, 3);
+        enqueue_spill(&mut follower, 3);
+        follower.hand_committed(vec![closing_slice(4, t2)], now);
+        {
+            let mut env = te.env();
+            follower.apply(&mut raw, 4, usize::MAX, &mut env, &mut sink);
+        }
+        assert!(
+            follower.writer.waits_quorum(WriteLane::Append),
+            "lowered Follow::durable=3 must make closing slice 4 wait at Stage::Quorum"
+        );
+        assert!(
+            !sink.out.iter().any(|o| matches!(o, Output::Open { .. })),
+            "closing slice 4 above lowered durable=3 must not start warm segment IO: {:?}",
+            sink.out
+        );
+
+        // Raising durable to 4 releases slice 4 cleanly.
+        follower.set_quorum_mark(t2, 4);
+        {
+            let mut env = te.env();
+            follower.writer_syncfs(&mut raw, (0, 0), &mut env, &mut sink);
+        }
+        assert!(!follower.writer.waits_quorum(WriteLane::Append), "durable=4 releases closing slice 4");
+        assert!(sink.out.iter().any(|o| matches!(o, Output::Open { .. })));
+        drive_writer(&mut follower, &mut raw, &mut te, &mut sink);
+        assert!(sink.fatal.is_none(), "unexpected fatal: {:?}", sink.fatal);
+        assert!(follower.take_broken().is_none(), "follower must stay healthy");
+    }
 }
