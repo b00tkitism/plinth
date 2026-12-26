@@ -755,4 +755,13 @@ mod tests {
     fn a_root_without_slashes_is_refused() {
         EtcdKeys::new("engine");
     }
+
+    #[test]
+    fn parse_group_value_rejects_empty_and_missing_voters() {
+        for bad in ["", ";", ";;", "learners=7", "restored=5"] {
+            assert_eq!(parse_group_value(bad), None, "{bad:?}");
+            assert_eq!(keys().parse_group(&keys().group_key(GroupId(1)), bad), None, "{bad:?}");
+            assert!(keys().expected(&keys().group_key(GroupId(1)), bad).is_some(), "{bad:?}");
+        }
+    }
 }

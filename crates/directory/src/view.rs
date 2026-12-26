@@ -638,4 +638,43 @@ mod tests {
         assert_eq!(v.group_of(VShardId(1)), Some(GroupId(3)));
         assert!(v.unreadable.is_empty());
     }
+
+    #[test]
+    fn a_bad_group_or_metadata_value_keeps_the_old_entry() {
+        let mut v = ClusterView::default();
+        let gkey = K.group_key(GroupId(1));
+        assert!(v.apply(&K, &gkey, Some("voters=1,2,3;learners=7")));
+        for bad in ["voters=1,2,3;learner=4", "voters=1,x", "nope", "", "voters=;learners=;restored=1"] {
+            assert!(v.apply(&K, &gkey, Some(bad)), "{bad:?}");
+            assert_eq!(v.voters(GroupId(1)), &[NodeId(1), NodeId(2), NodeId(3)], "{bad:?}");
+            assert_eq!(v.groups[&GroupId(1)].learners, vec![NodeId(7)], "{bad:?}");
+            assert_eq!(v.unreadable.get(&gkey).map(String::as_str), Some(bad), "{bad:?}");
+        }
+        // A valid update replaces the kept entry and clears `unreadable`.
+        assert!(v.apply(&K, &gkey, Some("voters=1,2,4;learners=")));
+        assert_eq!(v.voters(GroupId(1)), &[NodeId(1), NodeId(2), NodeId(4)]);
+        assert!(!v.unreadable.contains_key(&gkey));
+        // Deleting the key still removes the entry.
+        assert!(v.apply(&K, &gkey, None));
+        assert!(v.voters(GroupId(1)).is_empty());
+
+        // Same keep-old-entry behavior for restores, rescues, and voters.
+        let rkey = K.restore_key(GroupId(1));
+        assert!(v.apply(&K, &rkey, Some("to=5;node=4;gone=1;at=9")));
+        assert!(v.apply(&K, &rkey, Some("to=5")));
+        assert_eq!(v.restores.get(&GroupId(1)).map(|r| r.to), Some(GroupId(5)));
+        assert_eq!(v.unreadable.get(&rkey).map(String::as_str), Some("to=5"));
+
+        let qkey = K.rescue_key(GroupId(1));
+        assert!(v.apply(&K, &qkey, Some("node=3")));
+        assert!(v.apply(&K, &qkey, Some("3")));
+        assert_eq!(v.rescues.get(&GroupId(1)).map(|r| r.node), Some(NodeId(3)));
+        assert_eq!(v.unreadable.get(&qkey).map(String::as_str), Some("3"));
+
+        let vkey = keys::node_key(K.voters_prefix(), NodeId(2));
+        assert!(v.apply(&K, &vkey, Some("3")));
+        assert!(v.apply(&K, &vkey, Some("2")));
+        assert_eq!(v.runs_with.get(&NodeId(2)), Some(&Voters::THREE));
+        assert_eq!(v.unreadable.get(&vkey).map(String::as_str), Some("2"));
+    }
 }

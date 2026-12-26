@@ -5493,4 +5493,49 @@ pub(crate) mod tests {
         s.stuck.insert(dc1(1), ids(&[11]).into_iter().collect());
         assert_eq!(replica_decisions(&replica_changes(&s, &BTreeSet::new(), 1_000)), vec![]);
     }
+
+    /// A 1-voter group on a `Voters::ONE` engine whose Raft learners changed
+    /// (e.g. a crash between `ChangeMembers` and `record` in `replica_step`)
+    /// is still reconciled into etcd by `unrecorded` / `Driver::round`, while
+    /// restored or empty (`RESERVED`) groups are skipped.
+    #[tokio::test]
+    async fn unrecorded_reconciles_one_voter_groups_on_voters_one_engines() {
+        let mut view = view_of_four();
+        runs(&mut view, Voters::ONE);
+        view.readers.insert(e(4), String::new());
+        // Group 1 on Voters::ONE engine 1: etcd still lists removed replica 4.
+        view.groups.insert(dc1(1), GroupMembers { voters: vec![e(1)], learners: vec![e(4)], restored: None });
+        // Restored and empty-voter groups must not be touched by `unrecorded`.
+        view.groups.insert(dc1(2), GroupMembers { voters: vec![], learners: vec![], restored: Some(dc1(3)) });
+        view.groups.insert(dc1(3), GroupMembers { voters: vec![], learners: vec![], restored: None });
+        let leader_of = |g: u64, voters: &[u64], learners: &[u64]| GroupStatus {
+            members: Some(Members { voters: voters.iter().map(|n| e(*n)).collect(), learners: learners.iter().map(|n| e(*n)).collect() }),
+            ..status(g, Role::Leader, 1, 5_000)
+        };
+        let removed = vec![(e(1), vec![leader_of(1, &[1], &[]), leader_of(2, &[1], &[]), leader_of(3, &[1], &[])])];
+        let diff = unrecorded(&view, &removed);
+        assert_eq!(diff.keys().copied().collect::<Vec<_>>(), vec![dc1(1)]);
+        assert_eq!(diff[&dc1(1)], GroupMembers { voters: vec![e(1)], learners: vec![], restored: None });
+
+        // Also works in the add direction and end-to-end through `Driver::round`.
+        let (mut d, tx) = dc_of_four(cfg()).await;
+        let stale = GroupMembers { voters: vec![e(1)], learners: vec![e(4)], restored: None };
+        d.mover.map.put(&d.mover.keys.group_key(dc1(1)), &group_value(&stale)).await.unwrap();
+        d.mover.cluster.statuses.insert(e(1), leads(1, &[1], &[]));
+        for n in [2, 3, 4] {
+            d.mover.cluster.statuses.insert(e(n), vec![]);
+        }
+        tx.send_modify(|v| {
+            let v = Arc::make_mut(v);
+            runs(v, Voters::ONE);
+            v.readers.insert(e(4), String::new());
+            v.groups.insert(dc1(1), stale);
+        });
+        d.round(1_000).await.unwrap();
+        assert_eq!(recorded(&d, &tx).await, (vec![1], vec![]));
+        // And when a replica was added in Raft before etcd recorded it.
+        d.mover.cluster.statuses.insert(e(1), leads(1, &[1], &[4]));
+        d.round(2_000).await.unwrap();
+        assert_eq!(recorded(&d, &tx).await, (vec![1], vec![4]));
+    }
 }

@@ -3076,4 +3076,75 @@ mod tests {
         assert!(!steps.contains(&Admin::Unfreeze { group: G3, unit: MoveUnit::Key(left), epoch: 4 }), "{steps:?}");
         assert!(record(&m, G1).await.is_some_and(|r| r.done));
     }
+
+    /// An undone-frozen key whose vshard is not `Active` (stray `Frozen` or
+    /// `Inactive` import) makes `Admin::Unfreeze` answer `CoreError::Moved`.
+    /// `unfreeze_undone_keys` ignores it so remaining undone keys are still
+    /// unfrozen and `restores/<from>` is marked `done`.
+    #[tokio::test]
+    async fn a_restore_ignores_moved_when_unfreezing_undone_keys_in_non_active_vshards() {
+        let (mut m, v) = cluster().await;
+        let stray = plinth_core::Key::new(0, 21);
+        let active = plinth_core::Key::new(0, 22);
+        let leader = GroupStatus {
+            frozen: vec![(MoveUnit::Key(stray), 4), (MoveUnit::Key(active), 5)],
+            ..crate::planner::tests::status(3, Role::Leader, 1, 50)
+        };
+        m.cluster.statuses.insert(NodeId(3), vec![leader]);
+        m.cluster.says.push((Admin::Unfreeze { group: G3, unit: MoveUnit::Key(stray), epoch: 4 }, "Moved { epoch: MapEpoch(7) }".into()));
+        restore(&m, &v, G1, &gone(1), 99).await.unwrap();
+        let steps = m.cluster.steps();
+        assert!(steps.contains(&Admin::Unfreeze { group: G3, unit: MoveUnit::Key(active), epoch: 5 }), "{steps:?}");
+        assert!(record(&m, G1).await.is_some_and(|r| r.done));
+    }
+
+    /// `store_base` picks the newest snapshot across all stores: if the home
+    /// store lost the newest snapshot or all snapshots of `from`, the backup
+    /// store's chain is used instead of restoring a stale index or failing
+    /// with `NO_SNAPSHOT`. If the home store has none and a backup store fails
+    /// to answer, it returns an error without falsely claiming `NO_SNAPSHOT`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn store_base_uses_backup_store_when_home_lost_newest_or_all_snapshots() {
+        let d = std::env::temp_dir().join(format!("plinth-restore-backup-newest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let data = d.to_string_lossy().to_string();
+        crate::files::reset_tmp(&data).await.unwrap();
+        let (home, backup) = (Arc::new(MemStore::new(DcId(1))), Arc::new(MemStore::new(DcId(2))));
+        let stores = vec![home.clone(), backup.clone()];
+        let (etcd, keys) = (MemCoord::new(), EtcdKeys::default());
+        let claim = || Claim { etcd: &etcd, keys: &keys, node: NodeId(3) };
+        let now = unix_ms().unwrap();
+        let mut st = plinth_state::State::<plinth_kvtest::Kv>::new(G1, DcId(1), &plinth_core::config::Tune::default());
+        let mut snap = |at: u64| {
+            st.apply(LogIndex(at), at / 2, LogTime(now), &[], &mut plinth_state::Effects::default());
+            st.snapshot_begin().unwrap();
+            std::iter::from_fn(|| st.snapshot_next(1 << 20)).flatten().collect::<Vec<u8>>()
+        };
+        let (base4, snap5, snap6) = (snap(4), snap(5), snap(6));
+        let key = |g, kind, i| object_key(g, kind, LogIndex(i));
+        for s in [&home, &backup] {
+            s.insert(&key(G1, Kind::Base, 4), base4.clone());
+            s.insert(&key(G1, Kind::Snap, 5), snap5.clone());
+        }
+        // Only backup has the newest snapshot 6 and its side part.
+        backup.insert(&key(G1, Kind::Snap, 6), snap6);
+        backup.insert(&side_key(G1, LogIndex(6), LogTime(now)), b"side6".to_vec());
+        assert_eq!(store_base(&stores, &data, (G1, G3), None, &[], claim()).await, Ok((LogIndex(6), 3)));
+        assert!(home.get(&key(G3, Kind::Base, 6)).is_some());
+        assert_eq!(home.get(&side_key(G3, LogIndex(6), LogTime(now))), Some(b"side6".to_vec()));
+
+        // Home lost all snapshots of G1; backup still has the full chain through 6.
+        home.delete(&key(G1, Kind::Base, 4)).await.unwrap();
+        home.delete(&key(G1, Kind::Snap, 5)).await.unwrap();
+        assert_eq!(store_base(&stores, &data, (G1, dc1(4)), None, &[], claim()).await, Ok((LogIndex(6), 3)));
+        assert!(home.get(&key(dc1(4), Kind::Base, 6)).is_some());
+        assert_eq!(home.get(&side_key(dc1(4), LogIndex(6), LogTime(now))), Some(b"side6".to_vec()));
+
+        // Home has no snapshots of dc1(9), and backup fails to list: must not falsely report NO_SNAPSHOT.
+        *lock(&backup.fail_lists) = 1;
+        let e = store_base(&stores, &data, (dc1(9), dc1(10)), None, &[], claim()).await.unwrap_err();
+        assert!(!e.contains(NO_SNAPSHOT), "{e}");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
