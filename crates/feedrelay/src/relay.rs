@@ -1634,13 +1634,16 @@ impl Relay {
         if newer {
             again.extend(grp.reset(&mut self.stats));
         }
-        if grp.tail == Some(asked.pos) && superseded_same_pos {
+        let mut pending = Vec::new();
+        if grp.tail == Some(asked.pos) && superseded_same_pos && grp.parked.iter().any(|p| p.1 > asked.asks && holds(&self.asks, *p)) {
             // A newer tail ask for this exact followed position is already
-            // active on this lane; only wake consumers that arrived before
-            // this superseded ask and let the active ask advance/confirm
-            // `tail` for newer parked consumers.
+            // active on this lane; clear any stale `tail_ends` for `asked.pos`,
+            // wake consumers that arrived before this superseded ask, and keep
+            // newer parked consumers pending until the active ask answers.
+            grp.tail_ends = false;
             let (earlier, later): (Vec<_>, Vec<_>) = std::mem::take(&mut grp.parked).into_iter().partition(|p| p.1 <= asked.asks);
             again.extend(earlier);
+            pending.extend(later.iter().copied().filter(|p| holds(&self.asks, *p)));
             grp.parked = later;
         } else if grp.tail.is_some_and(|t| t == asked.pos || later(&c.next, &t)) {
             let newer_parked = !active || grp.parked.iter().any(|p| p.1 > asked.asks && holds(&self.asks, *p));
@@ -1651,6 +1654,9 @@ impl Relay {
         let span = Span { from: asked.pos, records: c.records, next: c.next, at_end: if c.at_end { asked.asks } else { 0 } };
         self.fresh += span.held();
         grp.cache.get_or_insert_with(|| Cache::new(self.cfg.cache_bytes)).insert(span);
+        for p in pending {
+            self.settle(p, PartState::Pending);
+        }
         self.resolve_all(again, out);
     }
 
