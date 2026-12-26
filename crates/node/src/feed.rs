@@ -1236,6 +1236,27 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_feed_frame_with_corrupted_tag_is_not_skipped() {
+        let mut s = Seg::new(0);
+        s.unit(&[7; 64]);
+        let feed_at = s.at() as usize;
+        let feed_end = s.feed(5, 2, false, &[(&[], &[9; 120])]) as usize;
+        s.feed(6, 2, true, &[]);
+        // Zeroing the tag byte (as in a zeroed sector) keeps the length
+        // intact while disguising `REC_FEED` as `0x00`.
+        let mut bad = s.bytes.clone();
+        bad[feed_at + FRAME_HEADER] = 0;
+        let cut = &bad[..feed_at + 32];
+        assert!(cut.len() < feed_end);
+        let out = scan(cut, 0, pos(0), None, usize::MAX, &|_| true);
+        assert_eq!(out.passed, feed_at as u64, "must not skip unverified cut frame past offset {feed_at}");
+        // Also when the cut corrupted frame is at the start of the window:
+        let out2 = scan(&bad[feed_at..feed_at + 32], feed_at as u64, pos(feed_at as u64), None, usize::MAX, &|_| true);
+        assert_eq!(out2.passed, feed_at as u64, "must not skip unverified cut frame at window start");
+        assert_eq!(out2.stop, Stop::Big { frame: (feed_end - feed_at) as u64 });
+    }
+
+    #[test]
     fn attachments_before_the_scanned_bytes_are_listed_to_read() {
         let mut s = Seg::new(0);
         let a = s.unit(b"earlier step");

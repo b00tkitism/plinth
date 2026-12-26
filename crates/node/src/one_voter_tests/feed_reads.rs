@@ -2023,3 +2023,86 @@ fn a_fenced_lone_voter_refuses_parked_feed_asks() {
     assert!(c.w.nodes[0].fenced, "engine must fence");
     assert_eq!(got, vec![KvReply::Err(CoreError::NotReady)], "parked ReadFeed answered while fenced: {got:?}");
 }
+
+/// Seed 815005150: a `REC_FEED` frame whose tag byte is zeroed/flipped while
+/// cut by a read window must NOT be skipped as an unverified non-feed frame;
+/// it must be read whole, fail CRC, trigger `damaged`, and after healing
+/// deliver every record.
+#[test]
+fn a_cut_feed_frame_with_corrupted_tag_triggers_heal_instead_of_dropping_records() {
+    let (mut c, _, _) = burst_step(3);
+    let mut whole = Reader::default();
+    let end = follow_in(&mut c, 0, FeedPos::start(G1), &mut whole, 16 << 10);
+    let seg = whole.afters[0].seg;
+    let path = plinth_state::warm::segment_path(G1, seg);
+    let good = c.w.disks[0].files[&path].clone();
+    let starts = frame_starts(&good);
+    let feed_frame = starts
+        .iter()
+        .copied()
+        .find(|&at| {
+            let len = u32::from_le_bytes(good[at..at + 4].try_into().unwrap()) as usize;
+            at >= 512 && len >= 64 && good.get(at + 8) == Some(&plinth_state::feed::REC_FEED)
+        })
+        .expect("feed frame past offset 512");
+    // Corrupt the tag byte to 0x00 while leaving the frame length intact.
+    c.w.disks[0].files.get_mut(&path).expect("the segment")[feed_frame + 8] = 0;
+    let helper = c.helpers[0];
+    c.w.control(helper, &ToEngine::FileChanged { path: path.clone() });
+    c.damaged.clear();
+    // Window cuts right inside the corrupted `REC_FEED` frame.
+    let cut_window = (feed_frame + 32) as u32;
+    let (mut r, mut pos, mut hurt) = (Reader::default(), FeedPos { group: G1, seg, offset: 0, last: FeedMark::default() }, false);
+    for i in 0..5_000 {
+        match c.ask(0, 20_000 + i, read_feed_in(vec![at(pos)], 0, cut_window)) {
+            KvReply::Feed { chunks, .. } => {
+                r.take(&chunks[0]);
+                if chunks[0].at_end && chunks[0].records.is_empty() {
+                    break;
+                }
+                pos = chunks[0].next;
+            }
+            KvReply::Err(CoreError::RetryLater { .. }) if !hurt => {
+                hurt = true;
+                assert_eq!(c.damaged, vec![path.clone()], "corrupted cut feed frame must be reported damaged");
+                c.w.disks[0].files.insert(path.clone(), good.clone());
+                c.w.control(helper, &ToEngine::FileChanged { path: path.clone() });
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+    assert!(hurt, "must detect corrupted cut feed frame instead of skipping it");
+    assert_eq!((pos, &r.afters, &r.states), (end, &whole.afters, &whole.states));
+}
+
+/// When a scan hits `Stop::Damaged` after already reading one or more valid
+/// prefix feed records, `feed_read_done` must still report the damaged
+/// segment immediately so healing starts without waiting for a second ask.
+#[test]
+fn a_damaged_frame_after_prefix_records_reports_damage_immediately() {
+    let keys = [key(42), key(7)];
+    let (mut c, _) = lone_with_snapshot(&keys);
+    for n in 4..20 {
+        assert!(matches!(c.ask(0, n, send(keys[(n % 2) as usize], n)), KvReply::Done { .. }));
+    }
+    c.run_until(1_000, |_, _| false);
+    let mut whole = Reader::default();
+    let _end = follow(&mut c, 0, FeedPos::start(G1), &mut whole);
+    let seg = whole.afters[0].seg;
+    let path = plinth_state::warm::segment_path(G1, seg);
+    let good = c.w.disks[0].files[&path].clone();
+    let feed_frames: Vec<usize> = frame_starts(&good)
+        .into_iter()
+        .filter(|&at| good.get(at + 8) == Some(&plinth_state::feed::REC_FEED))
+        .collect();
+    assert!(feed_frames.len() >= 2, "need at least 2 feed frames: {}", feed_frames.len());
+    let second = feed_frames[1];
+    c.w.disks[0].files.get_mut(&path).expect("the segment")[second + 12] ^= 1;
+    let helper = c.helpers[0];
+    c.w.control(helper, &ToEngine::FileChanged { path: path.clone() });
+    c.damaged.clear();
+    let start = FeedPos { group: G1, seg, offset: 0, last: FeedMark::default() };
+    let chunk = one_chunk(c.ask(0, 30_000, read_feed_in(vec![at(start)], 0, 1 << 20)));
+    assert!(!chunk.records.is_empty(), "prefix record returned before damage");
+    assert_eq!(c.damaged, vec![path], "damage must be reported immediately on the ask that sees Stop::Damaged");
+}
