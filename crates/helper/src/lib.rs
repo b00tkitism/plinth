@@ -227,6 +227,7 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
 
     let store_dcs = stores.iter().map(|s| s.dc()).collect();
     let mut core = Core::new(store_dcs, cfg.upload.queue_max);
+    core.wait_for_backup_sweeps();
     let rt = Runtime::<_, F> {
         cfg: Arc::new(cfg),
         stores: Arc::new(stores),
@@ -499,14 +500,23 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
         });
     }
 
-    // The other stores get what they lack from the comparisons.
-    let (data, home) = (cfg.data_dir.clone(), stores[..1].to_vec());
-    tokio::spawn(async move {
-        let n = jobs::upload_sweep::<F, S>(&home, &data, backoff, &upload_slots).await;
-        if n > 0 {
-            eprintln!("plinth-helper: start-up sweep uploaded {n} files");
-        }
-    });
+    // Each store sweeps local files in its own task (warm -> side -> snap/base)
+    // so an unreachable backup store never delays the home store's sweep, and
+    // non-home stores finish sweeping pre-restart warm/side prerequisites before
+    // `Core` releases post-restart snapshots/bases to them.
+    for (i, store) in stores.iter().cloned().enumerate() {
+        let (data, slots, events) = (cfg.data_dir.clone(), upload_slots.clone(), events.clone());
+        tokio::spawn(async move {
+            let Some(slot) = slots.get(i) else { return };
+            let n = jobs::upload_sweep::<F, S>(std::slice::from_ref(&store), &data, backoff, std::slice::from_ref(slot)).await;
+            if n > 0 {
+                eprintln!("plinth-helper: start-up sweep uploaded {n} files to store {i}");
+            }
+            if i > 0 {
+                let _ = events.send(CoreEvent::BackupSweepDone { store: i }).await;
+            }
+        });
+    }
 
     let (gc_statuses, prune_statuses) = (statuses.clone(), statuses.clone());
     // Read live just before a removal: the pass's list may be older.
@@ -2141,5 +2151,91 @@ mod tests {
         assert_eq!(backup.get(&warm_key), Some(seg), "backup startup sweep must upload Warm(45)");
         assert_eq!(backup.get(&sec_key), Some(side), "backup startup sweep must upload Side(50)");
         assert_eq!(backup.get(&snap_key), Some(snap), "backup startup sweep must upload Snapshot(50)");
+    }
+
+    /// A hanging `backup_s3` at startup must not delay `home_s3`'s startup
+    /// sweep, and once `backup_s3` recovers its startup sweep notifies `Core`
+    /// with `CoreEvent::BackupSweepDone`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hanging_backup_store_does_not_block_home_startup_sweep() {
+        use crate::files::{local_path, object_key, Kind};
+        use plinth_core::{DcId, LogIndex};
+
+        let dir = std::env::temp_dir().join(format!("plinth-home-sweep-indep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.to_string_lossy().into_owned();
+        files::reset_tmp(&data).await.unwrap();
+
+        let g = GroupId(1);
+        let seg = files::sealed(b"warm10");
+        let p = dir.join(local_path(g, Kind::Warm, LogIndex(10)));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, &seg).unwrap();
+        // A snapshot at index 10 marks segment 10 as closed (not open).
+        let mut st = plinth_state::State::<plinth_kvtest::Kv>::new(g, DcId(1), &plinth_core::config::Tune::default());
+        st.snapshot_begin().unwrap();
+        let mut snap = Vec::new();
+        while let Some(chunk) = st.snapshot_next(1 << 20) {
+            snap.extend_from_slice(&chunk);
+        }
+        let sp = dir.join(local_path(g, Kind::Snap, LogIndex(10)));
+        std::fs::create_dir_all(sp.parent().unwrap()).unwrap();
+        std::fs::write(&sp, &snap).unwrap();
+
+        let home = Arc::new(store::MemStore::new(DcId(1)));
+        let backup = Arc::new(store::MemStore::new(DcId(2)));
+        *store::lock(&backup.hangs) = true;
+        let warm_key = object_key(g, Kind::Warm, LogIndex(10));
+
+        let mut cfg = test_config();
+        cfg.data_dir = data;
+        cfg.upload.retry_min_ms = 1;
+        cfg.upload.retry_max_ms = 5;
+        let slots = Arc::new(vec![Semaphore::new(2), Semaphore::new(2)]);
+        let (_statuses, statuses) = watch::channel(Vec::new());
+        let (events_tx, events_rx) = mpsc::channel(16);
+        spawn_background::<plinth_kvtest::Kv, _>(
+            &cfg,
+            &[home.clone(), backup.clone()],
+            slots,
+            statuses,
+            jobs::KeptLists::default(),
+            jobs::LeftGroups::new(KEEPERS),
+            events_tx,
+        );
+
+        let began = std::time::Instant::now();
+        while began.elapsed() < Duration::from_secs(2) && home.get(&warm_key).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(home.get(&warm_key), Some(seg), "home startup sweep must finish even while backup hangs");
+        assert!(backup.get(&warm_key).is_none());
+
+        // Also confirm a healthy backup store emits BackupSweepDone { store: 1 }.
+        let healthy_backup = Arc::new(store::MemStore::new(DcId(2)));
+        let slots2 = Arc::new(vec![Semaphore::new(2), Semaphore::new(2)]);
+        let (_statuses2, statuses2) = watch::channel(Vec::new());
+        let (events_tx2, mut events_rx2) = mpsc::channel(16);
+        spawn_background::<plinth_kvtest::Kv, _>(
+            &cfg,
+            &[home.clone(), healthy_backup.clone()],
+            slots2,
+            statuses2,
+            jobs::KeptLists::default(),
+            jobs::LeftGroups::new(KEEPERS),
+            events_tx2,
+        );
+        let done = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = events_rx2.recv().await {
+                if matches!(ev, CoreEvent::BackupSweepDone { store: 1 }) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        drop(events_rx);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(done, Ok(true), "backup startup sweep must notify Core with BackupSweepDone");
     }
 }

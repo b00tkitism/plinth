@@ -184,6 +184,11 @@ pub enum CoreEvent {
         /// The keys found.
         keys: Vec<Key>,
     },
+    /// A non-home (`store > 0`) start-up upload sweep finished.
+    BackupSweepDone {
+        /// Index into the helper's store list.
+        store: usize,
+    },
     /// Periodic housekeeping.
     Tick,
 }
@@ -458,6 +463,65 @@ struct ExportStep {
     awaiting_upload: bool,
 }
 
+/// Most side-part indices remembered per `(store, group)` for backup
+/// side-missing / side-verified tracking.
+const BACKUP_SIDE_TRACK_MAX: usize = 64;
+
+/// Held non-home (`store > 0`) snapshot and merged-base uploads for one
+/// `(store, group)` waiting for `backup_warm_pending`, `backup_side_pending`,
+/// startup `backup_sweeping`, or a free queue slot once unblocked.
+#[derive(Default)]
+struct BackupHeldGroup {
+    snaps: BTreeMap<LogIndex, UploadJob>,
+    base: Option<(LogIndex, UploadJob)>,
+}
+
+/// Per `(store, group)` tracking of non-home side parts that failed or were
+/// refused on `store`, so a retried `Snapshot(i)` or `Base(i)` never uploads
+/// to `store` without its missing `Side(i)`, even after a newer `Base`
+/// succeeds on `store`. Bounded to `BACKUP_SIDE_TRACK_MAX` entries per set.
+#[derive(Default)]
+struct BackupSideState {
+    missing: BTreeSet<LogIndex>,
+    missing_floor: Option<LogIndex>,
+    verified: BTreeSet<LogIndex>,
+}
+
+impl BackupSideState {
+    fn mark_refused(&mut self, index: LogIndex) {
+        if self.verified.contains(&index) {
+            return;
+        }
+        self.record_missing(index);
+    }
+
+    fn mark_failed(&mut self, index: LogIndex) {
+        self.verified.remove(&index);
+        self.record_missing(index);
+    }
+
+    fn record_missing(&mut self, index: LogIndex) {
+        self.missing.insert(index);
+        while self.missing.len() > BACKUP_SIDE_TRACK_MAX {
+            if let Some(oldest) = self.missing.pop_first() {
+                self.missing_floor = Some(self.missing_floor.map_or(oldest, |f| f.max(oldest)));
+            }
+        }
+    }
+
+    fn mark_verified(&mut self, index: LogIndex) {
+        self.missing.remove(&index);
+        self.verified.insert(index);
+        while self.verified.len() > BACKUP_SIDE_TRACK_MAX {
+            self.verified.pop_first();
+        }
+    }
+
+    fn is_missing(&self, index: LogIndex) -> bool {
+        self.missing.contains(&index) || (self.missing_floor.is_some_and(|f| index <= f) && !self.verified.contains(&index))
+    }
+}
+
 /// The helper core.
 pub struct Core {
     /// DC of each configured store, by index.
@@ -474,18 +538,32 @@ pub struct Core {
     export_waiters: Vec<((GroupId, MoveUnit), String, oneshot::Sender<AdminReply>)>,
     /// Warm segments (group, index) whose home-store upload runs.
     home_warm: BTreeSet<(GroupId, LogIndex)>,
-    /// Non-home (`store > 0`) warm segments not yet verified in that store:
-    /// snapshots and merged bases at or above their index wait for them so a
-    /// backup store never holds a snapshot or base before the segments it reads.
+    /// Non-home (`store > 0`) stores whose startup `upload_sweep` is still
+    /// running: snapshots and merged bases wait for it so pre-restart warm
+    /// segments and side parts reach the backup store first.
+    backup_sweeping: BTreeSet<usize>,
+    /// Non-home (`store > 0`) warm segments currently uploading to that store
+    /// (1-to-1 with in-flight `Warm` jobs in `uploading`): snapshots and merged
+    /// bases at or above their index wait for them.
     backup_warm_pending: BTreeSet<(usize, GroupId, LogIndex)>,
-    /// Non-home (`store > 0`) side parts not yet verified in that store:
-    /// the snapshot and merged base at the same index wait for them so a backup
-    /// store never holds a snapshot or base without its side part.
+    /// Non-home (`store > 0`) side parts currently uploading to that store
+    /// (1-to-1 with in-flight `Side` jobs in `uploading`): the snapshot and
+    /// merged base at the same index wait for them.
     backup_side_pending: BTreeSet<(usize, GroupId, LogIndex)>,
-    /// Non-home (`store > 0`) snapshot (`is_base = false`) and merged base
-    /// (`is_base = true`) uploads waiting for `backup_warm_pending` /
-    /// `backup_side_pending` (or a free queue slot once unblocked).
-    backup_held: BTreeMap<(usize, GroupId, LogIndex, bool), UploadJob>,
+    /// Non-home (`store > 0`) side parts known missing/unverified in that store.
+    backup_side_state: BTreeMap<(usize, GroupId), BackupSideState>,
+    /// Non-home (`store > 0`) snapshot and merged-base uploads held per
+    /// `(store, group)`, bounded per store by `store_queue_max()`.
+    backup_held: BTreeMap<(usize, GroupId), BackupHeldGroup>,
+    /// Count of held snapshots per store (`backup_held`).
+    backup_held_snaps: Vec<usize>,
+    /// Count of held bases per store (`backup_held`).
+    backup_held_bases: Vec<usize>,
+    /// Per store: FIFO of groups with unblocked held backup uploads awaiting
+    /// dispatch (`release_backup_uploads`).
+    backup_ready: Vec<VecDeque<GroupId>>,
+    /// Deduplication set for `backup_ready`.
+    backup_ready_set: BTreeSet<(usize, GroupId)>,
     /// Per export announced, the home warm uploads of its group that ran
     /// then: the export is handed out only after them (a mover then
     /// finds every segment the export's keys read in the home store).
@@ -528,7 +606,10 @@ pub struct Core {
     /// Groups with an `Action::StoreHistory` under way.
     leaving: BTreeSet<GroupId>,
     merging: BTreeMap<GroupId, ()>,
-    base_verified: BTreeMap<(GroupId, LogIndex), usize>,
+    /// Merged bases awaiting verification on these store indices before
+    /// `Action::Cleanup` runs; abandoned/superseded/failed bases are removed
+    /// so stale completions never leak entries.
+    base_pending_stores: BTreeMap<(GroupId, LogIndex), BTreeSet<usize>>,
     /// Per group and store: the log time of the last `Action::PruneStored`.
     pruned: BTreeMap<(GroupId, usize), LogTime>,
     /// Groups with a reindex job running, or its merge waiting for the
@@ -565,9 +646,15 @@ impl Core {
             exports: BTreeMap::new(),
             export_waiters: Vec::new(),
             home_warm: BTreeSet::new(),
+            backup_sweeping: BTreeSet::new(),
             backup_warm_pending: BTreeSet::new(),
             backup_side_pending: BTreeSet::new(),
+            backup_side_state: BTreeMap::new(),
             backup_held: BTreeMap::new(),
+            backup_held_snaps: vec![0; stores],
+            backup_held_bases: vec![0; stores],
+            backup_ready: vec![VecDeque::new(); stores],
+            backup_ready_set: BTreeSet::new(),
             export_waits: BTreeMap::new(),
             held_exports: BTreeMap::new(),
             statuses: Vec::new(),
@@ -583,7 +670,7 @@ impl Core {
             storing: BTreeSet::new(),
             leaving: BTreeSet::new(),
             merging: BTreeMap::new(),
-            base_verified: BTreeMap::new(),
+            base_pending_stores: BTreeMap::new(),
             pruned: BTreeMap::new(),
             reindexing: BTreeMap::new(),
             kept: BTreeMap::new(),
@@ -592,6 +679,13 @@ impl Core {
             free_waiters: Vec::new(),
             drain_scans: BTreeSet::new(),
         }
+    }
+
+    /// Hold non-home (`store > 0`) snapshot and merged-base uploads until each
+    /// backup store's start-up `upload_sweep` finishes (`CoreEvent::BackupSweepDone`),
+    /// so pre-restart warm segments and side parts reach backup stores first.
+    pub fn wait_for_backup_sweeps(&mut self) {
+        self.backup_sweeping.extend(1..self.store_dcs.len());
     }
 
     /// The groups that moves under way take a unit from, each since its first
@@ -649,11 +743,25 @@ impl Core {
             CoreEvent::HistoryStored { request, group, stored } => {
                 self.leaving.remove(&group);
                 if stored {
-                    self.backup_warm_pending.retain(|&(_, g, _)| g != group);
-                    self.backup_side_pending.retain(|&(_, g, _)| g != group);
-                    self.backup_held.retain(|&(_, g, _, _), _| g != group);
+                    self.forget_backup_group(group);
                 }
                 stored.then_some(Action::ToEngine(ToEngine::Stored { request })).into_iter().collect()
+            }
+            CoreEvent::BackupSweepDone { store } => {
+                self.backup_sweeping.remove(&store);
+                let mut out = Vec::new();
+                if store > 0 && store < self.store_dcs.len() {
+                    let groups: Vec<GroupId> = self
+                        .backup_held
+                        .range((store, GroupId(0))..=(store, GroupId(u64::MAX)))
+                        .map(|(&(_, g), _)| g)
+                        .collect();
+                    for g in groups {
+                        self.note_backup_group_ready(store, g);
+                    }
+                    self.release_backup_uploads(store, &mut out);
+                }
+                out
             }
             CoreEvent::MergeDone { group, result } => self.on_merge_done(group, result),
             CoreEvent::ReindexDone { group, result, failed, lost } => {
@@ -826,6 +934,9 @@ impl Core {
                 if let (Admin::Release { group, unit, epoch, .. } | Admin::Unfreeze { group, unit, epoch }, Ok(())) = (&admin, &result) {
                     self.move_ended((*group, *unit), *epoch);
                 }
+                if let (Admin::DropGroup { group, .. }, Ok(())) = (&admin, &result) {
+                    self.forget_backup_group(*group);
+                }
                 self.on_admin_done(&admin, result)
             }
             FromEngine::IndexRuns { group, gen, limits, drain, jobs, carry } => self.on_index_runs(group, gen, limits, drain, jobs, carry),
@@ -961,6 +1072,31 @@ impl Core {
         let share = self.store_queue_max();
         let (mut out, mut refused) = (Vec::new(), Vec::new());
         for store in 0..self.store_dcs.len() {
+            if self.uploading.contains(&(store, key.clone())) {
+                continue;
+            }
+            if store > 0 {
+                if let Uploaded::Snapshot { index } = &object {
+                    if self.backup_side_missing_only(store, group, *index) {
+                        continue;
+                    }
+                    if self.backup_snap_waits(store, group, *index) {
+                        let what = UploadWhat::Engine(object.clone());
+                        let job = UploadJob { group, what, path: path.clone(), expect: sum, key: key.clone(), store, of_move };
+                        if !self.hold_backup_snap(store, group, *index, job) {
+                            refused.push(store);
+                        }
+                        continue;
+                    }
+                }
+            }
+            if self.uploads_in_flight[store] >= share {
+                if let (true, Uploaded::Side { index, .. }) = (store > 0, &object) {
+                    self.backup_side_state.entry((store, group)).or_default().mark_refused(*index);
+                }
+                refused.push(store);
+                continue;
+            }
             if store > 0 {
                 match &object {
                     Uploaded::Warm { index } => {
@@ -969,26 +1105,11 @@ impl Core {
                     Uploaded::Side { index, .. } => {
                         self.backup_side_pending.insert((store, group, *index));
                     }
-                    Uploaded::Snapshot { index } if self.backup_snap_waits(store, group, *index) => {
-                        if !self.uploading.contains(&(store, key.clone())) {
-                            let what = UploadWhat::Engine(object.clone());
-                            let job = UploadJob { group, what, path: path.clone(), expect: sum, key: key.clone(), store, of_move };
-                            self.backup_held.insert((store, group, *index, false), job);
-                        }
-                        continue;
+                    Uploaded::Snapshot { index } => {
+                        self.remove_held_snap(store, group, *index);
                     }
-                    _ => {}
+                    Uploaded::Export { .. } => {}
                 }
-            }
-            if self.uploading.contains(&(store, key.clone())) {
-                continue;
-            }
-            if self.uploads_in_flight[store] >= share {
-                refused.push(store);
-                continue;
-            }
-            if let (true, Uploaded::Snapshot { index }) = (store > 0, &object) {
-                self.backup_held.remove(&(store, group, *index, false));
             }
             self.uploads_in_flight[store] += 1;
             self.uploading.insert((store, key.clone()));
@@ -1021,41 +1142,230 @@ impl Core {
         (self.queue_max / self.store_dcs.len().max(1)).max(1)
     }
 
+    /// Lowest in-flight warm segment index on `(store, group)`, if any.
+    fn backup_warm_limit(&self, store: usize, group: GroupId) -> Option<LogIndex> {
+        self.backup_warm_pending
+            .range((store, group, LogIndex(0))..=(store, group, LogIndex(u64::MAX)))
+            .next()
+            .map(|&(_, _, index)| index)
+    }
+
+    /// True when `Side(index)` is known missing on `(store, group)` and no
+    /// upload for it is currently running: `Snapshot(index)` / `Base(index)`
+    /// must neither upload without it nor park indefinitely in `backup_held`.
+    fn backup_side_missing_only(&self, store: usize, group: GroupId, index: LogIndex) -> bool {
+        !self.backup_side_pending.contains(&(store, group, index))
+            && self.backup_side_state.get(&(store, group)).is_some_and(|s| s.is_missing(index))
+    }
+
     /// Whether a snapshot or merged base at `index` of `group` must wait
-    /// before uploading to non-home `store` (`store > 0`): an earlier warm
-    /// segment (`<= index`) or its side part (`== index`) has not yet been
-    /// verified in that store.
+    /// before uploading to non-home `store` (`store > 0`): startup sweep is
+    /// still running, or an in-flight warm segment (`<= index`) or side part
+    /// (`== index`) has not yet finished on that store.
     fn backup_snap_waits(&self, store: usize, group: GroupId, index: LogIndex) -> bool {
-        self.backup_warm_pending.range((store, group, LogIndex(0))..=(store, group, index)).next().is_some()
+        self.backup_sweeping.contains(&store)
+            || self.backup_warm_pending.range((store, group, LogIndex(0))..=(store, group, index)).next().is_some()
             || self.backup_side_pending.contains(&(store, group, index))
     }
 
-    /// Dispatch held non-home snapshot and base uploads for `store` whose
-    /// warm/side prerequisites have now succeeded on `store`.
-    fn release_backup_uploads(&mut self, store: usize, out: &mut Vec<Action>) {
+    /// Hold a snapshot for `(store, group)`, capped at `store_queue_max()` per
+    /// store. Returns `true` if held, `false` if refused (queue full).
+    fn hold_backup_snap(&mut self, store: usize, group: GroupId, index: LogIndex, job: UploadJob) -> bool {
+        let share = self.store_queue_max();
+        if let Some(held) = self.backup_held.get_mut(&(store, group)) {
+            match held.snaps.entry(index) {
+                std::collections::btree_map::Entry::Occupied(mut e) => {
+                    e.insert(job);
+                    return true;
+                }
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    if self.backup_held_snaps[store] >= share {
+                        return false;
+                    }
+                    e.insert(job);
+                    self.backup_held_snaps[store] += 1;
+                    return true;
+                }
+            }
+        }
+        if self.backup_held_snaps[store] >= share {
+            return false;
+        }
+        let mut held = BackupHeldGroup::default();
+        held.snaps.insert(index, job);
+        self.backup_held.insert((store, group), held);
+        self.backup_held_snaps[store] += 1;
+        true
+    }
+
+    /// Hold a merged base for `(store, group)`, coalescing so at most one
+    /// (the newest) base is held per `(store, group)` and at most
+    /// `store_queue_max()` held bases exist per store.
+    fn hold_backup_base(&mut self, store: usize, group: GroupId, index: LogIndex, job: UploadJob) -> bool {
+        let share = self.store_queue_max();
+        if let Some(held) = self.backup_held.get_mut(&(store, group)) {
+            if let Some(old_idx) = held.base.as_ref().map(|(i, _)| *i) {
+                if old_idx > index {
+                    return false;
+                }
+                if old_idx < index {
+                    self.base_pending_stores.remove(&(group, old_idx));
+                }
+                held.base = Some((index, job));
+                return true;
+            }
+            if self.backup_held_bases[store] >= share {
+                return false;
+            }
+            held.base = Some((index, job));
+            self.backup_held_bases[store] += 1;
+            return true;
+        }
+        if self.backup_held_bases[store] >= share {
+            return false;
+        }
+        let held = BackupHeldGroup { snaps: BTreeMap::new(), base: Some((index, job)) };
+        self.backup_held.insert((store, group), held);
+        self.backup_held_bases[store] += 1;
+        true
+    }
+
+    /// Remove a held snapshot of `(store, group)` at `index`, if present.
+    fn remove_held_snap(&mut self, store: usize, group: GroupId, index: LogIndex) {
+        let empty = if let Some(held) = self.backup_held.get_mut(&(store, group)) {
+            if held.snaps.remove(&index).is_some() {
+                self.backup_held_snaps[store] = self.backup_held_snaps[store].saturating_sub(1);
+            }
+            held.snaps.is_empty() && held.base.is_none()
+        } else {
+            false
+        };
+        if empty {
+            self.backup_held.remove(&(store, group));
+        }
+    }
+
+    /// Drop any held snapshot or merged base at `index` after its `Side(index)`
+    /// upload failed on `store`, so neither uploads without its side part nor
+    /// leaks in `backup_held` / `base_pending_stores`.
+    fn drop_held_for_missing_side(&mut self, store: usize, group: GroupId, index: LogIndex) {
+        let empty = if let Some(held) = self.backup_held.get_mut(&(store, group)) {
+            if held.snaps.remove(&index).is_some() {
+                self.backup_held_snaps[store] = self.backup_held_snaps[store].saturating_sub(1);
+            }
+            if held.base.as_ref().is_some_and(|(i, _)| *i == index) {
+                held.base = None;
+                self.backup_held_bases[store] = self.backup_held_bases[store].saturating_sub(1);
+                self.base_pending_stores.remove(&(group, index));
+            }
+            held.snaps.is_empty() && held.base.is_none()
+        } else {
+            false
+        };
+        if empty {
+            self.backup_held.remove(&(store, group));
+        }
+    }
+
+    /// Whether `(store, group)` has any held upload whose prerequisites are
+    /// satisfied and is ready to dispatch when a slot is free.
+    fn backup_group_has_ready(&self, store: usize, group: GroupId) -> bool {
+        if self.backup_sweeping.contains(&store) {
+            return false;
+        }
+        let Some(held) = self.backup_held.get(&(store, group)) else { return false };
+        let warm_limit = self.backup_warm_limit(store, group);
+        if let Some(idx) = held.base.as_ref().map(|(i, _)| *i) {
+            if warm_limit.is_none_or(|w| idx < w) && !self.backup_side_pending.contains(&(store, group, idx)) {
+                return true;
+            }
+        }
+        held.snaps
+            .keys()
+            .take_while(|idx| warm_limit.is_none_or(|w| **idx < w))
+            .any(|idx| !self.backup_side_pending.contains(&(store, group, *idx)))
+    }
+
+    /// Record `(store, group)` in `backup_ready[store]` if it currently has
+    /// unblocked held uploads awaiting dispatch.
+    fn note_backup_group_ready(&mut self, store: usize, group: GroupId) {
         if store == 0 || store >= self.store_dcs.len() {
             return;
         }
+        if self.backup_group_has_ready(store, group) && self.backup_ready_set.insert((store, group)) {
+            self.backup_ready[store].push_back(group);
+        }
+    }
+
+    /// Clear all backup gating/hold state for a left or dropped group.
+    fn forget_backup_group(&mut self, group: GroupId) {
+        self.backup_warm_pending.retain(|&(_, g, _)| g != group);
+        self.backup_side_pending.retain(|&(_, g, _)| g != group);
+        self.backup_side_state.retain(|&(_, g), _| g != group);
+        self.base_pending_stores.retain(|&(g, _), _| g != group);
+        for store in 1..self.store_dcs.len() {
+            if let Some(held) = self.backup_held.remove(&(store, group)) {
+                self.backup_held_snaps[store] = self.backup_held_snaps[store].saturating_sub(held.snaps.len());
+                if held.base.is_some() {
+                    self.backup_held_bases[store] = self.backup_held_bases[store].saturating_sub(1);
+                }
+            }
+            if self.backup_ready_set.remove(&(store, group)) {
+                self.backup_ready[store].retain(|&g| g != group);
+            }
+        }
+    }
+
+    /// Dispatch held non-home snapshot and base uploads for `store` whose
+    /// prerequisites are satisfied, bounded by `store_queue_max()` and in O(1)
+    /// amortized per completion via `backup_ready[store]`.
+    fn release_backup_uploads(&mut self, store: usize, out: &mut Vec<Action>) {
+        if store == 0 || store >= self.store_dcs.len() || self.backup_sweeping.contains(&store) {
+            return;
+        }
         let share = self.store_queue_max();
-        let keys: Vec<(usize, GroupId, LogIndex, bool)> = self
-            .backup_held
-            .range((store, GroupId(0), LogIndex(0), false)..=(store, GroupId(u64::MAX), LogIndex(u64::MAX), true))
-            .map(|(k, _)| *k)
-            .collect();
-        for k in keys {
-            let (_, group, index, is_base) = k;
-            if self.backup_snap_waits(store, group, index) {
-                continue;
+        while self.uploads_in_flight[store] < share {
+            let Some(group) = self.backup_ready[store].pop_front() else { break };
+            self.backup_ready_set.remove(&(store, group));
+            let warm_limit = self.backup_warm_limit(store, group);
+            let empty = {
+                let Some(held) = self.backup_held.get_mut(&(store, group)) else { continue };
+                let avail = share.saturating_sub(self.uploads_in_flight[store]);
+                let mut ready_snaps = Vec::new();
+                for &idx in held.snaps.keys().take_while(|idx| warm_limit.is_none_or(|w| **idx < w)) {
+                    if ready_snaps.len() >= avail {
+                        break;
+                    }
+                    if !self.backup_side_pending.contains(&(store, group, idx)) {
+                        ready_snaps.push(idx);
+                    }
+                }
+                for idx in ready_snaps {
+                    let Some(job) = held.snaps.remove(&idx) else { continue };
+                    self.backup_held_snaps[store] = self.backup_held_snaps[store].saturating_sub(1);
+                    if self.uploading.insert((store, job.key.clone())) {
+                        self.uploads_in_flight[store] += 1;
+                        out.push(Action::Upload(job));
+                    }
+                }
+                if self.uploads_in_flight[store] < share {
+                    if let Some(idx) = held.base.as_ref().map(|(i, _)| *i) {
+                        if warm_limit.is_none_or(|w| idx < w) && !self.backup_side_pending.contains(&(store, group, idx)) {
+                            if let Some((_, job)) = held.base.take() {
+                                self.backup_held_bases[store] = self.backup_held_bases[store].saturating_sub(1);
+                                self.uploads_in_flight[store] += 1;
+                                out.push(Action::Upload(job));
+                            }
+                        }
+                    }
+                }
+                held.snaps.is_empty() && held.base.is_none()
+            };
+            if empty {
+                self.backup_held.remove(&(store, group));
+            } else if self.backup_group_has_ready(store, group) {
+                self.note_backup_group_ready(store, group);
             }
-            if !is_base && self.uploads_in_flight[store] >= share {
-                continue;
-            }
-            let Some(job) = self.backup_held.remove(&k) else { continue };
-            if !is_base && !self.uploading.insert((store, job.key.clone())) {
-                continue;
-            }
-            self.uploads_in_flight[store] += 1;
-            out.push(Action::Upload(job));
         }
     }
 
@@ -1078,10 +1388,31 @@ impl Core {
                 }
                 _ => {}
             }
+        } else if store < self.store_dcs.len() {
+            match &job.what {
+                UploadWhat::Engine(Uploaded::Warm { index }) => {
+                    self.backup_warm_pending.remove(&(store, job.group, *index));
+                    self.note_backup_group_ready(store, job.group);
+                }
+                UploadWhat::Engine(Uploaded::Side { index, .. }) => {
+                    self.backup_side_pending.remove(&(store, job.group, *index));
+                    if result.is_ok() {
+                        self.backup_side_state.entry((store, job.group)).or_default().mark_verified(*index);
+                        self.note_backup_group_ready(store, job.group);
+                    } else {
+                        self.backup_side_state.entry((store, job.group)).or_default().mark_failed(*index);
+                        self.drop_held_for_missing_side(store, job.group, *index);
+                    }
+                }
+                _ => {}
+            }
         }
         let (len, crc) = match result {
             Ok(v) => v,
             Err(e) => {
+                if let UploadWhat::Base(index) = job.what {
+                    self.base_pending_stores.remove(&(job.group, index));
+                }
                 let mut out = vec![Action::Log(format!("upload of {} to store {} failed: {e}", job.path, store))];
                 // Damaged here before the store had it, or lost there since:
                 // the engine sends it again for ever, and trims no log until
@@ -1109,9 +1440,6 @@ impl Core {
                     out.extend(self.check_file(job.path));
                 }
                 match object {
-                    Uploaded::Warm { index } if !home => {
-                        self.backup_warm_pending.remove(&(store, job.group, index));
-                    }
                     // The export of an earlier move that ends late answers
                     // nobody: its unit has taken writes since.
                     Uploaded::Export { unit } if home && self.export_steps.get(&(job.group, unit)).is_some_and(|step| is_of_step(&job.key, &step.name)) => {
@@ -1126,9 +1454,6 @@ impl Core {
                         out.push(Action::Merge(job.group, index));
                     }
                     Uploaded::Side { index, time } => {
-                        if !home {
-                            self.backup_side_pending.remove(&(store, job.group, index));
-                        }
                         let last = self.pruned.entry((job.group, store)).or_default();
                         if last.0 == 0 || time.0.saturating_sub(last.0) >= PRUNE_EVERY_MS {
                             *last = time;
@@ -1141,19 +1466,34 @@ impl Core {
             }
             UploadWhat::Base(index) => {
                 if !home {
-                    self.backup_side_pending.retain(|&(s, g, i)| s != store || g != job.group || i >= index);
-                    let dropped: Vec<_> = self.backup_held.keys().copied().filter(|&(s, g, i, _)| s == store && g == job.group && i < index).collect();
-                    for k in dropped {
-                        self.backup_held.remove(&k);
-                        if k.3 {
-                            self.base_verified.remove(&(job.group, k.2));
+                    let empty = if let Some(held) = self.backup_held.get_mut(&(store, job.group)) {
+                        let before = held.snaps.len();
+                        held.snaps.retain(|&i, _| i >= index);
+                        let removed = before.saturating_sub(held.snaps.len());
+                        self.backup_held_snaps[store] = self.backup_held_snaps[store].saturating_sub(removed);
+                        if let Some(old_idx) = held.base.as_ref().map(|(i, _)| *i) {
+                            if old_idx < index {
+                                held.base = None;
+                                self.backup_held_bases[store] = self.backup_held_bases[store].saturating_sub(1);
+                                self.base_pending_stores.remove(&(job.group, old_idx));
+                            }
                         }
+                        held.snaps.is_empty() && held.base.is_none()
+                    } else {
+                        false
+                    };
+                    if empty {
+                        self.backup_held.remove(&(store, job.group));
                     }
                 }
-                let n = self.base_verified.entry((job.group, index)).or_default();
-                *n += 1;
-                if *n == self.store_dcs.len() {
-                    self.base_verified.remove(&(job.group, index));
+                let cleanup = if let Some(pending) = self.base_pending_stores.get_mut(&(job.group, index)) {
+                    pending.remove(&store);
+                    pending.is_empty()
+                } else {
+                    false
+                };
+                if cleanup {
+                    self.base_pending_stores.retain(|&(g, i), _| g != job.group || i > index);
                     vec![Action::Cleanup { group: job.group, base: index }]
                 } else {
                     vec![]
@@ -1176,14 +1516,58 @@ impl Core {
                 let key = object_key(group, Kind::Base, index);
                 // The merge wrote a new base file.
                 let mut out = vec![file_changed(path.clone())];
+                let share = self.store_queue_max();
+                let mut all_stores = true;
                 for store in 0..self.store_dcs.len() {
                     let job = UploadJob { group, what: UploadWhat::Base(index), path: path.clone(), expect: None, key: key.clone(), store, of_move: false };
-                    if store > 0 && self.backup_snap_waits(store, group, index) {
-                        self.backup_held.insert((store, group, index, true), job);
+                    if store == 0 {
+                        self.uploads_in_flight[store] += 1;
+                        out.push(Action::Upload(job));
+                        continue;
+                    }
+                    if self.backup_side_missing_only(store, group, index) {
+                        all_stores = false;
+                        continue;
+                    }
+                    let waits = self.backup_snap_waits(store, group, index);
+                    if waits || self.uploads_in_flight[store] >= share {
+                        if self.hold_backup_base(store, group, index, job) {
+                            if !waits {
+                                self.note_backup_group_ready(store, group);
+                            }
+                        } else {
+                            all_stores = false;
+                            out.push(Action::Log(format!("backup base hold queue full for store {store}, skipping {path} there for now")));
+                        }
                     } else {
+                        let mut skip = false;
+                        let empty = if let Some(held) = self.backup_held.get_mut(&(store, group)) {
+                            if let Some(old_idx) = held.base.as_ref().map(|(i, _)| *i) {
+                                if old_idx >= index {
+                                    skip = true;
+                                } else {
+                                    held.base = None;
+                                    self.backup_held_bases[store] = self.backup_held_bases[store].saturating_sub(1);
+                                    self.base_pending_stores.remove(&(group, old_idx));
+                                }
+                            }
+                            held.snaps.is_empty() && held.base.is_none()
+                        } else {
+                            false
+                        };
+                        if empty {
+                            self.backup_held.remove(&(store, group));
+                        }
+                        if skip {
+                            all_stores = false;
+                            continue;
+                        }
                         self.uploads_in_flight[store] += 1;
                         out.push(Action::Upload(job));
                     }
+                }
+                if all_stores {
+                    self.base_pending_stores.insert((group, index), (0..self.store_dcs.len()).collect());
                 }
                 out
             }
@@ -3422,5 +3806,64 @@ mod tests {
             sum: Some((30, 50)),
         })));
         assert!(snap50_b_ok.is_some(), "Snapshot(50) should upload once Side(50) succeeds on backup");
+    }
+
+    /// After a helper restart (`wait_for_backup_sweeps`), post-restart backup
+    /// `Snapshot`/`Base` uploads for non-learner groups wait until
+    /// `CoreEvent::BackupSweepDone` signals that pre-restart `Warm`/`Side`
+    /// files have been swept to the backup store.
+    #[test]
+    fn backup_snapshots_and_bases_wait_for_startup_backup_sweep() {
+        let mut c = core();
+        c.wait_for_backup_sweeps();
+        let g = GroupId(1);
+        let split = |actions: Vec<Action>| -> (Option<UploadJob>, Option<UploadJob>) {
+            let mut home = None;
+            let mut backup = None;
+            for a in actions {
+                let Action::Upload(j) = a else { continue };
+                if j.store == 0 {
+                    home = Some(j);
+                } else if j.store == 1 {
+                    backup = Some(j);
+                }
+            }
+            (home, backup)
+        };
+
+        // Reconnected non-learner engine resends only Snapshot(50) (Warm/Side dropped).
+        let (snap_h, snap_b_early) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
+            group: g,
+            object: Uploaded::Snapshot { index: LogIndex(50) },
+            path: local_path(g, Kind::Snap, LogIndex(50)),
+            sum: Some((30, 50)),
+        })));
+        assert!(snap_b_early.is_none(), "backup must hold Snapshot(50) until startup backup sweep completes");
+        c.handle(CoreEvent::UploadDone { job: snap_h.expect("snap home"), result: Ok((30, 50)) });
+        let (base_h, base_b_early) = split(c.handle(CoreEvent::MergeDone { group: g, result: Ok(Some(LogIndex(50))) }));
+        assert!(base_b_early.is_none(), "backup must hold Base(50) until startup backup sweep completes");
+        assert!(c.handle(CoreEvent::UploadDone { job: base_h.expect("base home"), result: Ok((40, 50)) }).is_empty());
+
+        // Startup sweep finishes on store 1 -> both Snapshot(50) and Base(50) release.
+        let released = c.handle(CoreEvent::BackupSweepDone { store: 1 });
+        let mut snap_b = None;
+        let mut base_b = None;
+        for a in released {
+            let Action::Upload(j) = a else { continue };
+            if j.store != 1 {
+                continue;
+            }
+            match j.what {
+                UploadWhat::Engine(Uploaded::Snapshot { index: LogIndex(50) }) => snap_b = Some(j),
+                UploadWhat::Base(LogIndex(50)) => base_b = Some(j),
+                other => panic!("unexpected backup upload: {other:?}"),
+            }
+        }
+        c.handle(CoreEvent::UploadDone { job: snap_b.expect("snap backup"), result: Ok((30, 50)) });
+        assert_eq!(
+            c.handle(CoreEvent::UploadDone { job: base_b.expect("base backup"), result: Ok((40, 50)) }),
+            vec![Action::Cleanup { group: g, base: LogIndex(50) }]
+        );
+        assert_eq!(c.uploads_in_flight(), 0);
     }
 }

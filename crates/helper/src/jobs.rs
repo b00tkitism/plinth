@@ -182,8 +182,15 @@ async fn upload_path<S: ObjectStore>(
                 None => {
                     let s = slots.take().await?;
                     // A unit's next export takes the place of the last one:
-                    // its bytes must not go out under this one's key.
+                    // its bytes must not go out under this one's key. If GC
+                    // (`archive`) removed a file after another path already
+                    // stored the exact same bytes, verify via HEAD instead of
+                    // failing (never for `PutRule::Rewrite`, whose damaged
+                    // target carries matching metadata).
                     if file_id(&path).await.ok() != Some(file) {
+                        if rule != PutRule::Rewrite && store.head(key).await.is_ok_and(|stored| verifies(stored, len, crc)) {
+                            return Ok((len, crc));
+                        }
                         return Err(format!("{rel} was removed or replaced during its upload"));
                     }
                     s
