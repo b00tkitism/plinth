@@ -1294,9 +1294,11 @@ impl<I: Item> Inbound<I> {
         if epoch > current {
             if s.rebasing < epoch {
                 // The queue and a read in flight hold entries of the old
-                // epoch: none may be proposed after the rebase.
+                // epoch: none may be proposed after the rebase. A restored
+                // source may have recorded less than it said before.
                 s.rebasing = epoch;
                 s.rebases_inflight = s.rebases_inflight.saturating_add(1);
+                s.src_acked = 0;
                 clear_queue(s);
                 s.stale_read |= s.reading;
                 s.counts.rebases = s.counts.rebases.saturating_add(1);
@@ -1605,6 +1607,7 @@ impl<I: Item> Inbound<I> {
         }
         if epoch >= s.rebasing {
             s.rebasing = 0;
+            s.src_acked = 0;
             clear_queue(s);
             s.proposed = applied.0;
             settled(s, applied.0);

@@ -37,7 +37,7 @@ use plinth_core::peer::{DurableMark, PeerMsg};
 use crate::takeover::SnapEnd;
 use crate::PeerFrame;
 use plinth_core::request::{ClientRequest, CoreRequestRef};
-use plinth_core::{DcId, FastMap, GroupId, LogIndex, LogTime, Mono, NodeId};
+use plinth_core::{DcId, FastMap, GroupId, LogIndex, LogTime, MapEpoch, Mono, NodeId, VShardId};
 use plinth_log::{LogEvent, RaftLog, SnapshotMarker, VOTE_LOST};
 use plinth_wire::{from_bytes, to_bytes, Wire};
 use prost::Message as _;
@@ -725,6 +725,14 @@ impl<E: NodeEngine> Group<E> {
     /// The leader role, if this member is leader.
     pub fn leader_mut(&mut self) -> Option<&mut Leader<E>> {
         self.leader.as_mut()
+    }
+
+    /// A new map of this DC: tell the leader or follower copy its vshards
+    /// and the new epoch.
+    pub fn set_map(&mut self, epoch: MapEpoch, owned: Vec<VShardId>) {
+        if let Some(l) = self.leader.as_mut().or(self.follower.as_deref_mut()) {
+            l.set_map(epoch, owned);
+        }
     }
 
     /// Bytes of RAM held (state and log tail).

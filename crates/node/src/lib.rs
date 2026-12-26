@@ -2064,8 +2064,8 @@ impl<E: NodeEngine> Node<E> {
         }
     }
 
-    /// `dc`'s map changed: this DC's map gives every leader its vshards and
-    /// the new epoch (one pass over the map for all groups).
+    /// `dc`'s map changed: this DC's map gives every leader and follower copy
+    /// its vshards and the new epoch (one pass over the map for all groups).
     fn map_changed(&mut self, dc: DcId) {
         if dc != self.cfg.dc {
             // Another DC's map only routes delivery streams: held entries
@@ -2080,9 +2080,7 @@ impl<E: NodeEngine> Node<E> {
         let epoch = self.routing.epoch();
         let mut owned = self.routing.owned_all();
         for (id, g) in self.groups.iter_mut() {
-            if let Some(l) = g.leader_mut() {
-                l.set_map(epoch, owned.remove(id).unwrap_or_default());
-            }
+            g.set_map(epoch, owned.remove(id).unwrap_or_default());
         }
     }
 
@@ -2267,6 +2265,12 @@ impl<E: NodeEngine> Node<E> {
         let seed = self.seed;
         let log = self.log.clone();
         match &admin {
+            Admin::CreateGroup { group, .. } | Admin::JoinGroup { group } | Admin::RestoreGroup { group, .. }
+                if self.routing.is_restored(*group) || self.set_aside.contains(group) =>
+            {
+                let why = format!("group {} was dropped here", group.0);
+                sink.admin_done(admin, Err(why));
+            }
             Admin::CreateGroup { group, .. } | Admin::JoinGroup { group } | Admin::RestoreGroup { group, .. } if !self.may_start(*group) => {
                 let why = format!("group {}: files of an earlier member may still be here; retry", group.0);
                 sink.admin_done(admin, Err(why));
@@ -2419,10 +2423,13 @@ impl<E: NodeEngine> Node<E> {
     }
 
     /// Whether a group may start here now: the groups on disk are known,
-    /// no files of an earlier member of it are being removed or marked
-    /// dropped, and no takeover involves it.
+    /// it has not been dropped or restored elsewhere, no files of an earlier
+    /// member of it are being removed or marked dropped, and no takeover
+    /// involves it.
     fn may_start(&self, group: GroupId) -> bool {
-        let busy = self.leaves.contains(group)
+        let busy = self.routing.is_restored(group)
+            || self.set_aside.contains(&group)
+            || self.leaves.contains(group)
             || self.groups.get(&group).is_some_and(Group::leaving)
             || self.dropping.contains_key(&group)
             || self.takeover.as_ref().is_some_and(|t| t.to == group || t.from == group);
