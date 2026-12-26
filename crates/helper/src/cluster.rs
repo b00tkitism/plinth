@@ -694,4 +694,24 @@ mod tests {
         asked.await.unwrap();
         assert!(rx.try_recv().is_err(), "node 4 is no voter");
     }
+
+    /// `cluster::came` must send `Admin::FreezeStray` so a restored target
+    /// freezes a stray copy regardless of local etcd watch lag, and must never
+    /// swallow `"still wait for an earlier move"` as `Ok(false)` without
+    /// freezing the copy.
+    #[tokio::test]
+    async fn came_uses_freeze_stray_and_does_not_swallow_earlier_move_wait() {
+        let (g, unit) = (GroupId(5), MoveUnit::VShard(VShardId(3)));
+        let soon = Instant::now() + Duration::from_millis(50);
+        let mut c = FakeCluster::default();
+        c.voters.insert(g, vec![NodeId(5)]);
+        lock(&c.leader).insert(g, NodeId(5));
+        c.says.push((Admin::Freeze { group: g, unit, epoch: 5 }, "Invalid(\"entries of the unit still wait for an earlier move\")".into()));
+        assert_eq!(came(&c, &[NodeId(5)], g, unit, 5, soon).await, Ok(false));
+        assert_eq!(c.steps(), vec![Admin::FreezeStray { group: g, unit, epoch: 5 }]);
+
+        lock(&c.log).clear();
+        c.says = vec![(Admin::FreezeStray { group: g, unit, epoch: 5 }, "Invalid(\"entries of the unit still wait for an earlier move\")".into())];
+        assert!(came(&c, &[NodeId(5)], g, unit, 5, Instant::now()).await.is_err());
+    }
 }

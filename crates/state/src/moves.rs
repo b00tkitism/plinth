@@ -1180,4 +1180,47 @@ mod tests {
         assert_eq!(fx.results, vec![Ok(())]);
         assert!(state.drained(unit));
     }
+
+    /// Freezing an `Inactive` imported key must report `"cannot be frozen"`
+    /// even when `vs.away` still holds an earlier move-away note for that key,
+    /// so `settle_left` drops the orphaned import and its `HeldKey::Src`
+    /// instead of treating it as `WrongDc` and leaving `Freeze(VShard)` blocked.
+    #[test]
+    fn freeze_of_inactive_key_with_away_note_reports_imported_key() {
+        use plinth_core::LogTime;
+
+        let key = Key::new(0, 7);
+        let v = key.vshard();
+        let unit = MoveUnit::Key(key);
+        let vunit = MoveUnit::VShard(v);
+        let mut state = State::<TinyEngine<0>>::new(GroupId(2), DcId(1), &Tune::default());
+        let mut vs = VShard::new(UnitStatus::Active, 1);
+        vs.away.insert(key, DcId(2));
+        state.sh.vshards.insert(v, vs);
+        state.sh.units.edit(bkey(key), |u| {
+            u.n = 42;
+            u.set_status(UnitStatus::Inactive);
+            u.set_epoch(2);
+        });
+        state.sh.outbox.streams.held.insert(
+            HeldKey::Src(unit),
+            Held { from: Some(GroupId(9)), ..Held::default() },
+        );
+
+        let mut fx = Effects::default();
+        state.apply(LogIndex(1), 1, LogTime(1), &[TinyCmd::from(CoreCmd::Move(MoveCmd::Freeze { unit, epoch: 3 }))], &mut fx);
+        assert!(
+            matches!(&fx.results[0], Err(CoreError::Invalid(msg)) if msg.contains("cannot be frozen")),
+            "expected invalid inactive-key refusal, got {:?}",
+            fx.results[0],
+        );
+
+        let mut fx = Effects::default();
+        state.apply(LogIndex(2), 1, LogTime(2), &[TinyCmd::from(CoreCmd::Move(MoveCmd::DropImport { unit, epoch: 3 }))], &mut fx);
+        assert_eq!(fx.results[0], Ok(()));
+        assert!(!state.sh.outbox.streams.held.contains_key(&HeldKey::Src(unit)));
+        let mut fx = Effects::default();
+        state.apply(LogIndex(3), 1, LogTime(3), &[TinyCmd::from(CoreCmd::Move(MoveCmd::Freeze { unit: vunit, epoch: 2 }))], &mut fx);
+        assert_eq!(fx.results[0], Ok(()));
+    }
 }

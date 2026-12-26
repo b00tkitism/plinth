@@ -4053,6 +4053,21 @@ pub(crate) mod tests {
         }
     }
 
+    /// When a group holds an orphaned `Inactive` key import (from an aborted
+    /// home move that skipped `DropImport` while the target had no helper),
+    /// `settle_left` sees `"cannot be frozen"` and drops the import.
+    #[tokio::test]
+    async fn settle_left_drops_orphaned_inactive_key_import() {
+        let freeze = let_go(1).remove(0);
+        let mut c = fake();
+        c.says.push((freeze, "Invalid(\"an imported key cannot be frozen\")".into()));
+        let (_tx, mut d) = with_a_key_gone(c).await;
+        let log = round_at(&mut d, 1, 1, 100).await;
+        assert_eq!(d.mover.cluster.steps(), vec![Admin::DropImport { group: dc1(1), unit: MoveUnit::Key(GONE.key), epoch: 4 }]);
+        assert!(!log.iter().any(|l| l.contains("did not let it go yet")), "{log:?}");
+        assert!(noted(&d).await, "note stays until log trims past DropImport");
+    }
+
     /// A group restored from an older copy has a vshard that went to another
     /// group since. That copy is the last one if the other group loses its
     /// engine: it stays until that group has the vshard for good.

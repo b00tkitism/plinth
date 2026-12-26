@@ -1087,4 +1087,49 @@ mod tests {
         assert!(chain_check(Some(LogIndex(5)), &header(6, 8)).is_err(), "a gap");
         assert!(chain_check(Some(LogIndex(5)), &header(0, 4)).is_err(), "older");
     }
+
+    /// Double restore `G1 -> G2 -> G3` before `G2` writes a snapshot must keep
+    /// `G2` (and any further intermediate restored group) in `feed_history.restored()`
+    /// while preserving `G1` as the side part and pre-Adopt stream origin.
+    #[test]
+    fn a_double_restore_without_snapshot_keeps_intermediate_group_in_feed_history() {
+        use crate::tiny::{TinyCmd, TinyEngine};
+        use plinth_core::config::Tune;
+        use plinth_core::feed::FeedPos;
+
+        let (g1, g2, g3, g4) = (GroupId(1), GroupId(2), GroupId(3), GroupId(4));
+        let mut s1: State<TinyEngine<0>> = State::new(g1, DcId(1), &Tune::default());
+        let mut fx = crate::Effects::default();
+        s1.apply(LogIndex(5), 2, LogTime(100), &[TinyCmd::Other], &mut fx);
+        s1.snapshot_begin().unwrap();
+        let mut base = Vec::new();
+        while let Some(chunk) = s1.snapshot_next(1 << 20) {
+            base.extend_from_slice(&chunk);
+        }
+        let mut g2_base = Vec::new();
+        regroup_file(&mut base.as_slice(), g2, &[], &mut g2_base).unwrap();
+        let mut g3_base = Vec::new();
+        regroup_file(&mut g2_base.as_slice(), g3, &[], &mut g3_base).unwrap();
+        verify_file(&mut g3_base.as_slice()).unwrap();
+
+        let mut s3: State<TinyEngine<0>> = State::new(g3, DcId(1), &Tune::default());
+        s3.restore_chunk(&g3_base).unwrap();
+        s3.restore_finish(LogIndex(5)).unwrap();
+        let restored: Vec<GroupId> = s3.feed_history().restored().iter().map(|r| r.group).collect();
+        assert_eq!(restored, vec![g1, g2]);
+        assert_eq!(s3.stream_group(), g1);
+        assert_eq!(s3.feed_history().end_of(g2), Some(FeedPos::start(g2)));
+
+        // Merging the double-restored base alone and regrouping again preserves G1, G2, and G3.
+        let mut merged = Vec::new();
+        merge_files(&mut g3_base.as_slice(), &mut [], &mut merged).unwrap();
+        let mut g4_base = Vec::new();
+        regroup_file(&mut merged.as_slice(), g4, &[], &mut g4_base).unwrap();
+        let mut s4: State<TinyEngine<0>> = State::new(g4, DcId(1), &Tune::default());
+        s4.restore_chunk(&g4_base).unwrap();
+        s4.restore_finish(LogIndex(5)).unwrap();
+        let restored4: Vec<GroupId> = s4.feed_history().restored().iter().map(|r| r.group).collect();
+        assert_eq!(restored4, vec![g1, g2, g3]);
+        assert_eq!(s4.stream_group(), g1);
+    }
 }

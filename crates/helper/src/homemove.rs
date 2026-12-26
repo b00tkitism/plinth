@@ -1324,4 +1324,47 @@ mod tests {
         assert_eq!(m.resolve(&late).await, Ok(Outcome::Moved(DirEpoch(4))));
         assert_eq!(left_keys(&m.intents, &m.keys).await, Ok(vec![]), "stale resolve must not write left note");
     }
+
+    /// A restored source group whose snapshot had the key's vshard Frozen or
+    /// Inactive refuses plain `Admin::Freeze` with `CoreError::Moved`, which
+    /// matches `NOT_HERE`. `HomeMover::release` must send `Admin::FreezeStray`
+    /// so the key is frozen and released instead of left active in both DCs.
+    #[tokio::test]
+    async fn a_restored_source_release_uses_freeze_stray() {
+        let mut m = mover("release-stray");
+        m.src.restored.insert(A, C);
+        m.src.voters.insert(A, vec![]);
+        m.src.voters.insert(C, vec![NodeId(5)]);
+        lock(&m.src.leader).insert(C, NodeId(5));
+        m.src.says.push((Admin::Freeze { group: C, unit: U, epoch: 4 }, format!("{:?}", CoreError::Moved { epoch: MapEpoch(1) })));
+        crashed(&m, 2, 4).await;
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Moved(DirEpoch(4))))]);
+        assert_eq!(
+            m.src.steps(),
+            vec![
+                Admin::FreezeStray { group: C, unit: U, epoch: 4 },
+                Admin::Release { group: C, unit: U, home: DcId(2), epoch: 4 },
+            ]
+        );
+    }
+
+    /// When an aborted home move skips `DropImport` because the target has no
+    /// registered helper (e.g. rebooting), it must record `left/<key>` in the
+    /// target DC's etcd before deleting the move intent so the target DC's
+    /// planner/helper drops the orphaned `Inactive` import once the target
+    /// returns.
+    #[tokio::test]
+    async fn an_aborted_move_skipping_gone_target_notes_left_in_arrivals() {
+        let mut m = mover("gone-target-left");
+        m.dst.gone = m.dst.nodes();
+        crashed(&m, 1, 4).await;
+        assert_eq!(m.recover().await, vec![(U, Ok(Outcome::Aborted(DirEpoch(4))))]);
+        assert_eq!(
+            left_keys(&m.arrivals, &m.keys).await,
+            Ok(vec![LeftKey { key: KEY, dc: DcId(1), epoch: DirEpoch(4) }]),
+        );
+        for etcd in [&m.intents, &m.arrivals] {
+            assert_eq!(etcd.get(&m.keys.move_key(U)).await.unwrap(), None);
+        }
+    }
 }
