@@ -45,6 +45,10 @@ use std::collections::VecDeque;
 /// changed: a follower that missed a change (a restart, a lost link)
 /// learns it within this.
 const FOLLOW_EVERY_MS: u64 = 1_000;
+/// How long a serving copy whose state already applied `Off` trusts an
+/// earlier non-`Off` `PeerMsg::Follow` before concluding the leader stopped
+/// sending `Follow` because its own mode is `Off`.
+const FOLLOW_STALE_NS: u64 = FOLLOW_EVERY_MS * 2 * 1_000_000;
 /// Hand times a copy keeps (`Stamps`): with one per millisecond at most,
 /// they cover at least this many milliseconds of backlog exactly; older
 /// backlog shares the last stamp and only reads older.
@@ -62,6 +66,9 @@ pub(crate) struct Follow {
     /// The group's setting in this copy's state when last looked at, from
     /// the time it serves (`applied_mode_change`).
     applied_mode: Option<FollowerApply>,
+    /// The term and time the current leader last confirmed a non-`Off`
+    /// follower mode (`PeerMsg::Follow`).
+    follow_heard: Option<(u64, Mono)>,
     /// The last index handed to it as committed.
     handed_to: u64,
     /// When entries not applied yet were handed to it (`staleness`).
@@ -106,6 +113,7 @@ impl<E: NodeEngine> Leader<E> {
             mode,
             spare: mode == FollowerApply::Spare,
             applied_mode: None,
+            follow_heard: None,
             handed_to: committed,
             stamps: Stamps::new(committed, sink.now),
             behind_bytes: 0,
@@ -146,12 +154,22 @@ impl<E: NodeEngine> Leader<E> {
         self.state.group_tune().replicas
     }
 
+    /// Follower: the leader of `term` confirmed a non-`Off` follower mode
+    /// at `now` (`PeerMsg::Follow`).
+    pub fn note_follow(&mut self, term: u64, now: Mono) {
+        if let Some(f) = self.follow.as_mut() {
+            f.follow_heard = Some((term, now));
+        }
+    }
+
     /// Follower: the group's setting, once this serving copy applied a
-    /// change of it. A switch to `Off` comes only this way (a leader tells
-    /// no follower `Off`: log-only followers need nothing). The setting it
+    /// change of it, or serves with `Off` without a recent `PeerMsg::Follow`
+    /// from the leader of `term`. A switch to `Off` comes only this way
+    /// (a leader with `Off` stops sending `PeerMsg::Follow`). The setting it
     /// serves with may be older than the leader's (its commit index lags
-    /// the leader's): only a change it applies counts.
-    pub fn applied_mode_change(&mut self) -> Option<FollowerApply> {
+    /// the leader's): while the leader keeps sending `Follow` for `term`,
+    /// only a change it applies counts.
+    pub fn applied_mode_change(&mut self, term: u64, now: Mono) -> Option<FollowerApply> {
         let f = self.follow.as_mut()?;
         if self.phase != Phase::Serving {
             return None;
@@ -159,7 +177,14 @@ impl<E: NodeEngine> Leader<E> {
         let applied = self.state.group_tune().followers;
         let changed = f.applied_mode.is_some_and(|m| m != applied) && applied != f.mode;
         f.applied_mode = Some(applied);
-        changed.then_some(applied)
+        if changed {
+            return Some(applied);
+        }
+        let confirmed = f.follow_heard.is_some_and(|(t, at)| t == term && now.since(at) < FOLLOW_STALE_NS);
+        if applied == FollowerApply::Off && f.mode != FollowerApply::Off && !confirmed {
+            return Some(FollowerApply::Off);
+        }
+        None
     }
 
     /// Follower: entries handed to it and not applied yet, in bytes.

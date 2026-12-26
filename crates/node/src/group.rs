@@ -1067,6 +1067,13 @@ impl<E: NodeEngine> Group<E> {
         let committed = rd.take_committed_entries();
         let snapshot = if rd.snapshot().is_empty() { None } else { Some(rd.snapshot().clone()) };
         let snap_index = snapshot.as_ref().map(|s| s.get_metadata().index);
+        // Raft replaced the log with a snapshot (including a conflicting
+        // snapshot at `base == committed`, which `lost_commit_at` cannot
+        // lower): drop any follower copy so it rebuilds from the restored
+        // snapshot instead of applying later entries onto divergent state.
+        if let Some(f) = snapshot.as_ref().and_then(|_| self.follower.take()) {
+            self.copy_to_end = Some(f);
+        }
         let entries = rd.take_entries();
         let hs = rd.hs().cloned();
         let mut msgs = rd.take_persisted_messages();
@@ -1333,7 +1340,12 @@ impl<E: NodeEngine> Group<E> {
     /// The follower copy applied a change of the group's setting: this
     /// member follows it (and drops the copy for `Off`).
     fn follow_applied_mode(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        if let Some(mode) = self.follower.as_mut().and_then(|f| f.applied_mode_change()) {
+        if self.is_replica(env) {
+            return;
+        }
+        let Store::Running(raw) = &self.store else { return };
+        let term = raw.raft.term;
+        if let Some(mode) = self.follower.as_mut().and_then(|f| f.applied_mode_change(term, sink.now)) {
             self.follow_mode = mode;
             self.update_follower(env, sink);
         }
@@ -1891,6 +1903,7 @@ impl<E: NodeEngine> Group<E> {
     fn follower_tick(&mut self, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
         let hint = self.leader_hint();
         self.abandon_copy_to_end(hint, env, sink);
+        self.follow_applied_mode(env, sink);
         if let (Some(f), Store::Running(raw)) = (self.follower.as_mut(), &mut self.store) {
             f.follower_tick(hint, raw, env, sink);
             let broken = f.take_broken();
@@ -2133,12 +2146,15 @@ impl<E: NodeEngine> Group<E> {
                 if !from_leader(term, raw) {
                     return;
                 }
-                if let Some(f) = self.follower.as_mut() {
-                    f.set_quorum_mark(term, durable);
-                }
                 if mode != self.follow_mode || self.follower.is_none() {
                     self.follow_mode = mode;
                     self.update_follower(env, sink);
+                }
+                if let Some(f) = self.follower.as_mut() {
+                    f.set_quorum_mark(term, durable);
+                    if mode != FollowerApply::Off {
+                        f.note_follow(term, sink.now);
+                    }
                 }
             }
             _ => {}

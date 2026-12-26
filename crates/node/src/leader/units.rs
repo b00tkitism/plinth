@@ -46,8 +46,8 @@ impl Pinned {
 
 /// A request waiting for a unit to be read back.
 pub(super) enum UnitWaiter<E: NodeEngine> {
-    /// A client write, admitted at `at`.
-    Write(ClientRef, Mono, E::Request),
+    /// A client write, admitted at `at` (`bool`: conflict retry).
+    Write(ClientRef, Mono, E::Request, bool),
     /// A client read whose read index is applied.
     Read(ClientRef, E::Request),
     /// A step whose file reads are back (`Leader::read_continue`).
@@ -533,7 +533,9 @@ impl<E: NodeEngine> Leader<E> {
             }
             self.unpin(p);
             match w {
-                UnitWaiter::Write(c, at, req) => self.client_write_ready(c, at, req, raw, env, sink),
+                UnitWaiter::Write(c, _, _, true) if env.fenced || self.phase != Phase::Serving => sink.replies.push((c, error_reply::<E>(CoreError::NotReady))),
+                UnitWaiter::Write(c, at, req, true) => self.retry_write(c, at, req, raw, env, sink),
+                UnitWaiter::Write(c, at, req, false) => self.client_write_ready(c, at, req, raw, env, sink),
                 UnitWaiter::Read(c, _) if env.fenced => sink.replies.push((c, error_reply::<E>(CoreError::NotReady))),
                 UnitWaiter::Read(c, req) => self.serve_read(c, req, raw, env, sink),
                 UnitWaiter::Cont(purpose, cont, got) => self.read_continue(purpose, cont, got, raw, env, sink),

@@ -793,8 +793,6 @@ pub(crate) struct Leader<E: NodeEngine> {
     units_wait: Option<Admin>,
     /// Requests and steps waiting for a unit to be read back.
     unit_waiters: Vec<(units::Pinned, UnitWaiter<E>)>,
-    /// Client conflict retries currently waiting in `unit_waiters` (resumed as `Waiter::Retry`).
-    retry_unit_waiters: Vec<ClientRef>,
     /// Leader jobs (timers, repairs, cold jobs) waiting for a unit.
     job_waits: Vec<(units::Pinned, units::Job)>,
     /// When the last `FromEngine::DrainKeys` went (one at a time; sent
@@ -948,7 +946,6 @@ impl<E: NodeEngine> Leader<E> {
             apply_wait_vshard: None,
             units_wait: None,
             unit_waiters: Vec::new(),
-            retry_unit_waiters: Vec::new(),
             job_waits: Vec::new(),
             drain_ask: None,
             drain_found: Vec::new(),
@@ -2260,18 +2257,10 @@ impl<E: NodeEngine> Leader<E> {
     /// An admitted client write (admitted at `at`): prepare it once its
     /// units are in RAM.
     fn client_write_ready(&mut self, c: ClientRef, at: Mono, req: E::Request, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
-        if let Some(pos) = self.retry_unit_waiters.iter().position(|r| *r == c) {
-            self.retry_unit_waiters.swap_remove(pos);
-            if env.fenced || self.phase != Phase::Serving {
-                sink.replies.push((c, error_reply::<E>(CoreError::NotReady)));
-                return;
-            }
-            return self.retry_write(c, at, req, raw, env, sink);
-        }
         if Self::evicting() {
             match self.request_units(&req, env.disk, sink) {
                 Missing::None => {}
-                Missing::Wait(p) => return self.unit_waiters.push((p, UnitWaiter::Write(c, at, req))),
+                Missing::Wait(p) => return self.unit_waiters.push((p, UnitWaiter::Write(c, at, req, false))),
                 Missing::Refused(why) => return self.units_refused(c, why, sink),
             }
         }
@@ -2284,10 +2273,7 @@ impl<E: NodeEngine> Leader<E> {
         if Self::evicting() {
             match self.request_units(&req, env.disk, sink) {
                 Missing::None => {}
-                Missing::Wait(p) => {
-                    self.retry_unit_waiters.push(c);
-                    return self.unit_waiters.push((p, UnitWaiter::Write(c, at, req)));
-                }
+                Missing::Wait(p) => return self.unit_waiters.push((p, UnitWaiter::Write(c, at, req, true))),
                 Missing::Refused(why) => return self.units_refused(c, why, sink),
             }
         }
@@ -3419,6 +3405,7 @@ impl<E: NodeEngine> Leader<E> {
         }
         self.fire_timers(raw, env, sink);
         self.repair(raw, env, sink);
+        self.request_peer_snapshots(raw);
         self.fill_past(raw, env, sink);
         self.maybe_snapshot(raw, env, sink);
         self.adopt_waiting(sink);
@@ -4084,9 +4071,10 @@ impl<E: NodeEngine> Leader<E> {
             None => sink.now.since(self.last_snapshot_at) >= env.cfg.tune.snapshot_interval_ms.saturating_mul(1_000_000),
         };
         // A RAM cache past its budget with only changed units left: a
-        // snapshot makes them clean, so they may leave RAM.
+        // snapshot makes them clean, so they may leave RAM (still respects
+        // retry backoff after a failed snapshot write).
         let cache_full = Self::evicting() && self.state.sh.units.over_budget();
-        let due = due || cache_full;
+        let due = due || (cache_full && self.snapshot_retry.is_none());
         // Asked for soon (not while a failed write waits out its retry),
         // once a batch past the index applied (`fill_past`).
         let soon = self.snapshot_past.is_some_and(|p| self.state.applied().0 >= p) && self.snapshot_retry.is_none();
@@ -4112,6 +4100,29 @@ impl<E: NodeEngine> Leader<E> {
             if soon {
                 self.snapshot_past = None;
             }
+        }
+    }
+
+    /// A peer rejected an append at a compacted boundary and waits for a
+    /// snapshot at or above `pending_request_snapshot` (`RaftLog::snapshot`):
+    /// ask for one soon so an idle leader (or one whose applied index lags
+    /// the request) produces and trims to a snapshot that unblocks it.
+    fn request_peer_snapshots(&mut self, raw: &Raw) {
+        if self.snapshot_wanted || self.writer.has_snapshot() {
+            return;
+        }
+        let own = self.own_snapshot_at.map_or(0, |_| self.last_snapshot_index.0);
+        let need = raw
+            .raft
+            .prs()
+            .iter()
+            .filter_map(|(&id, pr)| {
+                let req = pr.pending_request_snapshot;
+                (req > own && raw.store().snapshot(req, id).is_err()).then_some(req)
+            })
+            .max();
+        if let Some(req) = need {
+            self.snapshot_soon(req);
         }
     }
 
