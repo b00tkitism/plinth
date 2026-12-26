@@ -3741,42 +3741,51 @@ fn a_doubly_restored_group_stays_unsettled_while_the_map_still_names_its_interme
     type Timed = plinth_kvtest::KvProbe<true, { plinth_kvtest::DUE }>;
 
     let (k, other) = (key(42), key(7));
-    let (mut c, s) = lone_with_snapshot_of::<Timed>(&[k, other]);
-    c.w.disks[1].files.insert(plinth_kvtest::PROBE_PATH.into(), vec![0]);
-    c.w.frozen = Some(0);
-    // Double restore G1 -> G2 -> G3 before G2 ever writes its own snapshot.
-    let _ = store_restored_base(&mut c.s3, G1, G2, s);
-    let start = store_restored_base(&mut c.s3, G2, G3, s);
-    assert_eq!(c.step(1, Admin::DropGroup { group: G1, to: G2 }), Ok(()));
-    assert_eq!(c.step(1, Admin::DropGroup { group: G2, to: G3 }), Ok(()));
-    c.epoch = MapEpoch(3);
-    c.map[usize::from(k.vshard().0)] = (k.vshard(), G3, MapEpoch(3));
-    c.map[usize::from(other.vshard().0)] = (other.vshard(), G2, MapEpoch(2));
-    c.w.control(c.helpers[1], &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
-    assert_eq!(c.step(1, start), Ok(()));
-    c.wait_serving(1, G3, 5_000);
-    assert!(matches!(c.ask(1, 4, send(k, 4)), KvReply::Done { .. }), "{}", c.w.describe());
+    for with_via in [true, false] {
+        let (mut c, s) = lone_with_snapshot_of::<Timed>(&[k, other]);
+        c.w.disks[1].files.insert(plinth_kvtest::PROBE_PATH.into(), vec![0]);
+        c.w.frozen = Some(0);
+        // Double restore G1 -> G2 -> G3 before G2 ever writes its own snapshot
+        // (`with_via = true`), and also a snapshot whose Origin names only G1
+        // while routing carries G1 -> G2 -> G3 (`with_via = false`), so both
+        // `Origin.via` and `Leader::freeze_strays`'s successor guard are covered.
+        let start = if with_via {
+            let _ = store_restored_base(&mut c.s3, G1, G2, s);
+            store_restored_base(&mut c.s3, G2, G3, s)
+        } else {
+            store_restored_base(&mut c.s3, G1, G3, s)
+        };
+        assert_eq!(c.step(1, Admin::DropGroup { group: G1, to: G2 }), Ok(()));
+        assert_eq!(c.step(1, Admin::DropGroup { group: G2, to: G3 }), Ok(()));
+        c.epoch = MapEpoch(3);
+        c.map[usize::from(k.vshard().0)] = (k.vshard(), G3, MapEpoch(3));
+        c.map[usize::from(other.vshard().0)] = (other.vshard(), G2, MapEpoch(2));
+        c.w.control(c.helpers[1], &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+        assert_eq!(c.step(1, start), Ok(()));
+        c.wait_serving(1, G3, 5_000);
+        assert!(matches!(c.ask(1, 4, send(k, 4)), KvReply::Done { .. }), "{}", c.w.describe());
 
-    let origin = far(9);
-    let src_group = GroupId::in_dc(DcId(2), 1).unwrap();
-    let stream = StreamKey { src_dc: DcId(2), src_group, dst_dc: DcId(1), dst_group: G3 };
-    let entry = StreamEntry { seq: StreamSeq(1), key: other, item: KvItem::Refund { amount: 5 }, unblocks: false };
-    let deliveries = PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: vec![entry], skipped: Vec::new(), restores: Vec::new() };
-    let p = c.w.connect_test(1, Listener::Peer);
-    c.w.send_test(p, &to_bytes(&PeerMsg::Hello { node: origin, addr: String::new() }));
-    c.w.send_test(p, &to_bytes(&deliveries));
-    c.run_until(1_500, |_, _| false);
-    assert_eq!(c.w.nodes[1].leader_timers(G3).expect("leads").1, 0, "timers fired while map still names intermediate group G2");
-    assert_eq!(c.w.nodes[1].leader_state(G3).expect("leads").inbound_applied(stream), StreamSeq(0), "delivery applied while map still names intermediate group G2");
+        let origin = far(9);
+        let src_group = GroupId::in_dc(DcId(2), 1).unwrap();
+        let stream = StreamKey { src_dc: DcId(2), src_group, dst_dc: DcId(1), dst_group: G3 };
+        let entry = StreamEntry { seq: StreamSeq(1), key: other, item: KvItem::Refund { amount: 5 }, unblocks: false };
+        let deliveries = PeerMsg::Deliveries { stream, acked: StreamSeq(0), epoch: 0, bases: Vec::new(), entries: vec![entry], skipped: Vec::new(), restores: Vec::new() };
+        let p = c.w.connect_test(1, Listener::Peer);
+        c.w.send_test(p, &to_bytes(&PeerMsg::Hello { node: origin, addr: String::new() }));
+        c.w.send_test(p, &to_bytes(&deliveries));
+        c.run_until(1_500, |_, _| false);
+        assert_eq!(c.w.nodes[1].leader_timers(G3).expect("leads").1, 0, "timers fired while map still names intermediate group G2 (with_via={with_via})");
+        assert_eq!(c.w.nodes[1].leader_state(G3).expect("leads").inbound_applied(stream), StreamSeq(0), "delivery applied while map still names intermediate group G2 (with_via={with_via})");
 
-    // Once the map moves `other`'s vshard to G3, G3 settles: timers fire and deliveries apply.
-    c.epoch = MapEpoch(4);
-    c.map[usize::from(other.vshard().0)] = (other.vshard(), G3, MapEpoch(3));
-    c.w.control(c.helpers[1], &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
-    c.run_until(1_500, |_, _| false);
-    assert!(c.w.nodes[1].leader_timers(G3).expect("leads").1 > 0, "timers never fired after map moved to G3");
-    c.w.send_test(p, &to_bytes(&deliveries));
-    assert!(c.run_until(2_000, |w, _| w.nodes[1].leader_state(G3).is_some_and(|st| st.inbound_applied(stream) == StreamSeq(1))), "delivery never applied after map moved to G3");
+        // Once the map moves `other`'s vshard to G3, G3 settles: timers fire and deliveries apply.
+        c.epoch = MapEpoch(4);
+        c.map[usize::from(other.vshard().0)] = (other.vshard(), G3, MapEpoch(3));
+        c.w.control(c.helpers[1], &ToEngine::Map { dc: DcId(1), epoch: c.epoch, entries: c.map.clone() });
+        c.run_until(1_500, |_, _| false);
+        assert!(c.w.nodes[1].leader_timers(G3).expect("leads").1 > 0, "timers never fired after map moved to G3 (with_via={with_via})");
+        c.w.send_test(p, &to_bytes(&deliveries));
+        assert!(c.run_until(2_000, |w, _| w.nodes[1].leader_state(G3).is_some_and(|st| st.inbound_applied(stream) == StreamSeq(1))), "delivery never applied after map moved to G3 (with_via={with_via})");
+    }
 }
 
 /// An orphaned `Inactive` vshard import left on a non-restored target after an
