@@ -4704,6 +4704,19 @@ mod tests {
         assert_eq!(stores[1].keys(), [key(Kind::Base, 3), key(Kind::Snap, 2), key(Kind::Snap, 4), key(Kind::Snap, 5)]);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sweep_rejects_damaged_snapshots_and_bases_before_upload() {
+        let (_d, data) = data("sweep-damage").await;
+        let store = MemStore::new(DcId(1));
+        for kind in [Kind::Snap, Kind::Base] {
+            let at = (GroupId(1), kind, LogIndex(9));
+            put(&data, &local_path(at.0, kind, at.2), b"truncated");
+            let result = sweep_one::<plinth_kvtest::Kv, _>(&store, 0, &data, at, &mut None, B, &[Semaphore::new(1)]).await;
+            assert!(matches!(result, Swept::Failed));
+            assert!(store.keys().is_empty());
+        }
+    }
+
     /// The only write of a group made its segment and its snapshot, both named
     /// by its entry: the sweep stores the newest segment too, as it is closed,
     /// and the snapshot only after it.

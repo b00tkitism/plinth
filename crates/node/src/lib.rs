@@ -3327,6 +3327,16 @@ mod tests {
     }
 
     #[test]
+    fn no_merge_budget_without_a_helper() {
+        let mut n = Node::new(config(1), 1);
+        run(&mut n, Input::Start);
+        n.next_status = Mono(0);
+        n.periodic(&mut sink());
+        assert!(n.next_status > Mono(0));
+        assert_eq!(n.merge_room, 0);
+    }
+
+    #[test]
     fn requests_before_map_are_not_ready() {
         let mut n = Node::new(config(1), 1);
         run(&mut n, Input::Start);

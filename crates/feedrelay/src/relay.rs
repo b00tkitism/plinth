@@ -2018,3 +2018,38 @@ fn finish(a: AskState) -> Answer {
     }
     Answer::Feed((chunks, not_leader, rewound))
 }
+
+#[cfg(test)]
+mod tail_confirmation_tests {
+    use super::*;
+
+    fn following() -> (Relay, GroupId, FeedPos) {
+        let mut r = Relay::new(Config::default());
+        let group = GroupId(1);
+        r.handle(In::Groups(vec![GroupView { group, voters: vec![NodeId(1)], restored_as: None }]), 0, &mut Vec::new());
+        let pos = FeedPos::start(group);
+        r.groups.get_mut(&group).unwrap().follow(pos, false);
+        (r, group, pos)
+    }
+
+    #[test]
+    fn cooling_clears_an_end_even_before_the_next_consumer() {
+        let (mut r, g, pos) = following();
+        let grp = r.groups.get_mut(&g).unwrap();
+        grp.follow(pos, true);
+        grp.retry_at = 100;
+        r.mark(g);
+        r.pump(&mut Vec::new());
+        assert!(!r.groups[&g].tail_ends);
+    }
+
+    #[test]
+    fn superseded_ask_in_the_same_generation_cannot_confirm_the_end() {
+        let (mut r, g, pos) = following();
+        let grp = &r.groups[&g];
+        let asked = Asked { group: g, pos, epoch: grp.epoch, tail: Some(pos), tail_gen: grp.tail_gen, asks: 0 };
+        let chunk = FeedChunk { group: g, next: pos, at_end: true, records: FeedRecords::new() };
+        r.chunk(asked, true, false, true, chunk, &mut Vec::new());
+        assert!(!r.groups[&g].tail_ends);
+    }
+}

@@ -1104,6 +1104,27 @@ mod tests {
         assert_eq!(recs[0].items[0].bytes, b"after-big");
     }
 
+    #[test]
+    fn damage_invalidates_the_cached_span_before_a_repair() {
+        let (mut w, helpers, l, client, seg, path, _) = closed_segment_cluster();
+        let g = w.group;
+        let pos = FeedPos { group: g, seg, offset: 0, last: FeedMark::default() };
+        let mut bad = w.disks[l].files[&path].clone();
+        let at = frame_starts(&bad)[1];
+        bad[at + FRAME_HEADER] ^= 1;
+        w.disks[l].files.insert(path.clone(), bad);
+        w.control(helpers[l], &ToEngine::FileChanged { path: path.clone() });
+        w.run_until(50, |_| false);
+        let _ = damaged_paths(&mut w, helpers[l]);
+        let quiet = &mut w.nodes[l].groups.get_mut(&g).unwrap().leader_mut().unwrap().feed.quiet;
+        quiet.note_span(g, pos, 0, at as u64);
+        assert_eq!(quiet.read_from(g, pos), (at as u64, false));
+        let _ = ask(&mut w, client, 30, read_feed(pos, 0, 64 << 10));
+        assert_eq!(damaged_paths(&mut w, helpers[l]), vec![path]);
+        let quiet = &w.nodes[l].groups.get_mut(&g).unwrap().leader_mut().unwrap().feed.quiet;
+        assert_eq!(quiet.read_from(g, pos), (0, false));
+    }
+
     /// A corrupted offset-0 segment header whose length exceeds the read window
     /// and whose tag byte is corrupted (`!= REC_SEG_HEADER`) must report damage
     /// and answer `RetryLater` instead of livelocking with empty `at_end: false`

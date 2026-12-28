@@ -3783,6 +3783,7 @@ mod tests {
         })));
         c.handle(CoreEvent::UploadDone { job: w10_h.expect("warm10 home"), result: Ok((10, 10)) });
         let fail_acts = c.handle(CoreEvent::UploadDone { job: w10_b.expect("warm10 backup"), result: Err("missing".into()) });
+        assert!(!c.backup_warm_pending.contains(&(1, g, LogIndex(10))), "the failed attempt is no longer in flight");
         assert!(fail_acts.contains(&Action::Heal { path: warm10_path.clone() }), "failed Warm(10) must trigger Heal: {fail_acts:?}");
         let (s20_h, s20_b) = split(c.handle(CoreEvent::Engine(FromEngine::Upload {
             group: g,

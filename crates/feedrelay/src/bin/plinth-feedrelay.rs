@@ -76,3 +76,21 @@ async fn main() -> Result<(), String> {
     let cfg = ShellConfig { listen: file.listen, dc, relay, cache_dir: file.cache_dir.into(), files_max: file.files_max };
     run::<KvCodec, _>(cfg, view, store).await
 }
+
+#[test]
+fn rejects_empty_lists_and_blank_endpoints_before_connecting() {
+    for endpoints in ["[]", r#"["http://127.0.0.1:2379", "  "]"#] {
+        let text = format!(r#"
+            listen = "127.0.0.1:0"
+            cache_dir = "cache"
+            etcd = {endpoints}
+            [s3]
+            dc = 1
+            endpoint = "http://127.0.0.1:9000"
+            bucket = "test"
+            access_key_env = "PLINTH_TEST_S3_KEY"
+            secret_key_env = "PLINTH_TEST_S3_SECRET"
+        "#);
+        assert!(matches!(parse_config(&text), Err(e) if e == "etcd must list at least one endpoint"));
+    }
+}

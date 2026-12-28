@@ -454,6 +454,9 @@ fn a_candidate_that_hears_a_longer_log_ask_does_not_win() {
         };
         rs[0].step(ask).unwrap();
         assert_eq!(rs[0].state, StateRole::Candidate);
+        if term_delta >= 0 {
+            assert!(rs[0].prs().won_by_weak_votes(), "the candidate must demote its own vote");
+        }
         for m in grant {
             rs[0].step(m).unwrap();
         }
