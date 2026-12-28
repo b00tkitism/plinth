@@ -38,7 +38,7 @@ pub(crate) fn epoch_in_term(now: SourceEpoch, term: u64) -> SourceEpoch {
 }
 
 /// The epochs of a stream new in source epoch `epoch`: from base 0, none
-/// before any epoch started (sync-on-commit mode never starts one).
+/// before any epoch started.
 fn epoch_start(epoch: SourceEpoch) -> Vec<(SourceEpoch, StreamSeq)> {
     if epoch == 0 {
         Vec::new()
@@ -615,10 +615,26 @@ impl<I: Item> Outbox<I> {
         if from == to {
             return;
         }
-        self.begin_epoch(restored_epoch(to));
+        let old = self.streams.epoch;
+        let next = restored_epoch(to);
+        self.begin_epoch(next);
         for (stream, base) in bases {
-            for (_, kept) in self.streams.out.get_mut(stream).into_iter().flat_map(|s| &mut s.epochs) {
+            let Some(s) = self.streams.out.get_mut(stream) else { continue };
+            for (_, kept) in &mut s.epochs {
                 *kept = (*kept).min(*base);
+            }
+            // A destination still in this exact term can keep up to the
+            // last sequence replayed, even if the commit notice was lost.
+            // Reserve term zero of the new group for the conservative
+            // base. The preceding epoch identifies the matching term.
+            // A restore boundary alone gives no proof of a leader term.
+            if old != 0 && old != restored_epoch(from) && *base < s.last {
+                if s.epochs.len() == EPOCHS_MAX {
+                    s.epochs.remove(0);
+                }
+                let boundary = s.epochs.len() - 1;
+                s.epochs[boundary] = (next - 1, *base);
+                s.epochs.push((next, s.last));
             }
         }
         // A new group has no stream of its own yet: nothing is taken.

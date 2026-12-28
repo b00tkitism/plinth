@@ -2940,12 +2940,13 @@ fn credits_land_once_across_a_leader_change(sync_on_commit: bool) {
     let _ = w.run_until(5_000, |_| false);
     assert_eq!((balance(&mut w, reader, 53, to), balance(&mut w, reader, 54, from)), (to0 + 40, from0 - 40), "nothing lands twice");
     assert_eq!(balance(&mut w, reader, 2_000, missing), 0, "the missing key was never written");
-    // The source epoch is the leader's term in periodic mode (none with
-    // sync on commit), and the destination acknowledged it.
+    // Both sync modes identify the leader that numbered these credits.
+    // The destination acknowledged that exact term.
     let st = w.nodes[f].leader_state(GROUP).expect("leader");
     let term = w.nodes[f].group_status(GROUP).expect("member").term;
     let stream = plinth_core::StreamKey { src_dc: DcId(1), src_group: GROUP, dst_dc: DcId(1), dst_group: GROUP };
-    let want = if sync_on_commit { 0 } else { u128::from(term) };
+    assert!(term > 0);
+    let want = u128::from(term);
     assert_eq!((st.outbox_epoch(), st.inbound_epoch(stream), st.outbox_bases(stream)), (want, want, vec![]));
 }
 

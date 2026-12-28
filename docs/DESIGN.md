@@ -1024,14 +1024,21 @@ logs the last entry it has and its time as an alarm.
 The end of that log may never have been committed: the last copy led, was cut
 off and wrote on, and the others went on without it. Entries both sent then
 have the same sequences on a stream, so a destination with the others' would
-take the last copy's for duplicates. So G2's first leader names in `Adopt`,
-for each stream that got entries behind the last one the copy knew as
-committed, the last sequence before them as the base (not below what the
-stream's destination acknowledged): they apply, whatever the destination has
-under their sequences. If the copy only had not heard yet that they were
-committed, and they arrived before the loss, they apply a second time, but
-none is lost. The commit index is known until the engine restarts; if it does
-before `Adopt` applied, the base is as of S.
+take the last copy's for duplicates. G2's first leader records the last sequence known to
+be committed for each such stream in `Adopt`. This includes the snapshot and
+anything the destination has acknowledged. If the engine restarted during
+takeover it may have only the snapshot as evidence of the commit.
+
+The destination can also recognize the leader that numbered the entries.
+Each leader starts a source epoch in both sync modes. For a stream with an
+uncertain tail, the source records two bases. Term zero of the new group
+holds the known committed sequence. Term one holds the last sequence in the
+replayed log. Only a destination still in the exact leader term immediately
+before that pair uses the second base. It keeps credits it already applied
+through that sequence even if the surviving copy missed the commit notice.
+With a different term or incomplete evidence, the destination uses the
+conservative base. A conflicting transfer with the same sequence must
+arrive. In this case an earlier transfer can still arrive twice.
 A key that had just moved home to G in what is lost is in no group then: its
 old home let it go once the move was committed here.
 
@@ -1833,8 +1840,8 @@ second, and no disk read.
 its next entries again from the end of its shorter log. Entries go out only
 once durable (above), so no destination's mark counts a lost entry; a
 restored group (below) is behind its destinations' marks the same way, and
-they would take its new entries for duplicates. So each new leader that is
-gated ("Changing the mode") starts a source epoch (its term, `StreamEpoch::Start`) in front of the
+they would take its new entries for duplicates. So each new leader
+starts a source epoch (its term, `StreamEpoch::Start`) in front of the
 first batch raft takes from it, before anything it sequences, and a restored
 group starts one when it takes over. Epochs are ordered by group, then by term
 (`SourceEpoch`; a group that was never restored counts as 0). Each stream records its last sequence as the
@@ -1845,7 +1852,8 @@ epoch and those bases; acknowledgements and resumes carry the destination's
 epoch, and the source takes only those of its current epoch. A destination
 takes entries of only the epoch its stream rebased into: a frame of an older
 one is dropped, and one of a newer one makes it propose `StreamEpoch::Rebase`
-first, which lowers the mark to the base of the first epoch after its own if
+first, which uses the rescue rule above where applicable. Otherwise it
+lowers the mark to the base of the first epoch after its own if
 the mark is above it (with no epoch kept, to the source's recorded mark: the
 destination acknowledged the source's current epoch), drops bounced entries
 above the new mark and asks the source to resume there. Without a loss the

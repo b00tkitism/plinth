@@ -798,11 +798,11 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// each after `old_commit`, or after the snapshot if that is later. What
     /// the replay adds may never have been committed (`adopt_streams`).
     shared: FastMap<StreamKey, StreamSeq>,
-    /// Gated from its start (`start_gated`): the term whose source epoch to start in front
+    /// The term whose source epoch to start in front
     /// of the first batch raft takes from this leader, so it comes before
     /// every entry this leader sequences (`StreamEpoch::Start`).
     epoch_due: Option<u64>,
-    /// Gated from its start: the term of this leader's source epoch (else
+    /// The term of this leader's source epoch (else
     /// 0). Until its `StreamEpoch::Start` applies, the state
     /// is still in an older epoch, and an ack of that epoch would apply
     /// after the start and be ignored (see [`Self::source_epoch`]).
@@ -1044,6 +1044,12 @@ impl<E: NodeEngine> Leader<E> {
     /// Gated from the first entry on, which starts a source epoch.
     pub fn start_gated(&mut self) {
         self.gate();
+        self.start_source_epoch();
+    }
+
+    /// The term identifies the log that numbered deliveries, even with
+    /// synchronous writes. A rescue can then recognize that log at a peer.
+    pub fn start_source_epoch(&mut self) {
         self.epoch_due = Some(self.term);
         self.epoch_start = self.term;
     }

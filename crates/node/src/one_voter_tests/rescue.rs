@@ -725,3 +725,25 @@ fn a_rescue_waits_until_the_old_member_stopped() {
     let start = rescue(&mut c);
     assert_eq!(c.step(LAST, start), Ok(()));
 }
+
+/// The last copy has the debit but never heard that it committed. The
+/// destination already took it from the very same leader (seed 542200005).
+#[test]
+fn a_rescue_does_not_repeat_a_credit_when_the_commit_notice_was_lost() {
+    for sync in [true, false] {
+        let mut c = three_and_a_destination(sync);
+        let s = c.newest_snapshot(G1).unwrap();
+        let before = last(&c.w, LAST, G1).unwrap();
+        let client = c.w.connect_test(0, Listener::Client);
+        c.w.send_test(client, &to_bytes(&ClientFrame::Request { id: 3, request: transfer_of(10) }));
+        assert!(c.run_until(500, |w, _| last(w, LAST, G1) > Some(before)));
+        c.w.cut = Some(LAST);
+        assert!(c.run_until(5_000, |w, _| arrived(w) == 2), "{}", c.w.describe());
+        let debit = last(&c.w, LAST, G1).unwrap();
+        assert!(c.status(LAST, G1).commit.0 < debit);
+        c.w.cut = None;
+        rescue_and_deliver(&mut c, s);
+        assert_eq!(balance(&mut c, LAST, 100, K), 89);
+        assert_eq!(balance(&mut c, 3, 101, K1), 111, "sync {sync}");
+    }
+}

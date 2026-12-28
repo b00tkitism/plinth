@@ -1346,6 +1346,8 @@ impl<E: NodeEngine> Group<E> {
         leader.old_commit = self.old_commit.0;
         if env.periodic.votes_in(self.id, raw.raft.prs()) {
             leader.start_gated();
+        } else {
+            leader.start_source_epoch();
         }
         if env.routing.known() {
             leader.set_map(env.routing.epoch(), env.routing.owned_by(self.id));

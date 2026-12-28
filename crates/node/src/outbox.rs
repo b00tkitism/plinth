@@ -1799,7 +1799,19 @@ fn rebase_to(bases: &[(SourceEpoch, StreamSeq)], current: SourceEpoch, acked: St
     if bases.is_empty() {
         return Some(acked);
     }
-    bases.iter().find(|(e, _)| *e > current).map(|(_, b)| *b)
+    let at = bases.iter().position(|(e, _)| *e > current)?;
+    let (epoch, base) = bases[at];
+    // Term zero of a restored group is the fallback for a divergent
+    // tail. Only the exact preceding term proves the same leader assigned
+    // the sequences. If the history was trimmed, keep the fallback.
+    if epoch as u64 == 0 && at > 0 && bases[at - 1].0 == current {
+        if let Some((next, last)) = bases.get(at + 1) {
+            if *next == epoch + 1 {
+                return Some(*last);
+            }
+        }
+    }
+    Some(base)
 }
 
 /// Drop what stream `s` holds unproposed: entries and skipped sequences.
@@ -1866,6 +1878,17 @@ mod tests {
     use plinth_kvtest::{key, Kv, KvCmd, KvItem};
     use plinth_state::hooks::LeaderEngine;
     use std::cell::RefCell;
+
+    #[test]
+    fn only_a_matching_source_term_proves_the_rescued_tail() {
+        let next = plinth_core::restored_epoch(GroupId(8));
+        let bases = [(5, StreamSeq(2)), (next - 1, StreamSeq(8)), (next, StreamSeq(9))];
+        let at = |terms: &[(SourceEpoch, StreamSeq)], term| rebase_to(terms, term, StreamSeq(1));
+        assert_eq!(at(&bases, 5), Some(StreamSeq(9)));
+        assert_eq!(at(&bases, 6), Some(StreamSeq(8)), "another leader numbered the tail");
+        assert_eq!(at(&bases, 4), Some(StreamSeq(2)));
+        assert_eq!(at(&bases[1..], 5), Some(StreamSeq(8)), "term no longer kept");
+    }
 
     type DeliveryEntry = StreamEntry<KvItem>;
     type Command = KvCmd;
