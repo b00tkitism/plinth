@@ -236,7 +236,7 @@ async fn of_leader<T, F: Future<Output = Result<T, String>>>(
 }
 
 /// Run a log step on whichever voter of `group` is leader, retrying over
-/// all voters until one accepts or `deadline` passes ([`of_leader`]). Steps
+/// all voters until one accepts or `deadline` passes (`of_leader`). Steps
 /// must be idempotent in the engine: a repeat of a committed step succeeds. The
 /// steps that end a move follow a group that was restored
 /// (`Admin::for_group`).

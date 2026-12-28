@@ -252,10 +252,10 @@ impl<'a, U: Unit> UnitSlot<'a, U> {
     }
 
     /// Change the unit, creating it if missing (`Unit::created`). `f` must not
-    /// change its cold-file refs: that is `Units::edit_cold`'s (a debug build
-    /// checks it).
+    /// change its cold-file refs: that is `Units::edit_cold`'s (checked in
+    /// debug builds and unit tests).
     pub fn edit<R>(self, f: impl FnOnce(&mut U) -> R) -> R {
-        if !cfg!(debug_assertions) {
+        if !cfg!(any(test, debug_assertions)) {
             return self.change(f);
         }
         let (k, home) = (self.k, self.home);

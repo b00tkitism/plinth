@@ -38,7 +38,7 @@
 //!    `claim`).
 //! 4. `Admin::RestoreGroup` on that engine: G2 starts from S. If G2 was lost in
 //!    turn since, the restore goes on in the last group of that chain, once it
-//!    runs ([`Heir`]).
+//!    runs (`Heir`).
 //! 5. Each vshard of G in the map is swapped from `(G, e)` to `(G2, e+1)`
 //!    and G2 serves it from `Unfreeze` at e+1, as after an aborted move.
 //!    A vshard G2's snapshot does not hold (it came to G after S) is left

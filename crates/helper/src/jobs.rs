@@ -386,7 +386,7 @@ async fn still_open_segments(data_dir: &str, mut open: BTreeMap<GroupId, LogInde
 /// - nor do the snapshot files below a store's first base: it deleted them
 ///   (`prune_stored`), and that base serves whoever asks for one;
 /// - nor does one whose side part is lost, while that still counts
-///   ([`side_is_over`]): a restore would find it, and no part.
+///   (`side_is_over`): a restore would find it, and no part.
 ///
 /// No `Verified` is sent: the engine re-announces unverified files after
 /// `Hello` and those uploads find the object already there. Returns how
@@ -916,7 +916,7 @@ async fn old_sides<S: ObjectStore>(store: &S, group: GroupId, old: impl Fn(LogIn
 /// snapshot index S at or after `needed` (the log may start below a
 /// snapshot index: a learner or cursor holds the trim lower), at
 /// `fetch/<request>`, with S (`ToEngine::Fetched::covers`): the base stored
-/// at S if there is one, else the chain up to S merged ([`merge_chain`]).
+/// at S if there is one, else the chain up to S merged (`merge_chain`).
 /// Tried per store, then per DC prefix (never mixing them). Never a lone
 /// delta (it holds only the keys changed since the snapshot before), never
 /// a base ending below `needed`; "not yet" if no snapshot reaches it (the
@@ -1877,7 +1877,7 @@ fn is_whole(path: &Path) -> bool {
 
 /// Remove the local snapshot files of `group` that a restore never reads
 /// again: those below the newest base or whole delta before `replays`, the
-/// first log entry it needs to replay ([`replays_from`]). Without this,
+/// first log entry it needs to replay (`replays_from`). Without this,
 /// between merges a node keeps every delta and every earlier whole file
 /// (one per group per snapshot interval). Blocking.
 /// Returns the removed files' relative paths (the engine must be told).

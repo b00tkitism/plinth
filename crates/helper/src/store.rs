@@ -120,7 +120,7 @@ const PASS_PATIENCE: Duration = Duration::from_secs(30);
 const PUT_TIME_PER_KIB: Duration = Duration::from_millis(1);
 
 /// A store as one pass over the groups uses it. Requests to another DC's may
-/// fail for [`PASS_PATIENCE`] in all; then it is away, and the rest of the
+/// fail for `PASS_PATIENCE` in all; then it is away, and the rest of the
 /// pass does not wait for it. The home store is always asked.
 pub struct ForPass<S> {
     store: Arc<S>,
