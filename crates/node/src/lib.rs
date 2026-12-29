@@ -968,6 +968,10 @@ impl<E: NodeEngine> Node<E> {
         self.feeds.closed(conn);
     }
 
+    // Keep the completion and periodic paths out of the input loop. With
+    // profile-guided inlining, both can pull in the entire group and leader
+    // paths, growing the loop from about 200 KiB to 2 MiB.
+    #[inline(never)]
     fn io(&mut self, input: Input, sink: &mut Sink<E>) {
         let token = match &input {
             Input::Opened { token, .. }
@@ -1210,6 +1214,7 @@ impl<E: NodeEngine> Node<E> {
         }
     }
 
+    #[inline(never)]
     fn periodic(&mut self, sink: &mut Sink<E>) {
         self.peers.tick(sink);
         // Keep-alives read in this tick after a stall do not count: only
