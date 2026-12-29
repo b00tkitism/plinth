@@ -16,11 +16,54 @@ pub const SPACE_LOW: &str = "low";
 /// The record of one below its stop mark.
 pub const SPACE_STOP: &str = "stop";
 
+/// The vshard map shared by successive views. A change to an address,
+/// lease or group record should not copy every vshard. Mutating a shared
+/// map gives the writer its own copy, leaving older views unchanged.
+#[derive(Clone, Debug, Default)]
+pub struct ShardMap(Arc<BTreeMap<VShardId, (GroupId, MapEpoch)>>);
+
+impl std::ops::Deref for ShardMap {
+    type Target = BTreeMap<VShardId, (GroupId, MapEpoch)>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ShardMap {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl PartialEq for ShardMap {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+impl Eq for ShardMap {}
+
+impl<'a> IntoIterator for &'a ShardMap {
+    type Item = (&'a VShardId, &'a (GroupId, MapEpoch));
+    type IntoIter = std::collections::btree_map::Iter<'a, VShardId, (GroupId, MapEpoch)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<const N: usize> From<[(VShardId, (GroupId, MapEpoch)); N]> for ShardMap {
+    fn from(entries: [(VShardId, (GroupId, MapEpoch)); N]) -> Self {
+        Self(Arc::new(BTreeMap::from(entries)))
+    }
+}
+
 /// Everything a router needs to know about one DC.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClusterView {
     /// vshard -> (group, entry epoch).
-    pub map: BTreeMap<VShardId, (GroupId, MapEpoch)>,
+    pub map: ShardMap,
     /// group -> members.
     pub groups: BTreeMap<GroupId, GroupMembers>,
     /// node -> engine peer address.
@@ -557,6 +600,24 @@ mod tests {
         assert!(v.filling(node));
         assert!(v.apply(&K, &key, None));
         assert!(!v.filling(node));
+    }
+
+    #[test]
+    fn unrelated_view_changes_share_the_map_and_a_move_preserves_old_readers() {
+        let v = VShardId(3);
+        let mut current = ClusterView::default();
+        assert!(put_entry(&mut current, v.0, 5, 1));
+        let before = current.clone();
+        assert!(current.apply(&K, "/plinth/clients/2", Some("127.0.0.2:7000")));
+        assert!(std::ptr::eq(&before.map[&v], &current.map[&v]), "address changes copied the map");
+        assert!(put_entry(&mut current, v.0, 6, 2));
+        assert_eq!(before.group_of(v), Some(GroupId(5)));
+        assert_eq!(current.group_of(v), Some(GroupId(6)));
+        assert_eq!((before.epoch(), current.epoch()), (MapEpoch(1), MapEpoch(2)));
+        let after = current.clone();
+        assert!(current.apply(&K, &K.map_key(v), None));
+        assert_eq!(after.group_of(v), Some(GroupId(6)));
+        assert_eq!(current.group_of(v), None);
     }
 
     #[test]

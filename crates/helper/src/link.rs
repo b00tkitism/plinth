@@ -24,8 +24,8 @@ use plinth_directory::ClusterView;
 use plinth_core::config::Voters;
 use plinth_core::control::{Admin, DiskSpace, FromEngine, ToEngine};
 use plinth_core::limits::CLIENT_FRAME_MAX;
-use plinth_core::{DcId, GroupId, MapEpoch, NodeId, VShardId};
-use plinth_wire::{frame_into, FrameReader};
+use plinth_core::{DcId, GroupId, NodeId};
+use plinth_wire::FrameReader;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,7 +61,7 @@ pub fn merge_views(views: Vec<(DcId, watch::Receiver<Arc<ClusterView>>)>) -> wat
 /// What the engine was last told, so only changes are sent.
 #[derive(Default)]
 pub struct Sent {
-    maps: BTreeMap<DcId, BTreeMap<VShardId, (GroupId, MapEpoch)>>,
+    maps: BTreeMap<DcId, plinth_directory::view::ShardMap>,
     members: BTreeMap<GroupId, (DcId, Vec<NodeId>)>,
     peers: BTreeMap<NodeId, String>,
     /// Groups found outside their view's DC range (a broken deployment),
@@ -322,8 +322,17 @@ impl<K: Coord> Fence<K> {
 }
 
 async fn write(s: &mut TcpStream, msg: &ToEngine) -> Result<(), String> {
-    let mut out = Vec::new();
-    frame_into(&plinth_wire::to_bytes(msg), &mut out);
+    // The full map can be hundreds of KiB. Reserve its header and
+    // entries together and encode straight into the framed buffer.
+    let capacity = match msg {
+        ToEngine::Map { entries, .. } | ToEngine::MapChanges { entries, .. } => 32 + 18 * entries.len(),
+        _ => 64,
+    };
+    let mut out = Vec::with_capacity(capacity);
+    out.extend_from_slice(&[0; 4]);
+    plinth_wire::encode_into(msg, &mut out);
+    let len = u32::try_from(out.len() - 4).map_err(|_| "control frame too large")?;
+    out[..4].copy_from_slice(&len.to_le_bytes());
     s.write_all(&out).await.map_err(|e| format!("write: {e}"))
 }
 
@@ -353,7 +362,7 @@ async fn session<K: Coord>(
     let mut s = TcpStream::connect(addr).await.map_err(|e| format!("connect {addr}: {e}"))?;
     let _ = s.set_nodelay(true);
     let mut frames = FrameReader::new(CLIENT_FRAME_MAX);
-    let mut buf = vec![0u8; 256 << 10];
+    let mut buf = vec![0u8; 64 << 10];
     let voters = match read(&mut s, &mut frames, &mut buf).await? {
         Some(FromEngine::Hello { node: n, voters }) if n == node => voters,
         Some(FromEngine::Hello { node: n, .. }) => return Err(format!("engine at {addr} is node {}, expected {}", n.0, node.0)),
@@ -387,8 +396,8 @@ async fn session<K: Coord>(
     // refers to requests a restarted engine no longer has.
     while outgoing.try_recv().is_ok() {}
     events.send(CoreEvent::EngineUp).await.map_err(|_| "helper stopping")?;
-    for m in &first {
-        write(&mut s, m).await?;
+    for m in first {
+        write(&mut s, &m).await?;
     }
     let mut keep = tokio::time::interval(Duration::from_millis(KEEPALIVE_MS));
     loop {
@@ -437,6 +446,8 @@ mod tests {
 
     use super::*;
     use crate::coord::MemCoord;
+    use plinth_wire::frame_into;
+    use plinth_core::{MapEpoch, VShardId};
     use tokio::net::TcpListener;
 
     /// DC 1's nodes 1 and 2, DC 2's nodes 5 and 6.
@@ -462,6 +473,53 @@ mod tests {
 
     fn views(epoch: u64) -> Views {
         [(DcId(1), Arc::new(view(epoch, dc1(2).0, 1))), (DcId(2), Arc::new(view(1, G9.0, 5)))].into()
+    }
+
+    #[test]
+    fn sent_map_shares_storage_until_its_route_changes() {
+        let mut sent = Sent::default();
+        let dc = DcId(1);
+        let v = VShardId(1);
+        let old = views(1);
+        sent.diff(&old);
+        assert!(std::ptr::eq(&sent.maps[&dc][&v], &old[&dc].map[&v]));
+        let new = views(2);
+        let changes = sent.diff(&new);
+        assert_eq!(changes, vec![ToEngine::MapChanges { dc, epoch: MapEpoch(2), entries: vec![(v, dc1(2), MapEpoch(2))] }]);
+        assert_eq!(old[&dc].map[&v].1, MapEpoch(1));
+        assert!(std::ptr::eq(&sent.maps[&dc][&v], &new[&dc].map[&v]));
+    }
+
+    #[tokio::test]
+    async fn full_map_and_changes_use_the_same_frames_as_other_controls() {
+        let dc = DcId(1);
+        let epoch = MapEpoch(5);
+        let entries = (0..16_384u16).map(|v| (VShardId(v), dc1(2), epoch)).collect();
+        let controls = [
+            ToEngine::Map { dc, epoch, entries },
+            ToEngine::MapChanges { dc, epoch, entries: vec![(VShardId(3), dc1(5), epoch)] },
+            ToEngine::InTouch,
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut tx = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut rx, _) = listener.accept().await.unwrap();
+        let mut expected = Vec::new();
+        for msg in &controls {
+            frame_into(&plinth_wire::to_bytes(msg), &mut expected);
+        }
+        let mut got = vec![0; expected.len()];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let send = async {
+                for msg in &controls {
+                    write(&mut tx, msg).await.unwrap();
+                }
+                tx.shutdown().await.unwrap();
+            };
+            let (_, result) = tokio::join!(send, rx.read_exact(&mut got));
+            result.unwrap();
+            assert_eq!(rx.read(&mut [0]).await.unwrap(), 0);
+        }).await.unwrap();
+        assert!(got == expected);
     }
 
     #[test]
