@@ -961,6 +961,58 @@ fn segments_roll_at_size() {
     assert_eq!(parsed[0], 1);
 }
 
+thread_local! {
+    pub(super) static VOTER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static REMOVAL_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn an_idle_writer_needs_no_voter_lookup() {
+    for members in [&[1][..], &[1, 2, 3][..]] {
+        let mut disk = FakeDisk::default();
+        let (mut log, _) = open(&mut disk, 1 << 20, false);
+        let mut out = Vec::new();
+        log.bootstrap(1, voters(members), &mut out);
+        drive(&mut log, &mut disk, out);
+        let syncs = disk.syncs;
+        VOTER_READS.set(0);
+        let ev = persist(&mut log, &mut disk, 2, entries(1, 3, 1, 10), None);
+        assert_eq!(persisted(&ev), vec![2]);
+        assert!(VOTER_READS.get() > 0);
+        assert_eq!(disk.syncs > syncs, members.len() == 1);
+        VOTER_READS.set(0);
+        let syncs = disk.syncs;
+        assert!(tick(&mut log, &mut disk).is_empty());
+        assert_eq!(disk.syncs, syncs);
+        assert_eq!(VOTER_READS.get(), 0, "voter lookups on idle tick");
+    }
+}
+
+#[test]
+fn the_only_segment_needs_no_removal_check() {
+    for safe in [false, true] {
+        let mut disk = FakeDisk::default();
+        let (mut log, _) = open(&mut disk, 600, safe);
+        fill(&mut log, &mut disk, 1, 1, 1, 100);
+        assert_eq!(disk.segment_names().len(), 1);
+        REMOVAL_CHECKS.set(0);
+        assert!(tick(&mut log, &mut disk).is_empty());
+        let idle = REMOVAL_CHECKS.get();
+        fill(&mut log, &mut disk, 2, 30, 1, 100);
+        let before = disk.segment_names().len();
+        assert!(before > 1);
+        REMOVAL_CHECKS.set(0);
+        let mut out = Vec::new();
+        log.set_commit(30, &mut out);
+        log.compact(LogIndex(26), &mut out);
+        drive(&mut log, &mut disk, out);
+        assert!(REMOVAL_CHECKS.get() > 0);
+        assert!(disk.segment_names().len() < before);
+        assert_eq!(reopen(&mut disk, 600).last_index().unwrap(), 30);
+        assert_eq!(idle, 0, "removal checks on idle tick");
+    }
+}
+
 #[test]
 fn periodic_mode_reports_before_sync_and_asks_the_engine_for_one() {
     let mut disk = FakeDisk::default();

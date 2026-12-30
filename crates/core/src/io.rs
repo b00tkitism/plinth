@@ -129,8 +129,9 @@ pub enum Input {
         /// Result.
         result: Result<(), IoError>,
     },
-    /// `Output::Allocate` finished. A failure (e.g. unsupported) only means
-    /// no space was reserved.
+    /// `Output::Allocate` finished. On failure the reservation is not
+    /// guaranteed. Part of the range may have been reserved without
+    /// changing the file size.
     Allocated {
         /// From the output.
         token: Token,

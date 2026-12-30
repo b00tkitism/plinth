@@ -411,6 +411,8 @@ impl RaftLog {
     /// copy, and has no other yet. Its writes are synced in periodic mode too:
     /// nobody else has them, and a learner would hold entries this voter lost.
     pub fn is_alone(&self) -> bool {
+        #[cfg(test)]
+        tests::VOTER_READS.set(tests::VOTER_READS.get() + 1);
         self.state.confs.last().is_some_and(|(_, c)| state::one_voter(c))
     }
 

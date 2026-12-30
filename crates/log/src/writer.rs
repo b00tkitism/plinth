@@ -452,8 +452,14 @@ impl RaftLog {
     /// the `Persisted` they earn. Returns true if anything was queued.
     fn materialize(&mut self) -> bool {
         let before = self.steps.len();
-        if self.flush_due() {
+        if !self.buffer.is_empty() && self.flush_due() {
             self.flush_buffer();
+        }
+        // With no sync or persist due there is no voter decision.
+        // `pump` already checked removals. Only `push_sync` below
+        // can make more segments removable during this call.
+        if self.pending_number.is_none() && !self.need_sync {
+            return self.steps.len() > before;
         }
         if self.need_sync || ((self.sync_on_commit || self.is_alone()) && self.pending_number.is_some()) {
             self.need_sync = false;
@@ -469,7 +475,14 @@ impl RaftLog {
     /// Queue removal of obsolete segments no read or allocation is using,
     /// the oldest first: a gap between two would be damage to a restart.
     fn queue_removals(&mut self) {
+        // Both compaction and snapshots keep the last segment. Recovery
+        // queues removal of an incomplete file separately.
+        if self.segments.len() < 2 {
+            return;
+        }
         for s in &mut self.segments {
+            #[cfg(test)]
+            crate::tests::REMOVAL_CHECKS.set(crate::tests::REMOVAL_CHECKS.get() + 1);
             match s.doom {
                 Doom::Queued => {}
                 Doom::Synced if s.reads == 0 && s.allocating.is_none() => {
@@ -708,9 +721,9 @@ impl RaftLog {
         }
     }
 
-    /// An `Allocate` finished. A failure only means nothing was reserved: it
-    /// is counted and otherwise ignored. A completion for a segment that is
-    /// gone is ignored.
+    /// An `Allocate` finished. Failure can leave part of the range reserved.
+    /// Count it and keep writing as usual. Ignore a completion for a
+    /// segment that is gone.
     pub(crate) fn allocated(&mut self, seq: u64, result: Result<(), IoError>) {
         let Some(seg) = self.segments.iter_mut().find(|s| s.allocating == Some(seq)) else { return };
         seg.allocating = None;

@@ -477,14 +477,15 @@ fn allocations() -> Option<u64> {
 /// True if `fd` is on a memory filesystem (tmpfs): its reads copy pages
 /// and never wait for a disk.
 fn on_memory_fs(fd: RawFd) -> bool {
+    filesystem(fd).is_some_and(|st| st.f_type == libc::TMPFS_MAGIC)
+}
+
+fn filesystem(fd: RawFd) -> Option<libc::statfs> {
     // SAFETY: `statfs` is plain data for which all-zero is valid.
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: `fd` is an open descriptor owned by the caller; `st` is a
     // live, writable statfs.
-    if unsafe { libc::fstatfs(fd, &mut st) } != 0 {
-        return false;
-    }
-    st.f_type == libc::TMPFS_MAGIC
+    (unsafe { libc::fstatfs(fd, &mut st) } == 0).then_some(st)
 }
 
 /// Fill `buf` from `fd` at `offset` up to `want` bytes (within its
@@ -527,6 +528,23 @@ enum Multishot {
     Works,
     /// The kernel refused one before any delivered data: single-shot.
     Refused,
+}
+
+/// On tmpfs, reserving a large range allocates each page. Several
+/// concurrent segment rolls can keep the ring's workers busy on the
+/// loop's CPU for tens of milliseconds. Give the loop a turn after
+/// each MiB and leave a gap between pieces while under load.
+const RESERVE_PIECE: u64 = 1 << 20;
+const RESERVE_GAP_MS: u64 = 8;
+/// Bound the work waiting for that gap. Beyond the bound, use the
+/// ordinary single call, as on disk.
+const RESERVE_QUEUE_BYTES: u64 = 1 << 30;
+
+struct Reservation {
+    token: Token,
+    file: FileId,
+    len: u64,
+    next: u64,
 }
 
 /// An open file.
@@ -1098,6 +1116,8 @@ enum Op {
     Write { token: Token, file: FileId, buf: Vec<u8>, offset: u64, done: usize },
     Fsync { token: Token },
     Allocate { token: Token },
+    /// A piece of the first queued tmpfs reservation.
+    Reserve { token: Token },
     /// `buf.len()` bytes are read so far, of `want` (within its capacity);
     /// `nowait`: asked with `RWF_NOWAIT`.
     Read { token: Token, file: FileId, buf: Vec<u8>, offset: u64, want: usize, nowait: bool },
@@ -1121,7 +1141,7 @@ fn op_key(op: &Op) -> (OpKind, u16) {
         Op::Open { token, .. } => (OpKind::Open, token.tag),
         Op::Write { token, .. } => (OpKind::Write, token.tag),
         Op::Fsync { token } => (OpKind::Fsync, token.tag),
-        Op::Allocate { token } => (OpKind::Allocate, token.tag),
+        Op::Allocate { token } | Op::Reserve { token } => (OpKind::Allocate, token.tag),
         Op::Read { token, .. } => (OpKind::Read, token.tag),
         Op::Unlink { token, .. } => (OpKind::Unlink, token.tag),
         Op::Rename { token, .. } => (OpKind::Rename, token.tag),
@@ -1184,6 +1204,7 @@ impl Conn {
 enum Timer {
     Machine(Token),
     Accept(usize),
+    Reserve,
     /// Print and reset the counters.
     Stats,
 }
@@ -1235,6 +1256,10 @@ pub struct Executor<M: Machine + StatsSource> {
     clients_refused: u64,
     /// Open files by `FileId.0` (a closed id never comes back).
     files: Slab<File>,
+    /// While nonempty, exactly one piece is in flight or one timer
+    /// will start it. Only a file id survives a turn, never a raw fd.
+    reservations: VecDeque<Reservation>,
+    reserve_bytes: u64,
     timers: BTreeMap<(Mono, u64), Timer>,
     next_timer: u64,
     inputs: VecDeque<Input>,
@@ -1359,6 +1384,8 @@ impl<M: Machine + StatsSource> Executor<M> {
             client_buf_max: CLIENT_BUF_MAX_DEFAULT,
             clients_refused: 0,
             files: Slab::new(),
+            reservations: VecDeque::new(),
+            reserve_bytes: 0,
             timers: BTreeMap::new(),
             next_timer: 0,
             inputs: VecDeque::new(),
@@ -1600,6 +1627,7 @@ impl<M: Machine + StatsSource> Executor<M> {
                 }
                 Timer::Accept(i) => self.arm_accept(i)?,
                 Timer::Stats => self.report(),
+                Timer::Reserve => self.reserve_piece()?,
             }
         }
         // Pushed to the front last one first, so they stay in due order.
@@ -1899,19 +1927,7 @@ impl<M: Machine + StatsSource> Executor<M> {
                 unsafe { self.push(e, Op::Fsync { token }) }
             }
             Output::SyncFs { token } => self.syncfs(token),
-            Output::Allocate { token, file, len } => {
-                let Some(fd) = self.files.get(file.0).map(|f| f.fd.as_raw_fd()) else {
-                    self.inputs.push_back(Input::Allocated { token, result: Err(IoError::Os(libc::EBADF)) });
-                    return Ok(());
-                };
-                // Reserve blocks without changing the size: later writes
-                // inside `len` no longer allocate, and readers still see
-                // the real end of the data.
-                let e = opcode::Fallocate::new(types::Fd(fd), len).offset(0).mode(libc::FALLOC_FL_KEEP_SIZE).build();
-                // SAFETY: no pointers; `fd` stays open until after submit
-                // (CloseFile defers the close through `closing`).
-                unsafe { self.push(e, Op::Allocate { token }) }
-            }
+            Output::Allocate { token, file, len } => self.allocate(token, file, len),
             Output::Read { token, file, offset, len } => {
                 // Capacity only: the kernel fills it, nothing is zeroed
                 // first.
@@ -1973,6 +1989,66 @@ impl<M: Machine + StatsSource> Executor<M> {
                 Ok(())
             }
         }
+    }
+
+    fn allocate(&mut self, token: Token, file: FileId, len: u64) -> io::Result<()> {
+        let Some(f) = self.files.get(file.0) else {
+            self.inputs.push_back(Input::Allocated { token, result: Err(IoError::Os(libc::EBADF)) });
+            return Ok(());
+        };
+        if !f.memory || len <= RESERVE_PIECE || len > RESERVE_QUEUE_BYTES - self.reserve_bytes {
+            return self.fallocate(f.fd.as_raw_fd(), 0, len, Op::Allocate { token });
+        }
+        self.reserve_bytes += len;
+        self.reservations.push_back(Reservation { token, file, len, next: 0 });
+        if self.reservations.len() == 1 {
+            self.reserve_piece()?;
+        }
+        Ok(())
+    }
+
+    fn reserve_piece(&mut self) -> io::Result<()> {
+        let Some(r) = self.reservations.front_mut() else { return Ok(()) };
+        let token = r.token;
+        // A close and reuse of the same slot invalidates the old generation.
+        let Some(fd) = self.files.get(r.file.0).map(|f| f.fd.as_raw_fd()) else {
+            return self.reserved(token, Err(IoError::Os(libc::EBADF)));
+        };
+        // With little free space let the kernel try the whole range in
+        // one call, so a request that cannot fit leaves no prefix behind.
+        let offset = r.next;
+        let whole = offset == 0 && filesystem(fd).is_none_or(|st| {
+            let free = st.f_bavail.saturating_mul(u64::try_from(st.f_bsize).unwrap_or(0));
+            free / 2 < r.len
+        });
+        let bytes = if whole { r.len } else { (r.len - offset).min(RESERVE_PIECE) };
+        r.next += bytes;
+        self.fallocate(fd, offset, bytes, Op::Reserve { token })
+    }
+
+    fn fallocate(&mut self, fd: RawFd, offset: u64, len: u64, op: Op) -> io::Result<()> {
+        // Reserve blocks without moving the real end of the data. A
+        // write can run ahead of any piece, even on the same file.
+        let e = opcode::Fallocate::new(types::Fd(fd), len).offset(offset).mode(libc::FALLOC_FL_KEEP_SIZE).build();
+        // SAFETY: no pointers. CloseFile keeps the fd in `closing` until
+        // after submit. Each later piece looks up the file again.
+        unsafe { self.push(e, op) }
+    }
+
+    fn reserved(&mut self, token: Token, result: Result<(), IoError>) -> io::Result<()> {
+        let Some(r) = self.reservations.front().filter(|r| r.token == token) else {
+            return Err(io::Error::other("unexpected reservation completion"));
+        };
+        if result.is_err() || r.next == r.len {
+            self.reserve_bytes -= r.len;
+            self.reservations.pop_front();
+            self.inputs.push_back(Input::Allocated { token, result });
+        }
+        if !self.reservations.is_empty() {
+            let at = if self.load.has_room() { Mono(0) } else { mono_now().plus_ms(RESERVE_GAP_MS) };
+            self.add_timer(at, Timer::Reserve);
+        }
+        Ok(())
     }
 
     fn add_timer(&mut self, at: Mono, t: Timer) {
@@ -2683,6 +2759,7 @@ impl<M: Machine + StatsSource> Executor<M> {
                 let result = if res < 0 { Err(err()) } else { Ok(()) };
                 self.inputs.push_back(Input::Allocated { token, result });
             }
+            Op::Reserve { token } => self.reserved(token, if res < 0 { Err(err()) } else { Ok(()) })?,
             Op::Read { token, file, mut buf, offset, want, nowait } => {
                 if nowait && (res == -libc::EAGAIN || res == -libc::EOPNOTSUPP) {
                     if res == -libc::EOPNOTSUPP {
@@ -4746,6 +4823,203 @@ mod tests {
 
     fn syncfs_token(seq: u64) -> Token {
         Token { tag: plinth_core::io::tag::LOG, group: 0, seq }
+    }
+
+    fn reserve_file(exec: &mut Executor<Spinner>, dir: &Path, memory: bool, writable: bool) -> (FileId, std::fs::File) {
+        let path = dir.join("reserve");
+        let file = std::fs::File::options().create_new(true).read(true).write(true).open(&path).expect("create");
+        let fd = if writable { file.try_clone().expect("copy") } else { std::fs::File::open(&path).expect("read only") };
+        std::fs::remove_file(&path).expect("unlink");
+        let id = exec.files.insert(File { fd: fd.into(), memory, nowait: true }).expect("room");
+        (FileId(id), file)
+    }
+
+    fn reserve_step(exec: &mut Executor<Spinner>) {
+        // Advance the executor's own timer. Avoid measuring a wall clock or
+        // depending on how quickly the kernel runs the request.
+        if exec.ops.len() == 0 {
+            let (_, timer) = exec.timers.pop_first().expect("pending reservation");
+            exec.add_timer(Mono(0), timer);
+            exec.fire_timers().expect("timers");
+            if exec.ops.len() == 0 {
+                return;
+            }
+        }
+        exec.ring.submitter().submit_and_wait(1).expect("submit");
+        exec.reap().expect("reap");
+    }
+
+    fn reserve_finish(exec: &mut Executor<Spinner>, seq: u64, result: Result<(), IoError>) {
+        for _ in 0..32 {
+            if let Some(input) = exec.inputs.pop_front() {
+                assert_eq!(input, Input::Allocated { token: syncfs_token(seq), result });
+                return;
+            }
+            reserve_step(exec);
+        }
+        panic!("no reservation answer");
+    }
+
+    #[test]
+    fn a_busy_loop_spaces_reservations_and_an_idle_loop_resumes_immediately() {
+        let (mut exec, dir) = idle_executor("reserve-busy", RecvRingSize { buffers: 0, buffer_bytes: 1024 });
+        let (file, _) = reserve_file(&mut exec, &dir, true, true);
+        std::fs::remove_dir(dir).expect("cleanup");
+        exec.load = LoopLoad::new(0);
+        assert!(exec.load.worked(1_000_000_000, 900_000_000));
+        let before = mono_now();
+        exec.exec(Output::Allocate { token: syncfs_token(1), file, len: 3 * RESERVE_PIECE }).expect("exec");
+        reserve_step(&mut exec);
+        let (&(at, _), _) = exec.timers.first_key_value().expect("next part");
+        assert!(at >= before.plus_ms(RESERVE_GAP_MS));
+        assert!(exec.inputs.is_empty());
+        assert!(exec.load.worked(2_000_000_000, 0));
+        reserve_step(&mut exec);
+        let (&(at, _), _) = exec.timers.first_key_value().expect("last part");
+        assert_eq!(at, Mono(0));
+        assert!(exec.inputs.is_empty());
+        reserve_finish(&mut exec, 1, Ok(()));
+        assert_eq!(exec.reserve_bytes, 0);
+        assert!(exec.reservations.is_empty() && exec.timers.is_empty() && exec.inputs.is_empty());
+    }
+
+    #[test]
+    fn a_full_reservation_queue_sends_the_overflow_directly_and_recovers() {
+        let (mut exec, dir) = idle_executor("reserve-cap", RecvRingSize { buffers: 0, buffer_bytes: 1024 });
+        // A read-only descriptor exercises the exact limit without using that space.
+        let (bad, _) = reserve_file(&mut exec, &dir, true, false);
+        let (good, _) = reserve_file(&mut exec, &dir, true, true);
+        std::fs::remove_dir(dir).expect("cleanup");
+        let len = 2 * RESERVE_PIECE;
+        exec.exec(Output::Allocate { token: syncfs_token(1), file: bad, len: RESERVE_QUEUE_BYTES }).expect("large");
+        exec.exec(Output::Allocate { token: syncfs_token(2), file: good, len }).expect("direct");
+        assert_eq!(exec.reserve_bytes, RESERVE_QUEUE_BYTES);
+        assert_eq!(exec.reservations.len(), 1);
+        assert_eq!(exec.ops.len(), 2);
+        // Either request can complete first.
+        while exec.ops.len() > 0 {
+            reserve_step(&mut exec);
+        }
+        assert_eq!(exec.inputs.len(), 2);
+        assert!(exec.inputs.contains(&Input::Allocated { token: syncfs_token(1), result: Err(IoError::Os(libc::EBADF)) }));
+        assert!(exec.inputs.contains(&Input::Allocated { token: syncfs_token(2), result: Ok(()) }));
+        exec.inputs.clear();
+        assert_eq!(exec.reserve_bytes, 0);
+        assert!(exec.reservations.is_empty() && exec.timers.is_empty());
+        exec.exec(Output::Allocate { token: syncfs_token(3), file: good, len }).expect("queued");
+        assert_eq!(exec.reserve_bytes, len);
+        reserve_finish(&mut exec, 3, Ok(()));
+        assert_eq!(exec.reserve_bytes, 0);
+        assert!(exec.reservations.is_empty() && exec.timers.is_empty() && exec.inputs.is_empty());
+    }
+
+    #[test]
+    fn tmpfs_reservations_give_the_loop_a_turn() {
+        use std::os::unix::fs::MetadataExt as _;
+        let (mut exec, dir) = idle_executor("reserve-turn", RecvRingSize { buffers: 0, buffer_bytes: 1024 });
+        let (file, f) = reserve_file(&mut exec, &dir, true, true);
+        std::fs::remove_dir(dir).expect("cleanup");
+        let token = syncfs_token(1);
+        let len = (4 << 20) + 71;
+        exec.exec(Output::Allocate { token, file, len }).expect("exec");
+        reserve_step(&mut exec);
+        assert!(exec.inputs.is_empty(), "large reservation finished in one operation");
+        assert_eq!(exec.ops.len(), 0, "queued the next part before yielding");
+        assert_eq!(exec.timers.len(), 1);
+        // The machine can write ahead of the reservation. Later parts
+        // must leave those bytes and the real file size alone.
+        let write = syncfs_token(9);
+        let offset = (2 << 20) + 3;
+        exec.exec(Output::Write { token: write, file, offset, data: vec![5, 6, 7] }).expect("write");
+        reserve_step(&mut exec);
+        assert_eq!(exec.inputs.pop_front(), Some(Input::Written { token: write, result: Ok(()) }));
+        assert_eq!(exec.timers.len(), 1);
+        reserve_finish(&mut exec, 1, Ok(()));
+        assert!(exec.timers.is_empty() && exec.inputs.is_empty() && exec.ops.len() == 0);
+        let calls = exec.stats.op(OpKind::Allocate, token.tag);
+        assert_eq!((calls.submitted, calls.completed, calls.failed), (5, 5, 0));
+        let meta = f.metadata().expect("metadata");
+        assert_eq!(meta.len(), offset + 3);
+        assert!(meta.blocks() * 512 >= len);
+        let mut bytes = [0; 3];
+        std::os::unix::fs::FileExt::read_exact_at(&f, &mut bytes, offset).expect("read back");
+        assert_eq!(bytes, [5, 6, 7]);
+    }
+
+    #[test]
+    fn tmpfs_reservations_share_a_slot_and_check_the_generation() {
+        use std::os::unix::fs::MetadataExt as _;
+        let (mut exec, dir) = idle_executor("reserve-backlog", RecvRingSize { buffers: 0, buffer_bytes: 1024 });
+        let (a, _) = reserve_file(&mut exec, &dir, true, true);
+        let (b, _) = reserve_file(&mut exec, &dir, true, true);
+        for (seq, file) in [(1, a), (2, b)] {
+            exec.exec(Output::Allocate { token: syncfs_token(seq), file, len: 5 << 20 }).expect("exec");
+        }
+        exec.exec(Output::CloseFile { file: b }).expect("close");
+        let (c, fresh) = reserve_file(&mut exec, &dir, true, true);
+        std::fs::remove_dir(dir).expect("cleanup");
+        assert_ne!(b, c);
+        assert_eq!(b.0 & 0xffff_ffff, c.0 & 0xffff_ffff);
+        assert_eq!(exec.ops.len(), 1, "concurrent large reservations");
+        reserve_finish(&mut exec, 1, Ok(()));
+        reserve_finish(&mut exec, 2, Err(IoError::Os(libc::EBADF)));
+        assert_eq!(fresh.metadata().expect("stat").blocks(), 0);
+        assert!(exec.timers.is_empty() && exec.inputs.is_empty() && exec.ops.len() == 0);
+    }
+
+    #[test]
+    fn tmpfs_reservations_recheck_a_file_between_parts() {
+        use std::os::unix::fs::MetadataExt as _;
+        let (mut exec, dir) = idle_executor("reserve-part", RecvRingSize { buffers: 0, buffer_bytes: 1024 });
+        let (file, _) = reserve_file(&mut exec, &dir, true, true);
+        exec.exec(Output::Allocate { token: syncfs_token(1), file, len: 4 << 20 }).expect("exec");
+        reserve_step(&mut exec);
+        exec.exec(Output::CloseFile { file }).expect("close");
+        let (other, fresh) = reserve_file(&mut exec, &dir, true, true);
+        std::fs::remove_dir(dir).expect("cleanup");
+        assert_ne!(file, other);
+        assert!(exec.inputs.is_empty(), "no gap before the next part");
+        reserve_finish(&mut exec, 1, Err(IoError::Os(libc::EBADF)));
+        assert_eq!(fresh.metadata().expect("stat").blocks(), 0);
+        assert!(exec.timers.is_empty() && exec.inputs.is_empty() && exec.ops.len() == 0);
+    }
+
+    #[test]
+    fn tmpfs_reservations_report_one_error_and_continue() {
+        let (mut exec, dir) = idle_executor("reserve-error", RecvRingSize { buffers: 0, buffer_bytes: 1024 });
+        let (bad, _) = reserve_file(&mut exec, &dir, true, false);
+        let (good, _) = reserve_file(&mut exec, &dir, true, true);
+        std::fs::remove_dir(dir).expect("cleanup");
+        for (seq, file) in [(1, bad), (2, good)] {
+            exec.exec(Output::Allocate { token: syncfs_token(seq), file, len: 2 << 20 }).expect("exec");
+        }
+        assert_eq!(exec.ops.len(), 1, "started the next reservation before the first finished");
+        reserve_finish(&mut exec, 1, Err(IoError::Os(libc::EBADF)));
+        reserve_finish(&mut exec, 2, Ok(()));
+        let calls = exec.stats.op(OpKind::Allocate, syncfs_token(1).tag);
+        assert_eq!((calls.submitted, calls.completed, calls.failed), (3, 3, 1));
+        assert!(exec.timers.is_empty() && exec.inputs.is_empty() && exec.ops.len() == 0);
+    }
+
+    #[test]
+    fn tmpfs_reservations_leave_small_and_disk_requests_whole() {
+        let (mut exec, dir) = idle_executor("reserve-whole", RecvRingSize { buffers: 0, buffer_bytes: 1024 });
+        for (seq, memory, len) in [(1, true, 1 << 20), (2, false, 5 << 20)] {
+            let (file, _) = reserve_file(&mut exec, &dir, memory, true);
+            exec.exec(Output::Allocate { token: syncfs_token(seq), file, len }).expect("exec");
+            reserve_step(&mut exec);
+            assert_eq!(exec.inputs.pop_front(), Some(Input::Allocated { token: syncfs_token(seq), result: Ok(()) }));
+            assert!(exec.timers.is_empty() && exec.inputs.is_empty() && exec.ops.len() == 0);
+        }
+        let (file, _) = reserve_file(&mut exec, &dir, true, true);
+        for len in [0, u64::MAX] {
+            let token = syncfs_token(3);
+            exec.exec(Output::Allocate { token, file, len }).expect("exec");
+            reserve_step(&mut exec);
+            assert!(matches!(exec.inputs.pop_front(), Some(Input::Allocated { token: t, result: Err(_) }) if t == token));
+            assert!(exec.timers.is_empty() && exec.inputs.is_empty() && exec.ops.len() == 0);
+        }
+        std::fs::remove_dir(dir).expect("cleanup");
     }
 
     /// Submit and reap until a `Synced` input is queued; it, taken out.
