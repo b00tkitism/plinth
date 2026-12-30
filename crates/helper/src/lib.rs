@@ -243,6 +243,7 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
         move_slots,
         moving: watch::channel(BTreeSet::new()).0,
         reindex_slots: Arc::new(Semaphore::new(slots)),
+        read_slots: jobs::read_slots(),
         merge_slots: Arc::new(Semaphore::new(MERGE_JOBS_MAX)),
         heal_slots: Arc::new(Semaphore::new(HEAL_JOBS_MAX)),
         store_slots,
@@ -656,6 +657,8 @@ struct Runtime<S, F> {
     /// Reindex jobs running at once (each holds up to
     /// `jobs::REINDEX_BYTES_MAX` of inputs in memory).
     reindex_slots: Arc<Semaphore>,
+    /// Local reads across all reindex jobs.
+    read_slots: Arc<Semaphore>,
     /// Snapshot merges at once (each reads all the files of one group's chain).
     merge_slots: Arc<Semaphore>,
     /// Damaged files checked at once.
@@ -902,6 +905,7 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                 let (cfg, events, stores, remote) = (self.cfg.clone(), self.events.clone(), self.stores.clone(), self.remote.clone());
                 let (found, open) = (self.discovery.clone(), self.open_remote);
                 let (permits, slots) = (self.reindex_slots.clone(), self.upload_slots.clone());
+                let reads = self.read_slots.clone();
                 tokio::spawn(async move {
                     // Its own pool; its uploads take the stores' slots too.
                     let Ok(_permit) = permits.acquire_owned().await else { return };
@@ -915,7 +919,8 @@ impl<S: ObjectStore, F: EngineFiles> Runtime<S, F> {
                             remote::stores_for(&keys, dc, &remote, found.as_deref(), open).await
                         }
                     };
-                    let result = jobs::reindex_from_any_dc::<F, S, _, _>(&stores, others, &cfg.data_dir, &job, backoff(&cfg), &slots, &mut unread).await;
+                    let slots = jobs::ReindexSlots { uploads: &slots, reads };
+                    let result = jobs::reindex_limited::<F, S, _, _>(&stores, others, &cfg.data_dir, &job, backoff(&cfg), slots, &mut unread).await;
                     tell_changed(&events, unread.replaced).await;
                     let _ = events.send(CoreEvent::ReindexDone { group, result, failed: unread.failed, lost: unread.lost }).await;
                 });
@@ -1113,6 +1118,7 @@ mod tests {
             kept: jobs::KeptLists::default(),
             left: jobs::LeftGroups::new(KEEPERS),
             reindex_slots: Arc::new(Semaphore::new(1)),
+            read_slots: jobs::read_slots(),
             merge_slots: Arc::new(Semaphore::new(MERGE_JOBS_MAX)),
             heal_slots: Arc::new(Semaphore::new(HEAL_JOBS_MAX)),
             store_slots: Arc::new((0..2).map(|_| Semaphore::new(STORE_JOBS_MAX)).collect()),
@@ -1933,6 +1939,7 @@ mod tests {
             kept: jobs::KeptLists::default(),
             left: jobs::LeftGroups::new(KEEPERS),
             reindex_slots: Arc::new(Semaphore::new(1)),
+            read_slots: jobs::read_slots(),
             merge_slots: Arc::new(Semaphore::new(MERGE_JOBS_MAX)),
             heal_slots: Arc::new(Semaphore::new(HEAL_JOBS_MAX)),
             store_slots: Arc::new(vec![Semaphore::new(STORE_JOBS_MAX)]),

@@ -1263,6 +1263,32 @@ where
     O: FnMut(String) -> Fut,
     Fut: Future<Output = Vec<Arc<S>>>,
 {
+    let slots = ReindexSlots { uploads: slots, reads: read_slots() };
+    reindex_limited::<F, S, O, Fut>(stores, others, data_dir, job, backoff, slots, unread).await
+}
+
+/// One set of local read slots for the helper, upload slots per store.
+pub(crate) struct ReindexSlots<'a> {
+    pub uploads: &'a [Semaphore],
+    pub reads: Arc<Semaphore>,
+}
+
+/// Run a job with the helper's shared limits.
+pub(crate) async fn reindex_limited<F, S, O, Fut>(
+    stores: &[Arc<S>],
+    others: O,
+    data_dir: &str,
+    job: &Reindex<'_>,
+    backoff: Backoff,
+    slots: ReindexSlots<'_>,
+    unread: &mut Unread,
+) -> Result<Reindexed, String>
+where
+    F: EngineFiles,
+    S: ObjectStore,
+    O: FnMut(String) -> Fut,
+    Fut: Future<Output = Vec<Arc<S>>>,
+{
     let own = stores.first().map(|s| s.dc());
     let mut files = Inputs {
         stores,
@@ -1272,6 +1298,7 @@ where
         job_group: job.group,
         data_dir,
         fetched: BTreeMap::new(),
+        read_slots: slots.reads,
         budget: 0,
         paths: BTreeSet::new(),
         lost: BTreeSet::new(),
@@ -1315,7 +1342,7 @@ where
     // The file's CRC comes with its trailer: no second pass over it.
     let (len, crc) = F::finish_file(&mut out);
     let id = FileId { group: job.group, gen: job.gen, crc, len };
-    let merged = store_block(stores, data_dir, &id, &out, backoff, slots).await?;
+    let merged = store_block(stores, data_dir, &id, &out, backoff, slots.uploads).await?;
     Ok(Reindexed { merged, keys })
 }
 
@@ -1487,6 +1514,13 @@ fn want<F: EngineFiles>(need: &F::Need) -> Want {
 /// Most reads of one build round in flight at once (each opens its file).
 const READS_AT_ONCE: usize = 32;
 
+/// Allow two full batches of local ranges across a helper's reindex jobs.
+pub(crate) fn read_slots() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(2 * READS_AT_ONCE))
+}
+
+type LocalReads = tokio::task::JoinSet<(usize, std::io::Result<Vec<u8>>)>;
+
 /// Reads a job's inputs: from the local file, else from a copy downloaded
 /// from S3 once per job (an archived segment, a block file not mirrored
 /// here), kept in the temp directory until the job ends.
@@ -1500,6 +1534,8 @@ struct Inputs<'a, S, O> {
     data_dir: &'a str,
     /// Downloaded copies, by path.
     fetched: BTreeMap<String, PathBuf>,
+    /// Shared by jobs on the same helper.
+    read_slots: Arc<Semaphore>,
     /// Bytes the current key may still read.
     budget: u64,
     /// The local files the current key read.
@@ -1539,6 +1575,52 @@ where
         b.pop().ok_or_else(|| "a read went missing".to_string())
     }
 
+    /// Queue the local ranges starting at `base` and collect their results.
+    async fn local_chunk(
+        &mut self,
+        reads: &mut LocalReads,
+        wants: &[Want],
+        base: usize,
+        out: &mut [Option<Vec<u8>>],
+        missing: &mut Vec<usize>,
+    ) -> Result<(), String> {
+        let result = async {
+            for (j, (path, offset, len)) in wants[base..].iter().take(READS_AT_ONCE).enumerate() {
+                let file = match self.fetched.get(path) {
+                    Some(copy) => copy.clone(),
+                    None => {
+                        if !self.paths.contains(path) {
+                            self.paths.insert(path.clone());
+                        }
+                        resolve(self.data_dir, path)?
+                    }
+                };
+                let (i, offset, len) = (base + j, *offset, *len);
+                // Wait before submission. The worker holds the slot even
+                // if the job is cancelled before the read returns.
+                let slot = self.read_slots.clone().acquire_owned().await.map_err(|e| e.to_string())?;
+                reads.spawn_blocking(move || (i, read_local(slot, &file, offset, len)));
+            }
+            while let Some(done) = reads.join_next().await {
+                let (i, read) = done.map_err(|e| format!("read task: {e}"))?;
+                match read {
+                    Ok(bytes) => out[i] = Some(bytes),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing.push(i),
+                    Err(e) => return Err(format!("read {}: {e}", wants[i].0)),
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            // Dropping the set cannot stop an active blocking read. Cancel
+            // queued work and wait for the rest before reusing the budget
+            // for the next key or removing a downloaded input.
+            reads.shutdown().await;
+        }
+        result
+    }
+
     /// The bytes of each of `wants`, in order. The round's bytes are taken
     /// from the budget first, then the reads run concurrently
     /// (`READS_AT_ONCE` at a time); a file not here is then downloaded,
@@ -1550,29 +1632,9 @@ where
         }
         let mut out: Vec<Option<Vec<u8>>> = vec![None; wants.len()];
         let mut missing = Vec::new();
-        for (c, chunk) in wants.chunks(READS_AT_ONCE).enumerate() {
-            let mut reads = tokio::task::JoinSet::new();
-            for (j, (path, offset, len)) in chunk.iter().enumerate() {
-                let file = match self.fetched.get(path) {
-                    Some(copy) => copy.clone(),
-                    None => {
-                        if !self.paths.contains(path) {
-                            self.paths.insert(path.clone());
-                        }
-                        resolve(self.data_dir, path)?
-                    }
-                };
-                let (i, offset, len) = (c * READS_AT_ONCE + j, *offset, *len);
-                reads.spawn(async move { (i, read_range(&file, offset, len).await) });
-            }
-            while let Some(done) = reads.join_next().await {
-                let (i, read) = done.map_err(|e| format!("read task: {e}"))?;
-                match read {
-                    Ok(bytes) => out[i] = Some(bytes),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing.push(i),
-                    Err(e) => return Err(format!("read {}: {e}", wants[i].0)),
-                }
-            }
+        let mut reads = LocalReads::new();
+        for base in (0..wants.len()).step_by(READS_AT_ONCE) {
+            self.local_chunk(&mut reads, wants, base, &mut out, &mut missing).await?;
         }
         // Not here (deleted by GC, never mirrored, archived): from S3.
         missing.sort_unstable();
@@ -1582,7 +1644,7 @@ where
                 Some(copy) => copy.clone(),
                 None => self.fetch(path).await?,
             };
-            out[i] = Some(read_range(&copy, *offset, *len).await.map_err(|e| format!("read {path}: {e}"))?);
+            out[i] = Some(read_range(&self.read_slots, &copy, *offset, *len).await.map_err(|e| format!("read {path}: {e}"))?);
         }
         self.budget -= total;
         out.into_iter().map(|b| b.ok_or_else(|| "a read went missing".to_string())).collect()
@@ -1633,14 +1695,21 @@ where
     }
 }
 
-/// `len` bytes of a file from `offset`.
-pub(crate) async fn read_range(path: &Path, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+/// Read a range in one blocking job. Keep the file and buffer on
+/// the same worker through open, seek and the exact read.
+async fn read_range(slots: &Arc<Semaphore>, path: &Path, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
+    let slot = slots.clone().acquire_owned().await.map_err(std::io::Error::other)?;
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || read_local(slot, &path, offset, len)).await?
+}
+
+fn read_local(_slot: tokio::sync::OwnedSemaphorePermit, path: &Path, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Seek;
     let len = usize::try_from(len).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "run too long"))?;
-    let mut f = tokio::fs::File::open(path).await?;
-    f.seek(std::io::SeekFrom::Start(offset)).await?;
+    let mut f = std::fs::File::open(path)?;
+    f.seek(std::io::SeekFrom::Start(offset))?;
     let mut buf = vec![0u8; len];
-    f.read_exact(&mut buf).await?;
+    f.read_exact(&mut buf)?;
     Ok(buf)
 }
 
@@ -3299,6 +3368,7 @@ mod tests {
             job_group: GroupId(0),
             data_dir,
             fetched: BTreeMap::new(),
+            read_slots: read_slots(),
             budget,
             paths: BTreeSet::new(),
             lost: BTreeSet::new(),
@@ -3945,6 +4015,145 @@ mod tests {
         *lock(&s.fail_gets) = 1;
         assert!(download_segment(s.as_ref(), &data, &blk, "warm/281474976710657/00000000000000000007.seg").await.is_err());
         assert_eq!(download_segment(s.as_ref(), &data, "nope", "warm/281474976710657/00000000000000000007.seg").await, Ok(false));
+    }
+
+    // Keep an earlier range in a worker while the next range fails.
+    // The job still owns its input budget until the worker has finished.
+    async fn failed_chunk(bad_path: bool) {
+        use std::task::{Context, Waker};
+        let (_d, data) = data("drain").await;
+        let stores = vec![Arc::new(MemStore::new(DcId(1)))];
+        let mut f = local_inputs(&stores, &data, 100);
+        let mut reads = LocalReads::new();
+        let (started, live) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        reads.spawn_blocking(move || {
+            let _ = started.send(());
+            let _ = wait.recv();
+            (0, Ok(vec![1]))
+        });
+        live.await.unwrap();
+        let wants = [("a".to_string(), 0, 1), ("../b".to_string(), 0, 1)];
+        let mut out = [None, None];
+        let mut missing = Vec::new();
+        let base = if bad_path {
+            1
+        } else {
+            // Both have started. The second read has already failed.
+            let failed = reads.spawn(async { (1, Err(std::io::Error::other("short range"))) });
+            while !failed.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            2
+        };
+        {
+            let mut chunk = std::pin::pin!(f.local_chunk(&mut reads, &wants, base, &mut out, &mut missing));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(chunk.as_mut().poll(&mut cx).is_pending(), "returned while a range was still running");
+            drop(release);
+            let error = chunk.await.unwrap_err();
+            assert!(error.contains(if bad_path { "unsafe path" } else { "short range" }));
+        }
+        assert!(reads.is_empty(), "left a range behind");
+    }
+
+    #[tokio::test]
+    async fn drain_ranges_on_bad_path() {
+        failed_chunk(true).await;
+    }
+
+    #[tokio::test]
+    async fn drain_ranges_on_read_failure() {
+        failed_chunk(false).await;
+    }
+
+    #[test]
+    fn reindex_jobs_bound_their_combined_local_reads() {
+        use std::task::{Context, Waker};
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap();
+        rt.block_on(async {
+            let (_d, data) = data("read-slots").await;
+            std::fs::write(Path::new(&data).join("range"), b"x").unwrap();
+            let stores = vec![Arc::new(MemStore::new(DcId(1)))];
+            let slots = read_slots();
+            let limit = slots.available_permits();
+            assert_eq!(limit, 2 * READS_AT_ONCE);
+            let wants = vec![("range".to_owned(), 0, 1); READS_AT_ONCE];
+            // Hold the only worker, then start three independent builds.
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = wait.recv();
+            });
+            ready.await.unwrap();
+            let mut batches = Vec::new();
+            for _ in 0..3 {
+                let mut f = local_inputs(&stores, &data, 100);
+                f.read_slots = slots.clone();
+                let mut reads = LocalReads::new();
+                let mut out = vec![None; wants.len()];
+                let mut missing = Vec::new();
+                {
+                    let mut chunk = std::pin::pin!(f.local_chunk(&mut reads, &wants, 0, &mut out, &mut missing));
+                    assert!(chunk.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+                }
+                // A cancelled caller must leave the slot with the worker.
+                batches.push(reads);
+            }
+            let submitted = batches.iter().map(LocalReads::len).sum::<usize>();
+            let in_use = limit - slots.available_permits();
+            drop(release);
+            for mut reads in batches {
+                while let Some(done) = reads.join_next().await {
+                    assert_eq!(done.unwrap().1.unwrap(), b"x");
+                }
+            }
+            assert_eq!(submitted, limit, "local ranges submitted together");
+            assert_eq!(in_use, submitted);
+            assert_eq!(slots.available_permits(), limit);
+            // Once the backlog clears another build gets its complete batch.
+            let mut f = local_inputs(&stores, &data, 100);
+            f.read_slots = slots.clone();
+            assert_eq!(f.read_all(&wants).await.unwrap(), vec![vec![b'x']; wants.len()]);
+            assert_eq!(slots.available_permits(), limit);
+        });
+    }
+
+    #[test]
+    fn one_blocking_job_per_local_range() {
+        use std::task::{Context, Poll, Waker};
+        // With the only blocking worker held, let the read queue one
+        // job. Once it finishes, hold the worker again before polling.
+        async fn hold_worker() -> std::sync::mpsc::Sender<()> {
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = wait.recv();
+            });
+            ready.await.unwrap();
+            release
+        }
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap();
+        rt.block_on(async {
+            let (_d, data) = data("one-read").await;
+            let file = Path::new(&data).join("range");
+            std::fs::write(&file, b"012345").unwrap();
+            let worker = hold_worker().await;
+            let slots = read_slots();
+            let mut read = std::pin::pin!(read_range(&slots, &file, 2, 3));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(read.as_mut().poll(&mut cx).is_pending());
+            drop(worker);
+            let worker = hold_worker().await;
+            assert!(matches!(read.as_mut().poll(&mut cx), Poll::Ready(Ok(bytes)) if bytes == b"234"), "extra blocking job for one range");
+            drop(worker);
+            assert_eq!(read_range(&slots, &file, 4, 3).await.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+            assert!(read_range(&slots, &file, 6, 0).await.unwrap().is_empty());
+            std::fs::remove_file(&file).unwrap();
+            assert_eq!(read_range(&slots, &file, 0, 1).await.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        });
     }
 
     #[tokio::test]
