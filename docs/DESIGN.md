@@ -147,6 +147,15 @@ every earlier entry from i, which is how a divergent tail is cut), `HARD_STATE`
 and `BEGIN`, which starts every segment together with the hard state and
 configuration history, so removing older segments loses nothing.
 
+Opening a new segment also requests space for the file without changing
+its length. Appends can start immediately. Large reservations on tmpfs can
+tie up the engine's CPU as the kernel allocates pages. The engine normally
+reserves those files one MiB at a time and leaves an 8 ms gap between
+pieces under load. It keeps at most 1 GiB of requests in this queue.
+Disk files, work beyond the bound and requests with little free space
+use one call per file. A failed reservation can leave a prefix reserved.
+The engine counts the failure and continues to check every write.
+
 On recovery the last segment may end in a write that a power loss cut short.
 Its first bad record lacks at least one disk sector (space never written is
 zeros) and no whole record follows it. Nothing in it was acknowledged: the rest
@@ -1230,8 +1239,16 @@ snapshot, so nothing older can refuse it. A base that is damaged or gone is
 passed: the base before it and the deltas after that hold the same. A restored
 base (see [Restore](#restore)) also names the group it was made from.
 
-The leader writes a delta every `snapshot_interval_ms` (60 s). It first closes
-the open warm segment, so a snapshot point is always a segment boundary. The
+The normal interval between snapshots is `snapshot_interval_ms` (60 s).
+After a restart many groups can start serving together. To spread the
+closing writes, a new leader can request its first periodic snapshot
+up to one eighth of an interval early, capped at 10 s. The offset depends
+on the group id. If that window is shorter than one regular slice period
+or one slice check, the full interval applies. Requests from peers and
+the wait after a failed write keep their own deadlines.
+
+The leader first closes the open warm segment, so a snapshot point is
+always a segment boundary. The
 snapshot is written in slices between batches, and copy-on-write makes it
 exactly the state at the moment it began. That holds for the units and for the
 outbox's positions: there is one for each key with an entry on its way, so
@@ -1661,6 +1678,10 @@ each listed unit's references to the new block, and skips a unit whose
 references changed in the meantime. The backup store gets the file afterwards:
 folding goes on while that store is away. Page layout, sealing and any
 compression are the engine's choice.
+
+For local reads by these jobs, each helper shares 64 slots across the
+jobs. The worker holds its slot until the read finishes, even if the
+caller stops waiting. A failed batch drains its workers before returning.
 
 **GC.** Each unit reports which block files it refers to and how many bytes
 (`Unit::cold_refs`), and the map keeps a per-file count from that on every
@@ -2191,6 +2212,15 @@ group's key in etcd follows: a planner that ended between a change and its
 record leaves nothing the next one cannot go on with. A learner that nobody
 leaves for any more is removed (`Cancel`), and an engine finds out by itself
 that it is no member (above).
+
+To balance leaders the planner first tries single transfers and then
+pairs. If neither improves the balance, a bounded search can choose up to four transfers
+in a chain, or two disjoint pairs between the same
+two servers in opposite directions. These moves use the same eligible
+voters and must fit within the round's transfer limit. Their combined
+effect must reduce the sum of squared leader counts across engines
+without increasing it across servers. If only some transfers succeed,
+the next round works from the observed counts.
 
 An engine may refuse a step for long: a leadership while its disk is slow, a
 copy of a group while it has files of an earlier member. The planner remembers
