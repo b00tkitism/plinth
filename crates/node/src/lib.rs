@@ -2688,15 +2688,54 @@ impl<E: NodeEngine> Node<E> {
     /// more already committed cannot keep taking the first turn. This
     /// schedules a normal step, which checks the current role and fences.
     fn slice_turn(&mut self) -> Option<GroupId> {
+        self.take_slice_turn(false)
+    }
+
+    fn take_slice_turn(&mut self, clean_only: bool) -> Option<GroupId> {
         use std::ops::Bound::{Excluded, Unbounded};
         if self.waiting_slices.is_empty() {
             return None;
         }
         let next = self.last_slice_turn.and_then(|id| self.waiting_slices.range((Excluded(id), Unbounded)).next());
         let id = next.or_else(|| self.waiting_slices.first()).copied()?;
+        if clean_only && self.dirty.contains(&id) {
+            return None;
+        }
         self.waiting_slices.remove(&id);
         self.last_slice_turn = Some(id);
         Some(id)
+    }
+
+    /// One wake may follow hundreds of completions. A group that had
+    /// already committed a slice need not wait for another whole batch
+    /// of inputs. Use this input's turn only for a group with no new
+    /// work to batch. Leave its normal wake and the other groups alone.
+    fn resume_slice(&mut self, sink: &mut Sink<E>) {
+        if sink.slice_applied || sink.wake || sink.fatal.is_some() || self.fenced || self.exit || self.wake_all || self.wake_seq.is_none() {
+            return;
+        }
+        if sink.catch_up_left == 0 || self.caught_up_last.is_some() {
+            return;
+        }
+        let Some(id) = self.take_slice_turn(true) else { return };
+        let budget_ns = self.cfg.tune.admission_budget_ms.saturating_mul(1_000_000);
+        let (mut env, groups) = self.env();
+        let Some(g) = groups.get_mut(&id) else { return };
+        // Same role, durability and fence checks as in settle. Never give
+        // catch-up extra credit between wakes.
+        g.step(&mut env, sink);
+        if !g.spare_queued && g.wants_spare() {
+            g.spare_queued = true;
+            let fresh = g.copy_fresh(sink.now, budget_ns);
+            self.spare_work.queue(id, fresh);
+        }
+        if sink.catch_up_left == 0 {
+            self.caught_up_last = Some(id);
+        }
+        if std::mem::take(&mut sink.wake) {
+            self.dirty.insert(id);
+        }
+        self.waiting_slices.extend(sink.waiting_slices.drain(..));
     }
 
     /// Step every touched group and route what they produced, until quiet
@@ -3029,6 +3068,9 @@ impl<E: NodeEngine> Machine for Node<E> {
         if wake {
             self.settle(&mut sink);
         } else {
+            if !self.waiting_slices.is_empty() {
+                self.resume_slice(&mut sink);
+            }
             self.defer(&mut sink);
         }
         if self.start_queued_reads(&mut sink) {

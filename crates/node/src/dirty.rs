@@ -32,7 +32,6 @@ impl Dirty {
     }
 
     /// True if `id` is marked.
-    #[cfg(test)]
     pub(crate) fn contains(&self, id: &GroupId) -> bool {
         self.all || self.ids.contains(id)
     }

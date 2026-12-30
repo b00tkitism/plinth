@@ -1381,9 +1381,11 @@ soon as the last one applied. These slices are one pass: its units are taken whe
 unit written meanwhile waits for the next pass instead of getting a short run
 in every slice (more runs are more merges). A closing slice writes every unit
 and ends the pass; no snapshot begins inside one, nor before the outbox is under
-its RAM cap. When several groups' slices
-commit in one input, a node applies the first and leaves the others for the next
-wake; a member that is behind applies the log in chunks, without these waits.
+its RAM cap. When several groups' slices commit in one input, a node applies
+one ordinary slice and queues the other groups in rotation. Between wakes an
+input can let one waiting group run if the group has no new work to batch.
+The wake still steps the groups with new work. A member that is behind
+applies the log in chunks under a separate byte limit.
 Applying a slice is deterministic, so a new leader that replays the log writes the
 same bytes at the same offsets and overwrites a partial segment of an earlier
 leader rather than trusting it.

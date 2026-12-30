@@ -2837,11 +2837,7 @@ fn many_written(n: u64, tune: impl Fn(EngineConfig) -> EngineConfig) -> Lone {
     c
 }
 
-/// One input may do only one ordinary slice. The other groups need a
-/// turn each, not a retry of the entire waiting list at every wake.
-#[test]
-fn groups_with_slices_due_together_take_turns() {
-    const N: u64 = 12;
+fn aligned_slices<const N: u64>() -> Lone {
     let mut c = many_written(N, |cfg| EngineConfig {
         tune: Tune { election_ms: 75, slice_ms: 60_000, snapshot_interval_ms: 600_000, ..Tune::default() },
         ..cfg
@@ -2860,6 +2856,62 @@ fn groups_with_slices_due_together_take_turns() {
         g.take_stats();
         g.leader_mut().expect("leads").slice_at(now);
     }
+    c
+}
+
+fn slices_waiting() -> Lone {
+    let mut c = aligned_slices::<12>();
+    assert!(c.run_until(1_000, |w, _| w.nodes[0].waiting_slices.len() >= 3), "no waiting slices");
+    for g in c.w.nodes[0].groups.values_mut() {
+        g.take_stats();
+    }
+    c
+}
+
+/// Insert a client connection ahead of the outstanding wake, as happens
+/// when many completions have already arrived in one loop iteration.
+fn before_slice_wake(c: &mut Lone) -> u64 {
+    let wake = c.w.nodes[0].wake_seq.expect("waiting for a wake");
+    c.w.connect_test(0, Listener::Client);
+    let next = c.w.queue.pop_back().unwrap();
+    c.w.queue.push_front(next);
+    assert!(c.w.step());
+    assert_eq!(c.w.nodes[0].wake_seq, Some(wake));
+    c.w.nodes[0].groups.values_mut().map(|g| g.take_stats().slices).sum()
+}
+
+#[test]
+fn waiting_slice_progresses_during_an_input_burst() {
+    let mut c = slices_waiting();
+    let n = c.w.nodes[0].waiting_slices.len();
+    for _ in 0..n {
+        assert_eq!(before_slice_wake(&mut c), 1, "an input left committed work waiting for the timer");
+    }
+    assert!(c.w.nodes[0].waiting_slices.is_empty());
+    assert_eq!(before_slice_wake(&mut c), 0);
+    assert!(c.w.quiesce());
+    for id in 1..=12 {
+        assert_eq!(history_len(&c.ask(0, 2000 + id, history(key(id)))), 101);
+    }
+}
+
+#[test]
+fn waiting_slice_keeps_a_whole_node_step_for_the_wake() {
+    let mut c = slices_waiting();
+    let waiting = c.w.nodes[0].waiting_slices.clone();
+    c.w.nodes[0].dirty.insert_all();
+    assert_eq!(before_slice_wake(&mut c), 0);
+    assert_eq!(c.w.nodes[0].waiting_slices, waiting);
+    assert!(c.w.quiesce());
+    assert!(c.w.nodes[0].waiting_slices.is_empty());
+}
+
+/// One input may do only one ordinary slice. The other groups need a
+/// turn each, not a retry of the entire waiting list at every wake.
+#[test]
+fn groups_with_slices_due_together_take_turns() {
+    const N: u64 = 12;
+    let mut c = aligned_slices::<N>();
     let mut seen = BTreeSet::new();
     let mut waits = 0;
     let mut turns = 0;
@@ -4107,4 +4159,79 @@ fn a_fenced_lone_voter_does_not_propose_from_batch_timer_or_in_flight_prepare_re
     assert_eq!(p.status(0, G1).commit, commit_before, "fenced engine proposed/committed in-flight prepare write");
     assert_eq!(p.w.log_syncs.len(), syncs_before, "fenced engine fsynced in-flight prepare write");
     assert_eq!(got, Some(KvReply::Err(CoreError::NotReady)), "fenced engine did not refuse in-flight prepare write with NotReady: {got:?}");
+}
+
+#[test]
+fn burst_guard_silent_helper() {
+    let mut c = slices_waiting();
+    c.w.nodes[0].helper_silence_ms = 2_000;
+    c.w.nodes[0].kept_alive = c.w.now;
+    let pending = c.w.nodes[0].waiting_slices.clone();
+    c.w.now = c.w.now.plus_ms(2_001);
+    for _ in 0..3 {
+        assert_eq!(before_slice_wake(&mut c), 0);
+        assert!(c.w.nodes[0].fenced);
+        assert_eq!(c.w.nodes[0].waiting_slices, pending, "guard: silence dequeued a group");
+    }
+}
+
+#[test]
+fn burst_guard_spent_bytes() {
+    let mut c = slices_waiting();
+    let pending = c.w.nodes[0].waiting_slices.clone();
+    c.w.nodes[0].spare.as_mut().unwrap().catch_up_left = 0;
+    for _ in 0..3 {
+        let _ = before_slice_wake(&mut c);
+        assert_eq!(c.w.nodes[0].waiting_slices, pending, "guard: spent bytes");
+        assert_eq!(c.w.nodes[0].spare.as_ref().unwrap().catch_up_left, 0);
+    }
+    assert!(c.w.quiesce());
+    assert!(c.w.nodes[0].waiting_slices.is_empty());
+}
+
+#[test]
+fn burst_guard_reserved_rotation() {
+    let mut c = slices_waiting();
+    let pending = c.w.nodes[0].waiting_slices.clone();
+    c.w.nodes[0].caught_up_last = Some(*pending.first().unwrap());
+    for _ in 0..3 {
+        let _ = before_slice_wake(&mut c);
+        assert_eq!(c.w.nodes[0].waiting_slices, pending, "guard: reserved rotation");
+    }
+    assert!(c.w.quiesce());
+    assert!(c.w.nodes[0].waiting_slices.is_empty());
+}
+
+#[test]
+fn burst_guard_full_wake() {
+    let mut c = slices_waiting();
+    let pending = c.w.nodes[0].waiting_slices.clone();
+    c.w.nodes[0].wake_all = true;
+    for _ in 0..3 {
+        let _ = before_slice_wake(&mut c);
+        assert_eq!(c.w.nodes[0].waiting_slices, pending, "guard: promised full wake");
+    }
+    assert!(c.w.quiesce());
+    assert!(c.w.nodes[0].waiting_slices.is_empty());
+}
+
+#[test]
+fn burst_guard_group_has_arrivals() {
+    let mut c = slices_waiting();
+    let n = &mut c.w.nodes[0];
+    let last = n.last_slice_turn;
+    let id = n.slice_turn().unwrap();
+    n.waiting_slices.insert(id);
+    n.last_slice_turn = last;
+    n.dirty.insert(id);
+    for _ in 0..3 {
+        let _ = before_slice_wake(&mut c);
+        assert!(c.w.nodes[0].waiting_slices.contains(&id), "guard: unbatched group");
+        assert!(c.w.nodes[0].dirty.contains(&id));
+    }
+    assert!(c.w.quiesce());
+    assert!(c.w.nodes[0].waiting_slices.is_empty());
+    for id in 1..=12 {
+        assert_eq!(history_len(&c.ask(0, 3_000 + id, history(key(id)))), 101);
+    }
 }

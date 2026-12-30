@@ -183,7 +183,7 @@ pub(crate) struct IoSink {
     /// A fatal error: log it and exit.
     pub fatal: Option<String>,
     /// A `Slice` was applied in this call: another group's waits for the
-    /// next wake (`Leader::apply_entry`).
+    /// next input (`Leader::apply_entry`).
     pub slice_applied: bool,
     /// Groups held up only by the one ordinary slice per input. The node
     /// takes them at the end of the settle and gives each a turn.
