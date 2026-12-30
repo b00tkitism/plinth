@@ -185,6 +185,9 @@ pub(crate) struct IoSink {
     /// A `Slice` was applied in this call: another group's waits for the
     /// next wake (`Leader::apply_entry`).
     pub slice_applied: bool,
+    /// Groups held up only by the one ordinary slice per input. The node
+    /// takes them at the end of the settle and gives each a turn.
+    pub waiting_slices: Vec<GroupId>,
     /// Bytes of snapshots and log the groups that load or are behind may
     /// still take in before the next settle (`CATCH_UP_BYTES`, for all of
     /// them together): with many at once, a turn stays short.
@@ -217,6 +220,7 @@ impl IoSink {
             wake: false,
             fatal: None,
             slice_applied: false,
+            waiting_slices: Vec::new(),
             catch_up_left: CATCH_UP_BYTES,
             seq,
             sends: Vec::new(),
@@ -242,6 +246,7 @@ impl IoSink {
         self.wake = false;
         self.fatal = None;
         self.slice_applied = false;
+        self.waiting_slices.clear();
         self.out.clear();
         self.raft.clear();
         self.helper.clear();

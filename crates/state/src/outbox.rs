@@ -105,6 +105,13 @@ impl<I: Item> Outbox<I> {
     /// `from`: the held key it waited under last, if any (see `hold_key`).
     fn place(&mut self, mut e: HeldEntry<I>, from: Option<HeldKey>, new: &mut Vec<(StreamKey, StreamSeq)>) {
         e.group = e.group.map(|g| self.streams.replaced.get(&g).copied().unwrap_or(g));
+        // A known route with no held lists and no earlier position on a
+        // different route can only append. The same stream already orders
+        // any earlier entries, whether or not they were acknowledged.
+        if self.streams.held.is_empty() {
+            let Some(again) = self.try_sequence(e, true, new) else { return };
+            e = again;
+        }
         if let Some((dc, group)) = self.streams.unfinished_elsewhere(self.me, e.to) {
             e.to.dc = dc;
             e.group = group;
@@ -121,7 +128,12 @@ impl<I: Item> Outbox<I> {
                     h.wait_for(stream, seq);
                 }
             }
-            None => self.sequence(e, new),
+            None => {
+                if let Some(e) = self.try_sequence(e, false, new) {
+                    let key = HeldKey::Dst(e.to.dc, MoveUnit::VShard(e.to.key.vshard()));
+                    self.hold(key, e, false);
+                }
+            }
         }
     }
 
@@ -308,27 +320,32 @@ impl<I: Item> Outbox<I> {
         }
     }
 
-    /// Append `e` to the stream to its group (known: see `hold_key`).
-    fn sequence(&mut self, e: HeldEntry<I>, new: &mut Vec<(StreamKey, StreamSeq)>) {
-        let Some(group) = e.group else {
-            let key = HeldKey::Dst(e.to.dc, MoveUnit::VShard(e.to.key.vshard()));
-            return self.hold(key, e, false);
-        };
-        let stream = stream_key(self.me, e.to.dc, group);
+    /// Return the entry untouched if its group is unknown, or if it
+    /// would change route before the checks in `place`. Otherwise append.
+    fn try_sequence(&mut self, e: HeldEntry<I>, same_only: bool, new: &mut Vec<(StreamKey, StreamSeq)>) -> Option<HeldEntry<I>> {
+        let Some(group) = e.group else { return Some(e) };
+        let dc = e.to.dc;
+        let stream = stream_key(self.me, dc, group);
         let epoch = self.streams.epoch;
-        // A stream new in a source epoch starts it at base 0: a
-        // destination still at an older epoch may hold a mark of a lost
-        // window that made this stream.
-        let out = self.streams.out.entry(stream).or_insert_with(|| OutStream { epochs: epoch_start(epoch), ..OutStream::default() });
+        let streams = &mut self.streams.out;
+        let Some(out) = self.streams.pending.update(e.to.key, move |old| {
+            if same_only && old.is_some_and(|(d, g, _)| (d, g) != (dc, group)) {
+                return None;
+            }
+            // A stream new in a source epoch starts it at base 0: a
+            // destination still at an older epoch may hold a mark of a lost
+            // window that made this stream.
+            let out = streams.entry(stream).or_insert_with(|| OutStream { epochs: epoch_start(epoch), ..OutStream::default() });
+            out.last = StreamSeq(out.last.0.saturating_add(1));
+            Some(((dc, group, out.last), out))
+        }) else { return Some(e) };
         let before = out.queue_slack();
-        out.last = StreamSeq(out.last.0.saturating_add(1));
         let seq = out.last;
         let entry = StreamEntry { seq, key: e.to.key, item: e.item, unblocks: e.unblocks };
         self.bytes += entry_ram(&entry);
         out.entries.push_back(OutEntry { src: e.src, entry });
         let after = out.queue_slack();
         self.slack = self.slack.saturating_sub(before).saturating_add(after);
-        self.streams.pending.insert(e.to.key, (e.to.dc, group, seq));
         // A frozen unit is drained once everything it sequenced is
         // consumed: an entry of it (or of no known key) raises its mark.
         for (unit, mark) in self.streams.marks.iter_mut() {
@@ -341,6 +358,7 @@ impl<I: Item> Outbox<I> {
         }
         self.tally.add_ram((e.to.dc, group), 1);
         new.push((stream, seq));
+        None
     }
 
     /// The destination of `stream`, rebased into source epoch `epoch`,
@@ -1204,6 +1222,56 @@ mod tests {
         let mut fresh = Outbox::<Note>::new(me);
         fresh.enqueue(Key::new(0, 1), to, Some(GroupId(2)), Note(9), &mut new);
         assert!(fresh.streams.out[&key].epochs.is_empty());
+    }
+
+    #[test]
+    fn one_position_lookup_for_repeated_sends_on_the_same_route() {
+        use crate::positions::POSITION_READS;
+        let mut o = Outbox::<Note>::new((DcId(1), GroupId(1)));
+        let src = Key::new(0, 1);
+        let to = KeyAt { key: Key::new(0, 7), dc: DcId(1) };
+        let mut new = Vec::new();
+        for n in 1..=4 {
+            POSITION_READS.set(0);
+            o.enqueue(src, to, Some(GroupId(2)), Note(n), &mut new);
+            assert_eq!(POSITION_READS.get(), 1, "table probes for a single send");
+            assert_eq!(new.len(), n as usize);
+            assert_eq!(new.last(), Some(&(new[0].0, StreamSeq(u64::from(n)))));
+        }
+        // A move must still wait for the other stream.
+        o.enqueue(src, to, Some(GroupId(3)), Note(5), &mut new);
+        o.enqueue(src, to, Some(GroupId(2)), Note(6), &mut new);
+        assert_eq!(new.len(), 4);
+        assert!(!o.streams.held.is_empty());
+    }
+
+    #[test]
+    fn one_send_during_a_snapshot_keeps_the_old_route_and_sequence() {
+        use crate::positions::POSITION_READS;
+        let mut o = Outbox::<Note>::new((DcId(1), GroupId(1)));
+        let src = Key::new(0, 1);
+        let to = KeyAt { key: Key::new(0, 7), dc: DcId(1) };
+        let other = KeyAt { key: Key::new(1, 7), ..to };
+        let mut new = Vec::new();
+        o.enqueue(src, to, Some(GroupId(2)), Note(1), &mut new);
+        let before = o.streams.pending.clone();
+        o.streams.pending.snapshot_begin();
+        POSITION_READS.set(0);
+        o.enqueue(src, to, Some(GroupId(2)), Note(2), &mut new);
+        let probes = POSITION_READS.get();
+        o.enqueue(src, other, Some(GroupId(2)), Note(3), &mut new);
+        o.enqueue(src, to, Some(GroupId(3)), Note(4), &mut new);
+        assert_eq!(new.len(), 3);
+        assert_eq!(o.streams.out.len(), 1);
+        assert_eq!(o.streams.pending.len(), 2);
+        assert_eq!(o.streams.pending.get(to.key), Some(&(to.dc, GroupId(2), StreamSeq(2))));
+        assert_eq!(o.streams.pending.get(other.key), Some(&(other.dc, GroupId(2), StreamSeq(3))));
+        let mut record = Vec::new();
+        assert!(o.streams.pending.put_some(&mut record));
+        let mut saved = crate::positions::Positions::default();
+        assert_eq!(saved.read_some(&mut crate::codec::Dec::new(&record)).unwrap(), 1);
+        assert_eq!(saved, before);
+        assert_eq!(probes, 1, "table probes for a single send");
     }
 
     /// A stream whose destination acknowledged the epoch ending keeps that

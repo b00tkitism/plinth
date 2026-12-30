@@ -45,6 +45,8 @@ pub(crate) struct Routing {
     map: Option<DcMap>,
     /// Voters of this DC's groups.
     members: FastMap<GroupId, Vec<NodeId>>,
+    #[cfg(test)]
+    pub(super) member_reads: std::cell::Cell<usize>,
     /// Which member of a group the outbox tries first: the leader Raft
     /// named here or the member after one that refused. Kept by node, so it
     /// holds whether it comes before or after the members do, and across a
@@ -100,6 +102,8 @@ impl Routing {
             my_dc,
             map: None,
             members: FastMap::default(),
+            #[cfg(test)]
+            member_reads: std::cell::Cell::new(0),
             guess: FastMap::default(),
             forward_guess: FastMap::default(),
             restored: FastMap::default(),
@@ -610,6 +614,8 @@ impl Routing {
 
     /// The voters of `group` as the helper names them.
     pub fn members(&self, group: GroupId) -> &[NodeId] {
+        #[cfg(test)]
+        self.member_reads.set(self.member_reads.get() + 1);
         self.members.get(&group).map_or(&[], Vec::as_slice)
     }
 

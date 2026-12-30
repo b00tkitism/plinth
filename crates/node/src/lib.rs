@@ -286,6 +286,10 @@ pub struct Node<E: NodeEngine> {
     /// Groups whose step asked to be stepped again, marked dirty once the
     /// settle round ends (reused).
     woken: Vec<GroupId>,
+    /// A burst of N groups with a slice due at once must not cost N
+    /// retries on each of the next N wakes. Keep one turn per group.
+    waiting_slices: BTreeSet<GroupId>,
+    last_slice_turn: Option<GroupId>,
     /// The group that took in the last bytes the settle before allowed
     /// (`IoSink::catch_up_left`): the next one begins with the group after it.
     caught_up_last: Option<GroupId>,
@@ -449,6 +453,8 @@ impl<E: NodeEngine> Node<E> {
             load_seq: None,
             wake_all: false,
             woken: Vec::new(),
+            waiting_slices: BTreeSet::new(),
+            last_slice_turn: None,
             caught_up_last: None,
             catch_up_bytes: sink::CATCH_UP_BYTES,
             spare_work: SpareQueues::default(),
@@ -1319,6 +1325,7 @@ impl<E: NodeEngine> Node<E> {
         self.watch_disk(slow, sink);
         for (id, past) in closed {
             self.groups.remove(&id);
+            self.waiting_slices.remove(&id);
             self.uploads.forget(id);
             if self.dropping.contains_key(&id) {
                 self.mark_dropped(id, sink);
@@ -1774,8 +1781,8 @@ impl<E: NodeEngine> Node<E> {
             warn!(self.log, "undecodable raft message"; "from" => from.0, "group" => group.0);
             return;
         };
-        let named = self.routing.members(group);
         if let Some(g) = self.groups.get_mut(&group) {
+            let named = if group::vote_request(&m) { self.routing.members(group) } else { &[] };
             g.on_raft_message(m, named, sink);
             self.dirty.insert(group);
         }
@@ -2654,7 +2661,7 @@ impl<E: NodeEngine> Node<E> {
             self.wake_all = true;
         }
         let load = self.load.as_ref().is_some_and(|l| l.wants_more(sink.now));
-        let pending = self.wake_all || load || !self.dirty.is_empty() || !self.loopback.is_empty() || self.feeds.answers_wait();
+        let pending = self.wake_all || load || !self.dirty.is_empty() || !self.waiting_slices.is_empty() || !self.loopback.is_empty() || self.feeds.answers_wait();
         if pending && self.wake_seq.is_none() {
             let token = sink.token(tag::TIMER, GroupId(0));
             self.wake_seq = Some(token.seq);
@@ -2677,6 +2684,21 @@ impl<E: NodeEngine> Node<E> {
         sink.out.push(Output::SetTimer { token, at });
     }
 
+    /// One group whose ordinary slice waited. Rotate so a group with
+    /// more already committed cannot keep taking the first turn. This
+    /// schedules a normal step, which checks the current role and fences.
+    fn slice_turn(&mut self) -> Option<GroupId> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        if self.waiting_slices.is_empty() {
+            return None;
+        }
+        let next = self.last_slice_turn.and_then(|id| self.waiting_slices.range((Excluded(id), Unbounded)).next());
+        let id = next.or_else(|| self.waiting_slices.first()).copied()?;
+        self.waiting_slices.remove(&id);
+        self.last_slice_turn = Some(id);
+        Some(id)
+    }
+
     /// Step every touched group and route what they produced, until quiet
     /// (or `SETTLE_ROUNDS_MAX` rounds; what is left gets the next wake).
     #[inline(never)]
@@ -2684,6 +2706,10 @@ impl<E: NodeEngine> Node<E> {
         self.stats.settles += 1;
         sink.catch_up_left = self.catch_up_bytes;
         let after = self.caught_up_last.take();
+        let mut turn = if sink.slice_applied { None } else { self.slice_turn() };
+        if let Some(id) = turn {
+            self.dirty.insert(id);
+        }
         let mut caught_up_last = None;
         let mut woken = std::mem::take(&mut self.woken);
         let mut spare = Vec::new();
@@ -2695,6 +2721,12 @@ impl<E: NodeEngine> Node<E> {
                 // The groups that load or are behind take turns.
                 let next = dirty.partition_point(|id| *id <= after);
                 dirty.rotate_left(next);
+            } else if let Some(id) = turn.take() {
+                // Keep the other groups in order. Their input and Raft
+                // work proceeds even if their own slice has to wait.
+                if let Ok(i) = dirty.binary_search(&id) {
+                    dirty[..=i].rotate_right(1);
+                }
             }
             {
                 let earlier = std::mem::take(&mut sink.wake);
@@ -2732,6 +2764,7 @@ impl<E: NodeEngine> Node<E> {
             self.dirty.insert(id);
         }
         self.woken = woken;
+        self.waiting_slices.extend(sink.waiting_slices.drain(..));
         self.caught_up_last = caught_up_last;
         for (id, fresh) in spare {
             self.spare_work.queue(id, fresh);
@@ -3211,6 +3244,41 @@ mod tests {
 
     fn sink() -> Sink {
         Sink::new(Mono(0), 0, 1_000_000)
+    }
+
+    #[test]
+    fn slice_wakes_rotate_even_if_the_first_group_waits_again() {
+        let mut n = Node::new(config(1), 1);
+        let (a, b, c) = (GroupId(1), GroupId(2), GroupId(3));
+        n.waiting_slices.extend([c, a, b, b]);
+        assert_eq!(n.slice_turn(), Some(a));
+        n.waiting_slices.insert(a);
+        assert_eq!(n.slice_turn(), Some(b));
+        assert_eq!(n.slice_turn(), Some(c));
+        assert_eq!(n.slice_turn(), Some(a));
+        assert_eq!(n.slice_turn(), None);
+    }
+
+    #[test]
+    fn incoming_replication_does_not_read_the_voter_directory() {
+        use raft::eraftpb::MessageType::*;
+        let mut n = Node::new(config(1), 1);
+        let mut s = sink();
+        let id = GroupId(1);
+        let log = n.log.clone();
+        let (env, groups) = n.env();
+        groups.insert(id, Group::restart(id, &env, 1, log, &s));
+        n.routing.set_members(id, vec![nid(1), nid(2), nid(3)]);
+        for (kind, expected) in [
+            (MsgRequestPreVote, 1), (MsgRequestVote, 1),
+            (MsgAppend, 0), (MsgAppendResponse, 0), (MsgHeartbeat, 0), (MsgHeartbeatResponse, 0),
+        ] {
+            let mut m = RaftMessage { from: 2, to: 1, term: 1, index: 2, ..Default::default() };
+            m.set_msg_type(kind);
+            n.routing.member_reads.set(0);
+            n.raft_in(nid(2), id, &m.encode_to_vec(), &mut s);
+            assert_eq!(n.routing.member_reads.get(), expected, "membership reads for {kind:?}");
+        }
     }
 
     #[test]

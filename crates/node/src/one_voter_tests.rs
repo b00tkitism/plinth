@@ -2837,6 +2837,52 @@ fn many_written(n: u64, tune: impl Fn(EngineConfig) -> EngineConfig) -> Lone {
     c
 }
 
+/// One input may do only one ordinary slice. The other groups need a
+/// turn each, not a retry of the entire waiting list at every wake.
+#[test]
+fn groups_with_slices_due_together_take_turns() {
+    const N: u64 = 12;
+    let mut c = many_written(N, |cfg| EngineConfig {
+        tune: Tune { election_ms: 75, slice_ms: 60_000, snapshot_interval_ms: 600_000, ..Tune::default() },
+        ..cfg
+    });
+    c.run_until(500, |_, _| false);
+    let at = c.w.now.plus_ms(20_000);
+    for g in c.w.nodes[0].groups.values_mut() {
+        g.leader_mut().expect("leads").slice_at(at);
+    }
+    for i in 1..=N {
+        assert!(matches!(c.ask(0, 1000 + i, send(key(i), 1000 + i)), KvReply::Done { .. }));
+    }
+    assert!(c.w.quiesce());
+    let now = c.w.now;
+    for g in c.w.nodes[0].groups.values_mut() {
+        g.take_stats();
+        g.leader_mut().expect("leads").slice_at(now);
+    }
+    let mut seen = BTreeSet::new();
+    let mut waits = 0;
+    let mut turns = 0;
+    let complete = c.run_until(1_000, |w, _| {
+        let mut applied = 0;
+        for (id, g) in w.nodes[0].groups.iter_mut() {
+            let stats = g.take_stats();
+            waits += stats.slice_waits;
+            applied += stats.slices;
+            if stats.slices != 0 {
+                assert!(seen.insert(*id), "applied twice for {id:?}");
+            }
+        }
+        turns += 1;
+        assert!(applied <= 1, "too many slices in one input");
+        seen.len() == N as usize
+    });
+    assert!(complete, "only {seen:?} applied after {turns} inputs");
+    assert!(c.w.quiesce(), "wake loop did not stop");
+    assert!(waits > 0, "no slices contended");
+    assert!(waits <= N * 2, "{waits} retries to apply {N} slices");
+}
+
 /// Many groups that replay their logs at once share what the engine takes in
 /// per turn, so that the ticks of its other groups are not late, and take
 /// turns. So do groups that restore snapshots, a slice at a time.

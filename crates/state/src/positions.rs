@@ -68,6 +68,11 @@ impl PartialEq for Positions {
 
 impl Eq for Positions {}
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static POSITION_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Positions {
     #[inline]
     fn shard_of(key: Key) -> usize {
@@ -88,22 +93,46 @@ impl Positions {
     /// The position of `key`.
     #[inline]
     pub fn get(&self, key: Key) -> Option<&Position> {
+        #[cfg(test)]
+        POSITION_READS.set(POSITION_READS.get() + 1);
         self.shards.get(Self::shard_of(key)).and_then(|s| s.get(&key))
     }
 
     /// `key`'s latest entry is at `at`.
     #[inline]
     pub fn insert(&mut self, key: Key, at: Position) {
+        self.update(key, |_| Some((at, ())));
+    }
+
+    /// Check the previous route and record its successor in one lookup.
+    /// If `change` declines, leave both the position and snapshot alone.
+    #[inline]
+    pub(crate) fn update<T>(&mut self, key: Key, change: impl FnOnce(Option<Position>) -> Option<(Position, T)>) -> Option<T> {
+        use std::collections::hash_map::Entry;
         if self.shards.is_empty() {
             self.shards.resize_with(SHARDS, FastMap::default);
         }
         let i = Self::shard_of(key);
-        let Some(shard) = self.shards.get_mut(i) else { return };
-        let old = shard.insert(key, at);
-        self.len += usize::from(old.is_none());
+        let shard = self.shards.get_mut(i)?;
+        #[cfg(test)]
+        POSITION_READS.set(POSITION_READS.get() + 1);
+        let slot = shard.entry(key);
+        let old = match &slot {
+            Entry::Occupied(o) => Some(*o.get()),
+            Entry::Vacant(_) => None,
+        };
+        let (at, result) = change(old)?;
+        match slot {
+            Entry::Occupied(mut o) => { o.insert(at); }
+            Entry::Vacant(v) => {
+                v.insert(at);
+                self.len += 1;
+            }
+        }
         if let Some(s) = &mut self.snapshot {
             s.note(i, key, old);
         }
+        Some(result)
     }
 
     /// True if one is in group `g`. O(positions).

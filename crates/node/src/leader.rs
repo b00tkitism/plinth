@@ -1152,6 +1152,13 @@ impl<E: NodeEngine> Leader<E> {
         Some(FromEngine::KeptBlocks { group: self.group, below, after, files, more })
     }
 
+    /// Align the groups' passes on the same tick (tests).
+    #[cfg(test)]
+    pub fn slice_at(&mut self, now: Mono) {
+        self.next_slice_check = now;
+        self.next_slice_pass = now;
+    }
+
     /// List the dead block files with the next status (tests).
     #[cfg(test)]
     pub fn list_dead_soon(&mut self) {
@@ -1665,6 +1672,7 @@ impl<E: NodeEngine> Leader<E> {
         if env.fenced || self.apply_blocked() {
             return;
         }
+        let waiting = sink.waiting_slices.len();
         let mut budget = budget;
         while self.next_apply <= limit && budget > 0 {
             if !self.chunk_rest.is_empty() {
@@ -1716,7 +1724,9 @@ impl<E: NodeEngine> Leader<E> {
         self.ahead.take_if(|a| a.from < self.next_apply);
         // A follower applying with spare time is called again by the
         // node when it has spare time (`Group::wants_spare`), not woken.
-        if self.next_apply <= limit && !self.spare() && !self.apply_blocked() {
+        // An ordinary slice waiting for its turn already asked for a
+        // wake. Other work can still wake this group independently.
+        if self.next_apply <= limit && !self.spare() && !self.apply_blocked() && sink.waiting_slices.len() == waiting {
             sink.wake = true;
         }
         self.caught_up(limit);
@@ -1792,20 +1802,25 @@ impl<E: NodeEngine> Leader<E> {
     /// in this turn: the rest of the chunk is kept, and `apply` goes on with
     /// it.
     fn apply_chunk(&mut self, mut entries: VecDeque<Entry>, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) -> bool {
-        let earlier = sink.slice_applied;
         while let Some(e) = entries.pop_front() {
-            sink.slice_applied = false;
             if sink.catch_up_left == 0 {
                 sink.wake = true;
-            } else if self.apply_entry(&e, raw, env, sink) {
-                sink.catch_up(e.data.len());
-                continue;
+            } else {
+                // Catch-up has its own byte budget. Ignore earlier slices
+                // only while applying this entry. On every exit the next
+                // group must still see any slice already taken this turn.
+                let earlier = std::mem::take(&mut sink.slice_applied);
+                let applied = self.apply_entry(&e, raw, env, sink);
+                sink.slice_applied |= earlier;
+                if applied {
+                    sink.catch_up(e.data.len());
+                    continue;
+                }
             }
             entries.push_front(e);
             self.chunk_rest = entries;
             return false;
         }
-        sink.slice_applied |= earlier;
         true
     }
 
@@ -1866,14 +1881,18 @@ impl<E: NodeEngine> Leader<E> {
                 Ok(EntryData::Batch(batch)) => {
                     if has_slice(&batch.cmds) {
                         if sink.slice_applied {
-                            // One slice per input: the next waits for the
-                            // next wake, which takes it from the log
-                            // (`apply_chunk`).
+                            // Keep the entry for a later input. A spare
+                            // copy has its own queue. Ordinary copies and
+                            // leaders share the node's slice turns.
                             if let Some(p) = self.pending.get_mut(e.index).filter(|p| p.term == e.term) {
                                 p.batch = Some(batch);
                             }
                             self.stats.slice_waits += 1;
-                            sink.wake = true;
+                            if self.spare() {
+                                sink.wake = true;
+                            } else {
+                                sink.waiting_slices.push(self.group);
+                            }
                             return false;
                         }
                         sink.slice_applied = true;
@@ -4340,7 +4359,23 @@ impl<E: NodeEngine> Leader<E> {
     fn maybe_snapshot(&mut self, raw: &Raw, env: &Env<'_, E>, sink: &mut Sink<E>) {
         let due = match self.snapshot_retry {
             Some((at, _)) => sink.now >= at,
-            None => sink.now.since(self.last_snapshot_at) >= env.cfg.tune.snapshot_interval_ms.saturating_mul(1_000_000),
+            None => {
+                let mut ms = env.cfg.tune.snapshot_interval_ms;
+                let spread = (ms / 8).min(10_000);
+                // Closing a segment writes everything left in it. Keep the
+                // short cadence if the window cannot fit even one normal
+                // slice period before that close.
+                if self.own_snapshot_at.is_none() && spread >= env.cfg.tune.slice_ms.max(SLICE_CHECK_MS) {
+                    // After a shared restart, spread the first closing slices
+                    // and whole snapshots over the last eighth of the interval.
+                    // Fibonacci hashing spreads consecutive group ids. The high
+                    // 32 bits times at most 10,000 fit in u64. Only advance a
+                    // deadline, so we never add to the normal replay window.
+                    let fraction = self.group.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+                    ms -= (fraction * spread) >> 32;
+                }
+                sink.now.since(self.last_snapshot_at) >= ms.saturating_mul(1_000_000)
+            }
         };
         // A RAM cache past its budget with only changed units left: a
         // snapshot makes them clean, so they may leave RAM (still respects
@@ -6294,6 +6329,66 @@ mod tests {
         assert_eq!(leader.reads.queued.len(), 1, "retry reply must queue a ReadIndex round");
     }
 
+    fn slice_for_turn(index: u64) -> Entry {
+        let batch = EntryData::Batch(Batch { time: LogTime(index * 1_000), cmds: vec![KvCmd::Core(CoreCmd::Slice(Slice { close: false }))] });
+        Entry { index, term: 1, data: to_bytes(&batch).into(), ..Default::default() }
+    }
+
+    #[test]
+    fn paused_catch_up_does_not_grant_another_slice() {
+        let mut te = TestEnv::new(Tune::default());
+        let mut sink = Sink::new(Mono(1_000_000_000), 1_000, 1);
+        let mut make = |n| {
+            let g = GroupId::in_dc(DcId(1), n).unwrap();
+            let mut f = Leader::<Kv>::follower(g, 1, FollowerApply::Full, &te.env(), discard_log(), &mut sink);
+            f.phase = Phase::Serving;
+            f.next_apply = 2;
+            f.caught_up(1);
+            (f, test_raw(g))
+        };
+        let (mut first, mut a) = make(1);
+        let (mut behind, mut b) = make(2);
+        let (mut last, mut c) = make(3);
+        first.hand_committed(vec![slice_for_turn(2)], sink.now);
+        last.hand_committed(vec![slice_for_turn(2)], sink.now);
+        first.apply(&mut a, 2, usize::MAX, &mut te.env(), &mut sink);
+        assert_eq!(first.next_apply, 3);
+        assert!(sink.slice_applied);
+        // A different group uses up the catch-up budget between the
+        // two ordinary slices. One entry remains in its chunk.
+        behind.chunk_rest = (2..=3).map(|index| Entry { index, term: 1, ..Default::default() }).collect();
+        sink.catch_up_left = 1;
+        behind.apply(&mut b, 3, usize::MAX, &mut te.env(), &mut sink);
+        assert_eq!((behind.next_apply, behind.chunk_rest.len()), (3, 1));
+        assert!(sink.wake);
+        last.apply(&mut c, 2, usize::MAX, &mut te.env(), &mut sink);
+        assert_eq!(last.next_apply, 2, "second ordinary slice in one turn");
+        sink.slice_applied = false;
+        sink.catch_up_left = usize::MAX;
+        last.apply(&mut c, 2, usize::MAX, &mut te.env(), &mut sink);
+        behind.apply(&mut b, 3, usize::MAX, &mut te.env(), &mut sink);
+        assert_eq!((last.next_apply, behind.next_apply), (3, 4));
+        assert!(behind.chunk_rest.is_empty());
+    }
+
+    #[test]
+    fn catch_up_remembers_a_slice_before_the_last_entry() {
+        let g = GroupId::in_dc(DcId(1), 1).unwrap();
+        let mut te = TestEnv::new(Tune::default());
+        let mut sink = Sink::new(Mono(1_000_000_000), 1_000, 1);
+        let mut raw = test_raw(g);
+        let mut f = Leader::<Kv>::follower(g, 1, FollowerApply::Full, &te.env(), discard_log(), &mut sink);
+        f.phase = Phase::Serving;
+        f.next_apply = 2;
+        f.caught_up(1);
+        let end = Entry { index: 4, term: 1, ..Default::default() };
+        f.chunk_rest = [slice_for_turn(2), slice_for_turn(3), end].into();
+        f.apply(&mut raw, 4, usize::MAX, &mut te.env(), &mut sink);
+        assert_eq!(f.next_apply, 5, "catch-up still takes both slices");
+        assert_eq!(f.stats.slices, 2);
+        assert!(sink.slice_applied, "the last entry erased an earlier slice");
+    }
+
     #[test]
     fn spare_follower_keeps_deferred_held_entry_without_giving_up() {
         let g = GroupId::in_dc(DcId(1), 1).unwrap();
@@ -6634,6 +6729,99 @@ mod tests {
             "re-prepared conflict retry must keep Waiter::Retry, got {:?}",
             proposed.waiters
         );
+    }
+
+    #[test]
+    fn first_snapshot_spread_after_a_simultaneous_start() {
+        let interval = 60_000;
+        let mut te = TestEnv::new(Tune { snapshot_interval_ms: interval, ..Tune::default() });
+        let mut checks = std::collections::BTreeMap::new();
+        // Measure the actual request path, with clocks starting at zero.
+        for n in 1..=128 {
+            let g = GroupId::in_dc(DcId(1), n).unwrap();
+            let raw = test_raw(g);
+            let mut sink = Sink::new(Mono(0), 1_000, 1);
+            let env = te.env();
+            let mut leader = Leader::<Kv>::new(g, raw.raft.term, 0, &env, discard_log(), &mut sink);
+            leader.phase = Phase::Serving;
+            leader.state.apply(LogIndex(5), raw.raft.term, LogTime(1_000), &[], &mut Effects::default());
+            for step in 0..=interval / SLICE_CHECK_MS {
+                let ms = step * SLICE_CHECK_MS;
+                sink.now = Mono(0).plus_ms(ms);
+                leader.maybe_snapshot(&raw, &env, &mut sink);
+                if leader.snapshot_wanted {
+                    assert!(ms >= interval - interval / 8, "too early at {ms} ms");
+                    *checks.entry(ms).or_insert(0_u32) += 1;
+                    break;
+                }
+            }
+            assert!(leader.snapshot_wanted, "a group missed the normal interval");
+        }
+        let peak = checks.values().copied().max().unwrap();
+        assert!(peak <= 4, "{peak} snapshots on one check");
+        assert!(checks.len() >= 50, "only {} distinct snapshot times", checks.len());
+    }
+
+    #[test]
+    fn first_snapshot_spread_needs_a_full_slice_period() {
+        // Do not schedule an early close when the entire window
+        // is shorter than one ordinary slice period.
+        for (interval, slice_ms) in [(5_000, 1_000), (24_000, 4_000), (60_000, 10_000)] {
+            let mut te = TestEnv::new(Tune { snapshot_interval_ms: interval, slice_ms, ..Tune::default() });
+            for n in 1..=16 {
+                let g = GroupId::in_dc(DcId(1), n).unwrap();
+                let raw = test_raw(g);
+                let mut sink = Sink::new(Mono(0), 1_000, 1);
+                let env = te.env();
+                let mut leader = Leader::<Kv>::new(g, raw.raft.term, 0, &env, discard_log(), &mut sink);
+                leader.phase = Phase::Serving;
+                leader.state.apply(LogIndex(5), raw.raft.term, LogTime(1_000), &[], &mut Effects::default());
+                sink.now = Mono(0).plus_ms(interval - SLICE_CHECK_MS);
+                leader.maybe_snapshot(&raw, &env, &mut sink);
+                assert!(!leader.snapshot_wanted, "advanced a short interval of {interval} ms with {slice_ms} ms slices");
+                sink.now = Mono(0).plus_ms(interval);
+                leader.maybe_snapshot(&raw, &env, &mut sink);
+                assert!(leader.snapshot_wanted);
+            }
+        }
+    }
+
+    #[test]
+    fn first_snapshot_spread_preserves_retries_requests_and_later_intervals() {
+        let g = GroupId::in_dc(DcId(1), 17).unwrap();
+        let raw = test_raw(g);
+        let interval = 60_000;
+        let mut te = TestEnv::new(Tune { snapshot_interval_ms: interval, ..Tune::default() });
+        let env = te.env();
+        let t0 = Mono(1_000_000_000);
+        let mut sink = Sink::new(t0, 1_000, 1);
+        let mut leader = Leader::<Kv>::new(g, raw.raft.term, 0, &env, discard_log(), &mut sink);
+        leader.phase = Phase::Serving;
+        leader.state.apply(LogIndex(5), raw.raft.term, LogTime(1_000), &[], &mut Effects::default());
+        leader.snapshot_soon(5);
+        leader.maybe_snapshot(&raw, &env, &mut sink);
+        assert!(leader.snapshot_wanted, "urgent snapshot must not wait for a timer");
+
+        leader.snapshot_wanted = false;
+        leader.snapshot_retry = Some((t0.plus_ms(interval + 1), SNAPSHOT_RETRY_MS));
+        sink.now = t0.plus_ms(interval);
+        leader.maybe_snapshot(&raw, &env, &mut sink);
+        assert!(!leader.snapshot_wanted, "retried before the retry timer");
+        sink.now = sink.now.plus_ms(1);
+        leader.maybe_snapshot(&raw, &env, &mut sink);
+        assert!(leader.snapshot_wanted, "missed the retry timer");
+
+        leader.snapshot_wanted = false;
+        leader.snapshot_retry = None;
+        leader.snapshot_wait_ms = 0;
+        leader.last_snapshot_at = sink.now;
+        leader.own_snapshot_at = Some(sink.now);
+        sink.now = sink.now.plus_ms(interval - 1);
+        leader.maybe_snapshot(&raw, &env, &mut sink);
+        assert!(!leader.snapshot_wanted, "shortened a later interval");
+        sink.now = sink.now.plus_ms(1);
+        leader.maybe_snapshot(&raw, &env, &mut sink);
+        assert!(leader.snapshot_wanted);
     }
 
     #[test]

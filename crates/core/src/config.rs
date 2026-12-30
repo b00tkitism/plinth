@@ -250,8 +250,11 @@ pub struct Tune {
     pub update_window_ms: u64,
     /// Snapshot interval. A new leader replays the log since the last
     /// snapshot, so this bounds the replay part of a takeover (default 60 s;
-    /// 10 s waits for S3 on its own machine). Snapshots
-    /// after the first are deltas (changed keys only).
+    /// 10 s waits for S3 on its own machine). After becoming leader a
+    /// group can start its first periodic snapshot up to one eighth of
+    /// the interval early (at most 10 s) to spread work after a restart.
+    /// This needs a window at least as long as a regular slice period.
+    /// Later snapshots normally write only the changed keys.
     pub snapshot_interval_ms: u64,
     /// RAM for one group's units when its engine keeps a RAM cache
     /// (`Unit::EVICT`): clean units past it leave RAM and are read back

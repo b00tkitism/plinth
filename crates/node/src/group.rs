@@ -735,10 +735,14 @@ impl<E: NodeEngine> Group<E> {
         }
     }
 
-    /// Bytes of RAM held (state and log tail).
+    /// Bytes of RAM held in state, the log tail and the message buffer.
     pub fn ram_bytes(&self) -> usize {
         let copy = self.leader.as_ref().or(self.follower.as_deref()).map_or(0, |l| l.ram_bytes());
-        copy + self.raft_log().map_or(0, |l| l.ram_bytes())
+        let messages = match &self.store {
+            Store::Running(raw) => raw.raft.msgs.capacity() * std::mem::size_of::<RaftMessage>(),
+            _ => 0,
+        };
+        copy.saturating_add(self.raft_log().map_or(0, |l| l.ram_bytes())).saturating_add(messages)
     }
 
     /// RAM by part, for the periodic report.
@@ -1005,9 +1009,11 @@ impl<E: NodeEngine> Group<E> {
             if w.meta {
                 self.meta_waiting -= 1;
             }
-            for m in w.msgs {
+            let mut msgs = w.msgs;
+            for m in msgs.drain(..) {
                 sink.raft.push((self.id, m));
             }
+            reuse_messages(&mut raw.raft.msgs, msgs);
             if w.snapshot.is_some() {
                 snap = w.snapshot;
             }
@@ -1098,13 +1104,15 @@ impl<E: NodeEngine> Group<E> {
         let Store::Running(raw) = &mut self.store else { return };
         let mut rd = raw.ready();
         let number = rd.number();
-        for mut m in rd.take_messages() {
+        let mut immediate = rd.take_messages();
+        for mut m in immediate.drain(..) {
             if m.index == 0 && m.get_msg_type() == MessageType::MsgAppend {
                 // See `learn_first_members`.
                 m.context = raw.store().first_conf().map_or(Vec::new(), |c| c.encode_to_vec());
             }
             sink.raft.push((self.id, m));
         }
+        reuse_messages(&mut raw.raft.msgs, immediate);
         if let Some(ss) = rd.ss() {
             self.soft = Some((ss.leader_id, ss.raft_state));
         }
@@ -1515,7 +1523,7 @@ impl<E: NodeEngine> Group<E> {
 
     /// A Raft message from a peer.
     pub fn on_raft_message(&mut self, msg: RaftMessage, named: &[NodeId], sink: &mut Sink<E>) {
-        let votes = matches!(msg.get_msg_type(), MessageType::MsgRequestVote | MessageType::MsgRequestPreVote);
+        let votes = vote_request(&msg);
         if self.leaving || (votes && (msg.log_term, msg.index) < self.past.last) {
             return;
         }
@@ -3215,21 +3223,21 @@ pub(crate) fn lost_commit_at<S: Storage>(raft: &raft::Raft<S>, m: &RaftMessage) 
         return None;
     }
     let log = &raft.raft_log;
-    let committed = log.committed;
-    let first = log.first_index();
     match m.get_msg_type() {
         MessageType::MsgAppend => {
-            if !log.match_term(m.index, m.log_term) {
+            // An empty probe or a new suffix cannot replace a committed
+            // entry. Consult the log only for a possible overlap.
+            let e = m.entries.first()?;
+            if e.index > log.committed || e.index != m.index.checked_add(1)? {
                 return None;
             }
-            let e = m.entries.first()?;
-            let differs = e.index == m.index + 1
-                && e.index >= first
-                && e.index <= committed
-                && log.term(e.index).is_ok_and(|mine| mine != e.term);
-            differs.then_some(e.index)
+            if e.index < log.first_index() || !log.match_term(m.index, m.log_term) {
+                return None;
+            }
+            log.term(e.index).is_ok_and(|mine| mine != e.term).then_some(e.index)
         }
         MessageType::MsgSnapshot => {
+            let committed = log.committed;
             let meta = m.get_snapshot().get_metadata();
             let cs = meta.get_conf_state();
             let listed = cs.voters.contains(&raft.id)
@@ -3238,6 +3246,7 @@ pub(crate) fn lost_commit_at<S: Storage>(raft: &raft::Raft<S>, m: &RaftMessage) 
             if !listed || meta.index > committed {
                 return None;
             }
+            let first = log.first_index();
             let base = first.saturating_sub(1);
             if meta.index >= first {
                 log.term(meta.index).is_ok_and(|mine| mine != meta.term).then_some(meta.index)
@@ -3414,10 +3423,16 @@ pub(crate) fn removed_voters(before: &ConfState, after: &ConfState) -> Vec<u64> 
     ids
 }
 
+/// Only these requests can use the named voters in `on_raft_message`,
+/// including the checks for a removed member handing its log on.
+pub(super) fn vote_request(m: &RaftMessage) -> bool {
+    matches!(m.get_msg_type(), MessageType::MsgRequestVote | MessageType::MsgRequestPreVote)
+}
+
 /// A vote or pre-vote request not sent for a leadership transfer (raft
 /// marks those with `CAMPAIGN_TRANSFER` and lets them through its lease).
 fn plain_vote(m: &RaftMessage) -> bool {
-    matches!(m.get_msg_type(), MessageType::MsgRequestVote | MessageType::MsgRequestPreVote) && m.context != raft::CAMPAIGN_TRANSFER
+    vote_request(m) && m.context != raft::CAMPAIGN_TRANSFER
 }
 
 /// Whether a Ready changes what must be durable before a follower answers
@@ -3440,6 +3455,14 @@ fn send_heartbeat_responses(group: GroupId, msgs: &mut Vec<RaftMessage>, sink: &
         } else {
             i += 1;
         }
+    }
+}
+
+/// Keep at most one small buffer per group between batches. A later
+/// Ready may already be filling the next buffer when a reply is released.
+fn reuse_messages(target: &mut Vec<RaftMessage>, spare: Vec<RaftMessage>) {
+    if target.capacity() == 0 && (1..=4).contains(&spare.capacity()) && spare.is_empty() {
+        *target = spare;
     }
 }
 
@@ -3771,6 +3794,68 @@ mod tests {
     }
 
     #[test]
+    fn lost_commit_check_skips_log_lookups_without_an_overlap() {
+        use raft::storage::MemStorage;
+        use std::cell::Cell;
+
+        struct Counted(MemStorage, Cell<usize>);
+        impl Storage for Counted {
+            fn initial_state(&self) -> raft::Result<raft::RaftState> {
+                self.0.initial_state()
+            }
+            fn entries(&self, lo: u64, hi: u64, max: impl Into<Option<u64>>, ctx: raft::GetEntriesContext) -> raft::Result<Vec<Entry>> {
+                self.1.set(self.1.get() + 1);
+                self.0.entries(lo, hi, max, ctx)
+            }
+            fn term(&self, index: u64) -> raft::Result<u64> {
+                self.1.set(self.1.get() + 1);
+                self.0.term(index)
+            }
+            fn first_index(&self) -> raft::Result<u64> {
+                self.1.set(self.1.get() + 1);
+                self.0.first_index()
+            }
+            fn last_index(&self) -> raft::Result<u64> {
+                self.1.set(self.1.get() + 1);
+                self.0.last_index()
+            }
+            fn snapshot(&self, request: u64, to: u64) -> raft::Result<raft::eraftpb::Snapshot> {
+                self.0.snapshot(request, to)
+            }
+        }
+
+        let store = MemStorage::new_with_conf_state(ConfState::from((vec![1, 2, 3], vec![])));
+        let tail: Vec<Entry> = (1..=2).map(|index| Entry { index, term: 1, ..Default::default() }).collect();
+        store.wl().append(&tail).unwrap();
+        store.wl().mut_hard_state().term = 1;
+        store.wl().mut_hard_state().commit = 2;
+        let cfg = raft::Config { id: 1, ..raft::Config::default() };
+        let raw = RawNode::new(&cfg, Counted(store, Cell::new(0)), &raft_logger()).unwrap();
+        let reads = &raw.store().1;
+        let mut m = RaftMessage { from: 2, to: 1, term: 2, index: 2, log_term: 1, ..Default::default() };
+        reads.set(0);
+        m.set_msg_type(MessageType::MsgAppendResponse);
+        assert_eq!(lost_commit_at(&raw.raft, &m), None);
+        let reply = reads.replace(0);
+        m.set_msg_type(MessageType::MsgAppend);
+        assert_eq!(lost_commit_at(&raw.raft, &m), None);
+        let empty = reads.replace(0);
+        m.entries.push(Entry { index: 3, term: 2, ..Default::default() });
+        assert_eq!(lost_commit_at(&raw.raft, &m), None);
+        let beyond = reads.replace(0);
+
+        // A genuine conflict requires a matching predecessor.
+        m.index = 1;
+        m.entries[0].index = 2;
+        assert_eq!(lost_commit_at(&raw.raft, &m), Some(2));
+        assert!(reads.replace(0) > 0);
+        m.log_term = 9;
+        assert_eq!(lost_commit_at(&raw.raft, &m), None);
+        assert!(reads.get() > 0);
+        assert_eq!([reply, empty, beyond], [0; 3], "log lookups without an overlap");
+    }
+
+    #[test]
     fn a_leader_its_configuration_removed_hands_over() {
         let storage = raft::storage::MemStorage::new_with_conf_state(ConfState::from((vec![1, 2, 3], vec![])));
         let cfg = raft::Config { id: 1, ..raft::Config::default() };
@@ -3833,6 +3918,132 @@ mod tests {
         assert!(meta_change(Some(&hs(4, 0, 9)), false, (3, 1)), "new term");
         assert!(meta_change(Some(&hs(3, 2, 9)), false, (3, 0)), "new vote");
         assert!(meta_change(None, true, (3, 1)), "snapshot");
+    }
+
+    fn heartbeat_buffer(leader: bool) {
+        use crate::testkit::{serving_cluster_with, GROUP};
+        use plinth_kvtest::Kv;
+
+        let (mut w, _, l) = serving_cluster_with::<Kv>(Tune::default());
+        let at = if leader { l } else { (l + 1) % 3 };
+        assert!(w.run_until(2_000, |w| {
+            w.nodes[at].groups.get(&GROUP).is_some_and(|g| {
+                let Store::Running(raw) = &g.store else { return false };
+                g.waiting.is_empty() && !raw.has_ready() && raw.raft.raft_log.persisted == raw.raft.raft_log.last_index()
+            })
+        }));
+        let now = w.now;
+        let g = w.nodes[at].groups.get_mut(&GROUP).unwrap();
+        let kind = if leader { MessageType::MsgHeartbeat } else { MessageType::MsgHeartbeatResponse };
+        // A large burst must not set the group's memory floor. A normal
+        // small batch can use the same allocation on consecutive readies.
+        for n in [32, 2, 2] {
+            let Store::Running(raw) = &mut g.store else { unreachable!() };
+            assert_eq!(raw.raft.state == StateRole::Leader, leader);
+            assert!(raw.raft.msgs.is_empty());
+            for to in 1..=n {
+                raw.raft.msgs.push(RaftMessage { msg_type: kind.into(), to, ..Default::default() });
+            }
+            let ptr = raw.raft.msgs.as_ptr();
+            let cap = raw.raft.msgs.capacity();
+            let mut sink = Sink::new(now, 0, 1);
+            g.one_ready(&mut sink);
+            assert_eq!(sink.raft.iter().map(|(id, m)| (*id, m.to, m.get_msg_type())).collect::<Vec<_>>(),
+                (1..=n).map(|to| (GROUP, to, kind)).collect::<Vec<_>>());
+            assert!(g.waiting.is_empty());
+            let Store::Running(raw) = &g.store else { unreachable!() };
+            assert!(raw.raft.msgs.is_empty());
+            if n == 32 {
+                assert!(raw.raft.msgs.capacity() <= 4);
+            } else {
+                assert_eq!(raw.raft.msgs.capacity(), cap, "small heartbeat buffer discarded");
+                assert_eq!(raw.raft.msgs.as_ptr(), ptr);
+            }
+        }
+    }
+
+    #[test]
+    fn group_accounts_for_a_retained_message_buffer() {
+        use crate::testkit::{serving_cluster_with, GROUP};
+        use plinth_kvtest::Kv;
+
+        let (mut w, _, l) = serving_cluster_with::<Kv>(Tune::default());
+        let g = w.nodes[l].groups.get_mut(&GROUP).unwrap();
+        let Store::Running(raw) = &mut g.store else { unreachable!() };
+        raw.raft.msgs = Vec::new();
+        let before = g.ram_bytes();
+        let Store::Running(raw) = &mut g.store else { unreachable!() };
+        raw.raft.msgs = Vec::with_capacity(4);
+        let bytes = raw.raft.msgs.capacity() * std::mem::size_of::<RaftMessage>();
+        assert_eq!(g.ram_bytes(), before + bytes, "retained message buffer missing from admission");
+    }
+
+    #[test]
+    fn leader_reuses_heartbeat_buffer() {
+        heartbeat_buffer(true);
+    }
+
+    #[test]
+    fn follower_reuses_heartbeat_buffer() {
+        heartbeat_buffer(false);
+    }
+
+    fn queued_reply_buffer(newer: bool) {
+        use crate::testkit::{serving_cluster_with, GROUP};
+        use plinth_kvtest::Kv;
+
+        let (mut w, _, l) = serving_cluster_with::<Kv>(Tune::default());
+        let f = (l + 1) % 3;
+        assert!(w.run_until(2_000, |w| {
+            w.nodes[f].groups.get(&GROUP).is_some_and(|g| {
+                let Store::Running(raw) = &g.store else { return false };
+                g.waiting.is_empty() && !raw.has_ready() && raw.raft.raft_log.persisted == raw.raft.raft_log.last_index()
+            })
+        }));
+        let from = to_raft(GROUP, w.nodes[l].cfg.node);
+        let to = to_raft(GROUP, w.nodes[f].cfg.node);
+        let mut sink = Sink::new(w.now, 0, 1);
+        let g = w.nodes[f].groups.get_mut(&GROUP).unwrap();
+        let Store::Running(raw) = &g.store else { unreachable!() };
+        let term = raw.raft.term;
+        let index = raw.raft.raft_log.last_index();
+        let log_term = raw.raft.raft_log.term(index).unwrap();
+        g.on_raft_message(RaftMessage {
+            msg_type: MessageType::MsgAppend.into(), from, to, term, index, log_term, commit: index,
+            entries: vec![Entry { index: index + 1, term, ..Default::default() }],
+            ..Default::default()
+        }, &[], &mut sink);
+        g.one_ready(&mut sink);
+        let (number, held) = g.waiting.front().unwrap();
+        assert!(held.real && !held.msgs.is_empty());
+        let (number, ptr, cap) = (*number, held.msgs.as_ptr(), held.msgs.capacity());
+        let expected = held.msgs.clone();
+        let Store::Running(raw) = &mut g.store else { unreachable!() };
+        assert!(raw.raft.msgs.is_empty());
+        if newer {
+            raw.raft.msgs.push(RaftMessage { msg_type: MessageType::MsgHeartbeatResponse.into(), from: to, to: from, term, ..Default::default() });
+        }
+        let queued = raw.raft.msgs.clone();
+        g.release(None, &mut sink);
+        assert!(sink.raft.is_empty(), "append reply before persistence");
+        g.release(Some(number), &mut sink);
+        assert_eq!(sink.raft, expected.into_iter().map(|m| (GROUP, m)).collect::<Vec<_>>());
+        let Store::Running(raw) = &g.store else { unreachable!() };
+        assert_eq!(raw.raft.msgs, queued, "release changed a later batch");
+        if !newer {
+            assert_eq!(raw.raft.msgs.capacity(), cap, "small persisted reply buffer discarded");
+            assert_eq!(raw.raft.msgs.as_ptr(), ptr);
+        }
+    }
+
+    #[test]
+    fn persisted_reply_reuses_small_buffer() {
+        queued_reply_buffer(false);
+    }
+
+    #[test]
+    fn persisted_reply_preserves_next_buffer() {
+        queued_reply_buffer(true);
     }
 
     #[test]
