@@ -697,6 +697,19 @@ mod tests {
         assert_eq!(status, 0, "{}", String::from_utf8_lossy(&out));
     }
 
+    /// One late reader has not received its first records for a group
+    /// when the three seconds of silence elapse. A pending storage read
+    /// takes five seconds to time out before the relay gets them.
+    #[test]
+    fn feed_drain_waits_for_the_last_reader_in_seed_840807072() {
+        let args = Args::try_parse_from(["plinth-sim", "--feed", "--relay"]).unwrap();
+        let mut cfg = config(&args, 840807072);
+        cfg.tune.snapshot_interval_ms = 10_000;
+        let r = plinth_sim::kv::run(cfg);
+        assert!(r.violations.is_empty(), "{:?}", r.violations);
+        assert!(r.feed.on && r.feed.records > 0);
+    }
+
     /// Sim seed 1460 (periodic sync, a feed reader through relays): a member
     /// holding its own removal unapplied led and committed an entry with
     /// the old quorum; the voter that helped lost it to a power loss and

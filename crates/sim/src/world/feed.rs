@@ -21,8 +21,9 @@
 //! from the unit's final read.
 //!
 //! Checkers, never excused by an allowed loss:
-//! - **feed exact**: after the run quiesces (no record for a while once
-//!   the final reads are done), each document equals the unit's final
+//! - **feed exact**: once every reader has reached every group's end
+//!   after the final reads and the last record, and records have been
+//!   quiet for a while, each document equals the unit's final
 //!   read, and a unit with no document was never changed;
 //! - **no record without commit**: a record read is at or below the commit
 //!   the group's leaders reported, and at the end its `(index, term)` is
@@ -46,8 +47,8 @@ use super::{End, Event, Retry, SimEngine, SimMachine, World};
 const MS: u64 = 1_000_000;
 /// An ask with no answer this long is asked again elsewhere.
 const ASK_TIMEOUT: u64 = 2_000 * MS;
-/// Once the final reads are done: the reader has caught up when no group
-/// gave a record for this long (a few slice intervals)...
+/// Once the final reads are done: require both an end from each group
+/// and no records for this long (a few slice intervals)...
 const QUIET_MS: u64 = 3_000;
 /// ...and gives up (a violation) after this long.
 const DRAIN_MAX_MS: u64 = 120_000;
@@ -61,6 +62,10 @@ struct Follow {
     asking: Option<(u64, u64)>,
     /// Asks sent, to tell a late timeout from the current ask's.
     asks: u64,
+    /// When the current ask began, only if the final reads had finished.
+    drain_ask: Option<u64>,
+    /// Start of the last ask that confirmed the end at this position.
+    end_checked: Option<u64>,
 }
 
 /// A unit's newest state as the feed told it.
@@ -111,7 +116,14 @@ impl<F> FeedReader<F> {
     /// reader draws from its own rng; reader 0's is the one reader's of a
     /// run without the relay).
     pub(crate) fn new(seed: u64, index: u64, groups: impl Iterator<Item = GroupId>) -> Self {
-        let follow = |g| Follow { from: FeedFrom { pos: FeedPos::start(g), checkpoints: Vec::new() }, leader: None, asking: None, asks: 0 };
+        let follow = |g| Follow {
+            from: FeedFrom { pos: FeedPos::start(g), checkpoints: Vec::new() },
+            leader: None,
+            asking: None,
+            asks: 0,
+            drain_ask: None,
+            end_checked: None,
+        };
         FeedReader {
             rng: ChaCha8Rng::seed_from_u64(seed ^ 0xfeed_feed_feed_feed ^ index.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
             groups: groups.map(|g| (g, follow(g))).collect(),
@@ -252,6 +264,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
         let Some(f) = r.groups.get_mut(&g) else { return };
         f.asks += 1;
+        f.drain_ask = self.feed_drain_since.map(|_| self.now);
         let next = f.asks;
         let relay = self.cfg.relay;
         let node = match f.leader {
@@ -423,6 +436,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         let old = f.from.pos.last.index;
         r.lost.entry(w.group).or_default().push((w.to.last.index, old, epoch));
         r.rewind_epochs.insert(w.group, epoch + 1);
+        f.end_checked = None;
         f.from.pos = w.to;
         f.from.checkpoints.retain(|c| c.last.index <= w.to.last.index);
         r.rewinds += 1;
@@ -466,6 +480,7 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
             r.last_record = now;
         }
         if let Some(f) = r.groups.get_mut(&g) {
+            f.end_checked = if c.at_end { f.drain_ask } else { None };
             f.from.pos = c.next;
         }
         news
@@ -493,14 +508,19 @@ impl<M: SimMachine, E: SimEngine> World<M, E> {
         }
         let since = *self.feed_drain_since.get_or_insert(now);
         let last = self.feeds.iter().map(|r| r.last_record).max().unwrap_or(0);
-        let quiet = now.saturating_sub(last.max(since)) >= QUIET_MS * MS;
-        if quiet {
+        // An unanswered read can outlast the quiet interval. Require an
+        // actual end from each group, on an ask made after the final reads
+        // and no earlier than the last record any reader took.
+        let after = last.max(since);
+        let quiet = now.saturating_sub(after) >= QUIET_MS * MS;
+        let caught_up = quiet && self.feeds.iter().all(|r| r.groups.values().all(|f| f.end_checked.is_some_and(|t| t >= after)));
+        if caught_up || now - since >= DRAIN_MAX_MS * MS {
+            if !caught_up {
+                self.feeds[0].violations.push(Violation(format!("feed: still draining {DRAIN_MAX_MS} ms after the final reads")));
+            }
             for reader in 0..self.feeds.len() {
                 self.feed_check(reader);
             }
-            self.finished = true;
-        } else if now - since >= DRAIN_MAX_MS * MS {
-            self.feeds[0].violations.push(Violation(format!("feed: still not quiet {DRAIN_MAX_MS} ms after the final reads")));
             self.finished = true;
         } else {
             self.schedule_in(500 * MS, Event::FeedDrain);
@@ -602,6 +622,84 @@ mod tests {
     fn leader(term: u64, last_index: u64, first_index: u64) -> Shown {
         let view = RaftView { leader: true, term, commit: last_index, last_index, unguarded: 0, voter: true, guarded: false, time: LogTime(0) };
         Shown { view, log: (first_index..=last_index).map(|i| (i, term)).collect() }
+    }
+
+    fn draining_world() -> World<Shown, KvSim> {
+        // Keep the asks in flight so the test can supply their replies.
+        let cfg = SimConfig { feed: true, relay: true, ..SimConfig::default() };
+        let mut w = World::new(cfg, Box::new(|_, _| leader(1, 0, 1)));
+        for i in 0..2 {
+            w.feeds.push(FeedReader::new(1, i, w.groups.keys().copied()));
+        }
+        w
+    }
+
+    fn answer(w: &mut World<Shown, KvSim>, reader: usize, g: GroupId, at_end: bool) {
+        let c = FeedChunk { group: g, records: plinth_core::feed::FeedRecords::new(), next: FeedPos::start(g), at_end };
+        w.feed_reply(reader, g, None, Ok((vec![c], vec![], vec![])));
+    }
+
+    #[test]
+    fn feed_drain_needs_a_fresh_end_from_every_reader_and_group() {
+        let mut w = draining_world();
+        w.feed_ask(1, G, 0);
+        w.feed_drain();
+        for r in 0..2 {
+            for g in w.groups.keys().copied().collect::<Vec<_>>() {
+                if r == 1 && g == G {
+                    continue;
+                }
+                w.feed_ask(r, g, 0);
+                answer(&mut w, r, g, true);
+            }
+        }
+        w.now = QUIET_MS * MS;
+        // A late answer from before the final reads cannot cover them.
+        answer(&mut w, 1, G, true);
+        w.feed_drain();
+        assert!(!w.finished, "accepted an old answer");
+        w.feed_ask(1, G, 1);
+        answer(&mut w, 1, G, false);
+        w.feed_drain();
+        assert!(!w.finished, "accepted an empty chunk short of the end");
+        w.feed_ask(1, G, 2);
+        answer(&mut w, 1, G, true);
+        w.feed_drain();
+        assert!(w.finished);
+        assert!(w.feed_result().1.is_empty());
+    }
+
+    #[test]
+    fn feed_drain_requires_a_new_end_after_a_rewind() {
+        let mut w = draining_world();
+        w.feed_drain();
+        for r in 0..2 {
+            for g in w.groups.keys().copied().collect::<Vec<_>>() {
+                w.feed_ask(r, g, 0);
+                answer(&mut w, r, g, true);
+            }
+        }
+        w.feed_rewound(0, G, FeedRewound { group: G, to: FeedPos::start(G) });
+        w.now = QUIET_MS * MS;
+        w.feed_drain();
+        assert!(!w.finished, "accepted an end before a rewind");
+        w.feed_ask(0, G, 1);
+        answer(&mut w, 0, G, true);
+        w.feed_drain();
+        assert!(w.finished);
+    }
+
+    #[test]
+    fn feed_drain_fails_a_silent_reader_at_the_deadline_and_checks_the_data() {
+        let mut w = draining_world();
+        w.history.finals.insert(plinth_kvtest::key(11), crate::kv::KvFinal { version: 1, value: 1, balance: 0 });
+        w.feed_drain();
+        w.now = DRAIN_MAX_MS * MS;
+        w.feed_drain();
+        assert!(w.finished);
+        let (_, issues) = w.feed_result();
+        assert!(issues.iter().any(|v| v.0.contains("120000 ms")), "{issues:?}");
+        assert_eq!(issues.iter().filter(|v| v.0.contains("changed but never in the feed")).count(), 2);
     }
 
     /// A feed record seen past the final leader's `last_index` is no longer in
