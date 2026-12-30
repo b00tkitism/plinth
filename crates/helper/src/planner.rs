@@ -875,6 +875,8 @@ impl Planner {
     /// When no single transfer lowers it, two chained transfers may (the
     /// second takes a leadership off the engine or server the first loaded):
     /// a pair is made only when both fit in the round and together lower it.
+    /// Failing that, try a short chain that leaves the intermediate counts
+    /// unchanged and lowers the spread across engines.
     fn balance_leaders(&mut self, s: &Snapshot, now: u64, busy: &BTreeSet<GroupId>) -> Vec<Decision> {
         let gap = self.cfg.transfer_gap_ms;
         if now < self.started_ms.saturating_add(gap) {
@@ -890,7 +892,11 @@ impl Planner {
                 Some((_, m)) => vec![*m],
                 None if out.len() + 2 <= self.cfg.transfers_per_round => match best_pair(&moves, &mut loads, PAIR_TRIES_MAX) {
                     Some((a, b)) => vec![a, b],
-                    None => break,
+                    None => {
+                        let room = self.cfg.transfers_per_round - out.len();
+                        let Some(path) = leader_chain(&moves, &loads, room, PAIR_TRIES_MAX) else { break };
+                        path
+                    }
                 },
                 None => break,
             };
@@ -1017,6 +1023,81 @@ fn best_pair<'a>(moves: &[Move<'a>], loads: &mut Loads<'a>, max_tries: usize) ->
         }
     }
     best.map(|(_, a, b)| (a, b))
+}
+
+/// On a path of transfers only the endpoints change their final counts.
+/// Look for two engines at least two leaders apart, without increasing the
+/// spread across servers. Visit each engine at most once per start, so no
+/// group can be used twice (all its candidate edges have the same source).
+/// Try at most four steps, within this round's budget. Stop after a bounded
+/// number of edges even when none of the busy engines can reach a light one.
+fn leader_chain<'a>(moves: &[Move<'a>], loads: &Loads<'a>, room: usize, mut left: usize) -> Option<Vec<Move<'a>>> {
+    use std::collections::VecDeque;
+
+    let limit = room.min(4);
+    let least = *loads.engine.values().min()?;
+    if limit < 3 || loads.engine.values().all(|&n| n <= least + 1) {
+        return None;
+    }
+    left = left.checked_sub(moves.len())?;
+    let mut edges = BTreeMap::<_, Vec<_>>::new();
+    for m in moves {
+        edges.entry(m.from).or_default().push(m);
+    }
+    for outgoing in edges.values_mut() {
+        outgoing.sort_unstable_by_key(|m| (m.group, m.to));
+    }
+    let mut outward: BTreeMap<_, [Move<'a>; 2]> = BTreeMap::new();
+    for (&start, first) in &edges {
+        let n = loads.engine[&start];
+        if n <= least + 1 {
+            continue;
+        }
+        let server = first.first()?.from_server;
+        let mut via = BTreeMap::new();
+        let mut queue = VecDeque::from([(start, 0)]);
+        while let Some((at, depth)) = queue.pop_front() {
+            let Some(next) = edges.get(&at) else { continue };
+            for &m in next {
+                left = left.checked_sub(1)?;
+                if m.to == start {
+                    continue;
+                }
+                let std::collections::btree_map::Entry::Vacant(slot) = via.entry(m.to) else { continue };
+                slot.insert(m);
+                let helps = n > loads.engine[&m.to] + 1;
+                if helps && (server == m.to_server || loads.server[server] > loads.server[m.to_server]) {
+                    let mut path = vec![*m];
+                    let mut prev = m.from;
+                    while prev != start {
+                        let step = via.get(&prev)?;
+                        path.push(**step);
+                        prev = step.from;
+                    }
+                    path.reverse();
+                    return Some(path);
+                }
+                // Two disjoint sets of voters can each have a useful path
+                // between the same two servers in opposite directions. Take
+                // both together to keep the server totals unchanged. Require
+                // six distinct engines so the two improvements add up.
+                if helps && limit == 4 && depth == 1 && loads.server[server] == loads.server[m.to_server] {
+                    let head = *via[&m.from];
+                    if let Some([a, b]) = outward.get(&(m.to_server, server)) {
+                        let other = [a.from, a.to, b.to];
+                        if [start, m.from, m.to].iter().all(|n| !other.contains(n)) {
+                            return Some(vec![*a, *b, head, *m]);
+                        }
+                    }
+                    outward.entry((server, m.to_server)).or_insert([head, *m]);
+                }
+                if depth + 1 < limit {
+                    queue.push_back((m.to, depth + 1));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Order of pairs: the lowest total, then by group and target (a round's
@@ -2959,6 +3040,127 @@ pub(crate) mod tests {
             *per_server.entry(&s.servers[e]).or_insert(0) += n;
         }
         assert!(per_server.values().all(|n| *n == 3), "{per_server:?}");
+    }
+
+    // Each server leads the same number of groups. Engine 1 leads two
+    // and engine 4, on the same server, none. All other engines lead one.
+    // No voter on 4 is within two transfers of 1.
+    fn longer_plateau(four: bool) -> Snapshot {
+        let g = |voters: &[u64], l| group(voters, l, 0, &[], 2);
+        let mut groups = vec![g(&[1, 2, 3], 1), g(&[1, 2, 3], 1), g(&[2, 1, 6], 2), g(&[3, 1, 5], 3)];
+        if four {
+            groups.extend([g(&[5, 1, 9], 5), g(&[6, 1, 8], 6), g(&[7, 8, 9], 7), g(&[8, 4, 9], 8), g(&[9, 4, 8], 9)]);
+        } else {
+            groups.extend([g(&[5, 4, 6], 5), g(&[6, 4, 5], 6)]);
+        }
+        snap(groups, 3)
+    }
+
+    fn settle_longer_plateau(steps: usize) {
+        let mut s = longer_plateau(steps == 4);
+        let mut p = Planner::new(PlannerConfig { transfers_per_round: steps, ..cfg() }, 0);
+        let d = p.round(&s, 100);
+        let path = transfers(&d);
+        assert_eq!(path.len(), steps, "left an avoidable leadership gap");
+        assert_eq!(path, transfers(&Planner::new(cfg(), 0).round(&s, 100)));
+        assert_eq!(path.iter().map(|(g, _)| g).collect::<BTreeSet<_>>().len(), steps);
+        assert!(leaders_after(&s, &d).values().all(|n| *n == 1));
+        for (g, to) in path {
+            let group = s.groups.get_mut(&dc1(g)).unwrap();
+            assert!(group.voters.contains(&NodeId(to)));
+            group.leader = Some(NodeId(to));
+        }
+        assert!(transfers(&p.round(&s, 10_000)).is_empty());
+    }
+
+    #[test]
+    fn three_transfers_balance_a_server_without_an_extra_copy() {
+        settle_longer_plateau(3);
+    }
+
+    #[test]
+    fn four_transfers_balance_a_server_without_an_extra_copy() {
+        settle_longer_plateau(4);
+    }
+
+    #[test]
+    fn a_longer_chain_needs_room_and_eligible_voters_for_every_step() {
+        let s = longer_plateau(false);
+        let moves = Planner::new(cfg(), 0).candidates(&s, 100, &BTreeSet::new(), &BTreeSet::new());
+        let loads = Loads::of(&s);
+        assert!(leader_chain(&moves, &loads, 4, moves.len()).is_none());
+        assert_eq!(leader_chain(&moves, &loads, 4, PAIR_TRIES_MAX).unwrap().len(), 3);
+        for steps in 0..=2 {
+            let mut p = Planner::new(PlannerConfig { transfers_per_round: steps, ..cfg() }, 0);
+            assert!(transfers(&p.round(&s, 100)).is_empty());
+        }
+        for reason in 0..5 {
+            let mut blocked = s.clone();
+            let mut p = Planner::new(cfg(), 0);
+            for g in [dc1(5), dc1(6)] {
+                match reason {
+                    0 => { blocked.closed.insert(NodeId(4)); }
+                    1 => { blocked.moving.insert(g); }
+                    2 => { p.last_transfer.insert(g, 50); }
+                    3 => { blocked.groups.get_mut(&g).unwrap().members.insert(NodeId(4), (LogIndex(5_000), true)); }
+                    _ => { blocked.groups.get_mut(&g).unwrap().members.insert(NodeId(4), (LogIndex(1), false)); }
+                }
+            }
+            assert!(transfers(&p.round(&blocked, 100)).is_empty(), "reason {reason}");
+        }
+    }
+
+    // Two disjoint sets of voters, engines 1..=6 and 7..=12. Every
+    // server leads four groups. Moving a leadership from 1 to 2 via 3
+    // helps the engines but hurts the servers by just as much. A second
+    // path from 8 to 7 via 9 cancels the change in server counts.
+    fn disjoint_plateaus() -> Snapshot {
+        let g = |voters: &[u64], l| group(voters, l, 0, &[], 2);
+        snap(vec![
+            g(&[1, 5, 3], 1), g(&[1, 5, 3], 1), g(&[3, 1, 2], 3),
+            g(&[4, 2, 6], 4), g(&[5, 4, 6], 5), g(&[6, 2, 4], 6),
+            g(&[8, 10, 9], 8), g(&[8, 10, 9], 8), g(&[9, 7, 8], 9),
+            g(&[10, 11, 12], 10), g(&[11, 7, 12], 11), g(&[12, 7, 11], 12),
+        ], 3)
+    }
+
+    #[test]
+    fn opposite_paths_balance_disjoint_sets_of_voters() {
+        let mut s = disjoint_plateaus();
+        let before = Loads::of(&s).server.into_values().collect::<Vec<_>>();
+        let mut p = Planner::new(cfg(), 0);
+        let d = p.round(&s, 100);
+        let path = transfers(&d);
+        assert_eq!(path.len(), 4, "left two complementary paths unused");
+        let mut reversed = s.clone();
+        for group in reversed.groups.values_mut() {
+            group.voters.reverse();
+        }
+        assert_eq!(path, transfers(&Planner::new(cfg(), 0).round(&reversed, 100)));
+        assert!(leaders_after(&s, &d).values().all(|n| *n == 1));
+        assert_eq!(path.iter().map(|(g, _)| g).collect::<BTreeSet<_>>().len(), 4);
+        for (g, to) in path {
+            let group = s.groups.get_mut(&dc1(g)).unwrap();
+            assert!(group.voters.contains(&NodeId(to)));
+            group.leader = Some(NodeId(to));
+        }
+        assert_eq!(Loads::of(&s).server.into_values().collect::<Vec<_>>(), before);
+        assert!(transfers(&p.round(&s, 1_000)).is_empty());
+    }
+
+    #[test]
+    fn opposite_paths_require_both_halves_to_fit_and_be_ready() {
+        let mut s = disjoint_plateaus();
+        let mut p = Planner::new(PlannerConfig { transfers_per_round: 3, ..cfg() }, 0);
+        assert!(transfers(&p.round(&s, 100)).is_empty());
+        s.moving.insert(dc1(9));
+        let mut p = Planner::new(cfg(), 0);
+        assert!(transfers(&p.round(&s, 100)).is_empty());
+        s.moving.clear();
+        s.closed.insert(NodeId(7));
+        assert!(transfers(&p.round(&s, 200)).is_empty());
+        s.closed.clear();
+        assert_eq!(transfers(&p.round(&s, 300)).len(), 4, "still stuck after the voter returned");
     }
 
     #[test]
