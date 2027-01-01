@@ -3128,6 +3128,19 @@ mod tests {
     /// it up for a tenth of a second at 100,000 open files.
     #[test]
     fn open_files_are_counted_without_listing_them() {
+        // /proc/self/fd includes other tests' sockets and files. A close
+        // between the two counts can hide one of the files we open here.
+        const CHILD: &str = "PLINTH_FD_COUNT_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", "uring::tests::open_files_are_counted_without_listing_them"])
+                .env(CHILD, "1")
+                .output()
+                .expect("run file count test in its own process");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
         raise_fd_limit().expect("rlimit");
         // Linux tells since 6.2.
         let Some(before) = process_fds() else { return };
