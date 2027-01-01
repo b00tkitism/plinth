@@ -422,9 +422,9 @@ may not be more than 2% slower in throughput or p99.
 
 ## Project status and roadmap
 
-The core is at version 1.9. Incremental snapshots now write unchanged
-keys directly into the output buffer, saving one temporary copy. See the
-[upgrade guide](docs/upgrade-1.9.md) for rolling from 1.8.
+The core is at version 1.10. Initial shard assignments run in small
+windows and leaders reuse bounded batch storage. See the
+[upgrade guide](docs/upgrade-1.10.md) for rolling from 1.9.
 
 Planned, in rough order:
 
