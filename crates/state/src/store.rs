@@ -625,6 +625,25 @@ impl<U: Unit> Units<U> {
 
     /// `snapshot_take` with the record's key.
     pub(crate) fn snapshot_take_keyed(&mut self) -> Option<(BKey, Vec<u8>)> {
+        let (k, saved) = self.snapshot_pop()?;
+        Some((k, saved.unwrap_or_else(|| key_record(k, self.map.get(&k.1)))))
+    }
+
+    /// Encode straight into the file chunk unless a later edit already
+    /// saved this unit. The eviction path still needs standalone payloads.
+    pub(crate) fn snapshot_append(&mut self, out: &mut Vec<u8>) -> Option<BKey> {
+        let (k, saved) = self.snapshot_pop()?;
+        if let Some(bytes) = saved {
+            crate::codec::put_record(out, &bytes);
+        } else {
+            crate::codec::put_record_with(out, |dst| {
+                crate::snapshot::append_key(dst, k, self.map.get(&k.1));
+            });
+        }
+        Some(k)
+    }
+
+    fn snapshot_pop(&mut self) -> Option<(BKey, Option<Vec<u8>>)> {
         let m = &mut self.snap;
         let k = loop {
             if let Some(k) = self.snap_batch.pop() {
@@ -636,17 +655,14 @@ impl<U: Unit> Units<U> {
         };
         m.snap_pending.remove(&k);
         self.snap_taken.push(k.1);
-        let payload = match m.snap_cow.remove(&k.1) {
-            Some(saved) => {
-                m.cow_bytes = m.cow_bytes.saturating_sub(saved.len());
-                saved
-            }
-            None => key_record(k, self.map.get(&k.1)),
-        };
+        let saved = m.snap_cow.remove(&k.1);
+        if let Some(bytes) = &saved {
+            m.cow_bytes = m.cow_bytes.saturating_sub(bytes.len());
+        }
         if U::EVICT != Evict::Off {
             self.taken_into_file(k);
         }
-        Some((k, payload))
+        Some((k, saved))
     }
 
     /// The running snapshot wrote unit `k`: a unit in RAM has its newest
@@ -1327,6 +1343,25 @@ mod tests {
 
     fn file(group: u64, gen: u64) -> FileId {
         FileId { group: GroupId(group), gen: LogIndex(gen), crc: 0, len: 1_000 }
+    }
+
+    #[test]
+    fn direct_frames_preserve_the_prefix_tombstones_and_pre_edit_bytes() {
+        for case in 0..3 {
+            let mut s = tiny_units();
+            let k = bkey(Key::new(0, 1));
+            s.edit(k, add);
+            if case == 2 { s.remove(k); }
+            s.snapshot_start(LogIndex(0));
+            let mut expected = vec![13; 41];
+            crate::codec::put_record(&mut expected, &key_record(k, s.get(&k)));
+            if case == 1 { s.edit(k, add); }
+            let mut out = vec![13; 41];
+            assert_eq!(s.snapshot_append(&mut out), Some(k));
+            assert_eq!(s.snapshot_append(&mut out), None);
+            assert_eq!(out, expected);
+            assert_eq!(s.snap.cow_bytes, 0);
+        }
     }
 
     #[test]

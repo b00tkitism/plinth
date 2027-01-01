@@ -94,18 +94,22 @@ pub fn get_bkey(d: &mut Dec<'_>) -> Result<BKey, DecodeError> {
 /// A key record, or a tombstone if the key is gone.
 pub fn key_record<U: Unit>(k: BKey, b: Option<&U>) -> Vec<u8> {
     let mut out = Vec::new();
+    append_key(&mut out, k, b);
+    out
+}
+
+pub(crate) fn append_key<U: Unit>(out: &mut Vec<u8>, k: BKey, b: Option<&U>) {
     match b {
         Some(b) => {
-            put_u8(&mut out, REC_KEY);
-            put_bkey(&mut out, k);
-            b.encode(&mut out);
+            put_u8(out, REC_KEY);
+            put_bkey(out, k);
+            b.encode(out);
         }
         None => {
-            put_u8(&mut out, REC_TOMB);
-            put_bkey(&mut out, k);
+            put_u8(out, REC_TOMB);
+            put_bkey(out, k);
         }
     }
-    out
 }
 
 /// Decode a key record after its type byte.
@@ -531,7 +535,10 @@ impl<E: ShellEngine> State<E> {
             let offset = run.written + chunk.len() as u64;
             let next = if self.sh.units.whole_active() {
                 match self.sh.units.whole_take() {
-                    Ok(WholeStep::Record(k, payload)) => Some((k, payload)),
+                    Ok(WholeStep::Record(k, payload)) => {
+                        put_record(&mut chunk, &payload);
+                        Some(k)
+                    }
                     Ok(WholeStep::Done) => None,
                     // Wait for the read (`snapshot_read`); an error is a bad
                     // local file, which fails the snapshot like a write.
@@ -542,14 +549,13 @@ impl<E: ShellEngine> State<E> {
                     }
                 }
             } else {
-                self.sh.units.snapshot_take_keyed()
+                self.sh.units.snapshot_append(&mut chunk)
             };
             match next {
-                Some((k, payload)) => {
+                Some(k) => {
                     if evict {
                         self.sh.units.file_note(k, offset);
                     }
-                    put_record(&mut chunk, &payload);
                     run.count += 1;
                 }
                 None => {
