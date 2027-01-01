@@ -422,12 +422,10 @@ may not be more than 2% slower in throughput or p99.
 
 ## Project status and roadmap
 
-The core is at version 1.7. Each release candidate
-passes the full test suite (about 1,300 tests in this repository), 1,600 simulator seeds with
-faults, a crash-point sweep over all durable steps with process crash and power
-loss, and a set of drills on a two-datacenter lab: cross-datacenter delivery, a
-live shard move, push delivery, killing a leader, cutting the network between
-datacenters, and a one-hour soak under mixed load.
+The core is at version 1.8. See the [upgrade guide](docs/upgrade-1.8.md)
+for adopting existing state, enabling new log batches and checking the
+result. This release also tightens move completion, adds background
+history verification and reuses bounded buffers for replies.
 
 Planned, in rough order:
 
