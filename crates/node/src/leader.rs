@@ -1940,6 +1940,7 @@ impl<E: NodeEngine> Leader<E> {
                             self.sync_drain_ctx(&batch.cmds);
                         }
                         retries = conflict_retries::<E>(&batch.cmds, &fx.results);
+                        self.batcher.recycle_commands(batch.cmds);
                         results = std::mem::take(&mut fx.results);
                         self.effects(&mut fx, raw, env, sink);
                     } else {
@@ -2116,7 +2117,7 @@ impl<E: NodeEngine> Leader<E> {
         env: &mut Env<'_, E>,
         sink: &mut Sink<E>,
     ) {
-        let Some(p) = self.pending.remove(index) else { return };
+        let Some(mut p) = self.pending.remove(index) else { return };
         if self.pending_own.front().is_some_and(|(i, _)| *i == index) {
             self.pending_own.pop_front();
         }
@@ -2131,7 +2132,7 @@ impl<E: NodeEngine> Leader<E> {
         let mut results = results.drain(..);
         let committed = p.committed.unwrap_or(sink.now);
         let mut newest = None;
-        for (i, w) in p.waiters.into_iter().enumerate() {
+        for (i, w) in p.waiters.drain(..).enumerate() {
             let r = results.next().unwrap_or_else(|| error_reply::<E>(CoreError::Invalid("no result for command".into())));
             // `retries` holds the commands refused as stale (`retry_request`).
             if let Waiter::Client(c, decoded) = &w {
@@ -2147,6 +2148,7 @@ impl<E: NodeEngine> Leader<E> {
             }
             self.finish(w, r, env.routing, sink);
         }
+        self.batcher.recycle_waiters(p.waiters);
         // The one that waited least.
         if let Some(decoded) = newest.filter(|_| !self.quorum_late) {
             env.gate.completed(decoded, sink.now);

@@ -720,6 +720,7 @@ fn cross_dc_latency() {
         s.done(KvRequest::Transfer { from: a, to: KeyAt { key: b, dc: DcId(2) }, amount: 1 });
         let at = s.w.now;
         while s.balance(b) == before {
+            assert!(s.w.now - at < 30_000 * MS, "credit timed out");
             s.run_ms(1);
         }
         took.push((s.w.now - at) / MS);
@@ -740,6 +741,18 @@ fn cross_dc_latency() {
 #[test]
 #[ignore]
 fn cross_dc_full_window() {
+    measure_window(false);
+}
+
+/// Accumulate a backlog on a severed link. Break it again during
+/// recovery to exercise retransmission of unacknowledged credits.
+#[test]
+#[ignore]
+fn cross_dc_backlog_after_partition() {
+    measure_window(true);
+}
+
+fn measure_window(partition: bool) {
     const N: u64 = 4_000;
     let mut s = Script::with(SimConfig::default().tune, true, 128);
     assert!(s.until(10_000, |w| (0..2).any(|i| serves(w, i, G)) && (2..4).any(|i| serves(w, i, D))), "both DCs serve");
@@ -756,10 +769,27 @@ fn cross_dc_full_window() {
     s.run_ms(1_000);
     let stream = plinth_core::StreamKey { src_dc: DcId(1), src_group: G, dst_dc: DcId(2), dst_group: D };
     let arrived = |w: &KvWorld| (2..4).filter_map(|i| Some(w.nodes[i].machine.as_ref()?.leader_state(D)?.inbound_applied(stream).0)).max().unwrap_or(0);
-    let (before, at) = (arrived(&s.w), s.w.now);
+    let balance = s.balance(b);
+    let before = arrived(&s.w);
+    if partition {
+        s.cut_dcs();
+    }
+    let started = s.w.now;
     for i in 0..N as usize {
         s.w.start_op(0, KvRequest::Transfer { from: from[i % from.len()], to: KeyAt { key: b, dc: DcId(2) }, amount: 1 }, false, crate::OP_DEADLINE);
     }
+    if partition {
+        s.run_ms(2_000);
+        assert_eq!(arrived(&s.w), before);
+        assert_eq!(s.balance(b), balance);
+        s.heal();
+        assert!(s.until(30_000, |w| arrived(w) > before), "stream did not resume");
+        assert!(arrived(&s.w) < before + N, "expected a partial window");
+        s.cut_dcs();
+        s.run_ms(1_000);
+        s.heal();
+    }
+    let at = if partition { s.w.now } else { started };
     let mut half = None;
     loop {
         let got = arrived(&s.w) - before;
@@ -767,8 +797,12 @@ fn cross_dc_full_window() {
         if got >= N / 2 {
             half.get_or_insert(ms);
         }
-        if got == N || ms > 60_000 {
-            println!("BENCH cross_dc_full_window {got} of {N} arrived in {ms} ms, half of them in {half:?} ms");
+        assert!(ms <= 60_000 && got <= N, "received {got}/{N} after {ms} ms");
+        if got == N {
+            println!("BENCH cross_dc_full_window partition={partition} {got} of {N} arrived in {ms} ms after start or final heal, half in {half:?} ms");
+            s.run_ms(2_000);
+            assert_eq!(s.balance(b), balance + N);
+            assert_eq!(arrived(&s.w), before + N);
             return;
         }
         s.run_ms(1);

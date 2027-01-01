@@ -54,6 +54,7 @@ pub(crate) enum Close {
 pub(crate) struct Batcher<E: LeaderEngine> {
     cmds: Vec<E::Cmd>,
     waiters: Vec<Waiter>,
+    previous_len: usize,
     bytes: usize,
     close_bytes: usize,
     timer: Option<u64>,
@@ -68,6 +69,7 @@ impl<E: LeaderEngine> Batcher<E> {
         Self {
             cmds: Vec::new(),
             waiters: Vec::new(),
+            previous_len: 0,
             bytes: 0,
             // A zero limit would close on every command; one command per
             // batch is the most that makes sense.
@@ -128,6 +130,12 @@ impl<E: LeaderEngine> Batcher<E> {
     #[inline]
     fn add_sized(&mut self, cmd: E::Cmd, bytes: usize, waiter: Waiter, did: Push) -> Push {
         self.bytes = self.bytes.saturating_add(bytes);
+        // An applied batch may have returned either allocation already.
+        // If still in flight, size the next one from the last batch.
+        if self.cmds.is_empty() {
+            self.cmds.reserve_exact(self.previous_len);
+            self.waiters.reserve_exact(self.previous_len);
+        }
         self.cmds.push(cmd);
         self.waiters.push(waiter);
         if self.bytes >= self.close_bytes || self.cmds.len() >= BATCH_CMDS_MAX {
@@ -173,11 +181,27 @@ impl<E: LeaderEngine> Batcher<E> {
         self.bytes = 0;
         self.timer = None;
         self.awaited = false;
-        // The next batch starts at this one's size: no regrowth from empty.
-        let (n, w) = (self.cmds.len(), self.waiters.len());
-        let cmds = std::mem::replace(&mut self.cmds, Vec::with_capacity(n));
-        let waiters = std::mem::replace(&mut self.waiters, Vec::with_capacity(w));
+        self.previous_len = self.cmds.len();
+        let cmds = std::mem::take(&mut self.cmds);
+        let waiters = std::mem::take(&mut self.waiters);
         (Batch { time, cmds }, waiters)
+    }
+
+    /// Reuse only empty storage. A burst must not pin large allocations
+    /// on an idle group, and an open batch always owns its buffers.
+    pub fn recycle_commands(&mut self, mut commands: Vec<E::Cmd>) {
+        if self.cmds.capacity() == 0 && commands.capacity().saturating_mul(size_of::<E::Cmd>()) <= 64 * 1024 {
+            commands.clear();
+            self.cmds = commands;
+        }
+    }
+
+    /// The caller drained these in reply order.
+    pub fn recycle_waiters(&mut self, waiters: Vec<Waiter>) {
+        debug_assert!(waiters.is_empty());
+        if self.waiters.capacity() == 0 && waiters.capacity().saturating_mul(size_of::<Waiter>()) <= 64 * 1024 {
+            self.waiters = waiters;
+        }
     }
 
     /// Drop the open batch, returning its waiters (leadership lost).
@@ -308,7 +332,29 @@ mod tests {
         }
         let _ = b.take(10).expect("batch");
         assert!(b.is_empty());
+        b.push(slice(), Waiter::Nobody);
         assert!(b.cmds.capacity() >= 40 && b.waiters.capacity() >= 40);
+    }
+
+    #[test]
+    fn applied_storage_is_reused_without_overwriting_new_work() {
+        let mut b = Batcher::new(1 << 20, LogTime(0));
+        b.push(slice(), Waiter::Nobody);
+        let (batch, mut waiters) = b.take(1).unwrap();
+        let ptrs = (batch.cmds.as_ptr(), waiters.as_ptr());
+        waiters.clear();
+        b.recycle_commands(batch.cmds);
+        b.recycle_waiters(waiters);
+        assert!(b.is_empty());
+        b.push(slice(), Waiter::Slice { snapshot: true });
+        b.recycle_commands(vec![slice()]);
+        b.recycle_waiters(Vec::new());
+        let (batch, waiters) = b.take(2).unwrap();
+        assert_eq!((batch.cmds.as_ptr(), waiters.as_ptr()), ptrs);
+        assert_eq!(batch.cmds.len(), 1);
+        assert_eq!(waiters, [Waiter::Slice { snapshot: true }]);
+        b.recycle_commands(Vec::with_capacity(65_537 / size_of::<KvCmd>() + 1));
+        assert_eq!(b.cmds.capacity(), 0);
     }
 
     /// Commands nobody waits for open no batch; the first awaited one does,

@@ -195,10 +195,20 @@ impl<C: Cluster, K: Coord> Mover<C, K> {
                 break;
             }
         }
-        for &v in vs {
-            // First activation has no Import.
-            let activate = Admin::Activate { group: g, unit: MoveUnit::VShard(v), epoch: 1 };
-            cluster::step(&self.cluster, g, &activate, self.deadline()).await.map_err(|e| format!("vshard {}: {e}", v.0))?;
+        // First activations are independent once all map entries exist.
+        // Keep a small window so the leader can group them in one round.
+        // Finish the window even on error. Repeating assign is idempotent.
+        let activate = |v: VShardId| async move {
+            let cmd = Admin::Activate { group: g, unit: MoveUnit::VShard(v), epoch: 1 };
+            cluster::step(&self.cluster, g, &cmd, self.deadline()).await.map_err(|e| format!("vshard {}: {e}", v.0))
+        };
+        let mut windows = vs.chunks_exact(4);
+        for w in &mut windows {
+            let (a, b, c, d) = tokio::join!(activate(w[0]), activate(w[1]), activate(w[2]), activate(w[3]));
+            a.and(b).and(c).and(d)?;
+        }
+        for &v in windows.remainder() {
+            activate(v).await?;
         }
         Ok(())
     }
@@ -612,6 +622,23 @@ mod tests {
         // Repeated: nothing written, activated again.
         m.assign(&vs[..10], A).await.unwrap();
         assert_eq!(m.map.create_all_sizes().len(), sizes.len());
+    }
+
+    #[tokio::test]
+    async fn failed_assignment_finishes_its_window_and_can_be_repeated() {
+        let mut m = mover();
+        let vs: Vec<_> = (0..7).map(VShardId).collect();
+        let cmd = |v| Admin::Activate { group: A, unit: MoveUnit::VShard(v), epoch: 1 };
+        m.cluster.says.push((cmd(vs[1]), "invalid assignment".into()));
+        assert!(m.assign(&vs, A).await.unwrap_err().contains("vshard 1"));
+        let done = m.cluster.steps();
+        assert!(done.contains(&cmd(vs[3])) && !done.contains(&cmd(vs[4])));
+        m.cluster.says.clear();
+        m.assign(&vs, A).await.unwrap();
+        for v in vs {
+            assert_eq!(m.read_map(v).await.unwrap(), entry(A, 1));
+            assert!(m.cluster.steps().contains(&cmd(v)));
+        }
     }
 
     #[tokio::test]
