@@ -422,10 +422,9 @@ may not be more than 2% slower in throughput or p99.
 
 ## Project status and roadmap
 
-The core is at version 1.8. See the [upgrade guide](docs/upgrade-1.8.md)
-for adopting existing state, enabling new log batches and checking the
-result. This release also tightens move completion, adds background
-history verification and reuses bounded buffers for replies.
+The core is at version 1.9. Incremental snapshots now write unchanged
+keys directly into the output buffer, saving one temporary copy. See the
+[upgrade guide](docs/upgrade-1.9.md) for rolling from 1.8.
 
 Planned, in rough order:
 
