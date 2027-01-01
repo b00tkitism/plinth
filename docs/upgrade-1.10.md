@@ -23,8 +23,3 @@ some activations in that window may already have completed. Repeat the
 same assignment to the same group. The existing ownership check
 rejects a conflicting assignment. Later moves retain their existing
 ordering.
-
-Leaders may reuse the storage from a completed batch for the next one.
-They keep at most 64 KiB each of returned command and waiter storage per
-group. This limit applies to reuse. It does not limit in-flight batches
-or change when a write is acknowledged.
