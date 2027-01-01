@@ -629,7 +629,7 @@ mod tests {
         assert_eq!(out[0], 1);
         assert_eq!(EntryData::<u32>::decode(&mut Reader::new(&out)), Ok(trim));
         assert_eq!(EntryData::<u32>::decode(&mut Reader::new(&[0])), Err(DecodeError::BadTag { what: "EntryData", tag: 0 }));
-        assert_eq!(EntryData::<u32>::decode(&mut Reader::new(&[3])), Err(DecodeError::BadTag { what: "EntryData", tag: 3 }));
+        assert_eq!(EntryData::<u32>::decode(&mut Reader::new(&[4])), Err(DecodeError::BadTag { what: "EntryData", tag: 4 }));
     }
 
     /// Every move step round-trips; an unknown step tag is refused.
