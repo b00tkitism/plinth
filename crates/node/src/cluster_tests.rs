@@ -2374,22 +2374,14 @@ fn an_idle_leader_proposes_a_lone_write_without_waiting_for_the_close_timer() {
 /// as before: one decoded after it waits for the close timer, and one
 /// that fills the open batch closes it at once by size.
 #[test]
-fn while_a_batch_is_in_flight_new_writes_batch_and_close_by_timer_or_size() {
-    // By timer: write 2 goes at once, write 3 opens the next batch and
-    // waits for its close time.
-    let (mut w, client, key) = idle_writer(1 << 20);
-    let start = w.now;
-    write_together(&mut w, client, key, &[2, 3]);
-    let waits = waits_ms(&mut w, client, start, &[2, 3]);
-    assert!(waits[0] < 100, "the first write waited {} ms", waits[0]);
-    assert!(waits[1] >= CLOSE_US / 1_000, "the write behind it waited only {} ms", waits[1]);
-    // By size: two commands fill a batch. Write 2 goes at once, 3 opens
-    // the next batch and 4 fills it.
-    let (mut w, client, key) = idle_writer(2 * std::mem::size_of::<plinth_kvtest::KvCmd>());
-    let start = w.now;
-    write_together(&mut w, client, key, &[2, 3, 4]);
-    let waits = waits_ms(&mut w, client, start, &[2, 3, 4]);
-    assert!(waits.iter().all(|&ms| ms < 100), "waits {:?} ms: a full batch waited for its timer", waits);
+fn idle_frames_in_one_read_share_the_raft_step_and_respect_size_limits() {
+    for size in [1 << 20, 2 * std::mem::size_of::<plinth_kvtest::KvCmd>()] {
+        let (mut w, client, key) = idle_writer(size);
+        let start = w.now;
+        write_together(&mut w, client, key, &[2, 3, 4, 5]);
+        let waits = waits_ms(&mut w, client, start, &[2, 3, 4, 5]);
+        assert!(waits.iter().all(|&ms| ms < 100), "waits {waits:?} ms");
+    }
 }
 
 /// Once the batch in flight has applied, the group is idle again: the
@@ -2400,7 +2392,7 @@ fn after_the_batch_in_flight_applies_the_next_lone_write_goes_at_once() {
     let start = w.now;
     write_together(&mut w, client, key, &[2, 3]);
     let waits = waits_ms(&mut w, client, start, &[2, 3]);
-    assert!(waits[1] >= CLOSE_US / 1_000, "the write behind the first waited only {} ms", waits[1]);
+    assert!(waits[1] < 100, "the second frame waited {} ms", waits[1]);
     let start = w.now;
     write_together(&mut w, client, key, &[4]);
     let waits = waits_ms(&mut w, client, start, &[4]);
@@ -2423,17 +2415,15 @@ fn batch_closes(w: &mut World, client: u64) -> [u64; 5] {
     sum
 }
 
-/// A batch behind one in flight closes by its window, and the counters say
-/// so; it opened before the group stepped (an idle split).
+/// No second window opens for writes in the same idle input.
 #[test]
-fn batch_close_counters_name_the_window_close() {
+fn batch_close_counters_count_one_idle_close_for_the_whole_input() {
     let (mut w, client, key) = idle_writer(1 << 20);
     let _ = batch_closes(&mut w, client);
     let start = w.now;
     write_together(&mut w, client, key, &[2, 3]);
     let _ = waits_ms(&mut w, client, start, &[2, 3]);
-    let [idle, window, _, _, split] = batch_closes(&mut w, client);
-    assert!(idle >= 1 && window >= 1 && split >= 1, "idle {} window {} split {}", idle, window, split);
+    assert_eq!(batch_closes(&mut w, client), [1, 0, 0, 0, 0]);
 }
 
 /// A batch that reaches its size limit is counted so, not as a window
@@ -2443,10 +2433,10 @@ fn batch_close_counters_name_the_size_close() {
     let (mut w, client, key) = idle_writer(2 * std::mem::size_of::<plinth_kvtest::KvCmd>());
     let _ = batch_closes(&mut w, client);
     let start = w.now;
-    write_together(&mut w, client, key, &[2, 3, 4]);
-    let _ = waits_ms(&mut w, client, start, &[2, 3, 4]);
+    write_together(&mut w, client, key, &[2, 3, 4, 5]);
+    let _ = waits_ms(&mut w, client, start, &[2, 3, 4, 5]);
     let [idle, window, full, other, split] = batch_closes(&mut w, client);
-    assert_eq!((idle, window, full, other, split), (1, 0, 1, 0, 1));
+    assert_eq!((idle, window, full, other, split), (0, 0, 2, 0, 0));
 }
 
 /// Once the group has stepped, an idle-closed batch's append has left: a
@@ -2494,7 +2484,9 @@ fn the_batch_window_follows_the_loops_load() {
             w.queue.push_back((l, Input::Load { busy }));
         }
         let start = w.now;
-        write_together(&mut w, client, key, &[id, id + 1]);
+        // Separate reads so the first append has already left the leader.
+        write_together(&mut w, client, key, &[id]);
+        write_together(&mut w, client, key, &[id + 1]);
         let waits = waits_ms(&mut w, client, start, &[id, id + 1]);
         assert!(waits[0] < 100, "busy {busy:?}: the first write waited {} ms", waits[0]);
         assert_eq!(waits[1] >= CLOSE_US / 1_000, busy == Some(true), "busy {busy:?}: the write behind it waited {} ms", waits[1]);

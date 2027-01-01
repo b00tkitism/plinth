@@ -43,7 +43,7 @@ use plinth_state::gc::DeadAt;
 use plinth_state::hooks::{ColdJobs, Due, ReadStep};
 use plinth_state::store::UnitStatus;
 use plinth_state::{Continuation, Effects, HeldRead, HeldTurns, ImportNeed, MoveEvent, OutboxNext, Prepared, Queried, State};
-use plinth_wire::{encode_into, from_bytes, to_bytes, Wire};
+use plinth_wire::{from_bytes, to_bytes, Wire};
 use raft::eraftpb::{Entry, EntryType};
 use raft::{ReadState, StateRole, Storage};
 use crate::raft_id::{from_raft, to_raft};
@@ -835,10 +835,9 @@ pub(crate) struct Leader<E: NodeEngine> {
     retargeting: Vec<(GroupId, GroupId)>,
     /// Counters since the last `take_stats` (batches, refusals).
     stats: GroupStats,
-    /// A batch closed at once on an idle group and the group has not
-    /// stepped since (its append has not left yet): counts the batches
-    /// that open behind it meanwhile (`BatchCloses::idle_split`).
-    idle_closed_unstepped: bool,
+    /// Close an idle client's batch before this input's Raft step. Other
+    /// frames already in the same read can join without a timer.
+    close_on_step: bool,
     /// Reads of units out of RAM (`Unit::EVICT`).
     loads: UnitLoads,
     /// Keys of the step being checked (reused, no allocation per step).
@@ -1006,7 +1005,7 @@ impl<E: NodeEngine> Leader<E> {
             kept_past: BTreeMap::new(),
             retargeting: Vec::new(),
             stats: GroupStats::default(),
-            idle_closed_unstepped: false,
+            close_on_step: false,
             loads: UnitLoads::new(group),
             touch_buf: Vec::new(),
             move_buf: Vec::new(),
@@ -1873,7 +1872,7 @@ impl<E: NodeEngine> Leader<E> {
             sink.fail(format!("group {}: apply gap at {} (got {})", self.group.0, self.next_apply, e.index));
             return false;
         }
-        let mut results = None;
+        let mut results = Vec::new();
         let mut retries = Vec::new();
         if e.get_entry_type() == EntryType::EntryNormal && !e.data.is_empty() {
             let own = self.pending.get_mut(e.index).filter(|p| p.term == e.term).and_then(|p| p.batch.take());
@@ -1933,6 +1932,7 @@ impl<E: NodeEngine> Leader<E> {
                     // replayed before were the last leader's to push
                     //, and nobody subscribed costs nothing.
                     fx.subscribed = self.phase == Phase::Serving && self.follow.is_none() && env.subs.wants(self.group);
+                    self.state.eng.apply_generation(plinth_wire::legacy_batch(&e.data));
                     self.state.apply(LogIndex(e.index), e.term, batch.time, &batch.cmds, &mut fx);
                     self.batcher.observe_time(batch.time);
                     if self.follow.is_none() {
@@ -1940,7 +1940,7 @@ impl<E: NodeEngine> Leader<E> {
                             self.sync_drain_ctx(&batch.cmds);
                         }
                         retries = conflict_retries::<E>(&batch.cmds, &fx.results);
-                        results = Some(std::mem::take(&mut fx.results));
+                        results = std::mem::take(&mut fx.results);
                         self.effects(&mut fx, raw, env, sink);
                     } else {
                         self.follower_effects(&mut fx, env);
@@ -1961,7 +1961,11 @@ impl<E: NodeEngine> Leader<E> {
         }
         self.next_apply = e.index + 1;
         self.applied_behind(e.data.len());
-        self.settle(e.index, e.term, results, retries, raw, env, sink);
+        self.settle(e.index, e.term, &mut results, retries, raw, env, sink);
+        if results.capacity() > 0 && results.capacity().saturating_mul(std::mem::size_of::<E::Reply>()) <= 256 * 1024 {
+            results.clear();
+            self.fx.results = results;
+        }
         if self.phase == Phase::Replaying {
             self.replayed(e.index, raw, env, sink);
         }
@@ -2106,7 +2110,7 @@ impl<E: NodeEngine> Leader<E> {
         &mut self,
         index: u64,
         term: u64,
-        results: Option<Vec<E::Reply>>,
+        results: &mut Vec<E::Reply>,
         mut retries: Vec<(usize, E::Request)>,
         raw: &mut Raw,
         env: &mut Env<'_, E>,
@@ -2124,7 +2128,7 @@ impl<E: NodeEngine> Leader<E> {
             }
             return;
         }
-        let mut results = results.unwrap_or_default().into_iter();
+        let mut results = results.drain(..);
         let committed = p.committed.unwrap_or(sink.now);
         let mut newest = None;
         for (i, w) in p.waiters.into_iter().enumerate() {
@@ -2303,6 +2307,7 @@ impl<E: NodeEngine> Leader<E> {
     /// fenced itself: nothing is proposed, and waiters are refused instead
     /// of firing while fenced or stranding across a transient fence.
     pub fn refuse_open_batch(&mut self, sink: &mut Sink<E>) {
+        self.close_on_step = false;
         self.batch_own = OwnTune::default();
         for w in self.batcher.abandon() {
             self.refuse_waiter(w, sink);
@@ -2584,18 +2589,12 @@ impl<E: NodeEngine> Leader<E> {
         if self.batcher.would_overflow(bytes) {
             self.close_batch(Close::Full, raw, env, sink);
         }
+        let client = matches!(waiter, Waiter::Client(..));
         self.batch_own.observe(&waiter);
         match self.batcher.push_sized(cmd, bytes, waiter) {
-            Push::Opened if self.pending.is_empty() => {
-                self.close_batch(Close::Idle, raw, env, sink);
-                self.idle_closed_unstepped = true;
-            }
-            Push::Opened => {
-                if self.idle_closed_unstepped {
-                    self.stats.closed.idle_split += 1;
-                }
-                self.close_batch_at(sink.now.plus_us(env.batch_close_us()), sink);
-            }
+            Push::Opened if self.pending.is_empty() && client => self.close_on_step = true,
+            Push::Opened if self.pending.is_empty() => self.close_batch(Close::Idle, raw, env, sink),
+            Push::Opened => self.close_batch_at(sink.now.plus_us(env.batch_close_us()), sink),
             Push::Added | Push::Kept => {}
             Push::Full => self.close_batch(Close::Full, raw, env, sink),
         }
@@ -2658,13 +2657,16 @@ impl<E: NodeEngine> Leader<E> {
         true
     }
 
-    /// The group steps: an idle-closed batch's append leaves now.
-    pub fn stepped(&mut self) {
-        self.idle_closed_unstepped = false;
+    /// Submit before polling Ready, including a single idle write.
+    pub fn before_step(&mut self, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if self.close_on_step {
+            self.close_batch(Close::Idle, raw, env, sink);
+        }
     }
 
     /// Propose the open batch; `Close::Other` even with no commands.
     fn close_batch(&mut self, why: Close, raw: &mut Raw, env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        self.close_on_step = false;
         if env.fenced {
             self.refuse_open_batch(sink);
             return;
@@ -2705,15 +2707,9 @@ impl<E: NodeEngine> Leader<E> {
         env: &mut Env<'_, E>,
         sink: &mut Sink<E>,
     ) {
-        let entry = EntryData::Batch(batch);
-        // As `to_bytes`, into a buffer of the estimated size.
         let mut data = Vec::with_capacity(estimate.saturating_add(ENTRY_HEADER_BYTES));
-        encode_into(&entry, &mut data);
+        plinth_wire::encode_batch(&batch, E::VERSIONED_BATCHES, &mut data);
         let bytes = data.len();
-        let batch = match entry {
-            EntryData::Batch(b) => b,
-            EntryData::Trim { .. } => return,
-        };
         if bytes > RAFT_ENTRY_MAX {
             if batch.cmds.len() > 1 {
                 let mut left = batch;
@@ -6743,7 +6739,7 @@ mod tests {
         leader.pending.push(2, Pending { term: 1, waiters: vec![Waiter::Client(c, Mono(0))], at: Mono(0), committed: Some(Mono(0)), bytes: 1, batch: None });
         {
             let mut env = te.env_of();
-            leader.settle(2, 1, Some(vec![KvReply::Conflict { version: 1 }]), vec![(0, req)], &mut raw, &mut env, &mut sink);
+            leader.settle(2, 1, &mut vec![KvReply::Conflict { version: 1 }], vec![(0, req)], &mut raw, &mut env, &mut sink);
         }
         assert_eq!(leader.unit_waiters.len(), 1, "conflict retry must wait for evicted request_touches unit");
         assert!(leader.pending.is_empty(), "conflict retry must not prepare or propose while unit is out of RAM");
@@ -6994,8 +6990,9 @@ mod tests {
         leader.pending.push(3, Pending { term: 1, waiters: vec![Waiter::Client(c, Mono(0))], at: Mono(0), committed: Some(Mono(0)), bytes: 1, batch: None });
         {
             let mut env = te.env_of();
-            leader.settle(3, 1, Some(vec![KvReply::Conflict { version: 1 }]), vec![(0, req1)], &mut raw, &mut env, &mut sink);
+            leader.settle(3, 1, &mut vec![KvReply::Conflict { version: 1 }], vec![(0, req1)], &mut raw, &mut env, &mut sink);
             leader.client_write(c, req2, &mut raw, &mut env, &mut sink);
+            leader.before_step(&mut raw, &mut env, &mut sink);
         }
         let fresh = leader.pending.oldest().expect("in-RAM write must be proposed immediately");
         assert!(

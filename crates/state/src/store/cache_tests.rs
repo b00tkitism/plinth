@@ -1625,3 +1625,18 @@ fn whole_snapshot_preserves_clean_units_across_load_and_restart_paths() {
     run::<1>();
     run::<2>();
 }
+
+#[test]
+fn eviction_off_keeps_no_per_key_tables() {
+    fn heap<const M: u8>() -> usize {
+        let mut s = units::<M>();
+        for id in 1..=10_000 {
+            s.edit(bk(id), |u| u.n = 5);
+        }
+        s.cache.ram()
+    }
+    let bytes = [heap::<0>(), heap::<1>(), heap::<2>()];
+    eprintln!("cache structure {} bytes per group, table estimates for 10k keys {bytes:?}", std::mem::size_of::<Cache>());
+    assert_eq!(bytes[0], 0);
+    assert!(bytes[1] > 0 && bytes[2] > 0);
+}

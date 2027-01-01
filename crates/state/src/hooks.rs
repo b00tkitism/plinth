@@ -34,6 +34,12 @@ pub enum SideTag {
 
 /// The engine half of a group's state, as the shell calls it.
 pub trait ShellEngine: Engine + ItemCodec<Item = <Self as Engine>::Item> {
+    /// Opt in after every voter can decode both batch generations.
+    const VERSIONED_BATCHES: bool = false;
+
+    /// Select deterministic apply rules from the log, including on replay.
+    fn apply_generation(&mut self, _legacy: bool) {}
+
     /// The engine's state of one key.
     type Unit: Unit;
 

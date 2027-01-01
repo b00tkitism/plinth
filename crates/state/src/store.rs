@@ -92,6 +92,8 @@ pub trait Unit: Sized {
     type Marks;
     /// A unit made by the first change of a key that had none.
     fn created() -> Self;
+    /// Rebuild key-dependent derived fields on insertion or restore.
+    fn rebind(&mut self, _key: Key) {}
     /// Drop empty extras after a change.
     fn tidy(&mut self);
     /// Its record payload after the key (snapshots, exports).
@@ -463,6 +465,7 @@ impl<U: Unit> Units<U> {
 
     fn insert_inner(&mut self, k: BKey, u: U, mark_dirty: bool) {
         let mut u = u;
+        u.rebind(k.1);
         u.tidy();
         let after = U::facts(&self.marks, &u, None);
         let (new, old) = match self.map.entry(k.1) {

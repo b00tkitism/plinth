@@ -471,6 +471,21 @@ impl<I: Wire> Wire for StreamEntry<I> {
 const ENTRY_TRIM: u8 = 1;
 /// Tag of `EntryData::Batch`.
 const ENTRY_BATCH: u8 = 2;
+const ENTRY_BATCH_V18: u8 = 3;
+
+/// Encode a batch with the engine's apply generation. Legacy voters can
+/// continue writing generation 1.7 during the first pass of an upgrade.
+pub fn encode_batch<C: Wire>(batch: &Batch<C>, versioned: bool, out: &mut Vec<u8>) {
+    out.push(crate::VERSION);
+    put_tag(out, if versioned { ENTRY_BATCH_V18 } else { ENTRY_BATCH });
+    batch.encode(out);
+}
+
+/// Whether an already validated log batch uses the 1.7 apply rules.
+pub fn legacy_batch(data: &[u8]) -> bool {
+    data.get(1) == Some(&ENTRY_BATCH)
+}
+
 
 impl<C: Wire> Wire for EntryData<C> {
     fn encode(&self, out: &mut Vec<u8>) {
@@ -489,7 +504,7 @@ impl<C: Wire> Wire for EntryData<C> {
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         match r.u8()? {
-            ENTRY_BATCH => Ok(EntryData::Batch(Batch::decode(r)?)),
+            ENTRY_BATCH | ENTRY_BATCH_V18 => Ok(EntryData::Batch(Batch::decode(r)?)),
             ENTRY_TRIM => Ok(EntryData::Trim {
                 below: LogIndex::decode(r)?,
                 snapshot_index: LogIndex::decode(r)?,
@@ -599,6 +614,14 @@ mod tests {
         let mut out = Vec::new();
         batch.encode(&mut out);
         assert_eq!(out, [2, 7, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0]);
+        let EntryData::Batch(ref inner) = batch else { unreachable!() };
+        for versioned in [false, true] {
+            let mut framed = Vec::new();
+            encode_batch(inner, versioned, &mut framed);
+            assert_eq!(legacy_batch(&framed), !versioned);
+            if !versioned { assert_eq!(framed, crate::to_bytes(&batch)); }
+            assert_eq!(crate::from_bytes(&framed), Ok(batch.clone()));
+        }
         assert_eq!(EntryData::<u32>::decode(&mut Reader::new(&out)), Ok(batch));
         let trim = EntryData::<u32>::Trim { below: LogIndex(3), snapshot_index: LogIndex(2), snapshot_term: 1 };
         let mut out = Vec::new();

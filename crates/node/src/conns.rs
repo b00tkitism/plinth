@@ -124,10 +124,10 @@ impl<R> Conns<R> {
     }
 
     /// Take the connection's partial frame bytes (to append new bytes to,
-    /// or to parse) and its frame limit; give the buffer back with
+    /// or to parse) and its frame limit and kind. Give the buffer back with
     /// `put_partial`.
-    pub fn take_partial(&mut self, conn: ConnId) -> Option<(Vec<u8>, usize)> {
-        self.get_mut(conn).map(|c| (std::mem::take(&mut c.partial), c.max_frame))
+    pub fn take_partial(&mut self, conn: ConnId) -> Option<(Vec<u8>, usize, Kind)> {
+        self.get_mut(conn).map(|c| (std::mem::take(&mut c.partial), c.max_frame, c.kind))
     }
 
     /// Keep `partial` (the start of the next frame) for the connection, if
@@ -163,12 +163,17 @@ impl<R> Conns<R> {
     /// Hand the queued replies of each connection that is still open to
     /// `send`, with the room they are known to need, in the order the
     /// connections got their first reply.
-    pub fn take_replies(&mut self, mut send: impl FnMut(ConnId, Vec<(u64, R)>, usize)) {
+    pub fn take_replies(&mut self, mut send: impl FnMut(ConnId, &mut Vec<(u64, R)>, usize)) {
         for conn in self.replied.drain(..) {
             let Some(c) = find_mut(&mut self.slots, conn) else { continue };
             // Empty if the id was listed again after a close and reopen.
             if !c.replies.is_empty() {
-                send(conn, std::mem::take(&mut c.replies), std::mem::take(&mut c.reply_bytes));
+                send(conn, &mut c.replies, std::mem::take(&mut c.reply_bytes));
+                c.replies.clear();
+                // Keep small batches, but never pin a large burst on an idle socket.
+                if c.replies.capacity().saturating_mul(std::mem::size_of::<(u64, R)>()) > 4096 {
+                    c.replies = Vec::new();
+                }
             }
         }
     }
@@ -209,12 +214,12 @@ mod tests {
     fn partial_bytes_are_kept_per_open_connection() {
         let mut c = Conns::new();
         c.add(ConnId(1), Kind::Client);
-        let (buf, max) = c.take_partial(ConnId(1)).expect("open");
+        let (buf, max, _) = c.take_partial(ConnId(1)).expect("open");
         assert!(buf.is_empty());
         assert_eq!(max, CLIENT_FRAME_MAX);
         c.put_partial(ConnId(1), b"abc".to_vec());
         assert!(c.partial_bytes() >= 3);
-        assert_eq!(c.take_partial(ConnId(1)).map(|(b, _)| b), Some(b"abc".to_vec()));
+        assert_eq!(c.take_partial(ConnId(1)).map(|(b, _, _)| b), Some(b"abc".to_vec()));
         assert_eq!(c.take_partial(ConnId(9)), None);
         c.remove(ConnId(1));
         c.put_partial(ConnId(1), b"x".to_vec());
@@ -236,7 +241,7 @@ mod tests {
 
     fn taken(c: &mut Conns) -> Vec<(u64, Vec<u64>)> {
         let mut out = Vec::new();
-        c.take_replies(|conn, items, _| out.push((conn.0, items.into_iter().map(|(id, _)| id).collect())));
+        c.take_replies(|conn, items, _| out.push((conn.0, items.iter().map(|(id, _)| *id).collect())));
         out
     }
 
@@ -253,6 +258,7 @@ mod tests {
         assert!(c.reply_room() >= 3);
         assert_eq!(taken(&mut c), vec![(3, vec![10, 12]), (1, vec![11])]);
         assert!(taken(&mut c).is_empty(), "nothing is sent twice");
+        assert!(c.reply_room() >= 3, "small batches reuse their allocation");
         // The next call lists the connection again.
         c.queue_reply(ConnId(1), 13, KvReply::Err(CoreError::NotReady), 0);
         assert_eq!(taken(&mut c), vec![(1, vec![13])]);

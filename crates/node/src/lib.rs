@@ -898,8 +898,7 @@ impl<E: NodeEngine> Node<E> {
     /// from `data`; only the bytes of an unfinished frame are copied (into
     /// the connection's partial buffer), so a frame costs no buffer of its own.
     fn received(&mut self, conn: ConnId, data: &[u8], sink: &mut Sink<E>) {
-        let Some(kind) = self.conns.get(conn).map(|c| c.kind) else { return };
-        let Some((mut partial, max)) = self.conns.take_partial(conn) else { return };
+        let Some((mut partial, max, kind)) = self.conns.take_partial(conn) else { return };
         let mut rest = data;
         if !partial.is_empty() {
             // Finish the frame begun earlier from the front of `data`; the
@@ -3003,9 +3002,9 @@ impl<E: NodeEngine> Node<E> {
 
 /// `push_replies` into a new buffer.
 #[cfg(test)]
-fn reply_frames<R: Wire>(items: Vec<(u64, R)>, max_bytes: usize) -> Vec<u8> {
+fn reply_frames<R: Wire>(mut items: Vec<(u64, R)>, max_bytes: usize) -> Vec<u8> {
     let mut data = Vec::new();
-    push_replies(items, max_bytes, &mut data);
+    push_replies(&mut items, max_bytes, &mut data);
     data
 }
 
@@ -3014,32 +3013,38 @@ fn reply_frames<R: Wire>(items: Vec<(u64, R)>, max_bytes: usize) -> Vec<u8> {
 /// frames of at most `CLIENT_BATCH_MAX_ITEMS` items and `max_bytes` payload
 /// bytes (a batch over it is split in halves; a single reply goes out
 /// whatever its size, as before batching).
-fn push_replies<R: Wire>(mut items: Vec<(u64, R)>, max_bytes: usize, data: &mut Vec<u8>) {
-    while !items.is_empty() {
-        let rest = if items.len() > CLIENT_BATCH_MAX_ITEMS { items.split_off(CLIENT_BATCH_MAX_ITEMS) } else { Vec::new() };
+fn push_replies<R: Wire>(items: &mut Vec<(u64, R)>, max_bytes: usize, data: &mut Vec<u8>) {
+    if items.len() <= CLIENT_BATCH_MAX_ITEMS {
         push_reply_frames(items, max_bytes, data);
-        items = rest;
+        return;
+    }
+    let mut pending = items.drain(..);
+    while pending.len() > 0 {
+        let mut batch = pending.by_ref().take(CLIENT_BATCH_MAX_ITEMS).collect();
+        push_reply_frames(&mut batch, max_bytes, data);
     }
 }
 
-fn push_reply_frames<R: Wire>(mut items: Vec<(u64, R)>, max_bytes: usize, data: &mut Vec<u8>) {
+fn push_reply_frames<R: Wire>(items: &mut Vec<(u64, R)>, max_bytes: usize, data: &mut Vec<u8>) {
     if items.len() <= 1 {
         if let Some((id, reply)) = items.pop() {
             framing::frame_value(&ReplyFrame::Reply { id, reply }, data);
         }
         return;
     }
-    let frame = ReplyFrame::ReplyBatch { items };
+    let frame = ReplyFrame::ReplyBatch { items: std::mem::take(items) };
     let start = data.len();
-    if framing::frame_value(&frame, data) <= max_bytes {
+    let len = framing::frame_value(&frame, data);
+    let ReplyFrame::ReplyBatch { items: batch } = frame else { return };
+    *items = batch;
+    if len <= max_bytes {
+        items.clear();
         return;
     }
-    // Too big for one frame: take it back and send it in halves.
     data.truncate(start);
-    let ReplyFrame::ReplyBatch { mut items } = frame else { return };
-    let back = items.split_off(items.len() / 2);
+    let mut back = items.split_off(items.len() / 2);
     push_reply_frames(items, max_bytes, data);
-    push_reply_frames(back, max_bytes, data);
+    push_reply_frames(&mut back, max_bytes, data);
 }
 
 impl<E: NodeEngine> Machine for Node<E> {
@@ -3557,7 +3562,7 @@ mod tests {
         let room = reply.frame_room();
         let feed::FeedReply::Feed { chunks, not_leader, rewound } = reply else { unreachable!() };
         let mut out = Vec::new();
-        push_replies(vec![(u64::MAX, answer_reply::<Kv>(Ok(CoreAnswer::Feed { chunks, not_leader, rewound })))], CLIENT_FRAME_MAX, &mut out);
+        push_replies(&mut vec![(u64::MAX, answer_reply::<Kv>(Ok(CoreAnswer::Feed { chunks, not_leader, rewound })))], CLIENT_FRAME_MAX, &mut out);
         assert!(out.len() > 370_000 && out.len() <= room, "frame {} bytes, room {room}", out.len());
         assert!(room - out.len() < 1_024, "room {room} far above the frame's {} bytes", out.len());
     }
@@ -4116,7 +4121,7 @@ mod tests {
             n.received(ConnId(7), &data[..cut], &mut s);
             n.received(ConnId(7), &data[cut..], &mut s);
             assert_eq!(s.peer, want, "cut at {cut}");
-            let partial = n.conns.take_partial(ConnId(7)).map(|(p, _)| p);
+            let partial = n.conns.take_partial(ConnId(7)).map(|(p, _, _)| p);
             assert_eq!(partial, Some(Vec::new()), "cut at {cut}");
         }
         // Three pieces: the middle one alone does not finish its frame.
@@ -4132,7 +4137,7 @@ mod tests {
     fn a_frame_over_the_limit_closes_even_when_its_length_arrives_in_pieces() {
         let mut s = sink();
         let mut n = node_with_peer(&mut s);
-        let max = n.conns.take_partial(ConnId(7)).map_or(0, |(_, max)| max);
+        let max = n.conns.take_partial(ConnId(7)).map_or(0, |(_, max, _)| max);
         let len = u32::try_from(max + 1).unwrap_or(u32::MAX).to_le_bytes();
         n.received(ConnId(7), &len[..2], &mut s);
         assert!(!s.out.contains(&Output::Close { conn: ConnId(7) }));

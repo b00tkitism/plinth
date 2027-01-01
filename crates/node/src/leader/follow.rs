@@ -545,6 +545,9 @@ impl<E: NodeEngine> Leader<E> {
         }
         let mode = self.state.group_tune().followers;
         let prs = raw.raft.prs();
+        if mode == FollowerApply::Off && self.follow_sent.is_none() && prs.conf().learners().is_empty() {
+            return;
+        }
         let replicas = crate::group::replicas_of(prs, self.group, env.cfg.node.dc());
         if mode == FollowerApply::Off && replicas.is_empty() {
             // The last copy may have served up to this commit before it

@@ -4078,7 +4078,9 @@ fn a_fenced_lone_voter_does_not_propose_from_batch_timer_or_in_flight_prepare_re
     let client = c.w.connect_test(0, Listener::Client);
     let f1 = to_bytes(&ClientFrame::Request { id: 1, request: send(k, 1) });
     let f2 = to_bytes(&ClientFrame::Request { id: 2, request: send(k, 2) });
-    c.w.send_test_frames(client, &[&f1, &f2]);
+    // Two socket reads. Frames in one input now share the idle proposal.
+    c.w.send_test(client, &f1);
+    c.w.send_test(client, &f2);
     let mut w1_done = false;
     let mut w2_reply = None;
     assert!(c.run_until(500, |w, _| {

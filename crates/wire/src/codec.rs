@@ -10,6 +10,7 @@
 //! of the variants, starting at 0, and are FROZEN.
 
 mod cmd;
+pub use cmd::{encode_batch, legacy_batch};
 mod control;
 mod feed;
 mod ids;

@@ -1049,8 +1049,8 @@ impl<E: NodeEngine> Group<E> {
                 leader.refuse_reads(&CoreError::NotReady, None, sink);
                 leader.refuse_open_batch(sink);
             }
+            leader.before_step(raw, env, sink);
             leader.start_round(raw, sink);
-            leader.stepped();
         }
         let leader = self.leader_hint();
         if let (Some(f), Some(to)) = (self.follower.as_mut(), leader) {
