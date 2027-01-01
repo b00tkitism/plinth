@@ -573,6 +573,11 @@ impl Default for GroupTune {
     }
 }
 
+/// Format marker published by the engine before recovery.
+pub const FORMAT_FILE: &str = "PLINTH-FORMAT";
+/// Current data directory generation. All 1.7 files remain readable.
+pub const DATA_FORMAT: &[u8] = b"1.8\n";
+
 #[cfg(test)]
 mod tests {
     use super::*;

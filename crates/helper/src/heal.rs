@@ -281,6 +281,59 @@ fn open_segment(data_dir: &str, group: GroupId) -> Result<Option<LogIndex>, Stri
     Ok(jobs::open_segments(&files).remove(&group))
 }
 
+/// Give each immutable local history file one hour in a 30-day cycle.
+/// Wall time, rather than uptime, keeps a restart from starting over.
+const SCRUB_HOURS: u64 = 30 * 24;
+
+fn due(file: LocalFile, hour: u64, open: Option<LogIndex>) -> bool {
+    if matches!(file, LocalFile::Object(_, Kind::Warm, i) if Some(i) == open) {
+        return false;
+    }
+    u64::from(crc32c::crc32c(file.path().as_bytes())) % SCRUB_HOURS == hour % SCRUB_HOURS
+}
+
+/// Check immutable history without asking the engine to read it. Leave all
+/// repairs to the normal path, which rechecks before replacing a file and
+/// invalidates open handles afterwards.
+pub(crate) async fn scrub<F: EngineFiles>(
+    dir: &str,
+    group: GroupId,
+    hour: u64,
+    slots: &Semaphore,
+    events: &tokio::sync::mpsc::Sender<crate::core::CoreEvent>,
+) -> Result<(), String> {
+    let files = files_here(dir, group)?;
+    let open = open_segment(dir, group)?;
+    for file in files.into_iter().filter(|f| due(*f, hour, open)) {
+        // Yield to uploads. Never occupy a slot or the engine thread.
+        while slots.available_permits() == 0 {
+            if events.is_closed() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let rel = file.path();
+        let path = resolve(dir, &rel)?;
+        let size = match tokio::fs::metadata(&path).await {
+            Ok(m) => m.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{rel}: {e}")),
+        };
+        match file.is_whole::<F>(&path).await {
+            Ok(true) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if not_of_the_file(&e) => eprintln!("plinth-helper: {rel} not checked: {e}"),
+            _ => {
+                let check = plinth_core::control::FromEngine::Damaged { path: rel };
+                events.send(crate::core::CoreEvent::Engine(check)).await.map_err(|_| "helper stopped".to_string())?;
+            }
+        }
+        // One file at a time, paced to 4 MiB/s on average.
+        tokio::time::sleep(Duration::from_millis((size / 4194).max(10))).await;
+    }
+    Ok(())
+}
+
 /// A store lost files of `group` that it had confirmed, or never got them:
 /// send every store what it lacks of what is here. Only whole files go.
 /// Returns how many uploads were made.
@@ -577,6 +630,28 @@ mod tests {
     /// A store loses what it held while the helper runs on, and the group
     /// takes no more writes: within an hour it holds everything again, and
     /// the loss is told.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn monthly_check_reports_a_damaged_block_but_skips_the_open_segment() {
+        let d = Dir::new("monthly").await;
+        let id = FileId::of(G, LogIndex(3), b"correct");
+        d.put(&id.key(), b"damaged");
+        let file = LocalFile::Block(id);
+        let hours: Vec<_> = (0..SCRUB_HOURS).filter(|h| due(file, *h, None)).collect();
+        assert_eq!(hours.len(), 1);
+        let h = hours[0];
+        let warm = LocalFile::Object(G, Kind::Warm, LogIndex(4));
+        assert!(!(0..SCRUB_HOURS).any(|i| due(warm, i, Some(LogIndex(4)))));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let slots = Semaphore::new(1);
+        scrub::<Files>(&d.0, G, h + 1, &slots, &tx).await.unwrap();
+        assert!(rx.try_recv().is_err());
+        scrub::<Files>(&d.0, G, h, &slots, &tx).await.unwrap();
+        assert!(matches!(rx.try_recv(), Ok(crate::core::CoreEvent::Engine(plinth_core::control::FromEngine::Damaged { path })) if path == id.key()));
+        d.put(&id.key(), b"correct");
+        scrub::<Files>(&d.0, G, h + SCRUB_HOURS, &slots, &tx).await.unwrap();
+        assert!(rx.try_recv().is_err());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_store_that_lost_files_of_an_idle_group_gets_them_within_an_hour() {
         let d = Dir::new("wiped").await;

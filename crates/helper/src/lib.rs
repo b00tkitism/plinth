@@ -168,6 +168,28 @@ pub async fn run<F: EngineFiles>(cfg: HelperConfig) -> Result<(), String> {
     // First what only one helper of an engine can have: a second one ends
     // here, before it touches the files or the registration of the first.
     let _lock = disk::lock(&cfg.data_dir)?;
+    let marker = std::path::Path::new(&cfg.data_dir).join(plinth_core::config::FORMAT_FILE);
+    match std::fs::File::open(&marker) {
+        Ok(file) => {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            file.take(64).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            if bytes != plinth_core::config::DATA_FORMAT {
+                return Err(format!("{}: incompatible data format", marker.display()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // The engine publishes the marker. It may start after us.
+            for name in ["log", "snap", "warm", "runs"] {
+                let old = std::path::Path::new(&cfg.data_dir).join(name);
+                if old.try_exists().map_err(|e| e.to_string())? && !marker.exists()
+                    && std::env::var("PLINTH_UPGRADE_FROM").as_deref() != Ok("1.7") {
+                    return Err("unversioned data: start the upgraded engine first or confirm PLINTH_UPGRADE_FROM=1.7".into());
+                }
+            }
+        }
+        Err(e) => return Err(format!("{}: {e}", marker.display())),
+    }
     let listener = tokio::net::TcpListener::bind(&cfg.admin_addr).await.map_err(|e| format!("bind {}: {e}", cfg.admin_addr))?;
     files::reset_tmp(&cfg.data_dir).await.map_err(|e| format!("temp dir in {}: {e}", cfg.data_dir))?;
     let mut stores = vec![Arc::new(S3Store::new(&cfg.home_s3).await?)];
@@ -488,6 +510,26 @@ fn spawn_background<F: EngineFiles, S: ObjectStore>(
     events: mpsc::Sender<CoreEvent>,
 ) {
     let backoff = backoff(cfg);
+    let (disk, uploads, current, tx) = (cfg.data_dir.clone(), upload_slots.clone(), statuses.clone(), events.clone());
+    tokio::spawn(async move {
+        let Some(slots) = uploads.first() else { return };
+        let mut tick = tokio::time::interval(COMPARE_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let hour = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs() / 3600;
+            let groups: Vec<_> = current.borrow().iter().filter(|s| !s.loading).map(|s| s.group).collect();
+            for group in groups {
+                if tx.is_closed() {
+                    return;
+                }
+                if let Err(e) = heal::scrub::<F>(&disk, group, hour, slots, &tx).await {
+                    eprintln!("plinth-helper: checking history of group {}: {e}", group.0);
+                }
+            }
+        }
+    });
     // Each store on its own: one that is away holds up no other.
     for (i, store) in stores.iter().cloned().enumerate() {
         let (data, slots, statuses) = (cfg.data_dir.clone(), upload_slots.clone(), statuses.clone());

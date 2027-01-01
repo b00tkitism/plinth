@@ -12,6 +12,7 @@
 #![deny(unsafe_code)]
 
 mod busy;
+mod format;
 mod lock;
 mod slab;
 mod stats;
@@ -186,6 +187,7 @@ fn run<E: NodeEngine>() -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {}", cfg.data_dir, e))?;
     // Held until the process exits: one engine per data folder.
     let _lock = lock::lock_data_dir(dir)?;
+    format::open(dir, std::env::var("PLINTH_UPGRADE_FROM").ok().as_deref())?;
     let failed = failed_syncs(dir);
     // Pre-allocate `FAILED-SYNCS` so a later ENOSPC can overwrite it in place
     // without allocating blocks, and mirror any volatile count back into
