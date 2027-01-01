@@ -723,6 +723,9 @@ pub(crate) struct Leader<E: NodeEngine> {
     /// Gated (`gate`): admin steps applied whose "done" waits until their
     /// entries are durable (`answer_admin`).
     held: Option<HeldAnswers>,
+    /// Source cleanup waits for every voter. Never block ordinary
+    /// quorum answers behind a slow or disconnected voter.
+    kept_wait: VecDeque<(u64, Admin)>,
     /// Repeats of the running `Export` step, answered with its result.
     export_also: Vec<Admin>,
     /// The base of a live vshard move exported in this leadership (item
@@ -960,6 +963,7 @@ impl<E: NodeEngine> Leader<E> {
             syncfs_after: [None, None],
             durable: DurableReports::default(),
             held: None,
+            kept_wait: VecDeque::new(),
             export_also: Vec::new(),
             precopy: None,
             trim: TrimTracker::new(),
@@ -4442,11 +4446,8 @@ impl<E: NodeEngine> Leader<E> {
         self.snapshot_past = Some(self.snapshot_past.map_or(past, |p| p.max(past)));
     }
 
-    /// `Admin::Kept`: whether the loss of one engine leaves `unit` in this
-    /// group, as it is at `epoch` or later. What is applied is committed, so
-    /// other voters have it, on their disks once this is answered
-    /// (`answer_admin`). A lone voter's log is on one disk: its restore
-    /// knows only what a stored snapshot holds, and one is taken at once.
+    /// Check the epoch. With several voters, release_answers also waits
+    /// until all voters have it on disk. A lone voter needs a stored snapshot.
     fn kept(&mut self, unit: MoveUnit, epoch: u64, raw: &Raw, env: &Env<'_, E>) -> Result<(), String> {
         if self.state.unit_epoch(unit).is_none_or(|e| e < epoch) {
             return Err(format!("not here at epoch {epoch}"));
@@ -4834,6 +4835,28 @@ impl<E: NodeEngine> Leader<E> {
     /// covers (`own` is this member's durable index and its entry's term),
     /// and ask for a syncfs while any waits.
     pub(crate) fn release_answers(&mut self, raw: &Raw, own: (u64, u64), env: &mut Env<'_, E>, sink: &mut Sink<E>) {
+        if !self.kept_wait.is_empty() {
+            let prs = raw.raft.prs();
+            let voters = prs.conf().voters();
+            if voters.ids().iter().count() <= 1 {
+                // Now a snapshot is needed. A retry takes the single-voter path.
+                for (_, admin) in self.kept_wait.drain(..) {
+                    sink.admin_done(admin, Err("membership changed; check the stored snapshot again".into()));
+                }
+            } else {
+                let local = if env.cfg.sync_on_commit { (raw.raft.raft_log.persisted, self.term) } else { own };
+                let all = self.durable.all(to_raft(self.group, env.cfg.node), local, self.term, voters,
+                    |id| env.periodic.contains(from_raft(self.group, id)), |id| prs.get(id).map_or(0, |p| p.matched));
+                while self.kept_wait.front().is_some_and(|(index, _)| *index <= all) {
+                    if let Some((_, admin)) = self.kept_wait.pop_front() {
+                        sink.admin_done(admin, Ok(()));
+                    }
+                }
+                if self.kept_wait.back().is_some_and(|(index, _)| local.1 != self.term || local.0 < *index) {
+                    env.wait_for_syncfs(self.group);
+                }
+            }
+        }
         if self.held.as_ref().is_none_or(HeldAnswers::is_empty) {
             return;
         }
@@ -5306,6 +5329,14 @@ impl<E: NodeEngine> Leader<E> {
             }
             Admin::Kept { unit, epoch, .. } => {
                 match self.kept(*unit, *epoch, raw, env) {
+                    Ok(()) if raw.raft.prs().conf().voters().ids().iter().count() > 1 => {
+                        // A helper may time out and ask again while a voter is down.
+                        if self.kept_wait.len() >= 4096 || self.kept_wait.iter().any(|(_, a)| a == &admin) {
+                            sink.admin_done(admin.clone(), Err("waiting for all voters".into()));
+                        } else {
+                            self.kept_wait.push_back((self.state.applied().0, admin.clone()));
+                        }
+                    }
                     Ok(()) => self.answer_admin(admin.clone(), self.state.applied().0, sink),
                     Err(why) => sink.admin_done(admin.clone(), Err(why)),
                 }
@@ -5413,6 +5444,9 @@ impl<E: NodeEngine> Leader<E> {
             }
         }
         // Applied, but not yet durable: the step may still be lost.
+        for (_, a) in self.kept_wait.drain(..) {
+            sink.admin_unknown(a);
+        }
         for a in self.held.iter_mut().flat_map(HeldAnswers::drain) {
             sink.admin_unknown(a);
         }

@@ -436,8 +436,8 @@ pub enum Admin {
         count: u8,
     },
     /// Move step: has the group `unit` at `epoch` or later, where the loss of
-    /// one engine cannot take it? A group of several voters has once that is
-    /// committed; one of a single voter once a stored snapshot holds the unit.
+    /// one engine cannot take it? A group of several voters waits for the
+    /// entry on every voter disk. A lone voter needs a stored snapshot.
     /// The first ask has it take one at once. Refused until then: ask again.
     /// The group that had the unit before keeps its copy until this is done.
     Kept {

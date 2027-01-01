@@ -1788,7 +1788,11 @@ still serves `v`:
    its copy, frozen, and the move its record.
 
 **For good** (`Admin::Kept`) means: the loss of one engine cannot take it. A
-group of several voters has a unit for good as soon as it is committed there.
+group with several voters first serves the unit at commit. The old copy
+stays until every current voter has persisted the entry covering the unit.
+During a joint configuration this includes both sets of voters. A learner
+cannot hold up cleanup. An unavailable voter delays cleanup while other
+operations still use the ordinary quorum.
 One of a single voter has it once a stored snapshot covers it: a restore starts
 from the newest of those, and the log after it is lost with the engine. Asked
 for the first time, its leader takes a snapshot at once, so a move into such a

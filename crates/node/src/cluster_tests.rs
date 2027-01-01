@@ -3369,3 +3369,32 @@ fn large_commands_never_propose_a_raft_entry_over_peer_frame_max() {
     w.cut = None;
     assert!(matches!(ask(&mut w, client, 3, send(key, 3)), KvReply::Done { .. }), "replication stalled on oversized Raft entry");
 }
+
+/// A move may serve at a quorum, but its source must survive until the
+/// last voter has the activation on disk, even with periodic sync.
+#[test]
+fn kept_waits_for_the_last_voter_without_blocking_other_steps() {
+    for sync in [true, false] {
+        let w = World::with_config(3, |c| EngineConfig { sync_on_commit: sync, ..c });
+        let (mut w, helpers) = created_cluster_on::<Kv>(w);
+        assert!(w.run_until(20_000, |w| w.leader().is_some_and(|l| w.serving(l))));
+        let l = w.leader().unwrap();
+        let slow = (l + 1) % 3;
+        let h = helpers[l];
+        if sync {
+            w.cut = Some(slow);
+        } else {
+            w.hold_syncfs = vec![slow];
+        }
+        let k = key(42);
+        activate(&mut w, h, k);
+        let kept = Admin::Kept { group: GROUP, unit: MoveUnit::VShard(k.vshard()), epoch: 1 };
+        w.control(h, &ToEngine::Admin(kept.clone()));
+        let mut done = |w: &mut World| admin_results(w, h).into_iter().any(|(a, r)| a == kept && r.is_ok());
+        assert!(!w.run_until(250, &mut done), "released without the third voter, sync={sync}");
+        activate(&mut w, h, key(43));
+        w.cut = None;
+        w.land_held_syncfs();
+        assert!(w.run_until(5_000, done), "never released, sync={sync}");
+    }
+}

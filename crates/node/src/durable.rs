@@ -90,6 +90,20 @@ impl DurableReports {
         self.by_member.get(&id).copied()
     }
 
+    /// Includes both halves of a joint configuration. A learner has no
+    /// vote and cannot keep a move open.
+    pub fn all(&self, me: u64, own: (u64, u64), term: u64, voters: &JointConfig, periodic: impl Fn(u64) -> bool, matched: impl Fn(u64) -> u64) -> u64 {
+        voters.ids().iter().map(|id| self.on_disk(id, me, own, term, &periodic, &matched)).min().unwrap_or(0)
+    }
+
+    fn on_disk(&self, id: u64, me: u64, own: (u64, u64), term: u64, periodic: &impl Fn(u64) -> bool, matched: &impl Fn(u64) -> u64) -> u64 {
+        if id == me {
+            return if own.1 == term { own.0 } else { 0 };
+        }
+        let silent = || if periodic(id) { 0 } else { u64::MAX };
+        self.by_member.get(&id).copied().unwrap_or_else(silent).min(matched(id))
+    }
+
     /// The quorum-durable index of `voters` for the leader `me` of `term`:
     /// the highest index a majority of them holds on disk, of both halves
     /// of a joint configuration (0 with no voters). The leader holds `own`
@@ -100,13 +114,7 @@ impl DurableReports {
     /// at its `matched` index. Runs on every step while something waits, so
     /// it allocates nothing.
     pub fn mark(&self, me: u64, own: (u64, u64), term: u64, voters: &JointConfig, periodic: impl Fn(u64) -> bool, matched: impl Fn(u64) -> u64) -> u64 {
-        let durable = |id: u64| {
-            if id == me {
-                return if own.1 == term { own.0 } else { 0 };
-            }
-            let silent = || if periodic(id) { 0 } else { u64::MAX };
-            self.by_member.get(&id).copied().unwrap_or_else(silent).min(matched(id))
-        };
+        let durable = |id| self.on_disk(id, me, own, term, &periodic, &matched);
         // The library does not export its vote results: this one is "won".
         let won = voters.vote_result(|_| Some(true));
         let quorum_holds = |index: u64| voters.vote_result(|id| Some(durable(id) >= index)) == won;
