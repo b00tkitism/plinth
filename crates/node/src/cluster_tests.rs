@@ -2370,9 +2370,7 @@ fn an_idle_leader_proposes_a_lone_write_without_waiting_for_the_close_timer() {
     assert!(waits[0] < 100, "a lone write on an idle leader waited {} ms", waits[0]);
 }
 
-/// While the first write's batch is in flight, the writes behind it batch
-/// as before: one decoded after it waits for the close timer, and one
-/// that fills the open batch closes it at once by size.
+/// An idle input closes before the next timer, even when it fills two batches.
 #[test]
 fn idle_frames_in_one_read_share_the_raft_step_and_respect_size_limits() {
     for size in [1 << 20, 2 * std::mem::size_of::<plinth_kvtest::KvCmd>()] {
@@ -2480,13 +2478,20 @@ fn the_batch_window_follows_the_loops_load() {
     let client = w.connect_test(l, Listener::Client);
     assert!(matches!(ask(&mut w, client, 1, send(key, 1)), KvReply::Done { .. }));
     for (id, busy) in [(2, None), (4, Some(true)), (6, Some(false))] {
+        w.run_until(100, |_| false);
         if let Some(busy) = busy {
             w.queue.push_back((l, Input::Load { busy }));
         }
         let start = w.now;
-        // Separate reads so the first append has already left the leader.
+        // Wait for the first append to leave the leader, then inject the
+        // next read before any follower can acknowledge the first.
         write_together(&mut w, client, key, &[id]);
+        while !w.queue.iter().any(|(i, _)| *i != l) {
+            assert!(w.step());
+        }
         write_together(&mut w, client, key, &[id + 1]);
+        let next = w.queue.pop_back().expect("second write");
+        w.queue.push_front(next);
         let waits = waits_ms(&mut w, client, start, &[id, id + 1]);
         assert!(waits[0] < 100, "busy {busy:?}: the first write waited {} ms", waits[0]);
         assert_eq!(waits[1] >= CLOSE_US / 1_000, busy == Some(true), "busy {busy:?}: the write behind it waited {} ms", waits[1]);
