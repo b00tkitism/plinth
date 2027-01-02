@@ -1,15 +1,14 @@
 # Upgrading to Plinth 1.11
 
-You can upgrade directly from 1.9 or 1.10. The core keeps the 1.8
+You can upgrade directly from 1.8, 1.9 or 1.10. The core keeps the 1.8
 directory marker and the existing Raft log and snapshot formats. Leave
 `PLINTH-FORMAT` and all data directories in place. There is no conversion
 or adoption flag for these upgrades. Check the application engine's
 mixed-version rules before enabling any newer client operations.
 
-For older data, follow the [1.8](upgrade-1.8.md) and
-[1.9](upgrade-1.9.md) instructions as applicable before this rollout.
-If coming from 1.9, review the [1.10 assignment changes](upgrade-1.10.md).
-You can skip installing 1.10.
+For 1.7 data, complete the [1.8 migration](upgrade-1.8.md) first.
+From 1.8 or 1.9, review the [1.10 assignment changes](upgrade-1.10.md).
+You can skip installing intermediate releases.
 
 ## Rolling upgrade
 

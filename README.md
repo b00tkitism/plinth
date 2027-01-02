@@ -444,7 +444,7 @@ hide the backlog a fixed-rate workload would build.
 ## Project status and roadmap
 
 The core is at version 1.11.0. See the [upgrade guide](docs/upgrade-1.11.md)
-for direct rolling upgrades from 1.9 or 1.10 and the optional disk log
+for direct rolling upgrades from 1.8, 1.9 or 1.10 and the optional disk log
 optimization. The default build keeps the existing write path.
 
 Planned, in rough order:
