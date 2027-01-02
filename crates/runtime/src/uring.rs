@@ -549,11 +549,13 @@ struct Reservation {
 
 // Grow only the next MiB of a reserved log. Recovery scans the zero
 // tail, so exposing an entire empty segment makes restarts expensive.
+#[cfg(any(test, feature = "log-grow"))]
 const LOG_GROW_BYTES: u64 = 1 << 20;
 
 /// An open file.
 struct File {
     fd: OwnedFd,
+    #[cfg(feature = "log-grow")]
     log_reservation: u64,
     /// On a memory filesystem: read inline (`read_inline`).
     memory: bool,
@@ -1121,6 +1123,7 @@ enum Op {
     Write { token: Token, file: FileId, buf: Vec<u8>, offset: u64, done: usize },
     Fsync { token: Token },
     Allocate { token: Token },
+    #[cfg(feature = "log-grow")]
     GrowLog,
     /// A piece of the first queued tmpfs reservation.
     Reserve { token: Token },
@@ -1147,6 +1150,7 @@ fn op_key(op: &Op) -> (OpKind, u16) {
         Op::Open { token, .. } => (OpKind::Open, token.tag),
         Op::Write { token, .. } => (OpKind::Write, token.tag),
         Op::Fsync { token } => (OpKind::Fsync, token.tag),
+        #[cfg(feature = "log-grow")]
         Op::GrowLog => (OpKind::Allocate, plinth_core::io::tag::LOG),
         Op::Allocate { token } | Op::Reserve { token } => (OpKind::Allocate, token.tag),
         Op::Read { token, .. } => (OpKind::Read, token.tag),
@@ -2003,7 +2007,8 @@ impl<M: Machine + StatsSource> Executor<M> {
             self.inputs.push_back(Input::Allocated { token, result: Err(IoError::Os(libc::EBADF)) });
             return Ok(());
         };
-        if cfg!(feature = "log-grow") && !f.memory && token.tag == plinth_core::io::tag::LOG {
+        #[cfg(feature = "log-grow")]
+        if !f.memory && token.tag == plinth_core::io::tag::LOG {
             f.log_reservation = len;
         }
         if !f.memory || len <= RESERVE_PIECE || len > RESERVE_QUEUE_BYTES - self.reserve_bytes {
@@ -2564,7 +2569,8 @@ impl<M: Machine + StatsSource> Executor<M> {
             return Ok(());
         }
         let fd = f.fd.as_raw_fd();
-        if cfg!(feature = "log-grow") && done == 0 && offset < f.log_reservation {
+        #[cfg(feature = "log-grow")]
+        if done == 0 && offset < f.log_reservation {
             // Avoid a file length change on every fdatasync. Ordinary
             // fallocate can only extend the file, never truncate or overwrite
             // a racing append. A failed hint leaves normal appends intact.
@@ -2748,7 +2754,7 @@ impl<M: Machine + StatsSource> Executor<M> {
                     Ok(size) => {
                         // A full table drops (closes) `fd`.
                         let memory = on_memory_fs(fd.as_raw_fd());
-                        let result = match self.files.insert(File { fd, memory, nowait: true, log_reservation: 0 }) {
+                        let result = match self.files.insert(File { fd, memory, nowait: true, #[cfg(feature = "log-grow")] log_reservation: 0 }) {
                             Some(id) => Ok((FileId(id), size)),
                             None => Err(IoError::Os(libc::EMFILE)),
                         };
@@ -2780,6 +2786,7 @@ impl<M: Machine + StatsSource> Executor<M> {
                 let result = self.syncer.answered(res).map_err(io_error);
                 self.synced(token, result);
             }
+            #[cfg(feature = "log-grow")]
             Op::GrowLog => {} // A hint only. The write and its sync report their own results.
             Op::Allocate { token } => {
                 let result = if res < 0 { Err(err()) } else { Ok(()) };
@@ -4817,7 +4824,7 @@ mod tests {
             exit: false,
         };
         let mut exec = Executor::new(machine, &dir, &[], [0, 0], RecvRingSize { buffers: 0, buffer_bytes: 1 << 10 }, 0, usize::MAX).expect("executor");
-        let file_id = FileId(exec.files.insert(File { fd: file.into(), memory: false, nowait: true, log_reservation: 0 }).expect("file slot"));
+        let file_id = FileId(exec.files.insert(File { fd: file.into(), memory: false, nowait: true, #[cfg(feature = "log-grow")] log_reservation: 0 }).expect("file slot"));
         // Two SQEs that fail `io_init_req` (unregistered personality): without
         // `IORING_SETUP_SUBMIT_ALL`, `release_closing()` stops after the first
         // and `wait()` stops after the second, leaving the trailing `Write`
@@ -4869,7 +4876,7 @@ mod tests {
         let file = std::fs::File::options().create_new(true).read(true).write(true).open(&path).expect("create");
         let fd = if writable { file.try_clone().expect("copy") } else { std::fs::File::open(&path).expect("read only") };
         std::fs::remove_file(&path).expect("unlink");
-        let id = exec.files.insert(File { fd: fd.into(), memory, nowait: true, log_reservation: 0 }).expect("room");
+        let id = exec.files.insert(File { fd: fd.into(), memory, nowait: true, #[cfg(feature = "log-grow")] log_reservation: 0 }).expect("room");
         (FileId(id), file)
     }
 
@@ -5176,7 +5183,7 @@ mod tests {
         let (mut exec, dir) = idle_executor_in(&root, "failed-sync", RecvRingSize { buffers: 0, buffer_bytes: 1 << 10 });
         std::fs::write(dir.join("log"), vec![7u8; 100_000]).expect("write");
         let f = std::fs::File::options().read(true).write(true).open(dir.join("log")).expect("open");
-        let id = exec.files.insert(File { fd: f.try_clone().expect("fd").into(), memory: false, nowait: true, log_reservation: 0 }).expect("room");
+        let id = exec.files.insert(File { fd: f.try_clone().expect("fd").into(), memory: false, nowait: true, #[cfg(feature = "log-grow")] log_reservation: 0 }).expect("room");
         let sync = |exec: &mut Executor<Spinner>, seq| {
             exec.exec(Output::Sync { token: syncfs_token(seq), file: FileId(id) }).expect("exec");
             next_synced(exec).1
