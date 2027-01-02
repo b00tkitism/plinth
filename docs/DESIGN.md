@@ -156,6 +156,16 @@ Disk files, work beyond the bound and requests with little free space
 use one call per file. A failed reservation can leave a prefix reserved.
 The engine counts the failure and continues to check every write.
 
+With the optional `plinth-runtime/log-grow` Cargo feature, as appends
+enter each MiB of a newly reserved disk log, the runtime
+asks the filesystem to extend the file to the end of that chunk, up to
+the reservation limit. This avoids changing the file length on every
+sync. The request can race with the write because it only adds zeroes
+beyond EOF. Recovery finds the last record before the zero tail. The
+write and sync still have to complete before the log reports durability.
+Reopened segments resume ordinary appends until the next segment.
+The default build uses ordinary appends for all segments.
+
 On recovery the last segment may end in a write that a power loss cut short.
 Its first bad record lacks at least one disk sector (space never written is
 zeros) and no whole record follows it. Nothing in it was acknowledged: the rest

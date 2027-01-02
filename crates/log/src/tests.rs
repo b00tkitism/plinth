@@ -191,6 +191,24 @@ fn clean_recovery_restores_everything() {
 }
 
 #[test]
+fn recovery_appends_at_the_record_boundary_before_a_zero_tail() {
+    let mut disk = FakeDisk::default();
+    let (mut log, _) = open(&mut disk, 1 << 22, true);
+    fill(&mut log, &mut disk, 1, 10, 1, 100);
+    let path = disk.segment_names().pop().unwrap();
+    let file = disk.durable.get_mut(&path).unwrap();
+    let end = file.len();
+    file.resize(1 << 20, 0);
+    let mut log = reopen(&mut disk, 1 << 22);
+    assert_eq!(log.last_index().unwrap(), 10);
+    fill(&mut log, &mut disk, 11, 12, 1, 100);
+    assert_eq!(disk.files[&path].len(), 1 << 20);
+    assert!(disk.files[&path][end..].iter().any(|b| *b != 0));
+    let after = reopen(&mut disk, 1 << 22);
+    assert_eq!(all_entries(&after), all_entries(&log));
+}
+
+#[test]
 fn recovery_across_many_segments() {
     let mut disk = FakeDisk::default();
     let (mut log, _) = open(&mut disk, 600, true);
@@ -2328,6 +2346,29 @@ fn hold_sync_of(log: &mut RaftLog, disk: &mut FakeDisk, n: u64) -> Output {
     let ev = log.on_input(Mono(1), disk.exec(write).unwrap(), &mut out);
     assert!(persisted(&ev).is_empty(), "reported before its sync");
     out.into_iter().find(is_sync).expect("sync")
+}
+
+/// A slow disk may have one write beside the running sync. Even a full
+/// batch arriving after that write completes must wait for its turn.
+#[test]
+fn queued_sync_precedes_additional_writes() {
+    for size in [10, 1_024, 65_536] {
+        let mut disk = FakeDisk::default();
+        let (mut log, _) = open(&mut disk, 1 << 20, true);
+        persist(&mut log, &mut disk, 1, entries(1, 1, 1, 10), None);
+        let sync = hold_sync_of(&mut log, &mut disk, 2);
+        let mut out = Vec::new();
+        log.persist(3, None, entries(3, 3, 1, size), None, &mut out);
+        let written = disk.exec(out.pop().unwrap()).unwrap();
+        assert!(persisted(&log.on_input(Mono(1), written, &mut out)).is_empty());
+        log.persist(4, None, entries(4, 4, 1, size), None, &mut out);
+        assert!(out.is_empty(), "another write started before the queued sync");
+        let now = Mono(1).plus_ms(50);
+        log.tick(now, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(persisted(&drive_at(&mut log, &mut disk, vec![sync], now)), vec![2, 3, 4]);
+        assert_eq!(reopen(&mut disk.crashed_copy(), 1 << 20).last_index().unwrap(), 4);
+    }
 }
 
 /// While a sync runs, the next batch is written beside it. If that

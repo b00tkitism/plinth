@@ -420,11 +420,32 @@ Every change that touches a hot path is measured the same way before it is
 merged: old and new builds run alternately on the same machine, and the new one
 may not be more than 2% slower in throughput or p99.
 
+### Diagnosing write refusals
+
+Check the group statistics for the same interval as the client slowdown.
+A high `wait` count means the predicted wait behind outstanding writes
+exceeded `admission_budget_ms` (50 ms by default). Compare log sync times
+and replica lag across voters. A high `queue` count comes from the
+engine-wide write gate. Check whether several groups on that engine
+are slowing down together.
+
+When a disk is saturated, test fewer active groups per disk on a separate
+cluster with the same replication and sync settings. Compare completed
+operations, p99, refusals and requests the client could not issue. Reducing
+client concurrency can lower refusals simply by moving the queue upstream.
+
+If you test a longer batch window, vary `batch_close_busy_us` separately
+from `batch_close_us`. The first applies when the engine loop is busy.
+Both govern batches that open behind an outstanding proposal. Compare
+CPU per completed write and tail latency under the same sustained
+arrival rate. A closed-loop client slows down during a stall, which can
+hide the backlog a fixed-rate workload would build.
+
 ## Project status and roadmap
 
-The core is at version 1.10. Initial shard assignments run in small
-windows of up to four activations. See the
-[upgrade guide](docs/upgrade-1.10.md) for rolling from 1.9.
+The core is at version 1.11.0. See the [upgrade guide](docs/upgrade-1.11.md)
+for direct rolling upgrades from 1.9 or 1.10 and the optional disk log
+optimization. The default build keeps the existing write path.
 
 Planned, in rough order:
 

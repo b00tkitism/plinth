@@ -547,9 +547,14 @@ struct Reservation {
     next: u64,
 }
 
+// Grow only the next MiB of a reserved log. Recovery scans the zero
+// tail, so exposing an entire empty segment makes restarts expensive.
+const LOG_GROW_BYTES: u64 = 1 << 20;
+
 /// An open file.
 struct File {
     fd: OwnedFd,
+    log_reservation: u64,
     /// On a memory filesystem: read inline (`read_inline`).
     memory: bool,
     /// `RWF_NOWAIT` is worth asking (cleared when the filesystem refuses
@@ -1116,6 +1121,7 @@ enum Op {
     Write { token: Token, file: FileId, buf: Vec<u8>, offset: u64, done: usize },
     Fsync { token: Token },
     Allocate { token: Token },
+    GrowLog,
     /// A piece of the first queued tmpfs reservation.
     Reserve { token: Token },
     /// `buf.len()` bytes are read so far, of `want` (within its capacity);
@@ -1141,6 +1147,7 @@ fn op_key(op: &Op) -> (OpKind, u16) {
         Op::Open { token, .. } => (OpKind::Open, token.tag),
         Op::Write { token, .. } => (OpKind::Write, token.tag),
         Op::Fsync { token } => (OpKind::Fsync, token.tag),
+        Op::GrowLog => (OpKind::Allocate, plinth_core::io::tag::LOG),
         Op::Allocate { token } | Op::Reserve { token } => (OpKind::Allocate, token.tag),
         Op::Read { token, .. } => (OpKind::Read, token.tag),
         Op::Unlink { token, .. } => (OpKind::Unlink, token.tag),
@@ -1992,12 +1999,16 @@ impl<M: Machine + StatsSource> Executor<M> {
     }
 
     fn allocate(&mut self, token: Token, file: FileId, len: u64) -> io::Result<()> {
-        let Some(f) = self.files.get(file.0) else {
+        let Some(f) = self.files.get_mut(file.0) else {
             self.inputs.push_back(Input::Allocated { token, result: Err(IoError::Os(libc::EBADF)) });
             return Ok(());
         };
+        if cfg!(feature = "log-grow") && !f.memory && token.tag == plinth_core::io::tag::LOG {
+            f.log_reservation = len;
+        }
         if !f.memory || len <= RESERVE_PIECE || len > RESERVE_QUEUE_BYTES - self.reserve_bytes {
-            return self.fallocate(f.fd.as_raw_fd(), 0, len, Op::Allocate { token });
+            let fd = f.fd.as_raw_fd();
+            return self.fallocate(fd, 0, len, Op::Allocate { token });
         }
         self.reserve_bytes += len;
         self.reservations.push_back(Reservation { token, file, len, next: 0 });
@@ -2541,7 +2552,7 @@ impl<M: Machine + StatsSource> Executor<M> {
     }
 
     fn write(&mut self, token: Token, file: FileId, buf: Vec<u8>, offset: u64, done: usize) -> io::Result<()> {
-        let Some(fd) = self.files.get(file.0).map(|f| f.fd.as_raw_fd()) else {
+        let Some(f) = self.files.get(file.0) else {
             self.inputs.push_back(Input::Written { token, result: Err(IoError::Os(libc::EBADF)) });
             return Ok(());
         };
@@ -2551,6 +2562,20 @@ impl<M: Machine + StatsSource> Executor<M> {
             plinth_core::buf::recycle(buf);
             self.inputs.push_back(Input::Written { token, result: Ok(()) });
             return Ok(());
+        }
+        let fd = f.fd.as_raw_fd();
+        if cfg!(feature = "log-grow") && done == 0 && offset < f.log_reservation {
+            // Avoid a file length change on every fdatasync. Ordinary
+            // fallocate can only extend the file, never truncate or overwrite
+            // a racing append. A failed hint leaves normal appends intact.
+            let last = offset.saturating_add(buf.len() as u64 - 1);
+            let start = last / LOG_GROW_BYTES * LOG_GROW_BYTES;
+            if offset <= start && start < f.log_reservation {
+                let len = LOG_GROW_BYTES.min(f.log_reservation - start);
+                let grow = opcode::Fallocate::new(types::Fd(fd), len).offset(start).build();
+                // SAFETY: no pointers. The fd remains open through submission.
+                unsafe { self.push(grow, Op::GrowLog)? };
+            }
         }
         let rest = &buf[done..];
         let len = rest.len().min(IO_MAX) as u32;
@@ -2723,7 +2748,7 @@ impl<M: Machine + StatsSource> Executor<M> {
                     Ok(size) => {
                         // A full table drops (closes) `fd`.
                         let memory = on_memory_fs(fd.as_raw_fd());
-                        let result = match self.files.insert(File { fd, memory, nowait: true }) {
+                        let result = match self.files.insert(File { fd, memory, nowait: true, log_reservation: 0 }) {
                             Some(id) => Ok((FileId(id), size)),
                             None => Err(IoError::Os(libc::EMFILE)),
                         };
@@ -2755,6 +2780,7 @@ impl<M: Machine + StatsSource> Executor<M> {
                 let result = self.syncer.answered(res).map_err(io_error);
                 self.synced(token, result);
             }
+            Op::GrowLog => {} // A hint only. The write and its sync report their own results.
             Op::Allocate { token } => {
                 let result = if res < 0 { Err(err()) } else { Ok(()) };
                 self.inputs.push_back(Input::Allocated { token, result });
@@ -4791,7 +4817,7 @@ mod tests {
             exit: false,
         };
         let mut exec = Executor::new(machine, &dir, &[], [0, 0], RecvRingSize { buffers: 0, buffer_bytes: 1 << 10 }, 0, usize::MAX).expect("executor");
-        let file_id = FileId(exec.files.insert(File { fd: file.into(), memory: false, nowait: true }).expect("file slot"));
+        let file_id = FileId(exec.files.insert(File { fd: file.into(), memory: false, nowait: true, log_reservation: 0 }).expect("file slot"));
         // Two SQEs that fail `io_init_req` (unregistered personality): without
         // `IORING_SETUP_SUBMIT_ALL`, `release_closing()` stops after the first
         // and `wait()` stops after the second, leaving the trailing `Write`
@@ -4843,7 +4869,7 @@ mod tests {
         let file = std::fs::File::options().create_new(true).read(true).write(true).open(&path).expect("create");
         let fd = if writable { file.try_clone().expect("copy") } else { std::fs::File::open(&path).expect("read only") };
         std::fs::remove_file(&path).expect("unlink");
-        let id = exec.files.insert(File { fd: fd.into(), memory, nowait: true }).expect("room");
+        let id = exec.files.insert(File { fd: fd.into(), memory, nowait: true, log_reservation: 0 }).expect("room");
         (FileId(id), file)
     }
 
@@ -5015,6 +5041,37 @@ mod tests {
     }
 
     #[test]
+    fn only_reserved_disk_logs_grow_a_chunk_at_a_time() {
+        use std::os::unix::fs::FileExt;
+        for (memory, tag) in [(false, plinth_core::io::tag::LOG), (true, plinth_core::io::tag::LOG), (false, plinth_core::io::tag::WARM)] {
+            let (mut exec, dir) = idle_executor("grow-log", RecvRingSize { buffers: 0, buffer_bytes: 1024 });
+            let (file, f) = reserve_file(&mut exec, &dir, memory, true);
+            let len = LOG_GROW_BYTES + 32;
+            let token = Token { tag, group: 1, seq: 1 };
+            exec.exec(Output::Allocate { token, file, len }).unwrap();
+            while exec.inputs.is_empty() {
+                reserve_step(&mut exec);
+            }
+            assert_eq!(exec.inputs.pop_front(), Some(Input::Allocated { token, result: Ok(()) }));
+            assert_eq!(f.metadata().unwrap().len(), 0);
+            let grow = cfg!(feature = "log-grow") && !memory && tag == plinth_core::io::tag::LOG;
+            for (offset, expected) in [(0, LOG_GROW_BYTES), (2, LOG_GROW_BYTES), (LOG_GROW_BYTES - 1, len)] {
+                exec.exec(Output::Write { token, file, offset, data: vec![7, 8] }).unwrap();
+                while exec.ops.len() != 0 {
+                    reserve_step(&mut exec);
+                }
+                assert_eq!(exec.inputs.pop_front(), Some(Input::Written { token, result: Ok(()) }));
+                assert!(exec.inputs.is_empty());
+                assert_eq!(f.metadata().unwrap().len(), if grow { expected } else { offset + 2 });
+                let mut read = [0; 2];
+                f.read_exact_at(&mut read, offset).unwrap();
+                assert_eq!(read, [7, 8]);
+            }
+            std::fs::remove_dir(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn tmpfs_reservations_leave_small_and_disk_requests_whole() {
         let (mut exec, dir) = idle_executor("reserve-whole", RecvRingSize { buffers: 0, buffer_bytes: 1024 });
         for (seq, memory, len) in [(1, true, 1 << 20), (2, false, 5 << 20)] {
@@ -5119,7 +5176,7 @@ mod tests {
         let (mut exec, dir) = idle_executor_in(&root, "failed-sync", RecvRingSize { buffers: 0, buffer_bytes: 1 << 10 });
         std::fs::write(dir.join("log"), vec![7u8; 100_000]).expect("write");
         let f = std::fs::File::options().read(true).write(true).open(dir.join("log")).expect("open");
-        let id = exec.files.insert(File { fd: f.try_clone().expect("fd").into(), memory: false, nowait: true }).expect("room");
+        let id = exec.files.insert(File { fd: f.try_clone().expect("fd").into(), memory: false, nowait: true, log_reservation: 0 }).expect("room");
         let sync = |exec: &mut Executor<Spinner>, seq| {
             exec.exec(Output::Sync { token: syncfs_token(seq), file: FileId(id) }).expect("exec");
             next_synced(exec).1
